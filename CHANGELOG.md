@@ -86,7 +86,7 @@
 
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
 * Core: cluster single-node fast path from the caller's task, off while server-assisted client-side caching is on ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
-* Core: Cheaper request timeouts. Standalone requests arm only the timeout watchdog (no second per-request tokio timer); the watchdog takes registrations through a per-thread sharded inbox with pooled timer slots and fires from 1 ms tick buckets instead of waking per registration. A timeout now fires up to 1 ms (one tick) after its deadline, never before it. ([#TBD](https://github.com/valkey-io/valkey-glide/pull/TBD))
+* Core: Cheaper request timeouts. Standalone requests arm only the timeout watchdog (no second per-request tokio timer); the watchdog takes registrations through a per-thread sharded inbox with pooled timer slots and fires from 1 ms tick buckets instead of waking per registration. A timeout now fires up to 1 ms (one tick) after its deadline, never before it. ([#7530](https://github.com/valkey-io/valkey-glide/pull/7530))
 
 ## 2.6.1
 
