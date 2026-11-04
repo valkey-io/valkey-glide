@@ -61,7 +61,7 @@
 ### Changes
 
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
-* Core: In cluster mode, a single-node command whose primary connection is ready is sent from the caller's task instead of through the cluster event loop, outside recovery; an error from such an attempt goes through the event loop's retry handling as before. A connection's writer now waits one scheduling turn before flushing a small batch while other requests await replies, so concurrent requests share one write. `GLIDE_PIPELINE_COALESCE=0` turns that wait off ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
+* Core: In cluster mode, a single-node command routed to a primary that is in the connection map is sent from the caller's task instead of through the cluster event loop, outside recovery; an error from such an attempt goes through the event loop's retry handling as before. A connection's writer now waits one scheduling turn before flushing a small batch while other requests await replies, so concurrent requests share one write. `GLIDE_PIPELINE_COALESCE=0` turns that wait off ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
 
 ## 2.6
 
