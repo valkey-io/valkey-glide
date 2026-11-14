@@ -6318,14 +6318,27 @@ fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<RoutingInfo
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),
-        Value::SlotIdRoute(slot_id_route) => Ok(Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
-                // slots.
-                slot_id_route.slot_id as u16,
-                get_slot_addr(&slot_id_route.slot_type)?,
-            )),
-        ))),
+        Value::SlotIdRoute(slot_id_route) => {
+            let slot = match u16::try_from(slot_id_route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "Invalid slot ID",
+                        format!(
+                            "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                            slot_id_route.slot_id
+                        ),
+                    )));
+                }
+            };
+            Ok(Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    slot,
+                    get_slot_addr(&slot_id_route.slot_type)?,
+                )),
+            )))
+        }
         Value::ByAddressRoute(by_address_route) => match u16::try_from(by_address_route.port) {
             Ok(port) => Ok(Some(RoutingInfo::SingleNode(
                 SingleNodeRoutingInfo::ByAddress {
@@ -6876,7 +6889,7 @@ pub unsafe extern "C-unwind" fn invoke_script(
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteType {
     AllNodes = 0,
     AllPrimaries,
@@ -7156,10 +7169,17 @@ pub(crate) unsafe fn create_route(
                 .and_then(|name| ResponsePolicy::for_command(&name)),
         )),
         RouteType::SlotId => {
+            let slot = match u16::try_from(route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(format!(
+                        "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                        route.slot_id
+                    ));
+                }
+            };
             RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
-                // slots.
-                route.slot_id as u16,
+                slot,
                 (&route.slot_type).into(),
             )))
         }
