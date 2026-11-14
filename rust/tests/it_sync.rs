@@ -126,15 +126,38 @@ fn sync_standalone_custom_command_and_pipeline() {
         .cmd("GET")
         .arg(&bk);
 
-    let results = c.exec(&pipe, true, &PipelineOptions::default()).unwrap();
+    let results = c
+        .exec(&pipe, true, &PipelineOptions::default())
+        .unwrap()
+        .expect("committed");
 
     assert_eq!(results.len(), 4);
     assert_eq!(i64::from_valkey_value(&results[2]).unwrap(), 12);
     assert_eq!(String::from_valkey_value(&results[3]).unwrap(), "12");
 }
 
-// TODO #7672: Add a test case for a transaction aborted by `WATCH`
-// and expect `exec` to return `None`.
+#[test]
+fn sync_standalone_atomic_transaction_watch() {
+    let server = common::TestServer::start();
+    let c = sync_client(server.port);
+    let c2 = sync_client(server.port);
+    let k = common::key("sync:btx_watch");
+
+    cmd("WATCH").arg(&k).exec(&c).unwrap();
+    let _: () = cmd("SET").arg(&k).arg("99").exec(&c2).unwrap();
+
+    let mut p = glide::pipe();
+    p.atomic().incr(&k, 1);
+
+    let aborted = c.exec(&p, true, &PipelineOptions::default()).unwrap();
+    assert_eq!(
+        aborted, None,
+        "sync standalone WATCH-aborted transaction must return Ok(None)"
+    );
+    let val: Option<String> = c.get(&k).unwrap();
+    assert_eq!(val.as_deref(), Some("99"));
+}
+
 #[test]
 fn sync_standalone_run_full_async_surface() {
     let server = common::TestServer::start();
@@ -346,6 +369,33 @@ fn sync_cluster_commands_trait() {
     assert_eq!(v.as_deref(), Some("123"));
     let v: isize = client.incr(&k, 7).unwrap();
     assert_eq!(v, 130);
+}
+
+#[test]
+fn sync_cluster_atomic_transaction_watch() {
+    let cluster = common::ClusterHarness::start_blocking();
+    let config = GlideClusterClientConfiguration::with_address("127.0.0.1", cluster.seed_port());
+    let client =
+        SyncGlideClusterClient::connect(config.clone()).expect("connect sync cluster client");
+    let client2 =
+        SyncGlideClusterClient::connect(config).expect("connect second sync cluster client");
+    let k = common::tkey("sync:btx_watch", "k1");
+
+    cmd("WATCH").arg(&k).exec(&client).unwrap();
+    let _: () = cmd("SET").arg(&k).arg("99").exec(&client2).unwrap();
+
+    let mut p = glide::pipe();
+    p.atomic().incr(&k, 1);
+
+    let aborted = client
+        .exec(&p, true, None, &PipelineOptions::default())
+        .unwrap();
+    assert_eq!(
+        aborted, None,
+        "sync cluster WATCH-aborted transaction must return Ok(None)"
+    );
+    let val: Option<String> = client.get(&k).unwrap();
+    assert_eq!(val.as_deref(), Some("99"));
 }
 
 // ---- generic command-trait bounds --------------------------------------------------------------
