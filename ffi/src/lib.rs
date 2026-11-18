@@ -6889,7 +6889,7 @@ pub unsafe extern "C-unwind" fn invoke_script(
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum RouteType {
     AllNodes = 0,
     AllPrimaries,
