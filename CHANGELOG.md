@@ -71,6 +71,8 @@
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
 * Python: offload `GlideClient.create()` off the event-loop thread ([#7814](https://github.com/valkey-io/valkey-glide/pull/7814))
 
+* Core, Java, Node: reject out-of-range slot IDs in slot ID routes ([#7716](https://github.com/valkey-io/valkey-glide/pull/7716))
+
 ### Breaking Changes
 
 * Python: remove the valkey-search options the server ignores: `no_highlight` (`NOHL`) on `FtCreateOptions`, `unf` on `TextField`, `TagField` and `NumericField`, `shard_k_ratio` on `FtHybridVsimArm` and `batch_size` on `FtHybridVsimFilter` ([#7942](https://github.com/valkey-io/valkey-glide/pull/7942))
