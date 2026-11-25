@@ -205,6 +205,10 @@ where
 
     if let Some(route) = route {
         // If we have a route, we will use it to route the commands to the given route, instead of finding the route for each command
+        debug_assert!(
+            !pipeline.has_command_routes(),
+            "a pipeline with per-command routes can't also have a pipeline-level route"
+        );
 
         // Only a non-atomic pipeline is mapped here. `ASKING` in the same write would cover only
         // its first command, so a route that requires it gets a standalone `ASKING`, as before.
@@ -226,12 +230,17 @@ where
     } else {
         let search_coordinator = core.get_cluster_param(|params| params.search_coordinator);
         for (index, cmd) in pipeline.cmd_iter().enumerate() {
-            match RoutingInfo::for_routable_with_search_coordinator(
-                cmd.as_ref(),
-                search_coordinator,
-            )
-            .unwrap_or(SingleNode(SingleNodeRoutingInfo::Random))
-            {
+            // A command added with its own route goes there; any other command goes where its
+            // keys or default routing send it
+            let routing = match pipeline.command_route(index) {
+                Some(route) => SingleNode(route.clone()),
+                None => RoutingInfo::for_routable_with_search_coordinator(
+                    cmd.as_ref(),
+                    search_coordinator,
+                )
+                .unwrap_or(SingleNode(SingleNodeRoutingInfo::Random)),
+            };
+            match routing {
                 SingleNode(route) => {
                     handle_pipeline_single_node_routing(
                         &mut pipelines_per_node,
