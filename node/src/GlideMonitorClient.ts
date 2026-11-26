@@ -2,11 +2,9 @@
 
 import { closeMonitorClient, createMonitorClient } from "../build-ts/native";
 import { connection_request } from "../build-ts/ProtobufMessage";
-import {
-    BaseClientConfiguration,
-    validateUnixSocketAddresses,
-} from "./BaseClient.js";
+import { BaseClientConfiguration } from "./BaseClient.js";
 import { resolveClientLibraryName } from "./ClientLibraryNameResolver.js";
+import { ConfigurationError } from "./Errors.js";
 
 export interface MonitorLine {
     timestamp: number;
@@ -44,7 +42,18 @@ export class GlideMonitorClient {
             );
         }
 
-        validateUnixSocketAddresses(options, false);
+        const addresses = options.addresses ?? [];
+        const sockets = addresses.filter(
+            (address) => address.unixSocketPath != null,
+        ).length;
+
+        // The native monitor connects to the first address only, so it cannot reject this.
+        if (sockets > 0 && sockets < addresses.length) {
+            throw new ConfigurationError(
+                "Unix domain socket addresses cannot be combined with TCP addresses",
+            );
+        }
+
         const client = new GlideMonitorClient();
         const request = GlideMonitorClient.buildConnectionRequest(options);
         const bytes =

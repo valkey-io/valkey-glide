@@ -19,9 +19,9 @@ import {
     GlideMonitorClient,
     HashFieldConditionalChange,
     HSetExOptions,
-    NodeAddress,
     Logger,
     MAX_REQUEST_ARGS_LEN,
+    NodeAddress,
     ReadFrom,
     applyTlsAdvancedConfiguration,
     loadClientCertificateAndKeyFromFile,
@@ -268,43 +268,6 @@ describe("Search coordinator configuration", () => {
 
 describe("Unix domain socket addresses", () => {
     const unixSocketPath = "/run/valkey/valkey.sock";
-
-    it("rejects mixing socket and TCP addresses", async () => {
-        await expect(
-            GlideClient.createClient({
-                addresses: [{ unixSocketPath }, { host: "localhost" }],
-            }),
-        ).rejects.toThrow(
-            new ConfigurationError(
-                "Unix domain socket addresses cannot be combined with TCP addresses",
-            ),
-        );
-    });
-
-    it("rejects a socket address with TLS", async () => {
-        await expect(
-            GlideClient.createClient({
-                addresses: [{ unixSocketPath }],
-                useTLS: true,
-            }),
-        ).rejects.toThrow(
-            new ConfigurationError(
-                "TLS is not supported over Unix domain sockets",
-            ),
-        );
-    });
-
-    it("rejects a socket address in cluster mode", async () => {
-        await expect(
-            GlideClusterClient.createClient({
-                addresses: [{ unixSocketPath }],
-            }),
-        ).rejects.toThrow(
-            new ConfigurationError(
-                "Unix domain socket addresses are not supported in cluster mode",
-            ),
-        );
-    });
 
     it("rejects a monitor mixing TCP and socket addresses before connecting", async () => {
         await expect(

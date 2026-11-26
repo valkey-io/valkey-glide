@@ -984,42 +984,6 @@ export type NodeAddress =
       };
 
 /**
- * @internal
- * Rejects the common Unix domain socket misconfigurations before connecting: a socket address in
- * cluster mode, mixed with TCP addresses, or together with TLS. The core enforces the remaining
- * rules.
- */
-export function validateUnixSocketAddresses(
-    options: BaseClientConfiguration,
-    clusterMode: boolean,
-): void {
-    const addresses = options.addresses ?? [];
-    const isSocket = (address: NodeAddress) => address.unixSocketPath != null;
-
-    if (!addresses.some(isSocket)) {
-        return;
-    }
-
-    if (clusterMode) {
-        throw new ConfigurationError(
-            "Unix domain socket addresses are not supported in cluster mode",
-        );
-    }
-
-    if (!addresses.every(isSocket)) {
-        throw new ConfigurationError(
-            "Unix domain socket addresses cannot be combined with TCP addresses",
-        );
-    }
-
-    if (options.useTLS) {
-        throw new ConfigurationError(
-            "TLS is not supported over Unix domain sockets",
-        );
-    }
-}
-
-/**
  * Configuration settings for creating a client. Shared settings for standalone and cluster clients.
  *
  * @remarks
