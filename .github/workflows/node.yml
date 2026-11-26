@@ -212,6 +212,17 @@ jobs:
                   JEST_HTML_REPORTER_OUTPUT_PATH: test-report-node.html
                   VALKEY_GLIDE_DNS_TESTS_ENABLED: "1"
 
+            - name: Test over a Unix socket
+              if: ${{ !cancelled() && (github.event.inputs.full-matrix == 'true' || github.event_name == 'schedule' || inputs.full-matrix == true) && matrix.host.OS == 'ubuntu' && matrix.node == env.BASE_NODE_VERSION }}
+              shell: bash
+              working-directory: ./node
+              env:
+                  GLIDE_TEST_UNIX_SOCKET: "1"
+                  JEST_HTML_REPORTER_OUTPUT_PATH: test-report-node-unix-socket.html
+              run: |
+                  ulimit -n 65536 2>/dev/null || true
+                  npx jest --verbose tests/GlideClient.test.ts tests/Pool.test.ts tests/Scope.test.ts tests/GlideMonitorClient.test.ts
+
             - uses: ./.github/actions/test-benchmark
               with:
                   language-flag: -node

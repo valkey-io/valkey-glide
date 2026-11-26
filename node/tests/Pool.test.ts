@@ -19,6 +19,7 @@ import { connection_request } from "../build-ts/ProtobufMessage";
 import {
     getClientConfigurationOption,
     getServerVersion,
+    itRequiresTcp,
     parseEndpoints,
 } from "./TestUtilities";
 
@@ -86,7 +87,7 @@ describe("ClientPool", () => {
             TIMEOUT,
         );
 
-        it(
+        itRequiresTcp(
             "create with cluster mode against standalone rejects",
             async () => {
                 await expect(

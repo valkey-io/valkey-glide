@@ -8,6 +8,9 @@ import { lt } from "semver";
 const PYTHON_CMD = process.platform === "win32" ? "python" : "python3";
 const PY_SCRIPT_PATH = __dirname + "/cluster_manager.py";
 
+/** `GLIDE_TEST_UNIX_SOCKET=1` runs the non-TLS standalone test servers over a Unix domain socket. */
+export const UNIX_SOCKET_MODE = process.env.GLIDE_TEST_UNIX_SOCKET === "1";
+
 // Read remote config from C:\glide-remote.json if present (Windows EC2 CI).
 // This is done at module load time so appendRemoteArgs works correctly.
 // Env vars are also checked as fallback for non-Windows environments.
@@ -87,9 +90,21 @@ function parseOutput(input: string): {
         number,
     ][];
 
+    // A socket node does not listen on its printed port, so its socket path takes the host's
+    // place. A test that builds a TCP address from it fails instead of reaching a local server.
+    const unixSocketsLine = lines.find((line) =>
+        line.startsWith("UNIX_SOCKETS="),
+    );
+    const addresses = unixSocketsLine
+        ? unixSocketsLine
+              .substring("UNIX_SOCKETS=".length)
+              .split(",")
+              .map((path, i): [string, number] => [path, ports[i][1]])
+        : ports;
+
     return {
         clusterFolder,
-        addresses: ports,
+        addresses,
     };
 }
 
@@ -135,15 +150,21 @@ export class ValkeyCluster {
         tlsConfig?: TestTLSConfig,
         loadModule?: string[],
         tlsAuthClients: boolean = false,
+        unixSocket: boolean = UNIX_SOCKET_MODE && !cluster_mode && !tls,
     ): Promise<ValkeyCluster> {
         return new Promise<ValkeyCluster>((resolve, reject) => {
             const commandArgs = [
                 "start",
                 "-r",
-                `${replicaCount}`,
+                // Replication needs TCP, so a socket server has no replicas.
+                `${unixSocket ? 0 : replicaCount}`,
                 "-n",
                 `${shardCount}`,
             ];
+
+            if (unixSocket) {
+                commandArgs.push("--unix-socket");
+            }
 
             if (tls) {
                 commandArgs.unshift("--tls");

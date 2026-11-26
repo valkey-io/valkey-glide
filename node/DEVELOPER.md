@@ -224,6 +224,19 @@ To run [DNS tests](tests/Dns.test.ts) locally:
 
 If the environment variable is not set, DNS tests will be skipped.
 
+### Unix Socket Tests
+
+To run the standalone tests over a Unix domain socket (Linux and macOS), set `GLIDE_TEST_UNIX_SOCKET=1`:
+
+```bash
+GLIDE_TEST_UNIX_SOCKET=1 npx jest tests/GlideClient.test.ts tests/Pool.test.ts tests/Scope.test.ts tests/GlideMonitorClient.test.ts
+```
+
+The non-TLS standalone test servers then start with `--port 0` and listen only on a socket, so a test that builds a TCP address from them fails instead of passing over TCP. They have no replicas, because replication needs TCP. Cluster and TLS servers still use TCP.
+CI runs these files over a socket in the nightly full matrix.
+
+Use `itRequiresTcp` instead of `it` for a test that needs TCP: an IP address, a hostname, TLS or replication. Otherwise build addresses with `getClientConfigurationOption`, which keeps the socket path.
+
 ### Package Manager and TypeScript Types Testing
 
 The project includes tests for TypeScript types and package manager compatibility:

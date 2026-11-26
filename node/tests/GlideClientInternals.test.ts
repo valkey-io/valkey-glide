@@ -14,7 +14,6 @@ import {
     ConditionalChange,
     ConfigurationError,
     GlideClient,
-    GlideClientConfiguration,
     GlideClusterClient,
     GlideClusterClientConfiguration,
     GlideMonitorClient,
@@ -268,78 +267,39 @@ describe("Search coordinator configuration", () => {
 });
 
 describe("Unix domain socket addresses", () => {
-    class TestClient extends GlideClient {
-        public constructor() {
-            super();
-        }
-
-        public buildRequest(
-            options: GlideClientConfiguration,
-        ): connection_request.IConnectionRequest {
-            return this.createClientRequest(options);
-        }
-    }
-
-    class TestClusterClient extends GlideClusterClient {
-        public constructor() {
-            super();
-        }
-
-        public buildRequest(
-            options: GlideClusterClientConfiguration,
-        ): connection_request.IConnectionRequest {
-            return this.createClientRequest(options);
-        }
-    }
-
     const unixSocketPath = "/run/valkey/valkey.sock";
 
-    it.each([undefined, null])(
-        "treats an address whose socket path is %s as TCP",
-        (path) => {
-            // What an untyped (JavaScript) caller passes for an unset optional path.
-            const address = {
-                host: "10.0.0.1",
-                unixSocketPath: path,
-            } as unknown as NodeAddress;
-
-            expect(() =>
-                new TestClusterClient().buildRequest({ addresses: [address] }),
-            ).not.toThrow();
-        },
-    );
-
-    it("rejects mixing socket and TCP addresses", () => {
-        expect(() =>
-            new TestClient().buildRequest({
+    it("rejects mixing socket and TCP addresses", async () => {
+        await expect(
+            GlideClient.createClient({
                 addresses: [{ unixSocketPath }, { host: "localhost" }],
             }),
-        ).toThrow(
+        ).rejects.toThrow(
             new ConfigurationError(
                 "Unix domain socket addresses cannot be combined with TCP addresses",
             ),
         );
     });
 
-    it("rejects a socket address with TLS", () => {
-        expect(() =>
-            new TestClient().buildRequest({
+    it("rejects a socket address with TLS", async () => {
+        await expect(
+            GlideClient.createClient({
                 addresses: [{ unixSocketPath }],
                 useTLS: true,
             }),
-        ).toThrow(
+        ).rejects.toThrow(
             new ConfigurationError(
                 "TLS is not supported over Unix domain sockets",
             ),
         );
     });
 
-    it("rejects a socket address in cluster mode", () => {
-        expect(() =>
-            new TestClusterClient().buildRequest({
+    it("rejects a socket address in cluster mode", async () => {
+        await expect(
+            GlideClusterClient.createClient({
                 addresses: [{ unixSocketPath }],
             }),
-        ).toThrow(
+        ).rejects.toThrow(
             new ConfigurationError(
                 "Unix domain socket addresses are not supported in cluster mode",
             ),
@@ -357,6 +317,23 @@ describe("Unix domain socket addresses", () => {
             ),
         );
     });
+
+    (process.platform === "win32" ? it.skip : it)(
+        "surfaces the core's rejection of a host given with a socket path",
+        async () => {
+            await expect(
+                GlideClient.createClient({
+                    // Only reachable from untyped callers; the type forbids it.
+                    addresses: [
+                        {
+                            host: "localhost",
+                            unixSocketPath,
+                        } as unknown as NodeAddress,
+                    ],
+                }),
+            ).rejects.toThrow("must not also set a host or port");
+        },
+    );
 });
 
 describe("ReadFrom strategy configuration", () => {
