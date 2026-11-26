@@ -1122,9 +1122,9 @@ export interface BaseClientConfiguration {
      * ```typescript
      * configuration.addresses =
      * [
-     *   { host: "sample-address-0001.use1.cache.amazonaws.com", port: 6378 },
-     *   { host: "sample-address-0002.use2.cache.amazonaws.com" },
-     *   { host: "sample-address-0003.use2.cache.amazonaws.com", port: 6380 },
+     *   { address: sample-address-0001.use1.cache.amazonaws.com, port:6378 },
+     *   { address: sample-address-0002.use2.cache.amazonaws.com }
+     *   { address: sample-address-0003.use2.cache.amazonaws.com, port:6380 }
      * ]
      * ```
      */
