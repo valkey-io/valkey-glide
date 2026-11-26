@@ -1,5 +1,7 @@
 # Changelog
 
+Release notes are published on [GitHub Releases](https://github.com/valkey-io/valkey-glide/releases), drafted from PR titles. This file is no longer updated and is kept for history.
+
 ## Pending 2.7
 
 ### Features
