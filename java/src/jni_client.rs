@@ -83,6 +83,12 @@ static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 // NOTE: minimum 2 worker threads required for MultiplexedConnection (scope feature).
 // The connection's internal reader task must run concurrently with command sends.
 const DEFAULT_RUNTIME_WORKER_THREADS: usize = 1;
+/// Upper bound on an explicit `GLIDE_TOKIO_WORKER_THREADS` override. A wrong value
+/// must degrade to a bounded runtime, not an overflow: tokio's multi-thread build
+/// computes `max_blocking_threads + worker_threads` and sizes its worker vector by
+/// the count, both of which fail for very large values. Mirrors the sibling
+/// `GLIDE_SOCKET_LISTENER_WORKERS` cap (`glide-core/src/worker_pool.rs`).
+const MAX_RUNTIME_WORKER_THREADS: usize = 64;
 const DEFAULT_CALLBACK_WORKER_THREADS: usize = 2;
 
 // =========================
@@ -128,20 +134,33 @@ fn take_timed_out_callback(callback_id: jlong) -> bool {
     registry.remove(&callback_id).is_some()
 }
 
+/// Resolve the shared runtime's worker count from `GLIDE_TOKIO_WORKER_THREADS`.
+/// An unparsable or absent value falls back to the default; `0` is raised to `1`
+/// because tokio's multi-thread builder fails on `worker_threads(0)`; an explicit
+/// value is honored up to [`MAX_RUNTIME_WORKER_THREADS`] and capped beyond it so a
+/// wrong value degrades to a bounded runtime instead of an overflow inside tokio.
+fn resolve_worker_threads(env_value: Option<&str>) -> usize {
+    env_value
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS)
+        .clamp(1, MAX_RUNTIME_WORKER_THREADS)
+}
+
+/// Blocking-pool bound for a given worker count. Saturates so an explicit
+/// `usize::MAX` worker count cannot overflow the multiply.
+fn max_blocking_threads(worker_threads: usize) -> usize {
+    worker_threads.saturating_mul(2)
+}
+
 /// Initialize or return the shared Tokio runtime.
 pub(crate) fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
-        let worker_threads = if let Ok(threads_str) = std::env::var("GLIDE_TOKIO_WORKER_THREADS") {
-            threads_str
-                .parse::<usize>()
-                .unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS)
-        } else {
-            DEFAULT_RUNTIME_WORKER_THREADS
-        };
+        let worker_threads =
+            resolve_worker_threads(std::env::var("GLIDE_TOKIO_WORKER_THREADS").ok().as_deref());
 
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
-            .max_blocking_threads(worker_threads * 2)
+            .max_blocking_threads(max_blocking_threads(worker_threads))
             .enable_all()
             .thread_name("glide-worker")
             .thread_stack_size(2 * 1024 * 1024)
@@ -1078,7 +1097,10 @@ pub fn complete_error_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes};
+    use super::{
+        client_error_unless_timeout, generate_safe_handle, max_blocking_threads,
+        resolve_worker_threads, serialize_array_to_bytes,
+    };
     use glide_core::errors::{RequestErrorType, error_type};
     use redis::{RedisError, Value, parse_redis_value};
 
@@ -1095,6 +1117,30 @@ mod tests {
         assert_eq!(error_type(&err), RequestErrorType::Disconnect);
         let bridged = client_error_unless_timeout(err, "ctx");
         assert_eq!(error_type(&bridged), RequestErrorType::Unspecified);
+    }
+
+    #[test]
+    fn worker_threads_env_parsing_never_yields_zero_or_overflows() {
+        // Absent / unparsable fall back to the default.
+        let default = super::DEFAULT_RUNTIME_WORKER_THREADS;
+        let max = super::MAX_RUNTIME_WORKER_THREADS;
+        assert_eq!(resolve_worker_threads(None), default);
+        assert_eq!(resolve_worker_threads(Some("")), default);
+        assert_eq!(resolve_worker_threads(Some("many")), default);
+        assert_eq!(resolve_worker_threads(Some("-1")), default);
+        // 0 is raised to 1: tokio fails the build on worker_threads(0), and that
+        // panic would abort release builds (`panic = "abort"`).
+        assert_eq!(resolve_worker_threads(Some("0")), 1);
+        // An explicit value under the cap is honored; anything above it is clamped.
+        assert_eq!(resolve_worker_threads(Some("4")), 4);
+        assert_eq!(resolve_worker_threads(Some(&max.to_string())), max);
+        assert_eq!(resolve_worker_threads(Some(&(max + 1).to_string())), max);
+        assert_eq!(resolve_worker_threads(Some(&usize::MAX.to_string())), max);
+        // The largest count the resolver can return keeps tokio's builder arithmetic
+        // (`max_blocking_threads + worker_threads`) in range.
+        let blocking = max_blocking_threads(max);
+        assert_eq!(blocking, max * 2);
+        assert!(blocking.checked_add(max).is_some());
     }
 
     #[test]
