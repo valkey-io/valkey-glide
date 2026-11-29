@@ -17,6 +17,7 @@ use utilities::cluster::{
     generate_test_subscriptions_different_slots, migrate_channel_to_different_node,
     migrate_channels_to_different_nodes, subscribe_and_wait, trigger_failover,
     verify_subscription_addresses_changed, wait_for_node_to_become_primary, wait_for_pubsub_state,
+    wait_for_subscriptions_to_move,
 };
 
 const LOG_PREFIX: &str = "test_pubsub";
@@ -615,6 +616,21 @@ fn test_all_subscription_types_survive_failover() {
             became_primary,
             "Replica should become primary after failover"
         );
+
+        // The old primary still holds the subscriptions until the synchronizer handles the
+        // topology change, so wait for them to actually move before checking the state.
+        let moved = wait_for_subscriptions_to_move(
+            &setup,
+            &subs_before,
+            &[
+                (exact_channel.as_slice(), PubSubSubscriptionKind::Exact),
+                (pattern.as_slice(), PubSubSubscriptionKind::Pattern),
+                (sharded_channel.as_slice(), PubSubSubscriptionKind::Sharded),
+            ],
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(moved, "Subscriptions should move to the new primary");
 
         wait_for_pubsub_state(
             &setup.synchronizer,

@@ -906,6 +906,38 @@ pub async fn wait_for_pubsub_state(
     false
 }
 
+/// Wait until every given subscription is active on an address different from the one it
+/// had in `subs_before`. `wait_for_pubsub_state` cannot be used for this: it passes as soon
+/// as the channel is subscribed anywhere, including the old address, before the synchronizer
+/// has reacted to a topology change.
+#[cfg(not(feature = "mock-pubsub"))]
+pub async fn wait_for_subscriptions_to_move(
+    setup: &PubSubTestSetup,
+    subs_before: &HashMap<String, PubSubSubscriptionInfo>,
+    subscriptions: &[(&[u8], PubSubSubscriptionKind)],
+    timeout: Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        let subs_after = setup.get_subscriptions_by_address();
+        let all_moved = subscriptions.iter().all(|(channel, kind)| {
+            let (changed, _, _) = verify_subscription_addresses_changed(
+                subs_before,
+                &subs_after,
+                std::slice::from_ref(&channel.to_vec()),
+                *kind,
+            );
+            changed == 1
+        });
+        if all_moved {
+            return true;
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 /// Generate test channel/pattern names with guaranteed different slots.
 /// Returns Vec of (bytes, slot) tuples.
 /// If `is_pattern` is true, generates patterns ending with `*`.
