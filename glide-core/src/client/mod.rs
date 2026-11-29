@@ -824,9 +824,13 @@ fn get_timeout_from_cmd_arg(
     }
 }
 
-/// Returns true for commands with user-specified blocking timeouts that
-/// should be excluded from latency tracking (they distort p99).
-/// Also used by the pool abandon monitor to skip clients executing blocking commands.
+/// Returns true for commands that can legitimately run long on the server: commands
+/// with a blocking timeout, such as `BLPOP` or `XREAD BLOCK`, FalkorDB's graph
+/// queries, and RDMA transfers (which must not be cut short). They are excluded from
+/// latency tracking (they distort p99), and the pool abandon monitor skips clients
+/// executing them. If one fails with an I/O error, timeout or dropped connection, its
+/// pooled client is discarded rather than reused, and its scoped connection is
+/// treated as poisoned.
 pub fn is_blocking_command(cmd: &Cmd) -> bool {
     let command = cmd.command().unwrap_or_default();
     is_blocking_cmd_named(cmd, &command)
@@ -873,6 +877,12 @@ fn is_blocking_upper_name(upper_name: &[u8]) -> bool {
         // A transfer cut short ends without the server's reply, which revokes its
         // region and loses the caller's buffer.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => true,
+        // FalkorDB flags these `blocking`: it runs them on its own worker threads,
+        // and a query can legitimately run far longer than an ordinary command.
+        // Being here keeps them out of latency tracking and stops the pool
+        // abandon monitor and the scope watchdog from cutting them short. The
+        // request timeout from `get_request_timeout` still applies.
+        b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE" => true,
         _ => false,
     }
 }
@@ -7319,6 +7329,57 @@ mod tests {
             assert!(!is_blocking_command(&cmd), "{name}");
             assert!(!is_blocking_command_name(name.as_bytes(), &[]), "{name}");
         }
+    }
+
+    #[test]
+    fn test_graph_queries_count_as_blocking() {
+        // FalkorDB 6.2 flags exactly these four graph commands `blocking`
+        // (checked with COMMAND INFO on 6.2.0 and 6.2.1).
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "GRAPH.EXPLAIN",
+            "GRAPH.PROFILE",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g").arg("RETURN 1");
+            assert!(is_blocking_command(&cmd), "{name}");
+            assert!(
+                is_blocking_command_name(name.as_bytes(), &[]),
+                "{name} by name"
+            );
+            assert!(
+                is_blocking_command_name(name.to_ascii_lowercase().as_bytes(), &[]),
+                "{name} lowercased"
+            );
+        }
+
+        // The other graph commands aren't flagged `blocking` by the server.
+        for name in [
+            "GRAPH.COPY",
+            "GRAPH.DELETE",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.LIST",
+            "GRAPH.MEMORY",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g");
+            assert!(!is_blocking_command(&cmd), "{name}");
+            assert!(!is_blocking_command_name(name.as_bytes(), &[]), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_graph_query_timeout_is_unchanged_by_blocking() {
+        // Being on the blocking list must not drop the request timeout: a graph
+        // query still gets the client's configured timeout.
+        let mut cmd = Cmd::new();
+        cmd.arg("GRAPH.QUERY").arg("g").arg("RETURN 1");
+        let default_timeout = Duration::from_millis(250);
+        assert_eq!(
+            get_request_timeout(&cmd, default_timeout).unwrap(),
+            Some(default_timeout)
+        );
     }
 
     #[test]
