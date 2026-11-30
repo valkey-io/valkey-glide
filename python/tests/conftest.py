@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import socket
 import sys
 import uuid
 from typing import Iterator, List
@@ -366,6 +367,18 @@ def anyio_backend(request):
         )
 
     return request.param[0]
+
+
+@pytest.fixture
+def refused_port() -> int:
+    """A free loopback port with nothing listening, so connects to it are refused.
+
+    The probe socket is closed before the test uses the port: macOS silently drops
+    connects to a socket that is bound but not listening, so they time out instead.
+    """
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 @pytest.fixture(autouse=True)

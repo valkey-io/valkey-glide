@@ -24,6 +24,7 @@ import pytest
 from glide import GlideClient, GlideClusterClient, Script, TGlideClient
 from glide.glide_client import _client_registry
 from glide_shared import ClosingError, RequestError
+from glide_shared import TimeoutError as GlideTimeoutError
 from glide_shared.commands.batch import Batch, ClusterBatch
 from glide_shared.commands.batch_options import ClusterBatchOptions
 from glide_shared.commands.bitmap import (
@@ -10016,18 +10017,22 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_migrate(self, glide_client: TGlideClient):
+    async def test_migrate(self, glide_client: TGlideClient, refused_port: int):
         key = get_random_string(10)
         value = get_random_string(5)
         await glide_client.set(key, value)
 
-        with pytest.raises(RequestError):
-            await glide_client.migrate("invalid-host", 6379, key, 0, 5000)
+        # Nothing listens on refused_port, so MIGRATE fails at once. A hostname would
+        # make the server block on DNS and stall every test sharing it (#6738).
+        with pytest.raises(RequestError) as e:
+            await glide_client.migrate("127.0.0.1", refused_port, key, 0, 1000)
+        assert not isinstance(e.value, GlideTimeoutError)
 
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError) as e:
             await glide_client.migrate(
-                "invalid-host", 6379, key, 0, 5000, MigrateOptions(copy=True)
+                "127.0.0.1", refused_port, key, 0, 1000, MigrateOptions(copy=True)
             )
+        assert not isinstance(e.value, GlideTimeoutError)
 
         with pytest.raises(ValueError):
             MigrateOptions(username="user").to_args()
@@ -10039,22 +10044,25 @@ class TestCommands:
             key3 = f"{hash_tag}b"
             await glide_client.set(key2, "value2")
             await glide_client.set(key3, "value3")
-            with pytest.raises(RequestError):
-                await glide_client.migrate("invalid-host", 6379, [key2, key3], 0, 5000)
+            with pytest.raises(RequestError) as e:
+                await glide_client.migrate(
+                    "127.0.0.1", refused_port, [key2, key3], 0, 1000
+                )
+            assert not isinstance(e.value, GlideTimeoutError)
 
             # Multi-key: empty keys list raises ValueError
             with pytest.raises(ValueError):
-                await glide_client.migrate("invalid-host", 6379, [], 0, 5000)
+                await glide_client.migrate("127.0.0.1", refused_port, [], 0, 1000)
 
             # Multi-key NOKEY: non-existent keys return NOKEY immediately (no connection made).
             non_existent1 = get_random_string(5)
             non_existent2 = get_random_string(5)
             result = await glide_client.migrate(
-                "invalid-host",
-                6379,
+                "127.0.0.1",
+                refused_port,
                 [non_existent1, non_existent2],
                 0,
-                5000,
+                1000,
             )
             assert result == b"NOKEY"
 
