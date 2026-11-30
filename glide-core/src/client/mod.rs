@@ -1624,9 +1624,10 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
         async move {
+            // Checked first so a discarded pooled client keeps returning `ClientClosed`.
+            self.reject_if_pool_discarded()?;
             reject_empty_command(cmd)?;
             // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
-            self.reject_if_pool_discarded()?;
             crate::rdma::refuse_direct_command(cmd)?;
             // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
             self.reconcile_iam_before_dispatch().await?;
