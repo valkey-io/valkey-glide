@@ -5450,6 +5450,11 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             args.add("HSETEX");
             args.add(key);
 
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(params.getKeyCondition().name());
+            }
+
             // Add existence condition
             if (params.getExistenceCondition() != null) {
                 args.add(params.getExistenceCondition().name());
@@ -5494,6 +5499,11 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             List<String> args = new ArrayList<>();
             args.add("HSETEX");
             args.add(key);
+
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(params.getKeyCondition().name());
+            }
 
             // Add existence condition
             if (params.getExistenceCondition() != null) {
@@ -5626,6 +5636,11 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             args.add("HSETEX");
             args.add(new String(key));
 
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(params.getKeyCondition().name());
+            }
+
             // Add existence condition
             if (params.getExistenceCondition() != null) {
                 args.add(params.getExistenceCondition().name());
@@ -5670,6 +5685,11 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             List<String> args = new ArrayList<>();
             args.add("HSETEX");
             args.add(new String(key));
+
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(params.getKeyCondition().name());
+            }
 
             // Add existence condition
             if (params.getExistenceCondition() != null) {
