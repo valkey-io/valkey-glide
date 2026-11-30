@@ -2558,6 +2558,7 @@ public class JedisTest {
         binaryHash.put(field, value);
         assertEquals(1, jedis.hsetex(binaryMissingKey, nx, binaryHash));
         assertArrayEquals(value, jedis.hget(binaryMissingKey, field));
+        assertEquals(0, jedis.hsetex(binaryMissingKey, nx, binaryHash));
         assertEquals(1, jedis.hsetex(binaryKey, xx, binaryHash));
         assertArrayEquals(value, jedis.hget(binaryKey, field));
 
