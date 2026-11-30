@@ -140,8 +140,8 @@ public interface ServerManagementClusterCommands {
      * A node that has not answered by the request timeout minus a margin of a tenth of it, kept
      * between 2 ms and 100 ms (a quarter of it under 8 ms), holds a {@link
      * glide.api.models.exceptions.TimeoutException}, and the call itself fails with a {@link
-     * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout.
-     * The call still fails when no target node can be reached.
+     * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout
+     * plus the same margin. The call still fails when no target node can be reached.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections A list of {@link InfoOptions.Section} values specifying which sections of
@@ -152,7 +152,10 @@ public interface ServerManagementClusterCommands {
      *     glide.api.models.exceptions.TimeoutException} if the node did not answer in time, or a
      *     {@link glide.api.models.exceptions.ConnectionException} if the client lost or has no
      *     connection to it, or a {@link glide.api.models.exceptions.RequestException} for any other
-     *     failure.
+     *     failure. These three are sibling {@link glide.api.models.exceptions.GlideException}
+     *     subclasses, so test an entry with <code>instanceof GlideException</code> or <code>
+     *     !(value instanceof String)</code>: <code>instanceof RequestException</code> misses timeouts
+     *     and connection errors.
      * @example
      *     <pre>{@code
      * ClusterValue<Object> payload = clusterClient.infoWithPartialResults(new Section[0]).get();
@@ -173,8 +176,8 @@ public interface ServerManagementClusterCommands {
      * A node that has not answered by the request timeout minus a margin of a tenth of it, kept
      * between 2 ms and 100 ms (a quarter of it under 8 ms), holds a {@link
      * glide.api.models.exceptions.TimeoutException}, and the call itself fails with a {@link
-     * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout.
-     * The call still fails when no target node can be reached.
+     * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout
+     * plus the same margin. The call still fails when no target node can be reached.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections A list of {@link InfoOptions.Section} values specifying which sections of
@@ -188,7 +191,10 @@ public interface ServerManagementClusterCommands {
      *     {@link glide.api.models.exceptions.TimeoutException} if the node did not answer in time, or
      *     a {@link glide.api.models.exceptions.ConnectionException} if the client lost or has no
      *     connection to it, or a {@link glide.api.models.exceptions.RequestException} for any other
-     *     failure.
+     *     failure. These three are sibling {@link glide.api.models.exceptions.GlideException}
+     *     subclasses, so test an entry with <code>instanceof GlideException</code> or <code>
+     *     !(value instanceof String)</code>: <code>instanceof RequestException</code> misses timeouts
+     *     and connection errors.
      * @example
      *     <pre>{@code
      * ClusterValue<Object> payload =

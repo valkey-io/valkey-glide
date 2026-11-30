@@ -739,7 +739,11 @@ public class CommandManager {
                             routeArgs.routeParam,
                             expectUtf8Response,
                             allowPartialResults,
-                            coreClient.getRequestTimeoutMillis(),
+                            // A partial-results call gets each node's outcome at the request timeout
+                            // minus a margin, and the core watchdog ends it at the timeout plus that
+                            // margin. A Java timer at the timeout would race the map, so defer to the
+                            // core (0 = no Java-side timer).
+                            allowPartialResults ? 0 : coreClient.getRequestTimeoutMillis(),
                             spanPtr);
 
             return jniFuture
