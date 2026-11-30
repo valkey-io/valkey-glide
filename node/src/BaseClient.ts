@@ -1280,6 +1280,7 @@ export interface BaseClientConfiguration {
      *   addresses: [{ host: "localhost", port: 6379 }],
      *   searchCoordinator: true
      * });
+     * client.close();
      * ```
      */
     searchCoordinator?: boolean;

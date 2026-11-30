@@ -1260,8 +1260,8 @@ class BaseClientConfiguration:
         client_circuit_breaker: Optional[ClientCircuitBreakerConfiguration] = None,
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
-        rdma: Optional[RdmaConfiguration] = None,
         search_coordinator: Optional[bool] = None,
+        rdma: Optional[RdmaConfiguration] = None,
     ):
         self.addresses = addresses
         self.use_tls = use_tls
@@ -1655,8 +1655,8 @@ class GlideClientConfiguration(BaseClientConfiguration):
         client_circuit_breaker: Optional[ClientCircuitBreakerConfiguration] = None,
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
-        rdma: Optional[RdmaConfiguration] = None,
         search_coordinator: Optional[bool] = None,
+        rdma: Optional[RdmaConfiguration] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1931,8 +1931,8 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         client_circuit_breaker: Optional[ClientCircuitBreakerConfiguration] = None,
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
-        rdma: Optional[RdmaConfiguration] = None,
         search_coordinator: Optional[bool] = None,
+        rdma: Optional[RdmaConfiguration] = None,
     ):
         super().__init__(
             addresses=addresses,
