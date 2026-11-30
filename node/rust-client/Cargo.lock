@@ -981,6 +981,7 @@ dependencies = [
 name = "glide-core"
 version = "0.3.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "aws-config",
  "aws-credential-types",
@@ -996,6 +997,7 @@ dependencies = [
  "libc",
  "lz4",
  "nanoid",
+ "num_cpus",
  "once_cell",
  "protobuf",
  "protobuf-codegen",
@@ -3125,7 +3127,6 @@ dependencies = [
  "napi-derive",
  "num-bigint",
  "num-traits",
- "num_cpus",
  "parking_lot",
  "protobuf",
  "tikv-jemallocator",
