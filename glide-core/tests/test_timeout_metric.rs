@@ -49,38 +49,43 @@ fn metrics_file() -> &'static Path {
     })
 }
 
-/// The last value exported for `glide.timeout_errors`, a cumulative counter, or 0 if none was exported.
-fn exported_timeout_errors() -> u64 {
-    let content = std::fs::read_to_string(metrics_file()).unwrap_or_default();
-    content
+/// `glide.timeout_errors` in each export so far, oldest first: a cumulative counter, 0 until it first
+/// moves.
+fn timeout_error_exports() -> Vec<u64> {
+    std::fs::read_to_string(metrics_file())
+        .unwrap_or_default()
         .lines()
-        .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .flat_map(|json| {
+        .map(|json| {
             json["scope_metrics"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .flat_map(|scope| scope["metrics"].as_array().into_iter().flatten().cloned())
-                .collect::<Vec<_>>()
+                .flat_map(|scope| scope["metrics"].as_array().into_iter().flatten())
+                .find(|metric| metric["name"] == "glide.timeout_errors")
+                .and_then(|metric| metric["data_points"][0]["value"].as_u64())
+                .unwrap_or(0)
         })
-        .filter(|metric| metric["name"] == "glide.timeout_errors")
-        .filter_map(|metric| metric["data_points"][0]["value"].as_u64())
-        .next_back()
-        .unwrap_or(0)
+        .collect()
 }
 
-/// How far `glide.timeout_errors` moved while `timeouts` ran. Each test waits for its own counts to be
-/// exported, so the last export already holds every count before it. Every count is recorded before its
-/// command returns, so polling until the counter reaches `TIMEOUTS` still catches a double count.
+/// How far `glide.timeout_errors` moved while `timeouts` ran. Each test ends on an export collected after
+/// its last count, so the last export already holds every earlier count. Every count is recorded before
+/// its command returns, so the second export after `timeouts` was collected after all of them: a late
+/// doubled count still fails the assert.
 async fn timeouts_counted_during(timeouts: impl std::future::Future<Output = ()>) -> u64 {
-    let before = exported_timeout_errors();
+    let before = timeout_error_exports().last().copied().unwrap_or(0);
     timeouts.await;
+    let wanted = timeout_error_exports().len() + 2;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while exported_timeout_errors() < before + TIMEOUTS && Instant::now() < deadline {
+    loop {
+        let exports = timeout_error_exports();
+        if exports.len() >= wanted {
+            return exports[exports.len() - 1] - before;
+        }
+        assert!(Instant::now() < deadline, "the exporter stopped exporting");
         tokio::time::sleep(FLUSH_INTERVAL).await;
     }
-    exported_timeout_errors() - before
 }
 
 /// A standalone server, a client to it with a short request timeout, and a raw connection to it with no

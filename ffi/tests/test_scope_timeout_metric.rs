@@ -9,6 +9,8 @@
 //!
 //! A file of its own because OpenTelemetry is initialised once per process.
 
+#![cfg(feature = "pool-support")]
+
 use glide_core::connection_request::{ConnectionRequest, NodeAddress};
 use glide_core::errors::RequestErrorType;
 use glide_core::{
@@ -18,7 +20,7 @@ use glide_ffi::*;
 use protobuf::Message;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -96,24 +98,40 @@ fn metrics_file() -> PathBuf {
     file
 }
 
-/// The last value exported for `glide.timeout_errors`, a cumulative counter, or 0 if none was exported.
-fn exported_timeout_errors(file: &PathBuf) -> u64 {
+/// `glide.timeout_errors` in each export so far, oldest first: a cumulative counter, 0 until it first
+/// moves.
+fn timeout_error_exports(file: &Path) -> Vec<u64> {
     std::fs::read_to_string(file)
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .flat_map(|json| {
+        .map(|json| {
             json["scope_metrics"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .flat_map(|scope| scope["metrics"].as_array().into_iter().flatten().cloned())
-                .collect::<Vec<_>>()
+                .flat_map(|scope| scope["metrics"].as_array().into_iter().flatten())
+                .find(|metric| metric["name"] == "glide.timeout_errors")
+                .and_then(|metric| metric["data_points"][0]["value"].as_u64())
+                .unwrap_or(0)
         })
-        .filter(|metric| metric["name"] == "glide.timeout_errors")
-        .filter_map(|metric| metric["data_points"][0]["value"].as_u64())
-        .next_back()
-        .unwrap_or(0)
+        .collect()
+}
+
+/// How far `glide.timeout_errors` moved from `before`, read from the second export from now. Every count
+/// is recorded before its command returns, so that export was collected after all of them: a late doubled
+/// count still fails the assert.
+fn counted_since(file: &Path, before: u64) -> u64 {
+    let wanted = timeout_error_exports(file).len() + 2;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let exports = timeout_error_exports(file);
+        if exports.len() >= wanted {
+            return exports[exports.len() - 1] - before;
+        }
+        assert!(Instant::now() < deadline, "the exporter stopped exporting");
+        std::thread::sleep(FLUSH_INTERVAL);
+    }
 }
 
 /// A GET in the wire format `glide_scope_execute` reads.
@@ -172,7 +190,7 @@ fn a_scope_command_timed_out_by_the_watchdog_is_counted() {
     unsafe { free_command_result(acquired) };
 
     let get = serialized_get();
-    let before = exported_timeout_errors(&file);
+    let before = timeout_error_exports(&file).last().copied().unwrap_or(0);
     for _ in 0..TIMEOUTS {
         let pause = (REQUEST_TIMEOUT_MS * 2).to_string();
         assert_eq!(
@@ -193,12 +211,7 @@ fn a_scope_command_timed_out_by_the_watchdog_is_counted() {
         assert_eq!(server.command(&["PING"]), "+PONG\r\n");
     }
 
-    // Every count is recorded before its command returns, so a doubled count still fails the assert.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while exported_timeout_errors(&file) < before + TIMEOUTS && Instant::now() < deadline {
-        std::thread::sleep(FLUSH_INTERVAL);
-    }
-    assert_eq!(exported_timeout_errors(&file) - before, TIMEOUTS);
+    assert_eq!(counted_since(&file, before), TIMEOUTS);
 
     assert_eq!(glide_scope_release(scope_id, client_id), 0);
     unsafe { glide_pool_release_client_ref(client) };
