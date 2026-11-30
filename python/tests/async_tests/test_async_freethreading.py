@@ -19,10 +19,7 @@ from glide import (
     PoolConfig,
 )
 from glide.glide_client import GlideClient
-from glide_shared.config import (
-    NodeAddress,
-    ProtocolVersion,
-)
+from glide_shared.config import ProtocolVersion
 
 from tests.utils.utils import get_standalone_address as _get_standalone_address
 
@@ -35,15 +32,7 @@ def is_free_threaded() -> bool:
     return False
 
 
-def _get_config(request=None) -> GlideClientConfiguration:
-    if request is not None:
-        host = request.config.getoption("--host", default="localhost")
-        port = int(request.config.getoption("--port", default="6379"))
-        return GlideClientConfiguration(
-            addresses=[NodeAddress(host, port)],
-            request_timeout=30000,
-            protocol=ProtocolVersion.RESP3,
-        )
+def _get_config() -> GlideClientConfiguration:
     return GlideClientConfiguration(
         addresses=[_get_standalone_address()],
         request_timeout=30000,
@@ -80,20 +69,13 @@ class TestAsyncFreeThreading:
             _client_pool.clear()
         yield
 
-    async def _create_client_or_skip(self, config):
-        """Create a client, skipping the test if the server is unreachable."""
-        try:
-            return await GlideClient.create(config)
-        except Exception as e:
-            pytest.skip(f"Client creation failed (server unreachable): {e}")
-
-    async def test_concurrent_commands_single_client(self, request):
+    async def test_concurrent_commands_single_client(self):
         """
         Many concurrent commands on the same client — exercises _pending_futures
         dict under high concurrency.
         """
-        config = _get_config(request)
-        client = await self._create_client_or_skip(config)
+        config = _get_config()
+        client = await GlideClient.create(config)
         try:
             num_tasks = 20
             errors = []
@@ -121,13 +103,13 @@ class TestAsyncFreeThreading:
         finally:
             await client.close()
 
-    async def test_high_concurrency_pipeline(self, request):
+    async def test_high_concurrency_pipeline(self):
         """
         Fire 500 commands without sequential awaiting — tests _pending_futures
         map under high entry count.
         """
-        config = _get_config(request)
-        client = await self._create_client_or_skip(config)
+        config = _get_config()
+        client = await GlideClient.create(config)
         try:
             num_ops = 100
             keys = [f"async-pipe-{i}-{uuid.uuid4().hex[:6]}" for i in range(num_ops)]
@@ -155,19 +137,17 @@ class TestAsyncFreeThreading:
         finally:
             await client.close()
 
-    async def test_multiple_clients_concurrent(self, request):
+    async def test_multiple_clients_concurrent(self):
         """
         Multiple async clients operating concurrently — exercises the shared
         pipe reader's _client_registry lookups under concurrent access.
         """
-        config = _get_config(request)
+        config = _get_config()
         num_clients = 4
         ops_per_client = 50
         errors = []
 
-        clients = [
-            await self._create_client_or_skip(config) for _ in range(num_clients)
-        ]
+        clients = [await GlideClient.create(config) for _ in range(num_clients)]
         try:
 
             async def client_worker(client_idx, client):
