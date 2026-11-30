@@ -831,9 +831,11 @@ pub(crate) fn convert_to_expected_type(
                     let consumers_key = Value::SimpleString("consumers".into());
                     let opt_consumers_key_index = group
                         .iter()
-                        .position(
-                            |key| {
-                                let res = convert_to_expected_type(key.clone(), Some(ExpectedReturnType::SimpleString));
+                        .enumerate()
+                        .step_by(2)
+                        .find(
+                            |(_, key)| {
+                                let res = convert_to_expected_type((*key).clone(), Some(ExpectedReturnType::SimpleString));
                                 match res {
                                     Ok(converted_key) => {
                                         converted_key == consumers_key
@@ -843,7 +845,8 @@ pub(crate) fn convert_to_expected_type(
                                     }
                                 }
                             }
-                        );
+                        )
+                        .map(|(index, _)| index);
 
                     let Some(consumers_key_index) = opt_consumers_key_index else {
                         return Err((ErrorKind::TypeError, "No consumers key found").into());
@@ -1459,7 +1462,10 @@ pub(crate) fn convert_to_expected_type(
         ExpectedReturnType::SingleOrMultiNode(value_type, value_checker) =>  match value {
             Value::Map(ref map) => match value_checker {
                     Some(func) => {
-                        if !map.is_empty() && func(map[0].clone().1) {
+                        // A partial result can hold a failed node's error, so
+                        // check the shape of the first node that replied.
+                        let reply = map.iter().map(|(_, v)| v).find(|v| !matches!(v, Value::ServerError(_)));
+                        if reply.is_some_and(|v| func(v.clone())) {
                             convert_to_expected_type(value, Some(ExpectedReturnType::Map { key_type: &None, value_type }))
                         } else {
                             Ok(value)
@@ -2211,9 +2217,17 @@ fn geosearch_has_reply_options(cmd: &Cmd) -> bool {
 
 pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>> {
     let command = cmd.command()?;
+    expected_type_for_cmd_name(cmd, &command)
+}
 
+/// [`expected_type_for_cmd`] with the uppercased command name (`Routable::command()`
+/// bytes) already computed, so the `send_command` path does not allocate it again.
+pub(crate) fn expected_type_for_cmd_name<'a>(
+    cmd: &'a Cmd,
+    command: &[u8],
+) -> Option<ExpectedReturnType<'a>> {
     // TODO use enum to avoid mistakes
-    match command.as_slice() {
+    match command {
         b"CLIENT TRACKINGINFO" => Some(ExpectedReturnType::SingleOrMultiNode(
             &Some(ExpectedReturnType::ClientTrackingInfoReturnType),
             Some(&is_array),
@@ -2748,8 +2762,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn convert_xinfo_stream() {
+    #[rstest::rstest]
+    fn convert_xinfo_stream(#[values("group1", "consumers")] group_name: &str) {
         // Only a partial response is represented here for brevity - the rest of the response follows the same format.
         let groups_resp2_response = Value::Array(vec![
             Value::BulkString("length".to_string().into_bytes().into()),
@@ -2768,7 +2782,7 @@ mod tests {
             Value::Array(vec![
                 Value::Array(vec![
                     Value::BulkString("name".to_string().into_bytes().into()),
-                    Value::BulkString("group1".to_string().into_bytes().into()),
+                    Value::BulkString(group_name.as_bytes().to_vec().into()),
                     Value::BulkString("consumers".to_string().into_bytes().into()),
                     Value::Array(vec![
                         Value::Array(vec![
@@ -2816,7 +2830,7 @@ mod tests {
                     Value::Map(vec![
                         (
                             Value::BulkString("name".to_string().into_bytes().into()),
-                            Value::BulkString("group1".to_string().into_bytes().into()),
+                            Value::BulkString(group_name.as_bytes().to_vec().into()),
                         ),
                         (
                             Value::BulkString("consumers".to_string().into_bytes().into()),
@@ -5889,6 +5903,29 @@ mod tests {
 
         let result = convert_to_expected_type(multi_node_input, conversion_type).unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_memory_stats_multi_node_resp2_converts_past_a_failed_node() {
+        let cmd = redis::cmd("MEMORY STATS");
+        let node = |address: &[u8], value| (Value::BulkString(address.to_vec().into()), value);
+        let failed = Value::ServerError(redis::ServerError::ExtensionError {
+            code: redis::TIMEOUT_ERROR_CODE.into(),
+            detail: None,
+        });
+        let stat = || Value::BulkString(b"keys.count".to_vec().into());
+        let partial = Value::Map(vec![
+            node(b"node1:6379", failed.clone()),
+            node(b"node2:6379", Value::Array(vec![stat(), Value::Int(3)])),
+        ]);
+
+        assert_eq!(
+            convert_to_expected_type(partial, expected_type_for_cmd(&cmd)).unwrap(),
+            Value::Map(vec![
+                node(b"node1:6379", failed),
+                node(b"node2:6379", Value::Map(vec![(stat(), Value::Int(3))])),
+            ])
+        );
     }
 
     #[test]
