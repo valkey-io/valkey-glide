@@ -2139,6 +2139,11 @@ impl ClientAdapter {
     where
         Fut: Future<Output = RedisResult<Value>> + Send + 'static,
     {
+        // Boxed first, so only a pointer moves through the frames below (`block_on_sync`,
+        // `block_on_worker`, the runtime's spawn) on the foreign caller's thread, whose stack can
+        // be 128 KiB (musl). A request future of a few KiB, such as one that awaits the unboxed
+        // `send_command`, moved by value through them overflows that stack in a debug build.
+        let request_future = Box::pin(request_future);
         match self.core.client_type {
             ClientType::AsyncClient {
                 success_callback,
@@ -5129,9 +5134,11 @@ impl ResponseArena {
     /// Accepts anything convertible to `Bytes`; `Vec<u8>` converts zero-copy.
     ///
     /// The returned pointer aliases the (possibly shared) `Bytes` buffer —
-    /// for zero-copy `BulkString`s that is the decoded network frame, shared
-    /// by every other slice of the same response and recycled through
-    /// `buf_pool` after release. It is therefore read-only and valid only
+    /// for zero-copy `BulkString`s that is the buffer the decoder took the
+    /// frame from: for most frames up to 4 KiB, the connection's read buffer
+    /// itself, shared with other responses decoded from it; otherwise a copy
+    /// of the frame (recycled through `buf_pool` after release above 4 KiB),
+    /// shared by every slice of that frame. It is therefore read-only and valid only
     /// until the arena releases its strings (`return_to_pool`); see the
     /// `CommandResponse::string_value` contract.
     fn store_string(&mut self, data: impl Into<bytes::Bytes>) -> (*mut c_char, i64) {
@@ -5842,7 +5849,7 @@ unsafe fn execute_command(
         }
     };
 
-    // Inflight tracking is handled by send_command() via InflightRequestTracker on Cmd.
+    // Inflight tracking is handled by send_command(), which reserves its own slot.
     let mut client = client_adapter.core.client.clone();
 
     // Abandon monitor integration: for pool-borrowed clients refresh the inactivity

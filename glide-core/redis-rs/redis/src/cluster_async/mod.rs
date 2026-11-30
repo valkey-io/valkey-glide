@@ -1233,6 +1233,31 @@ impl InflightRequestTracker {
     /// Try to reserve one inflight slot atomically. Returns `None` if
     /// no slots are available (counter <= 0).
     pub fn try_new(counter: Arc<AtomicIsize>) -> Option<Self> {
+        InflightSlot::try_new(counter).map(Self::from_slot)
+    }
+
+    /// Make a reserved [`InflightSlot`] shareable across `Cmd` clones (one
+    /// allocation: the shared guard).
+    pub fn from_slot(slot: InflightSlot) -> Self {
+        Self {
+            _guard: Arc::new(slot.0),
+        }
+    }
+}
+
+/// A reserved inflight slot with a single owner, released when dropped.
+///
+/// The same reservation as [`InflightRequestTracker`] without the shared `Arc`
+/// guard, so reserving and releasing allocate nothing (only the counter `Arc` is
+/// bumped). For a request whose slot is owned by one future and never travels
+/// with a `Cmd` clone; convert with [`InflightRequestTracker::from_slot`] when it
+/// must be shared.
+pub struct InflightSlot(InflightSlotGuard);
+
+impl InflightSlot {
+    /// Try to reserve one inflight slot atomically. Returns `None` if
+    /// no slots are available (counter <= 0).
+    pub fn try_new(counter: Arc<AtomicIsize>) -> Option<Self> {
         loop {
             let current = counter.load(Ordering::SeqCst);
             if current <= 0 {
@@ -1242,9 +1267,7 @@ impl InflightRequestTracker {
                 .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                return Some(Self {
-                    _guard: Arc::new(InflightSlotGuard(counter)),
-                });
+                return Some(Self(InflightSlotGuard(counter)));
             }
         }
     }
@@ -1269,6 +1292,29 @@ mod inflight_tracker_tests {
     fn try_new_returns_none_when_no_slots() {
         let counter = Arc::new(AtomicIsize::new(0));
         assert!(InflightRequestTracker::try_new(counter).is_none());
+    }
+
+    #[test]
+    fn unshared_slot_reserves_releases_and_converts() {
+        let counter = Arc::new(AtomicIsize::new(2));
+        let slot = InflightSlot::try_new(counter.clone()).unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        drop(slot);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        // Converted to a shared tracker: released once, by the last clone.
+        let tracker =
+            InflightRequestTracker::from_slot(InflightSlot::try_new(counter.clone()).unwrap());
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        let clone = tracker.clone();
+        drop(tracker);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        drop(clone);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        let _a = InflightSlot::try_new(counter.clone()).unwrap();
+        let _b = InflightSlot::try_new(counter.clone()).unwrap();
+        assert!(InflightSlot::try_new(counter.clone()).is_none());
     }
 
     #[test]
@@ -5253,9 +5299,16 @@ where
     C: ConnectionLike + Send + Clone + Unpin + Sync + Connect + 'static,
 {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
-        let routing = cluster_routing::RoutingInfo::for_routable(cmd).unwrap_or(
-            cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-        );
+        let search_coordinator = self
+            .inner_core
+            .get_cluster_param(|params| params.search_coordinator);
+        let routing = cluster_routing::RoutingInfo::for_routable_with_search_coordinator(
+            cmd,
+            search_coordinator,
+        )
+        .unwrap_or(cluster_routing::RoutingInfo::SingleNode(
+            SingleNodeRoutingInfo::Random,
+        ));
         self.route_command(cmd, routing).boxed()
     }
 
@@ -5895,6 +5948,52 @@ mod pipeline_routing_tests {
         assert_eq!(
             route_for_pipeline(&pipeline),
             Ok(Some(Route::new(12182, SlotAddr::Master)))
+        );
+    }
+
+    fn keyless_search_pipeline() -> crate::Pipeline {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic();
+        pipeline
+            .set("{foo}bar", "baz")
+            .cmd("FT.SEARCH")
+            .arg("idx")
+            .arg("*")
+            .cmd("FT.AGGREGATE")
+            .arg("idx")
+            .arg("*")
+            .cmd("FT.PROFILE")
+            .arg("idx")
+            .arg("SEARCH")
+            .arg("QUERY")
+            .arg("*");
+        pipeline
+    }
+
+    #[test]
+    fn search_queries_constrain_atomic_pipeline_route_by_index_slot() {
+        assert_eq!(
+            route_for_pipeline(&keyless_search_pipeline()),
+            Err((
+                crate::ErrorKind::CrossSlot,
+                "Received crossed slots in pipeline"
+            )
+                .into())
+        );
+    }
+
+    #[test]
+    fn search_queries_alone_route_atomic_pipeline_by_index_slot() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic();
+        pipeline.cmd("FT.SEARCH").arg("{idx}a").arg("*");
+
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(
+                crate::cluster_topology::get_slot(b"{idx}a"),
+                SlotAddr::ReplicaOptional
+            )))
         );
     }
 
