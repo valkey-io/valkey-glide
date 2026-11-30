@@ -2148,18 +2148,13 @@ impl Client {
         // Send with timeout
         let raw_value = match request_timeout {
             Some(duration) => {
-                match tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
-                    .await
-                {
-                    Ok(result) => {
-                        record_if_timed_out(&result);
-                        result?
-                    }
-                    Err(_) => {
-                        record_timeout_error();
-                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-                    }
-                }
+                // The command's own response timeout can fail it before this timer does.
+                let result =
+                    tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
+                        .await
+                        .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()));
+                record_if_timed_out(&result);
+                result?
             }
             None => connection.send_packed_command(&cmd_to_send).await?,
         };
