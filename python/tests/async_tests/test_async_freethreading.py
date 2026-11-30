@@ -152,7 +152,7 @@ class TestAsyncFreeThreading:
 
             async def client_worker(client_idx, client):
                 for i in range(ops_per_client):
-                    key = f"multi-client-{client_idx}-{i}"
+                    key = f"multi-client-{client_idx}-{i}-{uuid.uuid4().hex[:8]}"
                     expected = f"c{client_idx}-{i}"
                     try:
                         await client.set(key, expected)
@@ -266,7 +266,7 @@ class TestAsyncFreeThreading:
             async with pool.borrow() as client:
                 for i in range(ops_per_task):
                     try:
-                        key = f"parser-{task_id}-{i}"
+                        key = f"parser-{task_id}-{i}-{uuid.uuid4().hex[:8]}"
                         await client.set(key, str(i))
                         val = await client.get(key)
                         actual = int(val) if val else -1

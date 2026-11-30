@@ -170,7 +170,7 @@ class TestFreeThreading:
             with pool.borrow() as client:
                 for i in range(ops_per_thread):
                     try:
-                        key = f"parser-{thread_id}-{i}"
+                        key = f"parser-{thread_id}-{i}-{uuid.uuid4().hex[:8]}"
                         client.set(key, str(i))
                         val = client.get(key)
                         actual = int(val) if val else -1
