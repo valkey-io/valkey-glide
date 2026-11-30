@@ -2009,11 +2009,8 @@ impl Client {
             {
                 self.unresettable.store(true, Ordering::Release);
             }
-            if timed_out && let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                log_error(
-                    "OpenTelemetry:timeout_error",
-                    format!("Failed to record timeout error: {e}"),
-                );
+            if timed_out {
+                record_timeout_error();
             }
             failure
         } else {
