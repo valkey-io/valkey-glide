@@ -361,7 +361,7 @@ jobs:
                           unexpected_paths+=("$path")
                           ;;
                       esac
-                    done < <(git -C "$GITHUB_WORKSPACE" diff --name-only HEAD; git -C "$GITHUB_WORKSPACE" ls-files --others --exclude-standard)
+                    done < <(git -C "$GITHUB_WORKSPACE" diff --name-only --no-renames HEAD; git -C "$GITHUB_WORKSPACE" ls-files --others --exclude-standard)
                     if (( ${#unexpected_paths[@]} > 0 )); then
                       echo "Unexpected worktree changes in Go benchmark module test:"
                       echo "Worktree status (first 200 entries):"
