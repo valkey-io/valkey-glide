@@ -1164,6 +1164,17 @@ class BaseClientConfiguration:
 
             If not set, connections are established immediately during client creation (equivalent to `False`).
 
+        search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH`,
+            `FT.AGGREGATE` and `FT.PROFILE`. Effective in cluster mode only; ignored by standalone clients.
+
+            When set to `True`, these commands (without `WITHCURSOR` or `LOCALONLY`) are routed to a random slot,
+            eligible for replicas, which spreads queries across the shards of the cluster.
+
+            Requires the valkey-search coordinator to be running on every shard. Without it, queries fail with
+            `Index not found` on shards that do not hold the index.
+
+            If not set, the commands are routed by the slot of the index name (equivalent to `False`).
+
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             ⚠️ WARNING: This feature is experimental and not recommended for production use.
             When enabled, the client will automatically compress values for set-type commands and decompress
@@ -1250,6 +1261,7 @@ class BaseClientConfiguration:
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        search_coordinator: Optional[bool] = None,
     ):
         self.addresses = addresses
         self.use_tls = use_tls
@@ -1270,6 +1282,7 @@ class BaseClientConfiguration:
         self.lazy_connect = lazy_connect
         self.compression = compression
         self.rdma = rdma
+        self.search_coordinator = search_coordinator
         self.client_side_cache = client_side_cache
         self.address_resolver = address_resolver
         self.client_circuit_breaker = client_circuit_breaker
@@ -1402,7 +1415,7 @@ class BaseClientConfiguration:
         if cache_config.eviction_policy:
             cache_request.eviction_policy = cache_config.eviction_policy.value
 
-    def _create_a_protobuf_conn_request(
+    def _create_a_protobuf_conn_request(  # noqa: C901
         self, cluster_mode: bool = False
     ) -> ConnectionRequest:
         """
@@ -1456,6 +1469,8 @@ class BaseClientConfiguration:
             request.database_id = self.database_id
         if self.advanced_config:
             self.advanced_config._create_a_protobuf_conn_request(request)
+        if self.search_coordinator is not None:
+            request.search_coordinator = self.search_coordinator
         if self.lazy_connect is not None:
             request.lazy_connect = self.lazy_connect
         if self.compression is not None:
@@ -1641,6 +1656,7 @@ class GlideClientConfiguration(BaseClientConfiguration):
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        search_coordinator: Optional[bool] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1660,6 +1676,7 @@ class GlideClientConfiguration(BaseClientConfiguration):
             lazy_connect=lazy_connect,
             compression=compression,
             rdma=rdma,
+            search_coordinator=search_coordinator,
             client_side_cache=client_side_cache,
             address_resolver=address_resolver,
             client_circuit_breaker=client_circuit_breaker,
@@ -1915,6 +1932,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        search_coordinator: Optional[bool] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1934,6 +1952,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
             lazy_connect=lazy_connect,
             compression=compression,
             rdma=rdma,
+            search_coordinator=search_coordinator,
             client_side_cache=client_side_cache,
             address_resolver=address_resolver,
             client_circuit_breaker=client_circuit_breaker,
