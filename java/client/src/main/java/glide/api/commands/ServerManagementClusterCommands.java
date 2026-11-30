@@ -135,13 +135,14 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets information and statistics about the server from all primary nodes, keeping the replies of
      * the nodes that answered when other nodes fail.<br>
+     * Starting from server version 7, command supports multiple section arguments.<br>
      * Unlike {@link #info(Section[])}, a node that fails does not fail the call: its entry holds the
-     * error for that node instead of its reply.<br>
+     * error for that node instead of its reply, even when every node fails.<br>
      * A node that has not answered by the request timeout minus a margin of a tenth of it, kept
      * between 2 ms and 100 ms (a quarter of it under 8 ms), holds a {@link
      * glide.api.models.exceptions.TimeoutException}, and the call itself fails with a {@link
      * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout
-     * plus the same margin. The call still fails when no target node can be reached.
+     * plus the same margin. The call also fails when the client has no connection to any target node.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections A list of {@link InfoOptions.Section} values specifying which sections of
@@ -160,8 +161,8 @@ public interface ServerManagementClusterCommands {
      *     <pre>{@code
      * ClusterValue<Object> payload = clusterClient.infoWithPartialResults(new Section[0]).get();
      * for (Map.Entry<String, Object> entry : payload.getMultiValue().entrySet()) {
-     *     if (entry.getValue() instanceof TimeoutException) {
-     *         System.out.println(entry.getKey() + " timed out");
+     *     if (entry.getValue() instanceof GlideException) {
+     *         System.out.println(entry.getKey() + " failed: " + entry.getValue());
      *     }
      * }
      * }</pre>
@@ -171,13 +172,16 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets information and statistics about the server, keeping the replies of the nodes that
      * answered when other nodes fail.<br>
-     * Unlike {@link #info(Section[], Route)}, a node that fails does not fail the call: its entry
-     * holds the error for that node instead of its reply.<br>
+     * Starting from server version 7, command supports multiple section arguments.<br>
+     * With a route to several nodes, unlike {@link #info(Section[], Route)}, a node that fails does
+     * not fail the call: its entry holds the error for that node instead of its reply, even when
+     * every node fails. A single-node route behaves like {@link #info(Section[], Route)}: it returns
+     * the node's reply, and a failure on that node fails the call.<br>
      * A node that has not answered by the request timeout minus a margin of a tenth of it, kept
      * between 2 ms and 100 ms (a quarter of it under 8 ms), holds a {@link
      * glide.api.models.exceptions.TimeoutException}, and the call itself fails with a {@link
      * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout
-     * plus the same margin. The call still fails when no target node can be reached.
+     * plus the same margin. The call also fails when the client has no connection to any target node.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections A list of {@link InfoOptions.Section} values specifying which sections of
