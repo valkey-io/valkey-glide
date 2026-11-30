@@ -31,7 +31,7 @@
 * Python: avoid deprecation warning on legacy module introspection ([#7452](https://github.com/valkey-io/valkey-glide/pull/7452))
 * Node: validate cursor in GlideClusterClient.scan ([#7610](https://github.com/valkey-io/valkey-glide/pull/7610))
 * Core: restore constant-time argument lookup for cluster routing ([#7882](https://github.com/valkey-io/valkey-glide/pull/7882))
-* Core: count every request timeout in glide.timeout_errors ([#7845](https://github.com/valkey-io/valkey-glide/pull/7845))
+* Core/FFI: count every request timeout in glide.timeout_errors ([#7845](https://github.com/valkey-io/valkey-glide/pull/7845))
 * Core: keep timeout watchdog pending counts isolated from retired workers and losing singleton initialization candidates ([#7762](https://github.com/valkey-io/valkey-glide/pull/7762))
 * Core: prevent missed refresh completion notifications ([#7766](https://github.com/valkey-io/valkey-glide/pull/7766))
 * Core, Go, Java, Node, Python: bind pooled-client handles to their borrow ([#7863](https://github.com/valkey-io/valkey-glide/pull/7863))
