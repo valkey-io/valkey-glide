@@ -20,9 +20,9 @@ from typing import Awaitable, Callable, List, Tuple
 import anyio
 import pytest
 from glide.glide_client import (
-    GlideClient,
     _FRAME_STRUCT,
     _PUBSUB_SENTINEL,
+    GlideClient,
     _client_registry,
     _on_async_pipe_readable,
 )
@@ -458,7 +458,6 @@ class TestCreationRegistersRoutingBeforeOffload:
         needs an IAM credential flow, which the CI integration tests run.
         """
         import anyio as _anyio
-
         import glide.glide_client as module
 
         keys_before = set(module._client_registry.keys())
