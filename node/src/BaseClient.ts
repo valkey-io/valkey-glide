@@ -1260,6 +1260,31 @@ export interface BaseClientConfiguration {
     lazyConnect?: boolean;
 
     /**
+     * Routes `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot so that queries are
+     * spread across the shards of a cluster, instead of always going to the shard that owns the
+     * index slot.
+     *
+     * - **Default**: `false` – search commands use the default index-slot routing.
+     *
+     * @remarks
+     * Only takes effect for cluster clients; it is ignored by standalone clients. Queries sent with
+     * `WITHCURSOR` or `LOCALONLY` are not affected and keep their default routing. The queries are
+     * eligible to be served by replicas according to the configured `readFrom` strategy.
+     *
+     * Requires the valkey-search coordinator to be running on **every** shard. Without it, queries
+     * fail with an `Index not found` error on shards that do not hold the index.
+     *
+     * @example
+     * ```typescript
+     * const client = await GlideClusterClient.createClient({
+     *   addresses: [{ host: "localhost", port: 6379 }],
+     *   searchCoordinator: true
+     * });
+     * ```
+     */
+    searchCoordinator?: boolean;
+
+    /**
      * Configuration for automatic compression of values.
      * When enabled, values that meet the minimum size threshold will be
      * automatically compressed before being sent to the server and
@@ -10187,6 +10212,7 @@ export class BaseClient {
             clientAz: clientAz ?? null,
             connectionRetryStrategy: options.connectionBackoff,
             lazyConnect: options.lazyConnect ?? false,
+            searchCoordinator: options.searchCoordinator ?? false,
             clientSideCache,
         };
 

@@ -238,6 +238,34 @@ describe("Client library identification requests", () => {
     );
 });
 
+describe("Search coordinator configuration", () => {
+    const addresses = [{ host: "localhost", port: 6379 }];
+
+    it("defaults searchCoordinator to false in the connection request", () => {
+        const request = new RequestClient().buildRequest({ addresses });
+
+        expect(request.searchCoordinator).toBe(false);
+    });
+
+    it("maps searchCoordinator=true into the connection request", () => {
+        const request = new RequestClient().buildRequest({
+            addresses,
+            searchCoordinator: true,
+        });
+
+        expect(request.searchCoordinator).toBe(true);
+    });
+
+    it("maps searchCoordinator=false into the connection request", () => {
+        const request = new RequestClient().buildRequest({
+            addresses,
+            searchCoordinator: false,
+        });
+
+        expect(request.searchCoordinator).toBe(false);
+    });
+});
+
 describe("ReadFrom strategy configuration", () => {
     it.each([
         ["primary", connection_request.ReadFrom.Primary],
