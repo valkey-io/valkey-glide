@@ -607,6 +607,30 @@ func TestConfig_LazyConnect(t *testing.T) {
 	assert.False(t, defaultClusterResult.LazyConnect)
 }
 
+func TestConfig_SearchCoordinator(t *testing.T) {
+	clientResult, err := NewClientConfiguration().WithSearchCoordinator(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, clientResult.SearchCoordinator)
+
+	clusterResult, err := NewClusterClientConfiguration().WithSearchCoordinator(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, clusterResult.SearchCoordinator)
+
+	defaultClientResult, err := NewClientConfiguration().ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, defaultClientResult.SearchCoordinator)
+
+	defaultClusterResult, err := NewClusterClientConfiguration().ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, defaultClusterResult.SearchCoordinator)
+
+	disabledClusterResult, err := NewClusterClientConfiguration().WithSearchCoordinator(true).
+		WithSearchCoordinator(false).
+		ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, disabledClusterResult.SearchCoordinator)
+}
+
 func TestConfig_DatabaseId(t *testing.T) {
 	// Test standalone client with database ID
 	standaloneConfig := NewClientConfiguration().WithDatabaseId(5)

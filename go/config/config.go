@@ -324,6 +324,7 @@ type baseClientConfiguration struct {
 	clientInfoTag         string
 	reconnectStrategy     *BackoffStrategy
 	lazyConnect           bool
+	searchCoordinator     bool
 	DatabaseId            *int `json:"database_id,omitempty"`
 	compressionConfig     *CompressionConfiguration
 	clientSideCache       *ClientSideCache
@@ -391,6 +392,10 @@ func (config *baseClientConfiguration) toProtobuf() (*protobuf.ConnectionRequest
 
 	if config.lazyConnect {
 		request.LazyConnect = config.lazyConnect
+	}
+
+	if config.searchCoordinator {
+		request.SearchCoordinator = config.searchCoordinator
 	}
 
 	if config.DatabaseId != nil {
@@ -694,6 +699,17 @@ func (config *ClientConfiguration) WithLazyConnect(lazyConnect bool) *ClientConf
 	return config
 }
 
+// WithSearchCoordinator configures whether the client routes FT.SEARCH, FT.AGGREGATE and FT.PROFILE (without WITHCURSOR or
+// LOCALONLY) to a random slot instead of the slot of the index name. When set to true, these queries are eligible for replicas
+// and spread across shards. Defaults to false.
+//
+// Takes effect only for cluster clients and has no effect on standalone clients. Requires the valkey-search coordinator to be
+// running on every shard; otherwise queries fail with "Index not found" on shards that do not hold the index.
+func (config *ClientConfiguration) WithSearchCoordinator(searchCoordinator bool) *ClientConfiguration {
+	config.searchCoordinator = searchCoordinator
+	return config
+}
+
 // WithCredentials sets the credentials for the authentication process. If none are set, the client will not authenticate
 // itself with the server.
 func (config *ClientConfiguration) WithCredentials(credentials *ServerCredentials) *ClientConfiguration {
@@ -988,6 +1004,17 @@ func (config *ClusterClientConfiguration) WithUseTLS(useTLS bool) *ClusterClient
 // immediately upon client creation.
 func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *ClusterClientConfiguration {
 	config.lazyConnect = lazyConnect
+	return config
+}
+
+// WithSearchCoordinator configures whether the client routes FT.SEARCH, FT.AGGREGATE and FT.PROFILE (without WITHCURSOR or
+// LOCALONLY) to a random slot instead of the slot of the index name. When set to true, these queries are eligible for replicas
+// and spread across shards. Defaults to false.
+//
+// Takes effect only for cluster clients and has no effect on standalone clients. Requires the valkey-search coordinator to be
+// running on every shard; otherwise queries fail with "Index not found" on shards that do not hold the index.
+func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinator bool) *ClusterClientConfiguration {
+	config.searchCoordinator = searchCoordinator
 	return config
 }
 
