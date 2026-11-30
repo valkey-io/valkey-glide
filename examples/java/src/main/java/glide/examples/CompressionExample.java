@@ -20,8 +20,6 @@ import java.util.Map;
  * <p>This feature automatically compresses values before sending them to the server and
  * decompresses them on retrieval. See {@link CompressionConfiguration} for the supported and
  * incompatible commands.
- *
- * <p><b>Note:</b> This feature is experimental.
  */
 public class CompressionExample {
 

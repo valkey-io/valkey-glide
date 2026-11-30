@@ -463,9 +463,7 @@ The package is optional and only needed when `enable_trace_context_propagation=T
 
 ---
 
-## Compression Configuration (EXPERIMENTAL)
-
-**⚠️ WARNING: This feature is experimental.**
+## Compression Configuration
 
 Valkey GLIDE supports automatic compression and decompression of string values to reduce memory usage and network bandwidth.
 

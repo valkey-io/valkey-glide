@@ -210,8 +210,7 @@ public abstract class BaseClientConfiguration {
      * <p>When set, values sent to the server will be compressed using the specified backend if they
      * meet the minimum size threshold. Compressed values are automatically decompressed on retrieval.
      *
-     * <p><b>Note:</b> This feature is experimental. See {@link CompressionConfiguration} for the
-     * supported and incompatible commands.
+     * <p>See {@link CompressionConfiguration} for the supported and incompatible commands.
      *
      * @see CompressionConfiguration
      */

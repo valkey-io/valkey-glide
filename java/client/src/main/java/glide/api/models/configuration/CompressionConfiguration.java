@@ -11,9 +11,8 @@ import lombok.Getter;
  * <p>When enabled, values sent to the server will be compressed using the specified backend if they
  * meet the minimum size threshold. Compressed values are automatically decompressed on retrieval.
  *
- * <p><b>Note:</b> This feature is experimental. Compressed data is backwards-compatible with
- * existing uncompressed data, but will not be readable by older clients unaware of the compression
- * format.
+ * <p><b>Note:</b> Compressed data is backwards-compatible with existing uncompressed data, but will
+ * not be readable by older clients unaware of the compression format.
  *
  * <p>Values are compressed on write by SET, SETEX, PSETEX, SETNX, MSET, MSETNX and GETSET. Values
  * are decompressed on read by GET, GETDEL, GETEX, GETSET, MGET and SET with the GET option.

@@ -247,8 +247,6 @@ class CompressionConfiguration:
     """
     Represents the compression configuration for automatic compression of values.
 
-    WARNING: This feature is experimental and not recommended for production use.
-
     Compression is NOT compatible with commands that manipulate or compare string data on the server side:
     - String manipulation: APPEND, GETRANGE, LCS, SETRANGE, STRLEN, SUBSTR
     - Value comparison: DELEX, DELIFEQ, and SET with IFEQ or IFNE
@@ -1167,7 +1165,6 @@ class BaseClientConfiguration:
             If not set, connections are established immediately during client creation (equivalent to `False`).
 
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
-            ⚠️ WARNING: This feature is experimental and not recommended for production use.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
             Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
