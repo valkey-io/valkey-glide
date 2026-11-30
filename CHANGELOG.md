@@ -7,6 +7,7 @@
 * FFI, Go, Java, Node, Python: expose the `search_coordinator` connection option to spread `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` across cluster shards ([#7907](https://github.com/valkey-io/valkey-glide/pull/7907))
 * Core: opt-in per-node results for multi-node commands ([#7751](https://github.com/valkey-io/valkey-glide/pull/7751))
 * Core: per-node partial results in the redis-rs cluster fan-out ([#7819](https://github.com/valkey-io/valkey-glide/pull/7819))
+* Node: allowPartialResults option for cluster info() ([#7753](https://github.com/valkey-io/valkey-glide/pull/7753))
 * Node: valkey-search 1.3 stable surface ([#7378](https://github.com/valkey-io/valkey-glide/pull/7378))
 * Rust: Add `NX`/`XX` key existence check to `HSETEX` via `HashFieldExpirationOptions::set_key_existence_check` ([#7874](https://github.com/valkey-io/valkey-glide/pull/7874))
 * Java: Add valkey-search 1.3 support, including scoring, cursors, and `FT.HYBRID` ([#7379](https://github.com/valkey-io/valkey-glide/pull/7379))
@@ -53,6 +54,7 @@
 * Core: send ASKING in the same write as the redirected command ([#7778](https://github.com/valkey-io/valkey-glide/pull/7778))
 * Python: correct the `FtHybridOptions.params` documentation: parameters apply to the VSIM arm's vector and to FILTER and APPLY expressions, not to the SEARCH arm ([#7867](https://github.com/valkey-io/valkey-glide/pull/7867))
 * Core: With `maxDecompressedSize` set and `raiseOnError` false, batches return a size-limit error for each oversized reply and preserve the other replies ([#7601](https://github.com/valkey-io/valkey-glide/issues/7601))
+* Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
 
 ### Breaking Changes
 
