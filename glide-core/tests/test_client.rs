@@ -211,27 +211,7 @@ pub(crate) mod shared_client_tests {
 
             let prefix = generate_random_string(6);
             for i in 0..30 {
-                let key = format!("{prefix}{i}");
-                let mut set = redis::cmd("SET");
-                set.arg(&key).arg(i.to_string());
-                test_basics
-                    .client
-                    .send_command(&mut set, None)
-                    .await
-                    .unwrap();
-            }
-            for i in 0..30 {
-                let mut get = redis::cmd("GET");
-                get.arg(format!("{prefix}{i}"));
-                let v = test_basics
-                    .client
-                    .send_command(&mut get, None)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    v,
-                    redis::Value::BulkString(i.to_string().into_bytes().into())
-                );
+                send_set_and_get(test_basics.client.clone(), format!("{prefix}{i}")).await;
             }
         });
     }
