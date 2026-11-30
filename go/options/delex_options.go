@@ -32,12 +32,20 @@ const (
 
 // NewDelexOptionsOnlyIfEquals creates options to only delete the key if its value equals `value`.
 // Equivalent to "IFEQ value" in the Valkey API.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func NewDelexOptionsOnlyIfEquals(value string) DelexOptions {
 	return DelexOptions{condition: onlyIfEquals, value: value}
 }
 
 // NewDelexOptionsOnlyIfNotEquals creates options to only delete the key if its value does not equal `value`.
 // Equivalent to "IFNE value" in the Valkey API.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func NewDelexOptionsOnlyIfNotEquals(value string) DelexOptions {
 	return DelexOptions{condition: onlyIfNotEquals, value: value}
 }
