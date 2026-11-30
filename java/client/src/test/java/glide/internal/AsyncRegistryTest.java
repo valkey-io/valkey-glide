@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import glide.api.GlideClient;
 import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.RequestException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -280,6 +281,33 @@ public class AsyncRegistryTest {
         assertDoesNotThrow(
                 () -> AsyncRegistry.register(pooled, 1, collidingHandle, pooledKey, 0),
                 "pooled client must not share the direct client's inflight counter");
+    }
+
+    @Test
+    void completeCallbackWithErrorCode_disconnect_completesWithConnectionException() {
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        long correlationId = AsyncRegistry.register(future, 0, 1L, 0L);
+
+        // Error code 3 is RequestErrorType::Disconnect: the connection dropped while the command
+        // was in flight. The client stays open and reconnects, so this must surface as
+        // ConnectionException (retryable), not ClosingException (client closed and unusable).
+        String message =
+                "Received connection error `Failed to receive a response due to a fatal error -"
+                        + " FatalReceiveError: channel closed`. Will attempt to reconnect";
+        boolean completed = AsyncRegistry.completeCallbackWithErrorCode(correlationId, 3, message);
+
+        assertTrue(completed);
+        try {
+            future.get();
+            throw new AssertionError("Expected ExecutionException");
+        } catch (ExecutionException e) {
+            assertInstanceOf(ConnectionException.class, e.getCause());
+            assertFalse(e.getCause() instanceof ClosingException);
+            assertEquals(message, e.getCause().getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Unexpected interruption", e);
+        }
     }
 
     private static void assertClosingException(CompletableFuture<?> future, String expectedMessage) {
