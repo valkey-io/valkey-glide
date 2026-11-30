@@ -14263,7 +14263,7 @@ public class SharedCommandTests {
         String emptyKey = UUID.randomUUID().toString();
         String foobar = "foobar";
 
-        client.set(key1, foobar);
+        client.set(key1, foobar).get();
         assertArrayEquals(
                 new Long[] {3L, -2L, 118L, 111L},
                 client
@@ -14368,7 +14368,7 @@ public class SharedCommandTests {
         GlideString emptyKey = gs(UUID.randomUUID().toString());
         GlideString foobar = gs("foobar");
 
-        client.set(key1, foobar);
+        client.set(key1, foobar).get();
         assertArrayEquals(
                 new Long[] {3L, -2L, 118L, 111L},
                 client
@@ -15158,9 +15158,9 @@ public class SharedCommandTests {
         assertEquals("", client.lcs(key1, key2).get());
 
         // setting string values
-        client.set(key1, "abcd");
-        client.set(key2, "bcde");
-        client.set(key3, "wxyz");
+        client.set(key1, "abcd").get();
+        client.set(key2, "bcde").get();
+        client.set(key3, "wxyz").get();
 
         // getting the lcs
         assertEquals("", client.lcs(key1, key3).get());
@@ -15189,9 +15189,9 @@ public class SharedCommandTests {
         assertEquals(gs(""), client.lcs(key1, key2).get());
 
         // setting string values
-        client.set(key1, gs("abcd"));
-        client.set(key2, gs("bcde"));
-        client.set(key3, gs("wxyz"));
+        client.set(key1, gs("abcd")).get();
+        client.set(key2, gs("bcde")).get();
+        client.set(key3, gs("wxyz")).get();
 
         // getting the lcs
         assertEquals(gs(""), client.lcs(key1, key3).get());
@@ -15220,9 +15220,9 @@ public class SharedCommandTests {
         assertEquals(0, client.lcsLen(key1, key2).get());
 
         // setting string values
-        client.set(key1, "abcd");
-        client.set(key2, "bcde");
-        client.set(key3, "wxyz");
+        client.set(key1, "abcd").get();
+        client.set(key2, "bcde").get();
+        client.set(key3, "wxyz").get();
 
         // getting the lcs
         assertEquals(0, client.lcsLen(key1, key3).get());
@@ -15251,9 +15251,9 @@ public class SharedCommandTests {
         assertEquals(0, client.lcsLen(key1, key2).get());
 
         // setting string values
-        client.set(key1, gs("abcd"));
-        client.set(key2, gs("bcde"));
-        client.set(key3, gs("wxyz"));
+        client.set(key1, gs("abcd")).get();
+        client.set(key2, gs("bcde")).get();
+        client.set(key3, gs("wxyz")).get();
 
         // getting the lcs
         assertEquals(0, client.lcsLen(key1, key3).get());
