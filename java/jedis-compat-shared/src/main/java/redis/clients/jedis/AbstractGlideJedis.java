@@ -5632,36 +5632,36 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         checkNotClosed();
         ensureInitialized();
         try {
-            List<String> args = new ArrayList<>();
-            args.add("HSETEX");
-            args.add(new String(key));
+            List<GlideString> args = new ArrayList<>();
+            args.add(GlideString.of("HSETEX"));
+            args.add(GlideString.of(key));
 
             // Add key condition
             if (params.getKeyCondition() != null) {
-                args.add(params.getKeyCondition().name());
+                args.add(GlideString.of(params.getKeyCondition().name()));
             }
 
             // Add existence condition
             if (params.getExistenceCondition() != null) {
-                args.add(params.getExistenceCondition().name());
+                args.add(GlideString.of(params.getExistenceCondition().name()));
             }
 
             // Add expiration parameters
             if (params.getExpirationType() != null) {
-                args.add(params.getExpirationType().name());
+                args.add(GlideString.of(params.getExpirationType().name()));
                 if (params.getExpirationValue() != null) {
-                    args.add(params.getExpirationValue().toString());
+                    args.add(GlideString.of(params.getExpirationValue().toString()));
                 }
             }
 
             // Add FIELDS keyword and numfields count
-            args.add(FIELDS_KEYWORD);
-            args.add("1"); // Single field
+            args.add(GlideString.of(FIELDS_KEYWORD));
+            args.add(GlideString.of("1")); // Single field
 
-            args.add(new String(field));
-            args.add(new String(value));
+            args.add(GlideString.of(field));
+            args.add(GlideString.of(value));
 
-            Object result = glideClient.customCommand(args.toArray(new String[0])).get();
+            Object result = glideClient.customCommand(args.toArray(new GlideString[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
             throw new JedisException("HSETEX operation failed", e);
@@ -5682,39 +5682,39 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         checkNotClosed();
         ensureInitialized();
         try {
-            List<String> args = new ArrayList<>();
-            args.add("HSETEX");
-            args.add(new String(key));
+            List<GlideString> args = new ArrayList<>();
+            args.add(GlideString.of("HSETEX"));
+            args.add(GlideString.of(key));
 
             // Add key condition
             if (params.getKeyCondition() != null) {
-                args.add(params.getKeyCondition().name());
+                args.add(GlideString.of(params.getKeyCondition().name()));
             }
 
             // Add existence condition
             if (params.getExistenceCondition() != null) {
-                args.add(params.getExistenceCondition().name());
+                args.add(GlideString.of(params.getExistenceCondition().name()));
             }
 
             // Add expiration parameters
             if (params.getExpirationType() != null) {
-                args.add(params.getExpirationType().name());
+                args.add(GlideString.of(params.getExpirationType().name()));
                 if (params.getExpirationValue() != null) {
-                    args.add(params.getExpirationValue().toString());
+                    args.add(GlideString.of(params.getExpirationValue().toString()));
                 }
             }
 
             // Add FIELDS keyword and numfields count
-            args.add(FIELDS_KEYWORD);
-            args.add(String.valueOf(hash.size()));
+            args.add(GlideString.of(FIELDS_KEYWORD));
+            args.add(GlideString.of(String.valueOf(hash.size())));
 
             // Add field-value pairs
             for (Map.Entry<byte[], byte[]> entry : hash.entrySet()) {
-                args.add(new String(entry.getKey()));
-                args.add(new String(entry.getValue()));
+                args.add(GlideString.of(entry.getKey()));
+                args.add(GlideString.of(entry.getValue()));
             }
 
-            Object result = glideClient.customCommand(args.toArray(new String[0])).get();
+            Object result = glideClient.customCommand(args.toArray(new GlideString[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
             throw new JedisException("HSETEX operation failed", e);

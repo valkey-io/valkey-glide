@@ -3013,6 +3013,20 @@ public class JedisTest {
                 value1, getResult.get(0), "Binary HGETEX should return correct value for field1");
         assertArrayEquals(
                 value2, getResult.get(1), "Binary HGETEX should return correct value for field2");
+
+        // Binary HSETEX must send non-UTF-8 bytes unchanged
+        byte[] rawKey = {(byte) 0xC3, (byte) 0x28, (byte) 0xFF, 0x00, 0x7F};
+        byte[] rawField1 = {(byte) 0xFE, (byte) 0x80, 0x01};
+        byte[] rawField2 = {(byte) 0xA0, (byte) 0xA1};
+        byte[] rawValue = {(byte) 0xFF, (byte) 0xFE, 0x00, (byte) 0x80};
+        jedis.del(rawKey);
+        assertEquals(1, jedis.hsetex(rawKey, params, rawField1, rawValue));
+        Map<byte[], byte[]> rawHash = new HashMap<>();
+        rawHash.put(rawField2, rawValue);
+        assertEquals(1, jedis.hsetex(rawKey, params, rawHash));
+        assertArrayEquals(rawValue, jedis.hget(rawKey, rawField1));
+        assertArrayEquals(rawValue, jedis.hget(rawKey, rawField2));
+        jedis.del(rawKey);
     }
 
     @Test
