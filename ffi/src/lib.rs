@@ -4103,7 +4103,10 @@ mod tests_create_client_from_uri_internal {
         let mut request = connection_request::ConnectionRequest::new();
         let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
             .expect_err("expected type error");
-        assert!(err.contains("search_coordinator must be a boolean"), "{err}");
+        assert!(
+            err.contains("search_coordinator must be a boolean"),
+            "{err}"
+        );
     }
 
     #[test]
