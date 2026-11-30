@@ -1885,16 +1885,15 @@ impl Client {
                 );
 
                 tokio::pin!(execute);
-                tokio::select! {
+                // The connection's response timeout runs alongside the watchdog with the same duration,
+                // and can fire first: count the timeout whichever timer noticed it.
+                let result = tokio::select! {
                     result = &mut execute => {
                         // Record latency into per-client tracker
                         if !is_blocking_cmd {
                             let elapsed = cmd_start.elapsed();
                             self.latency_tracker.record(elapsed);
                         }
-                        // The connection's response timeout runs alongside the watchdog with the same
-                        // duration, and can fire first: count the timeout whichever timer noticed it.
-                        record_if_timed_out(&result);
                         result
                     }
                     recv_result = timeout_rx => {
@@ -1902,9 +1901,7 @@ impl Client {
                             Err(_) => {
                                 // Watchdog thread died — fall through to let the
                                 // command complete via Tokio's timer as fallback.
-                                let result = execute.await;
-                                record_if_timed_out(&result);
-                                result
+                                execute.await
                             }
                             Ok(()) => {
                                 // Build diagnostic event on the consumer side (rare timeout path)
@@ -1971,12 +1968,13 @@ impl Client {
                                     2,
                                     event.to_string()
                                 );
-                                record_timeout_error();
                                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
                             }
                         }
                     }
-                }
+                };
+                record_if_timed_out(&result);
+                result
             }
             None => {
                 let execute = Self::execute_command_owned(
