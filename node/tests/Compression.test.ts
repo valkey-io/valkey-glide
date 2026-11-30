@@ -491,6 +491,36 @@ describe("Compression", () => {
     );
 
     it.each([false, true])(
+        "compression_getset_custom_command cluster_mode=%p",
+        async (clusterMode) => {
+            client = await createCompressedClient(clusterMode, {
+                enabled: true,
+            });
+            const key = uniqueKey("getset_test");
+            const other = "other-" + TEXT_1K;
+
+            await client.set(key, TEXT_1K);
+
+            const before = getNumericStats(client).total_values_compressed;
+
+            // GETSET via custom command should compress the new value
+            // and decompress the returned previous value
+            expect(await client.customCommand(["GETSET", key, other])).toBe(
+                TEXT_1K,
+            );
+
+            expect(
+                getNumericStats(client).total_values_compressed,
+            ).toBeGreaterThan(before);
+
+            expect(await client.customCommand(["GETSET", key, TEXT_1K])).toBe(
+                other,
+            );
+        },
+        TIMEOUT,
+    );
+
+    it.each([false, true])(
         "compression_setnx_via_custom_command cluster_mode=%p",
         async (clusterMode) => {
             client = await createCompressedClient(clusterMode, {
@@ -577,6 +607,25 @@ describe("Compression", () => {
             await expect(result).rejects.toThrow(
                 /incompatible with compression/i,
             );
+        },
+        TIMEOUT,
+    );
+
+    it.each([false, true])(
+        "compression_increx_custom_command_rejected cluster_mode=%p",
+        async (clusterMode) => {
+            client = await createCompressedClient(clusterMode, {
+                enabled: true,
+            });
+
+            // INCREX has no typed wrapper yet (#7060), so it is sent as a custom command.
+            const result = client.customCommand(["INCREX", "key"]);
+
+            await expect(result).rejects.toThrow(RequestError);
+            await expect(result).rejects.toThrow(
+                /incompatible with compression/i,
+            );
+            await expect(result).rejects.toThrow(/INCREX/);
         },
         TIMEOUT,
     );

@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Timeout(35)
 public class CompressionTests {
@@ -589,6 +590,30 @@ public class CompressionTests {
             assertTrue(
                     cause.getMessage().toLowerCase().contains("incompatible with compression"),
                     "Error should mention incompatibility with compression");
+        }
+    }
+
+    private static CompletableFuture<?> customCommand(BaseClient client, String[] args) {
+        return client instanceof GlideClusterClient
+                ? ((GlideClusterClient) client).customCommand(args)
+                : ((GlideClient) client).customCommand(args);
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(name = "clusterMode={0}")
+    @ValueSource(booleans = {false, true})
+    public void compression_increx_custom_command_rejected(boolean clusterMode) {
+        // INCREX has no typed wrapper yet (#7060), so it is sent as a custom command.
+        String[] args = {"INCREX", "key"};
+        try (BaseClient client = clusterMode ? compressionClusterClient() : compressionClient()) {
+            Throwable cause =
+                    assertThrows(ExecutionException.class, () -> customCommand(client, args).get())
+                            .getCause();
+            assertTrue(cause instanceof RequestException, "Should throw RequestException");
+            assertTrue(
+                    cause.getMessage().toLowerCase().contains("incompatible with compression"),
+                    "Error should mention incompatibility with compression");
+            assertTrue(cause.getMessage().contains("INCREX"), "Error should name the command");
         }
     }
 

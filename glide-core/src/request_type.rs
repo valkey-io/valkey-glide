@@ -398,6 +398,7 @@ pub enum RequestType {
     Substr = 1522,
     DelIfEq = 1523,
     DelEx = 1524,
+    IncrEx = 1525,
 
     //// Transaction commands
     Discard = 1601,
@@ -635,6 +636,7 @@ impl From<::protobuf::EnumOrUnknown<ProtobufRequestType>> for RequestType {
             ProtobufRequestType::Incr => RequestType::Incr,
             ProtobufRequestType::IncrBy => RequestType::IncrBy,
             ProtobufRequestType::IncrByFloat => RequestType::IncrByFloat,
+            ProtobufRequestType::IncrEx => RequestType::IncrEx,
             ProtobufRequestType::Info => RequestType::Info,
             ProtobufRequestType::JsonArrAppend => RequestType::JsonArrAppend,
             ProtobufRequestType::JsonArrIndex => RequestType::JsonArrIndex,
@@ -928,6 +930,9 @@ impl RequestType {
             RequestType::IncrByFloat => Some(
                 "INCRBYFLOAT expects a numeric string value, but would receive compressed bytes",
             ),
+            RequestType::IncrEx => {
+                Some("INCREX expects a numeric string value, but would receive compressed bytes")
+            }
 
             // Bit operations - operate on raw binary data
             RequestType::BitCount => Some(
@@ -996,6 +1001,7 @@ impl RequestType {
             RequestType::Incr => Some("INCR"),
             RequestType::IncrBy => Some("INCRBY"),
             RequestType::IncrByFloat => Some("INCRBYFLOAT"),
+            RequestType::IncrEx => Some("INCREX"),
             RequestType::LCS => Some("LCS"),
             RequestType::MGet => Some("MGET"),
             RequestType::MSet => Some("MSET"),
@@ -1046,6 +1052,7 @@ impl RequestType {
             "INCR" => Some(RequestType::Incr),
             "INCRBY" => Some(RequestType::IncrBy),
             "INCRBYFLOAT" => Some(RequestType::IncrByFloat),
+            "INCREX" => Some(RequestType::IncrEx),
             // Incompatible commands - bit operations
             "BITCOUNT" => Some(RequestType::BitCount),
             "BITFIELD" => Some(RequestType::BitField),
@@ -1238,6 +1245,7 @@ impl RequestType {
             RequestType::Incr => Some(cmd("INCR")),
             RequestType::IncrBy => Some(cmd("INCRBY")),
             RequestType::IncrByFloat => Some(cmd("INCRBYFLOAT")),
+            RequestType::IncrEx => Some(cmd("INCREX")),
             RequestType::Info => Some(cmd("INFO")),
             RequestType::JsonArrAppend => Some(cmd("JSON.ARRAPPEND")),
             RequestType::JsonArrIndex => Some(cmd("JSON.ARRINDEX")),

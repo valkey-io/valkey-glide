@@ -1283,6 +1283,28 @@ func (suite *GlideTestSuite) TestCompressionIncompatibleCommands() {
 	}
 }
 
+func (suite *GlideTestSuite) TestCompressionIncrExCustomCommandRejected() {
+	ctx := context.Background()
+	// INCREX has no typed wrapper yet (#7060), so it is sent as a custom command.
+	args := []string{"INCREX", "key"}
+
+	standalone := suite.compressionClient()
+	defer standalone.Close()
+	suite.T().Run("standalone", func(t *testing.T) {
+		_, err := standalone.CustomCommand(ctx, args)
+		assert.ErrorContains(t, err, "incompatible with compression")
+		assert.ErrorContains(t, err, "INCREX")
+	})
+
+	cluster := suite.compressionClusterClient()
+	defer cluster.Close()
+	suite.T().Run("cluster", func(t *testing.T) {
+		_, err := cluster.CustomCommand(ctx, args)
+		assert.ErrorContains(t, err, "incompatible with compression")
+		assert.ErrorContains(t, err, "INCREX")
+	})
+}
+
 func (suite *GlideTestSuite) TestCompressionIncompatibleCommandsWorkWithoutCompression() {
 	client := suite.defaultClient()
 

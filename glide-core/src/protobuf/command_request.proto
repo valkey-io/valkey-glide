@@ -444,6 +444,7 @@ enum RequestType {
     Substr                         = 1522;
     DelIfEq                        = 1523;
     DelEx                          = 1524;
+    IncrEx                         = 1525;
 
     //// Transaction commands
 

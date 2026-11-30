@@ -196,6 +196,7 @@ pub fn cmd_name_from_bytes(bytes: &[u8]) -> &'static str {
                 (b"HSETEX", "HSETEX"),
                 (b"HSETNX", "HSETNX"),
                 (b"INCRBY", "INCRBY"),
+                (b"INCREX", "INCREX"),
                 (b"LINDEX", "LINDEX"),
                 (b"LOLWUT", "LOLWUT"),
                 (b"LPUSHX", "LPUSHX"),
@@ -1230,6 +1231,7 @@ mod tests {
         assert_eq!(cmd_name_from_bytes(b"EXPIREAT"), "EXPIREAT");
         assert_eq!(cmd_name_from_bytes(b"PEXPIREAT"), "PEXPIREAT");
         assert_eq!(cmd_name_from_bytes(b"INCRBYFLOAT"), "INCRBYFLOAT");
+        assert_eq!(cmd_name_from_bytes(b"increx"), "INCREX");
         assert_eq!(cmd_name_from_bytes(b"unknowncmd"), "UNKNOWN");
     }
 

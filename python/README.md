@@ -473,7 +473,7 @@ Valkey GLIDE supports automatic compression and decompression of string values t
 
 - String manipulation: APPEND, GETRANGE, LCS, SETRANGE, STRLEN, SUBSTR
 - Value comparison: DELEX, DELIFEQ, and SET with IFEQ or IFNE
-- Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
+- Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT, INCREX
 - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
 
 Using these commands with compressed values will result in incorrect behavior or errors.

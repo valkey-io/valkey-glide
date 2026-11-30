@@ -71,7 +71,7 @@ fn masking_pattern(cmd_name: &str) -> MaskingPattern {
         //
         // String
         "DECR" | "DECRBY" | "GET" | "GETBIT" | "GETDEL" | "GETEX" | "GETRANGE"
-        | "INCR" | "INCRBY" | "INCRBYFLOAT" | "MGET" | "STRLEN" | "SUBSTR"
+        | "INCR" | "INCRBY" | "INCRBYFLOAT" | "INCREX" | "MGET" | "STRLEN" | "SUBSTR"
         // Bitmap
         | "BITCOUNT" | "BITFIELD" | "BITFIELD_RO" | "BITOP" | "BITPOS"
         // Key
@@ -466,6 +466,7 @@ mod tests {
     #[case("INCR")]
     #[case("INCRBY")]
     #[case("INCRBYFLOAT")]
+    #[case("INCREX")]
     #[case("INFO")]
     #[case("KEYS")]
     #[case("LINDEX")]

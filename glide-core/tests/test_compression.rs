@@ -898,6 +898,7 @@ mod compression_tests {
         assert_compression_incompatible(RequestType::Incr, &["key"]);
         assert_compression_incompatible(RequestType::IncrBy, &["key", "1"]);
         assert_compression_incompatible(RequestType::IncrByFloat, &["key", "1.5"]);
+        assert_compression_incompatible(RequestType::IncrEx, &["key"]);
 
         // Test bit operations
         assert_compression_incompatible(RequestType::BitCount, &["key"]);
@@ -950,6 +951,7 @@ mod compression_tests {
             Some(&manager),
         );
         assert_process_args_incompatible(RequestType::Incr, &["key"], Some(&manager));
+        assert_process_args_incompatible(RequestType::IncrEx, &["key"], Some(&manager));
         assert_process_args_incompatible(
             RequestType::Set,
             &["key", "value", "IFNE", "value"],
@@ -1004,6 +1006,17 @@ mod compression_tests {
         assert_eq!(RequestType::Incr.command_name(), Some("INCR"));
         assert_eq!(RequestType::IncrBy.command_name(), Some("INCRBY"));
         assert_eq!(RequestType::IncrByFloat.command_name(), Some("INCRBYFLOAT"));
+        assert_eq!(RequestType::IncrEx.command_name(), Some("INCREX"));
+
+        // Protobuf round trip and command construction
+        assert!(matches!(
+            RequestType::from(protobuf::EnumOrUnknown::new(
+                glide_core::command_request::RequestType::IncrEx
+            )),
+            RequestType::IncrEx
+        ));
+        let incr_ex_cmd = RequestType::IncrEx.get_command().expect("INCREX command");
+        assert_eq!(incr_ex_cmd.arg_idx(0), Some(&b"INCREX"[..]));
         assert_eq!(RequestType::LCS.command_name(), Some("LCS"));
         assert_eq!(RequestType::SetBit.command_name(), Some("SETBIT"));
         assert_eq!(RequestType::SetRange.command_name(), Some("SETRANGE"));
@@ -1058,6 +1071,7 @@ mod compression_tests {
         assert_from_command_name("INCR", RequestType::Incr);
         assert_from_command_name("INCRBY", RequestType::IncrBy);
         assert_from_command_name("INCRBYFLOAT", RequestType::IncrByFloat);
+        assert_from_command_name("INCREX", RequestType::IncrEx);
 
         // Test incompatible commands - bit operations
         assert_from_command_name("BITCOUNT", RequestType::BitCount);
