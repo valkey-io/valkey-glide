@@ -5,7 +5,7 @@
  *
  * Commands go through glide-core's scope module via N-API:
  * - `scopeAcquire` → `glide_core::scope::acquire_scope_with_watchdog`
- * - `scopeExecute` → `glide_core::scope::execute_scope_command`
+ * - `scopeExecute` → `glide_core::scope::send_scope_command`
  * - `scopeRelease` → `glide_core::scope::release_scope`
  *
  * This gives us state tracking, cluster slot pinning, compression,
@@ -140,11 +140,13 @@ function toAcquireError(e: unknown): Error {
  * An isolated execution scope backed by glide-core's scope module.
  *
  * Each scope has a dedicated TCP connection managed by the Rust core.
- * Commands go through `execute_scope_command` which provides:
+ * Commands go through `send_scope_command` which provides:
+ * - Circuit breaker check and inflight request limit using parent client state
  * - Per-connection state tracking (WATCH, MULTI, SELECT, subscriptions)
  * - Cluster slot pinning (first keyed command pins the slot)
  * - Cross-slot rejection in cluster mode
- * - Compression/decompression using parent client settings
+ * - Compression on write (rejecting compression-incompatible commands) and
+ *   decompression of replies, using parent client settings
  * - Timeout handling via parent client's request_timeout
  * - Zero-cost release when state is clean
  *
