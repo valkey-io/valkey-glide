@@ -648,9 +648,10 @@ describe("GlideClusterClient", () => {
             let cutOff: GlideClusterClient | undefined;
 
             try {
-                // A request already sent on the killed connection takes
-                // about 2.5 s to fail with a connection error, so a short
-                // timeout would report the node as timed out.
+                // A request that reaches the connection as it is killed can
+                // wait about 2.5 s for the client's reconnect attempt before
+                // it fails with a connection error, so a short timeout would
+                // report the node as timed out.
                 cutOff = await GlideClusterClient.createClient(
                     getClientConfigurationOption(
                         cluster.getAddresses(),
