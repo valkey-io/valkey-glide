@@ -1490,3 +1490,31 @@ def test_connection_error_class_maps_only_configuration_type():
     assert get_connection_error_class(0) is ClosingError
     assert get_connection_error_class(0, default=RuntimeError) is RuntimeError
     assert get_connection_error_class(1, default=RuntimeError) is ConfigurationError
+
+
+@pytest.mark.parametrize(
+    "config_class,cluster_mode",
+    [
+        (GlideClusterClientConfiguration, True),
+        (GlideClientConfiguration, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "configured,expected",
+    [(None, False), (False, False), (True, True)],
+)
+def test_search_coordinator_in_protobuf_request(
+    config_class, cluster_mode, configured, expected
+):
+    config = config_class([NodeAddress("127.0.0.1")], search_coordinator=configured)
+    request = config._create_a_protobuf_conn_request(cluster_mode=cluster_mode)
+    assert request.search_coordinator is expected
+
+
+def test_search_coordinator_defaults_to_unset():
+    config = GlideClusterClientConfiguration([NodeAddress("127.0.0.1")])
+    assert config.search_coordinator is None
+    assert (
+        config._create_a_protobuf_conn_request(cluster_mode=True).search_coordinator
+        is False
+    )
