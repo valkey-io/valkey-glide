@@ -389,8 +389,9 @@ impl GlideClusterClient {
     /// itself fails with [`GlideError::Timeout`] if it has not finished by the
     /// request timeout plus the same margin. A node the client lost or cannot
     /// connect to holds [`GlideError::Connection`], the same variant a call
-    /// fails with when it loses its connection. The map is returned even when
-    /// every target node failed, but the call fails when the client has no
+    /// fails with when it loses its connection. Any other failure on a node
+    /// holds [`GlideError::Request`]. The map is returned even when every
+    /// target node failed, but the call fails when the client has no
     /// connection to any target node.
     ///
     /// `route` must be [`Route::AllNodes`] or [`Route::AllPrimaries`]; any
