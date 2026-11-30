@@ -11224,8 +11224,7 @@ class TestClusterRoutes:
             assert isinstance(result, dict)
             assert sorted(result.keys()) == primaries
             error = result[primaries[0]]
-            assert isinstance(error, RequestError)
-            assert not isinstance(error, GlideTimeoutError)
+            assert type(error) is RequestError
             assert str(error) == str(plain.value)
             for address in primaries[1:]:
                 assert b"# Server" in cast(bytes, result[address])
