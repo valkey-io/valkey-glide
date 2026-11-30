@@ -251,8 +251,7 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeni
 	assert.Len(t, replies, len(primaries))
 	nodeErr, ok := replies[primaries[0]].(error)
 	require.True(t, ok, "%v", replies[primaries[0]])
-	_, isTimeout := nodeErr.(*glide.TimeoutError)
-	assert.False(t, isTimeout)
+	assert.IsType(t, plainErr, nodeErr)
 	assert.Equal(t, plainErr.Error(), nodeErr.Error())
 	for _, address := range primaries[1:] {
 		assert.Contains(t, replies[address], "# Server")
