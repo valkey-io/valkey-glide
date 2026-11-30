@@ -24,6 +24,9 @@ glide-core-engine = { path = "./redis-rs/redis", version = "0.2.0", features = [
 glide-rdma = { path = "../glide-rdma", version = "0.2.0", optional = true }
 
 # External dependencies
+# Lock-free read of the live standalone connection on the command path (already
+# in the dependency tree through glide-core-engine).
+arc-swap = "1.7"
 async-trait = { version = "0.1" }
 aws-config = "1"
 aws-credential-types = "1"
@@ -95,7 +98,7 @@ rustls = { version = "0.23", features = ["aws-lc-rs"]}
 serial_test = "4"
 socket2 = "0.6"
 tempfile = "3.3.0"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 which = "8"
 
 [lints.rust]
