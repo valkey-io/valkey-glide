@@ -402,6 +402,10 @@ public interface StringBaseCommands {
      * Increments the number stored at <code>key</code> by one. If <code>key</code> does not exist, it
      * is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/incr/">valkey.io</a> for details.
      * @param key The key to increment its value.
      * @return The value of <code>key</code> after the increment.
@@ -416,6 +420,10 @@ public interface StringBaseCommands {
     /**
      * Increments the number stored at <code>key</code> by one. If <code>key</code> does not exist, it
      * is set to 0 before performing the operation.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/incr/">valkey.io</a> for details.
      * @param key The key to increment its value.
@@ -432,6 +440,10 @@ public interface StringBaseCommands {
      * Increments the number stored at <code>key</code> by <code>amount</code>. If <code>key</code>
      * does not exist, it is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/incrby/">valkey.io</a> for details.
      * @param key The key to increment its value.
      * @param amount The amount to increment.
@@ -447,6 +459,10 @@ public interface StringBaseCommands {
     /**
      * Increments the number stored at <code>key</code> by <code>amount</code>. If <code>key</code>
      * does not exist, it is set to 0 before performing the operation.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/incrby/">valkey.io</a> for details.
      * @param key The key to increment its value.
@@ -466,6 +482,10 @@ public interface StringBaseCommands {
      * <code>key</code> is decremented. If <code>key</code> does not exist, it is set to 0 before
      * performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/incrbyfloat/">valkey.io</a> for details.
      * @param key The key to increment its value.
      * @param amount The amount to increment.
@@ -484,6 +504,10 @@ public interface StringBaseCommands {
      * <code>key</code> is decremented. If <code>key</code> does not exist, it is set to 0 before
      * performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/incrbyfloat/">valkey.io</a> for details.
      * @param key The key to increment its value.
      * @param amount The amount to increment.
@@ -500,6 +524,10 @@ public interface StringBaseCommands {
      * Decrements the number stored at <code>key</code> by one. If <code>key</code> does not exist, it
      * is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/decr/">valkey.io</a> for details.
      * @param key The key to decrement its value.
      * @return The value of <code>key</code> after the decrement.
@@ -515,6 +543,10 @@ public interface StringBaseCommands {
      * Decrements the number stored at <code>key</code> by one. If <code>key</code> does not exist, it
      * is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/decr/">valkey.io</a> for details.
      * @param key The key to decrement its value.
      * @return The value of <code>key</code> after the decrement.
@@ -529,6 +561,10 @@ public interface StringBaseCommands {
     /**
      * Decrements the number stored at <code>key</code> by <code>amount</code>. If <code>key</code>
      * does not exist, it is set to 0 before performing the operation.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/decrby/">valkey.io</a> for details.
      * @param key The key to decrement its value.
@@ -546,6 +582,10 @@ public interface StringBaseCommands {
      * Decrements the number stored at <code>key</code> by <code>amount</code>. If <code>key</code>
      * does not exist, it is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/decrby/">valkey.io</a> for details.
      * @param key The key to decrement its value.
      * @param amount The amount to decrement.
@@ -560,6 +600,10 @@ public interface StringBaseCommands {
 
     /**
      * Returns the length of the string value stored at <code>key</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/strlen/">valkey.io</a> for details.
      * @param key The key to check its length.
@@ -580,6 +624,10 @@ public interface StringBaseCommands {
 
     /**
      * Returns the length of the string value stored at <code>key</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/strlen/">valkey.io</a> for details.
      * @param key The key to check its length.
@@ -605,6 +653,10 @@ public interface StringBaseCommands {
      * the string is padded with zero bytes to make <code>offset</code> fit. Creates the <code>key
      * </code> if it doesn't exist.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/setrange/">valkey.io</a> for details.
      * @param key The key of the string to update.
      * @param offset The position in the string where <code>value</code> should be written.
@@ -628,6 +680,10 @@ public interface StringBaseCommands {
      * <code>key
      * </code> if it doesn't exist.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/setrange/">valkey.io</a> for details.
      * @param key The key of the GlideString to update.
      * @param offset The position in the GlideString where <code>value</code> should be written.
@@ -650,6 +706,10 @@ public interface StringBaseCommands {
      * last character, <code>-2</code> the penultimate and so forth. If <code>key</code> does not
      * exist, an empty string is returned. If <code>start</code> or <code>end</code> are out of range,
      * returns the substring within the valid range of the string.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/getrange/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -675,6 +735,10 @@ public interface StringBaseCommands {
      * </code> does not exist, an empty GlideString is returned. If <code>start</code> or <code>end
      * </code> are out of range, returns the subGlideString within the valid range of the GlideString.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/getrange/">valkey.io</a> for details.
      * @param key The key of the GlideString.
      * @param start The starting offset.
@@ -696,6 +760,10 @@ public interface StringBaseCommands {
      * created and set as an empty string, so <code>APPEND</code> will be similar to {@see #set} in
      * this special case.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/append/">valkey.io</a> for details.
      * @param key The key of the string.
      * @param value The value to append.
@@ -713,6 +781,10 @@ public interface StringBaseCommands {
      * created and set as an empty string, so <code>APPEND</code> will be similar to {@see #set} in
      * this special case.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/append/">valkey.io</a> for details.
      * @param key The key of the string.
      * @param value The value to append.
@@ -727,6 +799,10 @@ public interface StringBaseCommands {
 
     /**
      * Deletes <code>key</code> if its value meets the given condition.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 9.2.0.
      * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
@@ -746,6 +822,10 @@ public interface StringBaseCommands {
     /**
      * Deletes <code>key</code> if its value meets the given condition.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 9.2.0.
      * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
      * @param key The key to delete.
@@ -764,6 +844,10 @@ public interface StringBaseCommands {
     /**
      * Deletes <code>key</code> if its value equals <code>value</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 9.0.0.
      * @see <a href="https://valkey.io/commands/delifeq/">valkey.io</a> for details.
      * @param key The key to delete.
@@ -779,6 +863,10 @@ public interface StringBaseCommands {
 
     /**
      * Deletes <code>key</code> if its value equals <code>value</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 9.0.0.
      * @see <a href="https://valkey.io/commands/delifeq/">valkey.io</a> for details.
@@ -796,6 +884,10 @@ public interface StringBaseCommands {
     /**
      * Returns all the longest common subsequences combined between strings stored at <code>key1
      * </code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
@@ -819,6 +911,10 @@ public interface StringBaseCommands {
      * Returns all the longest common subsequences combined between strings stored at <code>key1
      * </code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
      *     hash slot.
@@ -841,6 +937,10 @@ public interface StringBaseCommands {
      * Returns the total length of all the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
      *     hash slot.
@@ -861,6 +961,10 @@ public interface StringBaseCommands {
      * Returns the total length of all the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
      *     hash slot.
@@ -880,6 +984,10 @@ public interface StringBaseCommands {
     /**
      * Returns the indices and the total length of all the longest common subsequences between strings
      * stored at <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
@@ -924,6 +1032,10 @@ public interface StringBaseCommands {
      * Returns the indices and the total length of all the longest common subsequences between strings
      * stored at <code>key1</code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
      *     hash slot.
@@ -966,6 +1078,10 @@ public interface StringBaseCommands {
     /**
      * Returns the indices and the total length of all the longest common subsequences between strings
      * stored at <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
@@ -1011,6 +1127,10 @@ public interface StringBaseCommands {
     /**
      * Returns the indices and the total length of all the longest common subsequences between strings
      * stored at <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
@@ -1058,6 +1178,10 @@ public interface StringBaseCommands {
      * Returns the indices and lengths of the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
      *     hash slot.
@@ -1103,6 +1227,10 @@ public interface StringBaseCommands {
      * Returns the indices and lengths of the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
      *     hash slot.
@@ -1147,6 +1275,10 @@ public interface StringBaseCommands {
     /**
      * Returns the indices and lengths of the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same
@@ -1195,6 +1327,10 @@ public interface StringBaseCommands {
     /**
      * Returns the indices and lengths of the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @apiNote When in cluster mode, <code>key1</code> and <code>key2</code> must map to the same

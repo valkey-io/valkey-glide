@@ -12,6 +12,10 @@ import lombok.ToString;
 /**
  * Arguments for the {@link glide.api.BaseClient#delex(String, DelexOptions) DELEX} command.
  *
+ * <p>Not supported when compression is enabled. See <a
+ * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+ * GLIDE – Data Compression</a>.
+ *
  * @since Valkey 9.2.0
  * @see <a href="https://valkey.io/commands/delex/">DELEX Command Documentation</a>
  */
@@ -39,6 +43,10 @@ public final class DelexOptions {
      * Only delete the key if its value equals <code>value</code>. Equivalent to <code>IFEQ value
      * </code> in the Valkey API.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @param value the value to compare against the key
      * @return the options
      */
@@ -49,6 +57,10 @@ public final class DelexOptions {
     /**
      * Only delete the key if its value equals <code>value</code>. Equivalent to <code>IFEQ value
      * </code> in the Valkey API.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @param value the value to compare against the key
      * @return the options
@@ -61,6 +73,10 @@ public final class DelexOptions {
      * Only delete the key if its value does not equal <code>value</code>. Equivalent to <code>
      * IFNE value</code> in the Valkey API.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @param value the value to compare against the key
      * @return the options
      */
@@ -71,6 +87,10 @@ public final class DelexOptions {
     /**
      * Only delete the key if its value does not equal <code>value</code>. Equivalent to <code>
      * IFNE value</code> in the Valkey API.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @param value the value to compare against the key
      * @return the options

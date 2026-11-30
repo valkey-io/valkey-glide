@@ -431,6 +431,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/getrange/) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key (TEncodable): The key of the string.
             start (int): The starting offset.
@@ -464,6 +466,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/append) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key (TEncodable): The key to which the value will be appended.
             value (TEncodable): The value to append.
@@ -491,6 +495,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/delifeq) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key (TEncodable): The key to delete.
             value (TEncodable): The value to compare against the key.
@@ -514,6 +520,8 @@ class CoreCommands(Protocol):
         Since: Valkey 9.2.0.
 
         See [valkey.io](https://valkey.io/commands/delex) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key to delete.
@@ -541,6 +549,8 @@ class CoreCommands(Protocol):
         Get the length of the string value stored at `key`.
 
         See [valkey.io](https://valkey.io/commands/strlen/) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key to return its length.
@@ -643,6 +653,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/incr/) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key (TEncodable): The key to increment its value.
 
@@ -662,6 +674,8 @@ class CoreCommands(Protocol):
         the operation.
 
         See [valkey.io](https://valkey.io/commands/incrby/) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key to increment its value.
@@ -684,6 +698,8 @@ class CoreCommands(Protocol):
         If the key does not exist, it is set to 0 before performing the operation.
 
         See [valkey.io](https://valkey.io/commands/incrbyfloat/) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key to increment its value.
@@ -711,6 +727,8 @@ class CoreCommands(Protocol):
         if it doesn't exist.
 
         See [valkey.io](https://valkey.io/commands/setrange) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key of the string to update.
@@ -881,6 +899,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/decr/) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key (TEncodable): The key to increment its value.
 
@@ -900,6 +920,8 @@ class CoreCommands(Protocol):
         the operation.
 
         See [valkey.io](https://valkey.io/commands/decrby/) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key to decrement its value.
@@ -6559,6 +6581,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/bitcount) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key (TEncodable): The key for the string to count the set bits of.
             options (Optional[OffsetOptions]): The offset options.
@@ -6600,6 +6624,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/setbit) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key (TEncodable): The key of the string.
             offset (int): The index of the bit to be set.
@@ -6623,6 +6649,8 @@ class CoreCommands(Protocol):
         `offset` should be greater than or equal to zero.
 
         See [valkey.io](https://valkey.io/commands/getbit) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key of the string.
@@ -6657,6 +6685,8 @@ class CoreCommands(Protocol):
         specified, `start=0` and `end=2` means to look at the first three bytes.
 
         See [valkey.io](https://valkey.io/commands/bitpos) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key of the string.
@@ -6708,6 +6738,8 @@ class CoreCommands(Protocol):
         Note:
             When in cluster mode, `destination` and all `keys` must map to the same hash slot.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             operation (BitwiseOperation): The bitwise operation to perform.
             destination (TEncodable): The key that will store the resulting string.
@@ -6739,6 +6771,8 @@ class CoreCommands(Protocol):
         `subcommands`.
 
         See [valkey.io](https://valkey.io/commands/bitfield) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key of the string.
@@ -6782,6 +6816,8 @@ class CoreCommands(Protocol):
         Reads the array of bits representing the string that is held at `key` based on the specified `subcommands`.
 
         See [valkey.io](https://valkey.io/commands/bitfield_ro) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key (TEncodable): The key of the string.
@@ -7505,6 +7541,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/lcs) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key1 (TEncodable): The key that stores the first string.
             key2 (TEncodable): The key that stores the second string.
@@ -7546,6 +7584,8 @@ class CoreCommands(Protocol):
 
         See [valkey.io](https://valkey.io/commands/lcs) for more details.
 
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
+
         Args:
             key1 (TEncodable): The key that stores the first string value.
             key2 (TEncodable): The key that stores the second string value.
@@ -7586,6 +7626,8 @@ class CoreCommands(Protocol):
             from left to right, the longest common set of characters is composed of the first "f" and then the "o".
 
         See [valkey.io](https://valkey.io/commands/lcs) for more details.
+
+        Not supported when compression is enabled. See [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
 
         Args:
             key1 (TEncodable): The key that stores the first string value.

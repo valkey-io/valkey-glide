@@ -606,6 +606,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * created and set as an empty string, so <code>APPEND</code> will be similar to {@link #set} in
      * this special case.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/append/">valkey.io</a> for details.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -621,6 +625,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
 
     /**
      * Deletes <code>key</code> if its value meets the given condition.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 9.2.0.
      * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
@@ -639,6 +647,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
 
     /**
      * Deletes <code>key</code> if its value equals <code>value</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 9.0.0.
      * @see <a href="https://valkey.io/commands/delifeq/">valkey.io</a> for details.
@@ -725,6 +737,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Increments the number stored at <code>key</code> by one. If <code>key</code> does not exist, it
      * is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/incr/">valkey.io</a> for details.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -740,6 +756,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Increments the number stored at <code>key</code> by <code>amount</code>. If <code>key</code>
      * does not exist, it is set to 0 before performing the operation.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/incrby/">valkey.io</a> for details.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
@@ -760,6 +780,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * <code>key</code> is decremented. If <code>key</code> does not exist, it is set to 0 before
      * performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/incrbyfloat/">valkey.io</a> for details.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -777,6 +801,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Decrements the number stored at <code>key</code> by one. If <code>key</code> does not exist, it
      * is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/decr/">valkey.io</a> for details.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -793,6 +821,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Decrements the number stored at <code>key</code> by <code>amount</code>. If <code>key</code>
      * does not exist, it is set to 0 before performing the operation.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/decrby/">valkey.io</a> for details.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -808,6 +840,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
 
     /**
      * Returns the length of the string value stored at <code>key</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -829,6 +865,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * If the <code>offset</code> is larger than the current length of the string at <code>key</code>,
      * the string is padded with zero bytes to make <code>offset</code> fit. Creates the <code>key
      * </code> if it doesn't exist.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -852,6 +892,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * last character, <code>-2</code> the penultimate and so forth. If <code>key</code> does not
      * exist, an empty string is returned. If <code>start</code> or <code>end</code> are out of range,
      * returns the substring within the valid range of the string.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -5823,6 +5867,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Counts the number of set bits (population counting) in a string stored at <code>key</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
@@ -5842,6 +5890,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * the list, <code>1</code> being the next byte and so on. This offset can also be a negative
      * number indicating offsets starting at the end of the list, with <code>-1</code> being the last
      * byte of the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
      * @param key The key for the string to count the set bits of.
@@ -5863,6 +5915,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * offsets can also be negative numbers indicating offsets starting at the end of the list, with
      * <code>-1</code> being the last element of the list, <code>-2</code> being the penultimate, and
      * so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -5887,6 +5943,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * offsets can also be negative numbers indicating offsets starting at the end of the list, with
      * <code>-1</code> being the last element of the list, <code>-2</code> being the penultimate, and
      * so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
@@ -6241,6 +6301,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * non-existent then the bit at <code>offset</code> is set to <code>value</code> and the preceding
      * bits are set to <code>0</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
      * @see <a href="https://valkey.io/commands/setbit/">valkey.io</a> for details.
@@ -6259,6 +6323,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Returns the bit value at <code>offset</code> in the string value stored at <code>key</code>.
      * <code>offset</code> should be greater than or equal to zero.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6345,6 +6413,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Returns the position of the first bit matching the given <code>bit</code> value.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
@@ -6366,6 +6438,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * <code>1</code> being the next byte and so on. These offsets can also be negative numbers
      * indicating offsets starting at the end of the list, with <code>-1</code> being the last byte of
      * the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6389,6 +6465,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * first byte of the list, <code>1</code> being the next byte and so on. These offsets can also be
      * negative numbers indicating offsets starting at the end of the list, with <code>-1</code> being
      * the last byte of the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6417,6 +6497,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * offsets starting at the end of the list, with <code>-1</code> being the last element of the
      * list, <code>-2</code> being the penultimate, and so on.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6441,6 +6525,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Perform a bitwise operation between multiple keys (containing string values) and store the
      * result in the <code>destination</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6662,6 +6750,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Reads or modifies the array of bits representing the string that is held at <code>key</code>
      * based on the specified <code>subCommands</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
      * @see <a href="https://valkey.io/commands/bitfield/">valkey.io</a> for details.
@@ -6697,6 +6789,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Reads the array of bits representing the string that is held at <code>key</code> based on the
      * specified <code>subCommands</code>.<br>
      * This command is routed depending on the client's {@link ReadFrom} strategy.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6759,6 +6855,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Returns all the longest common subsequences combined between strings stored at <code>key1
      * </code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6778,6 +6878,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Returns the total length of all the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
@@ -6899,6 +7003,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Returns the indices and length of the longest common subsequence between strings stored at
      * <code>key1</code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6926,6 +7034,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Returns the indices and the total length of all the longest common subsequences between strings
      * stored at <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
@@ -6964,6 +7076,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
      * Returns the indices and lengths of the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type
      *     will throw {@link IllegalArgumentException}.
@@ -6998,6 +7114,10 @@ public abstract class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Returns the indices and lengths of the longest common subsequences between strings stored at
      * <code>key1</code> and <code>key2</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @implNote {@link ArgType} is limited to {@link String} or {@link GlideString}, any other type

@@ -230,6 +230,8 @@ func (b *BaseBatch[T]) MGet(keys []string) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key - The key to increment its value.
@@ -239,6 +241,7 @@ func (b *BaseBatch[T]) MGet(keys []string) *T {
 //	The value of `key` after the increment.
 //
 // [valkey.io]: https://valkey.io/commands/incr/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) Incr(key string) *T {
 	return b.addCmdAndTypeChecker(C.Incr, []string{key}, reflect.Int64, false)
 }
@@ -246,6 +249,8 @@ func (b *BaseBatch[T]) Incr(key string) *T {
 // Increments the number stored at key by amount. If key does not exist, it is set to `0` before performing the operation.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -257,6 +262,7 @@ func (b *BaseBatch[T]) Incr(key string) *T {
 //	The value of `key` after the increment.
 //
 // [valkey.io]: https://valkey.io/commands/incrby/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) IncrBy(key string, amount int64) *T {
 	return b.addCmdAndTypeChecker(C.IncrBy, []string{key, utils.IntToString(amount)}, reflect.Int64, false)
 }
@@ -266,6 +272,8 @@ func (b *BaseBatch[T]) IncrBy(key string, amount int64) *T {
 // operation.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -277,6 +285,7 @@ func (b *BaseBatch[T]) IncrBy(key string, amount int64) *T {
 //	The value of `key` after the increment.
 //
 // [valkey.io]: https://valkey.io/commands/incrbyfloat/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) IncrByFloat(key string, amount float64) *T {
 	return b.addCmdAndTypeChecker(C.IncrByFloat, []string{key, utils.FloatToString(amount)}, reflect.Float64, false)
 }
@@ -284,6 +293,8 @@ func (b *BaseBatch[T]) IncrByFloat(key string, amount float64) *T {
 // Decrements the number stored at key by one. If key does not exist, it is set to `0` before performing the operation.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -294,6 +305,7 @@ func (b *BaseBatch[T]) IncrByFloat(key string, amount float64) *T {
 //	The value of `key` after the decrement.
 //
 // [valkey.io]: https://valkey.io/commands/decr/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) Decr(key string) *T {
 	return b.addCmdAndTypeChecker(C.Decr, []string{key}, reflect.Int64, false)
 }
@@ -301,6 +313,8 @@ func (b *BaseBatch[T]) Decr(key string) *T {
 // Decrements the number stored at code by amount. If key does not exist, it is set to `0` before performing the operation.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -312,6 +326,7 @@ func (b *BaseBatch[T]) Decr(key string) *T {
 //	The value of `key` after the decrement.
 //
 // [valkey.io]: https://valkey.io/commands/decrby/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) DecrBy(key string, amount int64) *T {
 	return b.addCmdAndTypeChecker(C.DecrBy, []string{key, utils.IntToString(amount)}, reflect.Int64, false)
 }
@@ -319,6 +334,8 @@ func (b *BaseBatch[T]) DecrBy(key string, amount int64) *T {
 // Returns the length of the string value stored at key.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -330,6 +347,7 @@ func (b *BaseBatch[T]) DecrBy(key string, amount int64) *T {
 //	If key does not exist, it is treated as an empty string, and the command returns `0`.
 //
 // [valkey.io]: https://valkey.io/commands/strlen/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) Strlen(key string) *T {
 	return b.addCmdAndTypeChecker(C.Strlen, []string{key}, reflect.Int64, false)
 }
@@ -340,6 +358,8 @@ func (b *BaseBatch[T]) Strlen(key string) *T {
 // Creates the key if it doesn't exist.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -352,6 +372,7 @@ func (b *BaseBatch[T]) Strlen(key string) *T {
 //	The length of the string stored at `key` after it was modified.
 //
 // [valkey.io]: https://valkey.io/commands/setrange/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) SetRange(key string, offset int, value string) *T {
 	return b.addCmdAndTypeChecker(C.SetRange, []string{key, strconv.Itoa(offset), value}, reflect.Int64, false)
 }
@@ -362,6 +383,8 @@ func (b *BaseBatch[T]) SetRange(key string, offset int, value string) *T {
 // character, `-2` the penultimate and so forth.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -374,6 +397,7 @@ func (b *BaseBatch[T]) SetRange(key string, offset int, value string) *T {
 //	A substring extracted from the value stored at key. Returns empty string if the offset is out of bounds.
 //
 // [valkey.io]: https://valkey.io/commands/getrange/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) GetRange(key string, start int, end int) *T {
 	return b.addCmdAndTypeChecker(C.GetRange, []string{key, strconv.Itoa(start), strconv.Itoa(end)}, reflect.String, false)
 }
@@ -382,6 +406,8 @@ func (b *BaseBatch[T]) GetRange(key string, start int, end int) *T {
 // SET in this special case.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -393,6 +419,7 @@ func (b *BaseBatch[T]) GetRange(key string, start int, end int) *T {
 //	The length of the string after appending the value.
 //
 // [valkey.io]: https://valkey.io/commands/append/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) Append(key string, value string) *T {
 	return b.addCmdAndTypeChecker(C.Append, []string{key, value}, reflect.Int64, false)
 }
@@ -405,6 +432,8 @@ func (b *BaseBatch[T]) Append(key string, value string) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key   - The key to delete.
@@ -415,6 +444,7 @@ func (b *BaseBatch[T]) Append(key string, value string) *T {
 //	`true` if `key` was deleted, `false` otherwise.
 //
 // [valkey.io]: https://valkey.io/commands/delifeq/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) DelIfEq(key string, value string) *T {
 	return b.addCmdAndTypeChecker(C.DelIfEq, []string{key, value}, reflect.Bool, false)
 }
@@ -427,6 +457,8 @@ func (b *BaseBatch[T]) DelIfEq(key string, value string) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key       - The key to delete.
@@ -437,6 +469,7 @@ func (b *BaseBatch[T]) DelIfEq(key string, value string) *T {
 //	`true` if `key` was deleted, `false` otherwise.
 //
 // [valkey.io]: https://valkey.io/commands/delex/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) DelEx(key string, options options.DelexOptions) *T {
 	optionArgs, err := options.ToArgs()
 	if err != nil {
@@ -453,6 +486,8 @@ func (b *BaseBatch[T]) DelEx(key string, options options.DelexOptions) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key1 - The key that stores the first string.
@@ -464,6 +499,7 @@ func (b *BaseBatch[T]) DelEx(key string, options options.DelexOptions) *T {
 //	An empty string is returned if the keys do not exist or have no common subsequences.
 //
 // [valkey.io]: https://valkey.io/commands/lcs/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) LCS(key1 string, key2 string) *T {
 	return b.addCmdAndTypeChecker(C.LCS, []string{key1, key2}, reflect.String, false)
 }
@@ -476,6 +512,8 @@ func (b *BaseBatch[T]) LCS(key1 string, key2 string) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key1 - The key that stores the first string.
@@ -486,6 +524,7 @@ func (b *BaseBatch[T]) LCS(key1 string, key2 string) *T {
 //	The total length of all the longest common subsequences the 2 strings.
 //
 // [valkey.io]: https://valkey.io/commands/lcs/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) LCSLen(key1 string, key2 string) *T {
 	return b.addCmdAndTypeChecker(C.LCS, []string{key1, key2, options.LCSLenCommand}, reflect.Int64, false)
 }
@@ -497,6 +536,8 @@ func (b *BaseBatch[T]) LCSLen(key1 string, key2 string) *T {
 //	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -515,6 +556,7 @@ func (b *BaseBatch[T]) LCSLen(key1 string, key2 string) *T {
 //	     of the common subsequences in the strings held by key1 and key2.
 //
 // [valkey.io]: https://valkey.io/commands/lcs/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) LCSWithOptions(key1 string, key2 string, opts options.LCSIdxOptions) *T {
 	optArgs, err := opts.ToArgs()
 	if err != nil {
@@ -4825,6 +4867,8 @@ func (b *BaseBatch[T]) XAck(key string, group string, ids []string) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key - The key of the string.
@@ -4836,6 +4880,7 @@ func (b *BaseBatch[T]) XAck(key string, group string, ids []string) *T {
 //	The bit value that was previously stored at offset.
 //
 // [valkey.io]: https://valkey.io/commands/setbit/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) SetBit(key string, offset int64, value int64) *T {
 	return b.addCmdAndTypeChecker(
 		C.SetBit,
@@ -4850,6 +4895,8 @@ func (b *BaseBatch[T]) SetBit(key string, offset int64, value int64) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key - The key of the string.
@@ -4861,6 +4908,7 @@ func (b *BaseBatch[T]) SetBit(key string, offset int64, value int64) *T {
 //	offset exceeds the length of the string.
 //
 // [valkey.io]: https://valkey.io/commands/getbit/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) GetBit(key string, offset int64) *T {
 	return b.addCmdAndTypeChecker(C.GetBit, []string{key, utils.IntToString(offset)}, reflect.Int64, false)
 }
@@ -4894,6 +4942,8 @@ func (b *BaseBatch[T]) Wait(numberOfReplicas int64, timeout time.Duration) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key - The key for the string to count the set bits of.
@@ -4904,6 +4954,7 @@ func (b *BaseBatch[T]) Wait(numberOfReplicas int64, timeout time.Duration) *T {
 //	treated as an empty string.
 //
 // [valkey.io]: https://valkey.io/commands/bitcount/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) BitCount(key string) *T {
 	return b.addCmdAndTypeChecker(C.BitCount, []string{key}, reflect.Int64, false)
 }
@@ -4911,6 +4962,8 @@ func (b *BaseBatch[T]) BitCount(key string) *T {
 // Performs a bitwise operation between multiple keys (containing string values) and store the result in the destination.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -4923,6 +4976,7 @@ func (b *BaseBatch[T]) BitCount(key string) *T {
 //	The size of the string stored in destination.
 //
 // [valkey.io]: https://valkey.io/commands/bitop/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) BitOp(bitwiseOperation options.BitOpType, destination string, keys []string) *T {
 	bitOp, err := options.NewBitOp(bitwiseOperation, destination, keys)
 	if err != nil {
@@ -4943,6 +4997,8 @@ func (b *BaseBatch[T]) BitOp(bitwiseOperation options.BitOpType, destination str
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key - The key for the string to count the set bits of.
@@ -4954,6 +5010,7 @@ func (b *BaseBatch[T]) BitOp(bitwiseOperation options.BitOpType, destination str
 //	Returns zero if the key is missing as it is treated as an empty string.
 //
 // [valkey.io]: https://valkey.io/commands/bitcount/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) BitCountWithOptions(key string, opts options.BitCountOptions) *T {
 	optionArgs, err := opts.ToArgs()
 	if err != nil {
@@ -5089,6 +5146,8 @@ func (b *BaseBatch[T]) XClaimJustIdWithOptions(
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key - The key of the string.
@@ -5100,6 +5159,7 @@ func (b *BaseBatch[T]) XClaimJustIdWithOptions(
 //	the string held at key. If bit is not found, a `-1` is returned.
 //
 // [valkey.io]: https://valkey.io/commands/bitpos/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) BitPos(key string, bit int64) *T {
 	return b.addCmdAndTypeChecker(C.BitPos, []string{key, utils.IntToString(bit)}, reflect.Int64, false)
 }
@@ -5107,6 +5167,8 @@ func (b *BaseBatch[T]) BitPos(key string, bit int64) *T {
 // Returns the position of the first bit matching the given bit value.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -5120,6 +5182,7 @@ func (b *BaseBatch[T]) BitPos(key string, bit int64) *T {
 //	the string held at key. If bit is not found, a `-1` is returned.
 //
 // [valkey.io]: https://valkey.io/commands/bitpos/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) BitPosWithOptions(key string, bit int64, bitposOptions options.BitPosOptions) *T {
 	optionArgs, err := bitposOptions.ToArgs()
 	if err != nil {
@@ -5472,6 +5535,8 @@ func (b *BaseBatch[T]) XInfoGroups(key string) *T {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key          - The key of the string.
@@ -5496,6 +5561,7 @@ func (b *BaseBatch[T]) XInfoGroups(key string) *T {
 //	    a result based on the specified overflow type (WRAP, SAT, FAIL).
 //
 // [valkey.io]: https://valkey.io/commands/bitfield/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) BitField(key string, subCommands []options.BitFieldSubCommands) *T {
 	args := make([]string, 0, 10)
 	args = append(args, key)
@@ -5516,6 +5582,8 @@ func (b *BaseBatch[T]) BitField(key string, subCommands []options.BitFieldSubCom
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	key          - The key of the string.
@@ -5530,6 +5598,7 @@ func (b *BaseBatch[T]) BitField(key string, subCommands []options.BitFieldSubCom
 //	  - BitFieldGet returns the value in the binary representation of the string.
 //
 // [valkey.io]: https://valkey.io/commands/bitfield_ro/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (b *BaseBatch[T]) BitFieldRO(key string, subCommands []options.BitFieldROCommands) *T {
 	args := make([]string, 0, 10)
 	args = append(args, key)

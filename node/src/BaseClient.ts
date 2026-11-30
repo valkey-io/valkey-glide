@@ -2624,6 +2624,9 @@ export class BaseClient {
      * penultimate and so forth. If `key` does not exist, an empty string is returned. If `start`
      * or `end` are out of range, returns the substring within the valid range of the string.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/getrange/|valkey.io} for details.
      *
      * @param key - The key of the string.
@@ -2967,6 +2970,9 @@ export class BaseClient {
 
     /** Increments the number stored at `key` by one. If `key` does not exist, it is set to 0 before performing the operation.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/incr/|valkey.io} for details.
      *
      * @param key - The key to increment its value.
@@ -2985,6 +2991,9 @@ export class BaseClient {
     }
 
     /** Increments the number stored at `key` by `amount`. If `key` does not exist, it is set to 0 before performing the operation.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/incrby/|valkey.io} for details.
      *
@@ -3007,6 +3016,9 @@ export class BaseClient {
     /** Increment the string representing a floating point number stored at `key` by `amount`.
      * By using a negative increment value, the result is that the value stored at `key` is decremented.
      * If `key` does not exist, it is set to 0 before performing the operation.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/incrbyfloat/|valkey.io} for details.
      *
@@ -3113,6 +3125,9 @@ export class BaseClient {
 
     /** Decrements the number stored at `key` by one. If `key` does not exist, it is set to 0 before performing the operation.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/decr/|valkey.io} for details.
      *
      * @param key - The key to decrement its value.
@@ -3131,6 +3146,9 @@ export class BaseClient {
     }
 
     /** Decrements the number stored at `key` by `amount`. If `key` does not exist, it is set to 0 before performing the operation.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/decrby/|valkey.io} for details.
      *
@@ -3153,6 +3171,9 @@ export class BaseClient {
     /**
      * Perform a bitwise operation between multiple keys (containing string values) and store the result in the
      * `destination`.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/bitop/|valkey.io} for more details.
      * @remarks When in cluster mode, `destination` and all `keys` must map to the same hash slot.
@@ -3191,6 +3212,9 @@ export class BaseClient {
      * Returns the bit value at `offset` in the string value stored at `key`. `offset` must be greater than or equal
      * to zero.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/getbit/|valkey.io} for more details.
      *
      * @param key - The key of the string.
@@ -3215,6 +3239,9 @@ export class BaseClient {
      * `0` being the first element of the list, `1` being the next element, and so on. The `offset` must be less than
      * `2^32` and greater than or equal to `0`. If a key is non-existent then the bit at `offset` is set to `value` and
      * the preceding bits are set to `0`.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/setbit/|valkey.io} for more details.
      *
@@ -3244,6 +3271,9 @@ export class BaseClient {
      * `start` is a zero-based index, with `0` being the first byte of the list, `1` being the next byte and so on.
      * The offset can also be a negative number indicating an offset starting at the end of the list, with `-1` being
      * the last byte of the list, `-2` being the penultimate, and so on.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/bitpos/|valkey.io} for details.
      *
@@ -3291,6 +3321,9 @@ export class BaseClient {
      * Reads or modifies the array of bits representing the string that is held at `key` based on the specified
      * `subcommands`.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/bitfield/|valkey.io} for more details.
      *
      * @param key - The key of the string.
@@ -3329,6 +3362,9 @@ export class BaseClient {
 
     /**
      * Reads the array of bits representing the string that is held at `key` based on the specified `subcommands`.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/bitfield_ro/|valkey.io} for more details.
      *
@@ -7040,6 +7076,9 @@ export class BaseClient {
     /**
      * Returns the length of the string value stored at `key`.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/strlen/|valkey.io} for more details.
      *
      * @param key - The key to check its length.
@@ -8892,6 +8931,9 @@ export class BaseClient {
      * Counts the number of set bits (population counting) in the string stored at `key`. The `options` argument can
      * optionally be provided to count the number of bits in a specific string interval.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/bitcount/|valkey.io} for more details.
      *
      * @param key - The key for the string to count the set bits of.
@@ -9432,6 +9474,9 @@ export class BaseClient {
     /**
      * Returns all the longest common subsequences combined between strings stored at `key1` and `key2`.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/lcs/|valkey.io} for more details.
      * @remarks When in cluster mode, `key1` and `key2` must map to the same hash slot.
      * @since Valkey 7.0.0.
@@ -9461,6 +9506,9 @@ export class BaseClient {
 
     /**
      * Returns the total length of all the longest common subsequences between strings stored at `key1` and `key2`.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/lcs/|valkey.io} for more details.
      * @remarks When in cluster mode, `key1` and `key2` must map to the same hash slot.
@@ -9494,6 +9542,9 @@ export class BaseClient {
     /**
      * Returns the indices and lengths of the longest common subsequences between strings stored at
      * `key1` and `key2`.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/lcs/|valkey.io} for more details.
      * @remarks When in cluster mode, `key1` and `key2` must map to the same hash slot.
@@ -9683,6 +9734,9 @@ export class BaseClient {
      * for the entire length of `value`. If the `offset` is larger than the current length of the string at `key`,
      * the string is padded with zero bytes to make `offset` fit. Creates the `key` if it doesn't exist.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/setrange/|valkey.io} for more details.
      *
      * @param key - The key of the string to update.
@@ -9715,6 +9769,9 @@ export class BaseClient {
      * Appends a `value` to a `key`. If `key` does not exist it is created and set as an empty string,
      * so `APPEND` will be similar to {@link set} in this special case.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/append/|valkey.io} for more details.
      *
      * @param key - The key of the string.
@@ -9743,6 +9800,9 @@ export class BaseClient {
     /**
      * Deletes `key` if its value meets the given condition.
      *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @see {@link https://valkey.io/commands/delex/|valkey.io} for more details.
      *
      * @param key - The key to delete.
@@ -9768,6 +9828,9 @@ export class BaseClient {
 
     /**
      * Deletes `key` if its value equals `value`.
+     *
+     * Not supported when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @see {@link https://valkey.io/commands/delifeq/|valkey.io} for more details.
      *

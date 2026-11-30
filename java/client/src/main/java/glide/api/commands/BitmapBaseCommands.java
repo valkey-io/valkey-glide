@@ -25,6 +25,10 @@ public interface BitmapBaseCommands {
     /**
      * Counts the number of set bits (population counting) in a string stored at <code>key</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
      * @param key The key for the string to count the set bits of.
      * @return The number of set bits in the string. Returns zero if the key is missing as it is
@@ -39,6 +43,10 @@ public interface BitmapBaseCommands {
 
     /**
      * Counts the number of set bits (population counting) in a string stored at <code>key</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
      * @param key The key for the string to count the set bits of.
@@ -58,6 +66,10 @@ public interface BitmapBaseCommands {
      * the list, <code>1</code> being the next byte and so on. This offset can also be a negative
      * number indicating offsets starting at the end of the list, with <code>-1</code> being the last
      * byte of the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 8.0.0
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
@@ -79,6 +91,10 @@ public interface BitmapBaseCommands {
      * the list, <code>1</code> being the next byte and so on. This offset can also be a negative
      * number indicating offsets starting at the end of the list, with <code>-1</code> being the last
      * byte of the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 8.0.0
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
@@ -102,6 +118,10 @@ public interface BitmapBaseCommands {
      * <code>-1</code> being the last element of the list, <code>-2</code> being the penultimate, and
      * so on.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
      * @param key The key for the string to count the set bits of.
      * @param start The starting offset byte index.
@@ -124,6 +144,10 @@ public interface BitmapBaseCommands {
      * <code>-1</code> being the last element of the list, <code>-2</code> being the penultimate, and
      * so on.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
      * @param key The key for the string to count the set bits of.
      * @param start The starting offset byte index.
@@ -145,6 +169,10 @@ public interface BitmapBaseCommands {
      * offsets can also be negative numbers indicating offsets starting at the end of the list, with
      * <code>-1</code> being the last element of the list, <code>-2</code> being the penultimate, and
      * so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
@@ -172,6 +200,10 @@ public interface BitmapBaseCommands {
      * <code>-1</code> being the last element of the list, <code>-2</code> being the penultimate, and
      * so on.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0
      * @see <a href="https://valkey.io/commands/bitcount/">valkey.io</a> for details.
      * @param key The key for the string to count the set bits of.
@@ -198,6 +230,10 @@ public interface BitmapBaseCommands {
      * non-existent then the bit at <code>offset</code> is set to <code>value</code> and the preceding
      * bits are set to <code>0</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/setbit/">valkey.io</a> for details.
      * @param key The key of the string.
      * @param offset The index of the bit to be set.
@@ -220,6 +256,10 @@ public interface BitmapBaseCommands {
      * non-existent then the bit at <code>offset</code> is set to <code>value</code> and the preceding
      * bits are set to <code>0</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/setbit/">valkey.io</a> for details.
      * @param key The key of the string.
      * @param offset The index of the bit to be set.
@@ -237,6 +277,10 @@ public interface BitmapBaseCommands {
     /**
      * Returns the bit value at <code>offset</code> in the string value stored at <code>key</code>.
      * <code>offset</code> should be greater than or equal to zero.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/getbit/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -256,6 +300,10 @@ public interface BitmapBaseCommands {
      * Returns the bit value at <code>offset</code> in the string value stored at <code>key</code>.
      * <code>offset</code> should be greater than or equal to zero.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/getbit/">valkey.io</a> for details.
      * @param key The key of the string.
      * @param offset The index of the bit to return.
@@ -272,6 +320,10 @@ public interface BitmapBaseCommands {
 
     /**
      * Returns the position of the first bit matching the given <code>bit</code> value.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -291,6 +343,10 @@ public interface BitmapBaseCommands {
 
     /**
      * Returns the position of the first bit matching the given <code>bit</code> value.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -314,6 +370,10 @@ public interface BitmapBaseCommands {
      * <code>1</code> being the next byte and so on. These offsets can also be negative numbers
      * indicating offsets starting at the end of the list, with <code>-1</code> being the last byte of
      * the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -339,6 +399,10 @@ public interface BitmapBaseCommands {
      * indicating offsets starting at the end of the list, with <code>-1</code> being the last byte of
      * the list, <code>-2</code> being the penultimate, and so on.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
      * @param key The key of the string.
      * @param bit The bit value to match. The value must be <code>0</code> or <code>1</code>.
@@ -362,6 +426,10 @@ public interface BitmapBaseCommands {
      * first byte of the list, <code>1</code> being the next byte and so on. These offsets can also be
      * negative numbers indicating offsets starting at the end of the list, with <code>-1</code> being
      * the last byte of the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -387,6 +455,10 @@ public interface BitmapBaseCommands {
      * first byte of the list, <code>1</code> being the next byte and so on. These offsets can also be
      * negative numbers indicating offsets starting at the end of the list, with <code>-1</code> being
      * the last byte of the list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -415,6 +487,10 @@ public interface BitmapBaseCommands {
      * <code>1</code> being the next, and so on. These offsets can also be negative numbers indicating
      * offsets starting at the end of the list, with <code>-1</code> being the last element of the
      * list, <code>-2</code> being the penultimate, and so on.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @since Valkey 7.0.0.
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
@@ -448,6 +524,10 @@ public interface BitmapBaseCommands {
      * offsets starting at the end of the list, with <code>-1</code> being the last element of the
      * list, <code>-2</code> being the penultimate, and so on.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @since Valkey 7.0.0.
      * @see <a href="https://valkey.io/commands/bitpos/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -474,6 +554,10 @@ public interface BitmapBaseCommands {
      * Perform a bitwise operation between multiple keys (containing string values) and store the
      * result in the <code>destination</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @apiNote When in cluster mode, <code>destination</code> and all <code>keys</code> must map to
      *     the same hash slot.
      * @see <a href="https://valkey.io/commands/bitop/">valkey.io</a> for details.
@@ -497,6 +581,10 @@ public interface BitmapBaseCommands {
      * Perform a bitwise operation between multiple keys (containing string values) and store the
      * result in the <code>destination</code>.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @apiNote When in cluster mode, <code>destination</code> and all <code>keys</code> must map to
      *     the same hash slot.
      * @see <a href="https://valkey.io/commands/bitop/">valkey.io</a> for details.
@@ -519,6 +607,10 @@ public interface BitmapBaseCommands {
     /**
      * Reads or modifies the array of bits representing the string that is held at <code>key</code>
      * based on the specified <code>subCommands</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitfield/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -559,6 +651,10 @@ public interface BitmapBaseCommands {
     /**
      * Reads or modifies the array of bits representing the string that is held at <code>key</code>
      * based on the specified <code>subCommands</code>.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitfield/">valkey.io</a> for details.
      * @param key The key of the string.
@@ -601,6 +697,10 @@ public interface BitmapBaseCommands {
      * specified <code>subCommands</code>.<br>
      * This command is routed depending on the client's {@link ReadFrom} strategy.
      *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
+     *
      * @see <a href="https://valkey.io/commands/bitfield_ro/">valkey.io</a> for details.
      * @param key The key of the string.
      * @param subCommands The <code>GET</code> subCommands to be performed.
@@ -625,6 +725,10 @@ public interface BitmapBaseCommands {
      * Reads the array of bits representing the string that is held at <code>key</code> based on the
      * specified <code>subCommands</code>.<br>
      * This command is routed depending on the client's {@link ReadFrom} strategy.
+     *
+     * <p>Not supported when compression is enabled. See <a
+     * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
+     * GLIDE – Data Compression</a>.
      *
      * @see <a href="https://valkey.io/commands/bitfield_ro/">valkey.io</a> for details.
      * @param key The key of the string.

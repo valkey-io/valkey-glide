@@ -1402,6 +1402,8 @@ func (client *baseClient) MGet(ctx context.Context, keys []string) ([]models.Res
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.
@@ -1412,6 +1414,7 @@ func (client *baseClient) MGet(ctx context.Context, keys []string) ([]models.Res
 //	The value of `key` after the increment.
 //
 // [valkey.io]: https://valkey.io/commands/incr/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) Incr(ctx context.Context, key string) (int64, error) {
 	result, err := client.executeCommand(ctx, C.Incr, []string{key})
 	if err != nil {
@@ -1425,6 +1428,8 @@ func (client *baseClient) Incr(ctx context.Context, key string) (int64, error) {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx    - The context for controlling the command execution.
@@ -1436,6 +1441,7 @@ func (client *baseClient) Incr(ctx context.Context, key string) (int64, error) {
 //	The value of `key` after the increment.
 //
 // [valkey.io]: https://valkey.io/commands/incrby/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) IncrBy(ctx context.Context, key string, amount int64) (int64, error) {
 	result, err := client.executeCommand(ctx, C.IncrBy, []string{key, utils.IntToString(amount)})
 	if err != nil {
@@ -1451,6 +1457,8 @@ func (client *baseClient) IncrBy(ctx context.Context, key string, amount int64) 
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx    - The context for controlling the command execution.
@@ -1462,6 +1470,7 @@ func (client *baseClient) IncrBy(ctx context.Context, key string, amount int64) 
 //	The value of key after the increment.
 //
 // [valkey.io]: https://valkey.io/commands/incrbyfloat/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) IncrByFloat(ctx context.Context, key string, amount float64) (float64, error) {
 	result, err := client.executeCommand(
 		ctx,
@@ -1479,6 +1488,8 @@ func (client *baseClient) IncrByFloat(ctx context.Context, key string, amount fl
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.
@@ -1489,6 +1500,7 @@ func (client *baseClient) IncrByFloat(ctx context.Context, key string, amount fl
 //	The value of `key` after the decrement.
 //
 // [valkey.io]: https://valkey.io/commands/decr/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) Decr(ctx context.Context, key string) (int64, error) {
 	result, err := client.executeCommand(ctx, C.Decr, []string{key})
 	if err != nil {
@@ -1502,6 +1514,8 @@ func (client *baseClient) Decr(ctx context.Context, key string) (int64, error) {
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx    - The context for controlling the command execution.
@@ -1513,6 +1527,7 @@ func (client *baseClient) Decr(ctx context.Context, key string) (int64, error) {
 //	The value of `key` after the decrement.
 //
 // [valkey.io]: https://valkey.io/commands/decrby/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) DecrBy(ctx context.Context, key string, amount int64) (int64, error) {
 	result, err := client.executeCommand(ctx, C.DecrBy, []string{key, utils.IntToString(amount)})
 	if err != nil {
@@ -1526,6 +1541,8 @@ func (client *baseClient) DecrBy(ctx context.Context, key string, amount int64) 
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.
@@ -1537,6 +1554,7 @@ func (client *baseClient) DecrBy(ctx context.Context, key string, amount int64) 
 //	If key does not exist, it is treated as an empty string, and the command returns `0`.
 //
 // [valkey.io]: https://valkey.io/commands/strlen/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) Strlen(ctx context.Context, key string) (int64, error) {
 	result, err := client.executeCommand(ctx, C.Strlen, []string{key})
 	if err != nil {
@@ -1553,6 +1571,8 @@ func (client *baseClient) Strlen(ctx context.Context, key string) (int64, error)
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx    - The context for controlling the command execution.
@@ -1565,6 +1585,7 @@ func (client *baseClient) Strlen(ctx context.Context, key string) (int64, error)
 //	The length of the string stored at `key` after it was modified.
 //
 // [valkey.io]: https://valkey.io/commands/setrange/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) SetRange(ctx context.Context, key string, offset int, value string) (int64, error) {
 	result, err := client.executeCommand(ctx, C.SetRange, []string{key, strconv.Itoa(offset), value})
 	if err != nil {
@@ -1581,6 +1602,8 @@ func (client *baseClient) SetRange(ctx context.Context, key string, offset int, 
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx   - The context for controlling the command execution.
@@ -1593,6 +1616,7 @@ func (client *baseClient) SetRange(ctx context.Context, key string, offset int, 
 //	A substring extracted from the value stored at key. Returns empty string if the offset is out of bounds.
 //
 // [valkey.io]: https://valkey.io/commands/getrange/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) GetRange(ctx context.Context, key string, start int, end int) (string, error) {
 	result, err := client.executeCommand(ctx, C.GetRange, []string{key, strconv.Itoa(start), strconv.Itoa(end)})
 	if err != nil {
@@ -1607,6 +1631,8 @@ func (client *baseClient) GetRange(ctx context.Context, key string, start int, e
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx   - The context for controlling the command execution.
@@ -1618,6 +1644,7 @@ func (client *baseClient) GetRange(ctx context.Context, key string, start int, e
 //	The length of the string after appending the value.
 //
 // [valkey.io]: https://valkey.io/commands/append/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) Append(ctx context.Context, key string, value string) (int64, error) {
 	result, err := client.executeCommand(ctx, C.Append, []string{key, value})
 	if err != nil {
@@ -1635,6 +1662,8 @@ func (client *baseClient) Append(ctx context.Context, key string, value string) 
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx   - The context for controlling the command execution.
@@ -1646,6 +1675,7 @@ func (client *baseClient) Append(ctx context.Context, key string, value string) 
 //	`true` if `key` was deleted, `false` otherwise.
 //
 // [valkey.io]: https://valkey.io/commands/delifeq/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) DelIfEq(ctx context.Context, key string, value string) (bool, error) {
 	result, err := client.executeCommand(ctx, C.DelIfEq, []string{key, value})
 	if err != nil {
@@ -1663,6 +1693,8 @@ func (client *baseClient) DelIfEq(ctx context.Context, key string, value string)
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx       - The context for controlling the command execution.
@@ -1674,6 +1706,7 @@ func (client *baseClient) DelIfEq(ctx context.Context, key string, value string)
 //	`true` if `key` was deleted, `false` otherwise.
 //
 // [valkey.io]: https://valkey.io/commands/delex/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) DelEx(ctx context.Context, key string, options options.DelexOptions) (bool, error) {
 	optionArgs, err := options.ToArgs()
 	if err != nil {
@@ -1700,6 +1733,8 @@ func (client *baseClient) DelEx(ctx context.Context, key string, options options
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx  - The context for controlling the command execution.
@@ -1715,6 +1750,7 @@ func (client *baseClient) DelEx(ctx context.Context, key string, options options
 //	- `Len`: 0
 //
 // [valkey.io]: https://valkey.io/commands/lcs/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) LCS(ctx context.Context, key1 string, key2 string) (*models.LCSMatch, error) {
 	result, err := client.executeCommand(ctx, C.LCS, []string{key1, key2})
 	if err != nil {
@@ -1736,6 +1772,8 @@ func (client *baseClient) LCS(ctx context.Context, key1 string, key2 string) (*m
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx  - The context for controlling the command execution.
@@ -1750,6 +1788,7 @@ func (client *baseClient) LCS(ctx context.Context, key1 string, key2 string) (*m
 //	- `Len`: The total length of all the longest common subsequences the 2 strings.
 //
 // [valkey.io]: https://valkey.io/commands/lcs/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) LCSLen(ctx context.Context, key1, key2 string) (*models.LCSMatch, error) {
 	result, err := client.executeCommand(ctx, C.LCS, []string{key1, key2, options.LCSLenCommand})
 	if err != nil {
@@ -1771,6 +1810,8 @@ func (client *baseClient) LCSLen(ctx context.Context, key1, key2 string) (*model
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx  - The context for controlling the command execution.
@@ -1787,6 +1828,7 @@ func (client *baseClient) LCSLen(ctx context.Context, key1, key2 string) (*model
 //	- `Len`: The total length of all the longest common subsequences the 2 strings.
 //
 // [valkey.io]: https://valkey.io/commands/lcs/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) LCSWithOptions(
 	ctx context.Context,
 	key1, key2 string,
@@ -7271,6 +7313,8 @@ func (client *baseClient) XAck(ctx context.Context, key string, group string, id
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.
@@ -7283,6 +7327,7 @@ func (client *baseClient) XAck(ctx context.Context, key string, group string, id
 //	The bit value that was previously stored at offset.
 //
 // [valkey.io]: https://valkey.io/commands/setbit/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) SetBit(ctx context.Context, key string, offset int64, value int64) (int64, error) {
 	result, err := client.executeCommand(ctx, C.SetBit, []string{key, utils.IntToString(offset), utils.IntToString(value)})
 	if err != nil {
@@ -7294,6 +7339,8 @@ func (client *baseClient) SetBit(ctx context.Context, key string, offset int64, 
 // Returns the bit value at offset in the string value stored at key.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -7307,6 +7354,7 @@ func (client *baseClient) SetBit(ctx context.Context, key string, offset int64, 
 //	offset exceeds the length of the string.
 //
 // [valkey.io]: https://valkey.io/commands/getbit/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) GetBit(ctx context.Context, key string, offset int64) (int64, error) {
 	result, err := client.executeCommand(ctx, C.GetBit, []string{key, utils.IntToString(offset)})
 	if err != nil {
@@ -7348,6 +7396,8 @@ func (client *baseClient) Wait(ctx context.Context, numberOfReplicas int64, time
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.
@@ -7359,6 +7409,7 @@ func (client *baseClient) Wait(ctx context.Context, numberOfReplicas int64, time
 //	treated as an empty string.
 //
 // [valkey.io]: https://valkey.io/commands/bitcount/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) BitCount(ctx context.Context, key string) (int64, error) {
 	result, err := client.executeCommand(ctx, C.BitCount, []string{key})
 	if err != nil {
@@ -7375,6 +7426,8 @@ func (client *baseClient) BitCount(ctx context.Context, key string) (int64, erro
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx              - The context for controlling the command execution.
@@ -7387,6 +7440,7 @@ func (client *baseClient) BitCount(ctx context.Context, key string) (int64, erro
 //	The size of the string stored in destination.
 //
 // [valkey.io]: https://valkey.io/commands/bitop/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) BitOp(
 	ctx context.Context,
 	bitwiseOperation options.BitOpType,
@@ -7416,6 +7470,8 @@ func (client *baseClient) BitOp(
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.
@@ -7428,6 +7484,7 @@ func (client *baseClient) BitOp(
 //	Returns zero if the key is missing as it is treated as an empty string.
 //
 // [valkey.io]: https://valkey.io/commands/bitcount/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) BitCountWithOptions(ctx context.Context, key string, opts options.BitCountOptions) (int64, error) {
 	optionArgs, err := opts.ToArgs()
 	if err != nil {
@@ -7595,6 +7652,8 @@ func (client *baseClient) XClaimJustIdWithOptions(
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx - The context for controlling the command execution.
@@ -7607,6 +7666,7 @@ func (client *baseClient) XClaimJustIdWithOptions(
 //	the string held at key. If bit is not found, a -1 is returned.
 //
 // [valkey.io]: https://valkey.io/commands/bitpos/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) BitPos(ctx context.Context, key string, bit int64) (int64, error) {
 	result, err := client.executeCommand(ctx, C.BitPos, []string{key, utils.IntToString(bit)})
 	if err != nil {
@@ -7618,6 +7678,8 @@ func (client *baseClient) BitPos(ctx context.Context, key string, bit int64) (in
 // Returns the position of the first bit matching the given bit value.
 //
 // See [valkey.io] for details.
+//
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
 //
 // Parameters:
 //
@@ -7632,6 +7694,7 @@ func (client *baseClient) BitPos(ctx context.Context, key string, bit int64) (in
 //	the string held at key. If bit is not found, a -1 is returned.
 //
 // [valkey.io]: https://valkey.io/commands/bitpos/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) BitPosWithOptions(
 	ctx context.Context,
 	key string,
@@ -8065,6 +8128,8 @@ func (client *baseClient) XInfoGroups(ctx context.Context, key string) ([]models
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx          - The context for controlling the command execution.
@@ -8090,6 +8155,7 @@ func (client *baseClient) XInfoGroups(ctx context.Context, key string) ([]models
 //	    a result based on the specified overflow type (WRAP, SAT, FAIL).
 //
 // [valkey.io]: https://valkey.io/commands/bitfield/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) BitField(
 	ctx context.Context,
 	key string,
@@ -8118,6 +8184,8 @@ func (client *baseClient) BitField(
 //
 // See [valkey.io] for details.
 //
+// Not supported when compression is enabled. See [Valkey GLIDE – Data Compression].
+//
 // Parameters:
 //
 //	ctx          - The context for controlling the command execution.
@@ -8133,6 +8201,7 @@ func (client *baseClient) BitField(
 //	  - BitFieldGet returns the value in the binary representation of the string.
 //
 // [valkey.io]: https://valkey.io/commands/bitfield_ro/
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 func (client *baseClient) BitFieldRO(
 	ctx context.Context,
 	key string,
