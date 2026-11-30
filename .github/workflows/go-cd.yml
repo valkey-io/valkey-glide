@@ -244,8 +244,11 @@ jobs:
                   rm -f "$GITHUB_WORKSPACE/go/.gitignore"
                   git add -f go
 
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
                   unexpected_paths=()
-                  while IFS= read -r path; do
+                  while IFS= read -r -d '' path; do
                     case "$path" in
                       go/.gitignore|go/lib.h|go/tools.go|go/internal/protobuf/*|go/rustbin/*)
                         ;;
@@ -253,7 +256,7 @@ jobs:
                         unexpected_paths+=("$path")
                         ;;
                     esac
-                  done < <(git diff --name-only --no-renames HEAD)
+                  done < "$changed_paths_file"
                   if (( ${#unexpected_paths[@]} > 0 )); then
                     echo "Unexpected tracked changes in Go generated release files:"
                     echo "Tracked status (first 200 entries):"
@@ -352,8 +355,11 @@ jobs:
               working-directory: go/benchmarks
               run: |
                   validate_benchmark_changes() {
+                    local changed_paths_file
+                    changed_paths_file="$(mktemp)"
+                    bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
                     unexpected_paths=()
-                    while IFS= read -r path; do
+                    while IFS= read -r -d '' path; do
                       case "$path" in
                         go/benchmarks/go.mod|go/benchmarks/go.sum)
                           ;;
@@ -361,7 +367,8 @@ jobs:
                           unexpected_paths+=("$path")
                           ;;
                       esac
-                    done < <(git -C "$GITHUB_WORKSPACE" diff --name-only --no-renames HEAD; git -C "$GITHUB_WORKSPACE" ls-files --others --exclude-standard)
+                    done < "$changed_paths_file"
+                    rm -f "$changed_paths_file"
                     if (( ${#unexpected_paths[@]} > 0 )); then
                       echo "Unexpected worktree changes in Go benchmark module test:"
                       echo "Worktree status (first 200 entries):"

@@ -445,6 +445,9 @@ jobs:
             - name: Validate npm package assembly changes
               shell: bash
               run: |
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
                   unexpected_paths=()
                   while IFS= read -r -d '' path; do
                       case "$path" in
@@ -477,7 +480,7 @@ jobs:
                               unexpected_paths+=("$path")
                               ;;
                       esac
-                  done < <(git diff --name-only --no-renames -z HEAD; git ls-files --others --exclude-standard -z)
+                  done < "$changed_paths_file"
                   if (( ${#unexpected_paths[@]} > 0 )); then
                       echo "::error::npm package assembly changed files outside its generated packages."
                       git status --short --untracked-files=all | sed -n '1,200p'
@@ -675,6 +678,9 @@ jobs:
             - name: Validate release-candidate worktree changes
               shell: bash
               run: |
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
                   unexpected=0
                   while IFS= read -r -d '' path; do
                       case "$path" in
@@ -685,7 +691,7 @@ jobs:
                               unexpected=1
                               ;;
                       esac
-                  done < <(git diff --name-only --no-renames -z HEAD; git ls-files --others --exclude-standard -z)
+                  done < "$changed_paths_file"
 
                   if [[ "$unexpected" -ne 0 ]]; then
                       echo "::group::Worktree status (first 200 entries)"

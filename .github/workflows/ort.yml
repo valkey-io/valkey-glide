@@ -319,10 +319,7 @@ jobs:
                   unexpected_paths=()
                   changed_paths_file="$(mktemp)"
                   trap 'rm -f "$changed_paths_file"' EXIT
-                  {
-                    git diff --name-only -z --no-renames --ita-visible-in-index HEAD --
-                    git ls-files --others --exclude-standard -z
-                  } > "$changed_paths_file"
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
 
                   while IFS= read -r -d '' path; do
                     allowed=false

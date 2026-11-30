@@ -14,8 +14,12 @@ fi
 label="${1:?Usage: validate-go-rc-changes.sh <label> | --record-import-paths}"
 rc_major="${RC_VERSION#v}"
 rc_major="${rc_major%%.*}"
+changed_paths_file="$(mktemp)"
+trap 'rm -f "$changed_paths_file"' EXIT
+bash "$(dirname "${BASH_SOURCE[0]}")/changed-paths.sh" > "$changed_paths_file"
+
 unexpected_paths=()
-while IFS= read -r path; do
+while IFS= read -r -d '' path; do
     case "$path" in
         go/go.mod|go/go.sum|go/benchmarks/go.mod|go/benchmarks/go.sum)
             ;;
@@ -33,7 +37,7 @@ while IFS= read -r path; do
             unexpected_paths+=("$path")
             ;;
     esac
-done < <(git diff --name-only --no-renames HEAD; git ls-files --others --exclude-standard)
+done < "$changed_paths_file"
 if (( ${#unexpected_paths[@]} > 0 )); then
     echo "Unexpected worktree changes after $label:"
     echo "Worktree status (first 200 entries):"

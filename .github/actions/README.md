@@ -331,7 +331,7 @@ Good fits:
 
 Poor fits:
 
-- Steps that intentionally modify tracked files as part of a release (version bumps, generated manifests). For those, use a scoped allowlist check instead of this action: list every changed path with `git diff --name-only --no-renames HEAD` (staged and unstaged changes to tracked files) plus `git ls-files --others --exclude-standard` (non-ignored untracked files), and fail on any path outside the expected set.
+- Steps that intentionally modify tracked files as part of a release (version bumps, generated manifests). For those, use a scoped allowlist check instead of this action: collect every changed path with `.github/scripts/changed-paths.sh` (staged changes, unstaged changes and non-ignored untracked files, NUL-separated; it exits non-zero if git cannot read the repository) and fail on any path outside the expected set. Read it from a file rather than a process substitution so a git failure stops the step.
 - Jobs where `actions/download-artifact` or similar writes into the repository without a matching `.gitignore` entry. Either ignore the path or download outside the workspace.
 
 #### Example Usage
