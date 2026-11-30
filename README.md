@@ -122,7 +122,7 @@ Valkey GLIDE supports automatic compression and decompression of string values t
 - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
 - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
 
-Using these commands with compressed values will result in incorrect behavior or errors.
+When compression is enabled, the client rejects these commands with an error before sending them. This only covers requests from that client: other clients, GLIDE clients without compression, and Lua scripts or functions can still run them on compressed keys. See [Data Compression](https://glide.valkey.io/concepts/client-features/compression/).
 
 ## Getting Help
 

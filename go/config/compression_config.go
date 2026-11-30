@@ -8,9 +8,10 @@ import (
 	"github.com/valkey-io/valkey-glide/go/v2/internal/protobuf"
 )
 
+// TO-DO: Update this to be something more descriptive and less confusing, MinMinCompressionSize ?
+
 // MinCompressionSize is the absolute minimum allowed value for CompressionConfiguration.MinCompressionSize.
 // This corresponds to the compression header size (5 bytes) plus 1 byte of payload.
-// TO-DO: Update this to be something more descriptive and less confusing, MinMinCompressionSize ?
 // Should be kept in sync with the Rust core's MIN_COMPRESSED_SIZE (HEADER_SIZE + 1).
 const MinCompressionSize = 6
 
@@ -36,6 +37,11 @@ const (
 // When enabled, values sent to the server will be compressed using the specified backend
 // if they meet the minimum size threshold. Compressed values are automatically decompressed
 // on retrieval.
+//
+// Commands that read or modify the stored bytes on the server, such as APPEND, INCR, GETRANGE and the bit commands,
+// are rejected with an error when compression is enabled. See [Valkey GLIDE – Data Compression] for the full list.
+//
+// [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 type CompressionConfiguration struct {
 	// Whether compression is enabled.
 	enabled bool

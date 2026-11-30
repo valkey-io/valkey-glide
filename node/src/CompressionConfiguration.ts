@@ -29,6 +29,12 @@ const DEFAULT_MIN_COMPRESSION_SIZE = 64;
  * will be automatically compressed before being sent to the server and
  * decompressed when retrieved.
  *
+ * Commands that read or modify the stored bytes on the server, such as APPEND,
+ * INCR, GETRANGE and the bit commands, are rejected with an error when
+ * compression is enabled. See
+ * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}
+ * for the full list.
+ *
  * @example
  * ```typescript
  * // Enable compression with defaults (ZSTD, 64 byte threshold)
@@ -50,7 +56,7 @@ const DEFAULT_MIN_COMPRESSION_SIZE = 64;
  */
 export interface CompressionConfiguration {
     /**
-     * Whether compression is enabled. Defaults to false.
+     * Whether compression is enabled. Required; set to `false` to turn compression off.
      */
     enabled: boolean;
     /**
@@ -60,7 +66,7 @@ export interface CompressionConfiguration {
     /**
      * The compression level. If not set, the backend's default level is used.
      * Valid ranges are backend-specific and validated by the Rust core.
-     * ZSTD default is 3, LZ4 default is 0.
+     * ZSTD: -131072 to 22 (default 3). LZ4: -128 to 12 (default 0).
      */
     compressionLevel?: number;
     /**

@@ -255,7 +255,9 @@ class CompressionConfiguration:
     - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
     - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
 
-    Using these commands with compressed values will result in incorrect behavior or errors.
+    When compression is enabled, the client rejects these commands with an error before sending them.
+    This only covers requests from this client: other clients, GLIDE clients without compression, and Lua
+    scripts or functions can still run them on compressed keys.
 
     Attributes:
         enabled (bool): Whether compression is enabled. Defaults to False.
@@ -1168,7 +1170,8 @@ class BaseClientConfiguration:
             ⚠️ WARNING: This feature is experimental and not recommended for production use.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
-            Compression is NOT compatible with server-side string manipulation commands (APPEND, GETRANGE, etc.).
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
 
         client_side_cache (Optional[ClientSideCache]): Configuration for client-side caching.
@@ -1551,6 +1554,8 @@ class GlideClientConfiguration(BaseClientConfiguration):
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
         read_only (bool): When True, enables read-only mode for the standalone client.
             In read-only mode:
@@ -1830,6 +1835,8 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
         client_side_cache (Optional[ClientSideCache]): Configuration for client-side caching.
             See `ClientSideCache` for caching behavior details, supported commands, and expiration semantics.

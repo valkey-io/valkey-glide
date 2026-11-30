@@ -18,7 +18,8 @@ import java.util.Map;
  * Example demonstrating the Transparent Compression feature with the Java GLIDE client.
  *
  * <p>This feature automatically compresses values before sending them to the server and
- * decompresses them on retrieval. Currently applies to GET and SET commands.
+ * decompresses them on retrieval. See {@link CompressionConfiguration} for the supported and
+ * incompatible commands.
  *
  * <p><b>Note:</b> This feature is experimental.
  */

@@ -1265,6 +1265,12 @@ export interface BaseClientConfiguration {
      * automatically compressed before being sent to the server and
      * decompressed when retrieved.
      *
+     * Commands that read or modify the stored bytes on the server, such as
+     * APPEND, INCR, GETRANGE and the bit commands, are rejected with an error
+     * when compression is enabled. See
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}
+     * for the full list.
+     *
      * @example
      * ```typescript
      * const client = await GlideClient.createClient({
