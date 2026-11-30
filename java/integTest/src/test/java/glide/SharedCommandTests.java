@@ -4,8 +4,10 @@ package glide;
 import static glide.TestConfiguration.SERVER_VERSION;
 import static glide.TestUtilities.assertClientTrackingInfo;
 import static glide.TestUtilities.assertDeepEquals;
+import static glide.TestUtilities.assertMigrateIoError;
 import static glide.TestUtilities.commonClientConfig;
 import static glide.TestUtilities.commonClusterClientConfig;
+import static glide.TestUtilities.getFreePort;
 import static glide.TestUtilities.isWindows;
 import static glide.TestUtilities.waitForSaveNotInProgress;
 import static glide.api.BaseClient.OK;
@@ -18958,15 +18960,10 @@ public class SharedCommandTests {
         ExecutionException exception =
                 assertThrows(
                         ExecutionException.class,
-                        () -> client.migrate("nonexistent.host", 6379, key, 0, 5000).get());
+                        () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000).get());
 
         // The error should be about connection, not about the command being unsupported
-        assertTrue(
-                exception.getCause().getMessage().contains("Connection refused")
-                        || exception.getCause().getMessage().contains("Name or service not known")
-                        || exception.getCause().getMessage().contains("nodename nor servname provided")
-                        || exception.getCause().getMessage().contains("Temporary failure")
-                        || exception.getCause().getMessage().contains("IOERR"));
+        assertMigrateIoError(exception);
 
         // Clean up
         client.del(new String[] {key}).get();
@@ -19056,15 +19053,10 @@ public class SharedCommandTests {
         ExecutionException exception =
                 assertThrows(
                         ExecutionException.class,
-                        () -> client.migrate("nonexistent.host", 6379, key, 0, 5000).get());
+                        () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000).get());
 
         // The error should be about connection, not about the command being unsupported
-        assertTrue(
-                exception.getCause().getMessage().contains("Connection refused")
-                        || exception.getCause().getMessage().contains("Name or service not known")
-                        || exception.getCause().getMessage().contains("nodename nor servname provided")
-                        || exception.getCause().getMessage().contains("Temporary failure")
-                        || exception.getCause().getMessage().contains("IOERR"));
+        assertMigrateIoError(exception);
 
         // Clean up
         client.del(new GlideString[] {key}).get();
@@ -19164,15 +19156,10 @@ public class SharedCommandTests {
         ExecutionException exception =
                 assertThrows(
                         ExecutionException.class,
-                        () -> client.migrate("nonexistent.host", 6379, key, 0, 5000, options).get());
+                        () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000, options).get());
 
         // The error should be about connection, not about the command being unsupported
-        assertTrue(
-                exception.getCause().getMessage().contains("Connection refused")
-                        || exception.getCause().getMessage().contains("Name or service not known")
-                        || exception.getCause().getMessage().contains("nodename nor servname provided")
-                        || exception.getCause().getMessage().contains("Temporary failure")
-                        || exception.getCause().getMessage().contains("IOERR"));
+        assertMigrateIoError(exception);
 
         // Clean up
         client.del(new String[] {key}).get();
