@@ -60,6 +60,7 @@
 * Python: correct the `FtHybridOptions.params` documentation: parameters apply to the VSIM arm's vector and to FILTER and APPLY expressions, not to the SEARCH arm ([#7867](https://github.com/valkey-io/valkey-glide/pull/7867))
 * Core: With `maxDecompressedSize` set and `raiseOnError` false, batches return a size-limit error for each oversized reply and preserve the other replies ([#7601](https://github.com/valkey-io/valkey-glide/issues/7601))
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
+* Core, Node: Reject `INCREX` when compression is enabled. Node now resolves compression-relevant command names with core's `RequestType::from_command_name` ([#7918](https://github.com/valkey-io/valkey-glide/pull/7918))
 
 ### Breaking Changes
 
