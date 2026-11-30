@@ -461,6 +461,39 @@ public class ConnectionManagerTest {
         assertEquals(lazy, request.getLazyConnect(), "pooled lazy_connect");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void clientPoolSerialization_carriesSearchCoordinator(boolean enabled) throws Exception {
+        GlideClusterClientConfiguration clientConfig =
+                GlideClusterClientConfiguration.builder().searchCoordinator(enabled).build();
+
+        ConnectionRequestOuterClass.ConnectionRequest request =
+                ConnectionRequestOuterClass.ConnectionRequest.parseFrom(poolBytes(clientConfig));
+
+        assertEquals(enabled, request.getSearchCoordinator(), "pooled search_coordinator");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void buildConnectionRequest_carriesSearchCoordinator(boolean enabled) {
+        GlideClusterClientConfiguration clusterConfig =
+                GlideClusterClientConfiguration.builder().searchCoordinator(enabled).build();
+
+        ConnectionRequestOuterClass.ConnectionRequest request =
+                ConnectionManager.buildConnectionRequest(clusterConfig);
+
+        assertEquals(enabled, request.getSearchCoordinator());
+    }
+
+    @Test
+    void searchCoordinator_defaultsToFalse() {
+        GlideClusterClientConfiguration clusterConfig =
+                GlideClusterClientConfiguration.builder().build();
+
+        assertFalse(clusterConfig.isSearchCoordinator());
+        assertFalse(ConnectionManager.buildConnectionRequest(clusterConfig).getSearchCoordinator());
+    }
+
     /**
      * jitterPercent in the reconnect strategy, bounds included, must reach the pooled wire as set,
      * matching a directly-created client, rather than falling back to the core default of 20.
