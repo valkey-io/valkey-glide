@@ -76,6 +76,14 @@ class ValidatePythonWindowsChangesTests(unittest.TestCase):
         self.write("ffi/Cargo.lock", "changed")
         self.assertIn("ffi/Cargo.lock", self.validate(expected=1))
 
+    def test_unreadable_repository_is_rejected(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        result = subprocess.run(
+            ["bash", str(SCRIPT)], cwd=outside.name, capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

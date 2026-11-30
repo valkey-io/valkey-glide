@@ -133,6 +133,18 @@ class ValidateGoRcChangesTests(unittest.TestCase):
         (self.repo / ".gitignore").unlink()
         self.run_script(expected=1)
 
+    def test_unreadable_repository_is_rejected(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "Go RC workload"],
+            cwd=outside.name,
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

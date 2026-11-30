@@ -82,6 +82,7 @@ class ReleaseWorktreeChecksTests(unittest.TestCase):
             "node/.gitignore",
             "python/.gitignore",
             "go/.gitignore",
+            ".github/scripts/changed-paths.sh",
         ):
             self.write(name, (ROOT / name).read_text())
         for name in set(ALLOWED_TRACKED.values()):
@@ -150,6 +151,36 @@ class ReleaseWorktreeChecksTests(unittest.TestCase):
                 self.assertIn(
                     "unexpected-generated.txt", self.validate(policy, expected=1)
                 )
+
+    def test_staged_change_reverted_in_worktree_fails(self):
+        self.write("unrelated-source.txt", "changed\n")
+        self.git("add", "unrelated-source.txt")
+        self.write("unrelated-source.txt", "original\n")
+        for policy in VALIDATORS:
+            with self.subTest(policy=policy):
+                self.assertIn(
+                    "unrelated-source.txt", self.validate(policy, expected=1)
+                )
+
+    def test_unreadable_repository_fails(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        outside = Path(temp.name)
+        (outside / ".github/scripts").mkdir(parents=True)
+        (outside / ".github/scripts/changed-paths.sh").write_text(
+            (ROOT / ".github/scripts/changed-paths.sh").read_text()
+        )
+        env = dict(self.env, GITHUB_WORKSPACE=str(outside))
+        for policy in VALIDATORS:
+            with self.subTest(policy=policy):
+                result = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", VALIDATORS[policy]],
+                    cwd=outside,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0, f"{policy}: {result.stdout}")
 
     def test_ignored_build_artifacts_pass(self):
         self.write("ffi/target/generated.txt")
