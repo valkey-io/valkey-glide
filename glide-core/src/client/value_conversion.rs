@@ -831,9 +831,11 @@ pub(crate) fn convert_to_expected_type(
                     let consumers_key = Value::SimpleString("consumers".into());
                     let opt_consumers_key_index = group
                         .iter()
-                        .position(
-                            |key| {
-                                let res = convert_to_expected_type(key.clone(), Some(ExpectedReturnType::SimpleString));
+                        .enumerate()
+                        .step_by(2)
+                        .find(
+                            |(_, key)| {
+                                let res = convert_to_expected_type((*key).clone(), Some(ExpectedReturnType::SimpleString));
                                 match res {
                                     Ok(converted_key) => {
                                         converted_key == consumers_key
@@ -843,7 +845,8 @@ pub(crate) fn convert_to_expected_type(
                                     }
                                 }
                             }
-                        );
+                        )
+                        .map(|(index, _)| index);
 
                     let Some(consumers_key_index) = opt_consumers_key_index else {
                         return Err((ErrorKind::TypeError, "No consumers key found").into());
@@ -2214,9 +2217,17 @@ fn geosearch_has_reply_options(cmd: &Cmd) -> bool {
 
 pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>> {
     let command = cmd.command()?;
+    expected_type_for_cmd_name(cmd, &command)
+}
 
+/// [`expected_type_for_cmd`] with the uppercased command name (`Routable::command()`
+/// bytes) already computed, so the `send_command` path does not allocate it again.
+pub(crate) fn expected_type_for_cmd_name<'a>(
+    cmd: &'a Cmd,
+    command: &[u8],
+) -> Option<ExpectedReturnType<'a>> {
     // TODO use enum to avoid mistakes
-    match command.as_slice() {
+    match command {
         b"CLIENT TRACKINGINFO" => Some(ExpectedReturnType::SingleOrMultiNode(
             &Some(ExpectedReturnType::ClientTrackingInfoReturnType),
             Some(&is_array),
@@ -2751,8 +2762,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn convert_xinfo_stream() {
+    #[rstest::rstest]
+    fn convert_xinfo_stream(#[values("group1", "consumers")] group_name: &str) {
         // Only a partial response is represented here for brevity - the rest of the response follows the same format.
         let groups_resp2_response = Value::Array(vec![
             Value::BulkString("length".to_string().into_bytes().into()),
@@ -2771,7 +2782,7 @@ mod tests {
             Value::Array(vec![
                 Value::Array(vec![
                     Value::BulkString("name".to_string().into_bytes().into()),
-                    Value::BulkString("group1".to_string().into_bytes().into()),
+                    Value::BulkString(group_name.as_bytes().to_vec().into()),
                     Value::BulkString("consumers".to_string().into_bytes().into()),
                     Value::Array(vec![
                         Value::Array(vec![
@@ -2819,7 +2830,7 @@ mod tests {
                     Value::Map(vec![
                         (
                             Value::BulkString("name".to_string().into_bytes().into()),
-                            Value::BulkString("group1".to_string().into_bytes().into()),
+                            Value::BulkString(group_name.as_bytes().to_vec().into()),
                         ),
                         (
                             Value::BulkString("consumers".to_string().into_bytes().into()),
