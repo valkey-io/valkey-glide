@@ -18,7 +18,7 @@ import lombok.Getter;
  * <p>Values are compressed on write by SET, SETEX, PSETEX, SETNX, MSET, MSETNX and GETSET. Values
  * are decompressed on read by GET, GETDEL, GETEX, GETSET, MGET and SET with the GET option.
  *
- * <p>Commands that read or modify the stored bytes on the server, such as APPEND, INCR, GETRANGE
+ * <p>Commands that manipulate or compare string data on the server, such as APPEND, INCR, GETRANGE
  * and the bit commands, are rejected with an error when compression is enabled. See <a
  * href="https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands">Valkey
  * GLIDE – Data Compression</a> for the full list.

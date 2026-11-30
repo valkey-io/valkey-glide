@@ -38,8 +38,9 @@ const (
 // if they meet the minimum size threshold. Compressed values are automatically decompressed
 // on retrieval.
 //
-// Commands that read or modify the stored bytes on the server, such as APPEND, INCR, GETRANGE and the bit commands,
-// are rejected with an error when compression is enabled. See [Valkey GLIDE – Data Compression] for the full list.
+// Commands that manipulate or compare string data on the server, such as APPEND, INCR, GETRANGE and the bit
+// commands, are rejected with an error when compression is enabled. See [Valkey GLIDE – Data Compression] for the
+// full list.
 //
 // [Valkey GLIDE – Data Compression]: https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands
 type CompressionConfiguration struct {
