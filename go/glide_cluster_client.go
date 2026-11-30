@@ -378,15 +378,11 @@ func (client *ClusterClient) InfoWithPartialResults(
 		}
 		return models.CreateClusterSingleValue[any](data), nil
 	}
-	data, err := handleInterfaceResponse(response)
+	data, err := handleStringToAnyMapResponse(response)
 	if err != nil {
 		return models.CreateEmptyClusterValue[any](), err
 	}
-	replies, ok := data.(map[string]any)
-	if !ok {
-		return models.CreateEmptyClusterValue[any](), fmt.Errorf("unexpected INFO response type %T", data)
-	}
-	return models.CreateClusterMultiValue[any](replies), nil
+	return models.CreateClusterMultiValue[any](data), nil
 }
 
 // CustomCommandWithRoute executes a single command, specified by args, without checking inputs. Every part of the command,
