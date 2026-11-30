@@ -339,7 +339,8 @@ func (client *ClusterClient) InfoWithOptions(
 // [TimeoutError] if it has not finished by the request timeout plus the same margin. A node the client lost its
 // connection to or cannot connect to gets a [DisconnectError], the error a request gets when it loses its connection to
 // a node. Node failures fail the call only when the client has no connection to any target node; otherwise every target
-// node gets an entry, even when all of them fail.
+// node gets an entry, even when all of them fail. A single-node route works as with [ClusterClient.InfoWithOptions]: the
+// node's failure fails the call.
 //
 // See [valkey.io] for details.
 //
