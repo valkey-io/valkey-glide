@@ -11,7 +11,7 @@ use crate::error::GlideError;
 use crate::executor::CommandExecutor;
 use crate::pipeline::dispatch_pipeline;
 use crate::pipeline_options::PipelineOptions;
-use crate::routes::Route;
+use crate::routes::{MultiNodeRoute, Route};
 use crate::value::FromValkeyValue;
 use crate::{ValkeyFuture, ValkeyResult, ValkeyValue};
 use async_trait::async_trait;
@@ -381,35 +381,17 @@ impl GlideClusterClient {
     /// nodes that answered when other nodes fail (`INFO` with partial results).
     ///
     /// Sends `INFO` with `sections` (the default sections when empty) to
-    /// `route`, or to all primaries when `route` is `None`. Returns an entry for
-    /// every target node, keyed by node address: the node's reply, or the error
-    /// for that node. A node that has not answered by the request timeout
-    /// minus a margin of a tenth of it, kept between 2 ms and 100 ms (a
-    /// quarter of it under 8 ms), holds [`GlideError::Timeout`], and the call
-    /// itself fails with [`GlideError::Timeout`] if it has not finished by the
-    /// request timeout plus the same margin. A node the client lost or cannot
-    /// connect to holds [`GlideError::Connection`], the same variant a call
-    /// fails with when it loses its connection. Any other failure on a node
-    /// holds [`GlideError::Request`]. The map is returned even when every
-    /// target node failed, but the call fails when the client has no
-    /// connection to any target node.
-    ///
-    /// `route` must be [`Route::AllNodes`] or [`Route::AllPrimaries`]; any
-    /// other route fails with [`GlideError::Request`] without sending the
-    /// command, since a single node's reply has no address to key it by. For a
-    /// single node, send `INFO` with [`GlideClusterClient::route_command`]
-    /// instead.
+    /// `route`, or to all primaries when `route` is `None`, and returns each
+    /// target node's reply or error, keyed by node address.
     pub async fn info_with_partial_results(
         &self,
         sections: &[crate::commands::options::InfoSection],
-        route: Option<Route>,
+        route: Option<MultiNodeRoute>,
     ) -> ValkeyResult<std::collections::HashMap<String, ValkeyResult<String>>> {
-        let route = route.unwrap_or(Route::AllPrimaries);
-        if !matches!(route, Route::AllNodes | Route::AllPrimaries) {
-            return Err(GlideError::Request(format!(
-                "info_with_partial_results needs a multi-node route, got {route:?}"
-            )));
-        }
+        let route = match route.unwrap_or_default() {
+            MultiNodeRoute::AllNodes => Route::AllNodes,
+            MultiNodeRoute::AllPrimaries => Route::AllPrimaries,
+        };
         let mut cmd = crate::cmd::cmd("INFO").with_arg(sections);
         cmd.as_redis_mut().set_allow_partial_results(true);
         let routing = route.to_routing_info(Some(cmd.as_redis()));

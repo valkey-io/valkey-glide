@@ -106,21 +106,6 @@ async fn cluster_info_with_partial_results_keeps_replies_when_a_primary_is_slow(
     }
 }
 
-#[tokio::test]
-async fn cluster_info_with_partial_results_rejects_a_single_node_route() {
-    let cluster = common::ClusterHarness::start().await;
-    let client = cluster.client().await;
-
-    let err = client
-        .info_with_partial_results(&[], Some(Route::RandomNode))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, GlideError::Request(message) if message.contains("needs a multi-node route")),
-        "{err:?}"
-    );
-}
-
 /// Admin client, a client logged in as the ACL user `partial`, the sorted
 /// primary addresses, and a route to the first primary.
 async fn partial_user_client(
