@@ -5,7 +5,7 @@
 //! This is a thin adapter that converts JNI types and delegates all logic
 //! to `glide_core::scope` for cross-language reuse.
 
-use crate::jni_client::{JVM, complete_callback, get_runtime};
+use crate::jni_client::{JVM, complete_callback, complete_scope_callback, get_runtime};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::{jboolean, jint, jlong};
@@ -106,7 +106,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlideScopeResolver_glideScopeExe
         let result =
             glide_core::scope::send_scope_command(sid, &cmd_name, &mut args, &client).await;
 
-        complete_callback(jvm, callback_id, result, false);
+        complete_scope_callback(jvm, callback_id, result);
     });
 
     0
