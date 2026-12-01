@@ -530,11 +530,12 @@ pub(crate) async fn get_socket_addrs(
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// The delay between connection attempts to `addr_count` addresses: [`CONNECTION_ATTEMPT_DELAY`],
-/// shortened so that every address has been tried by half of `connection_timeout`. Without the
-/// cap, a short connection timeout would expire before the next address is tried, and an
-/// unresponsive first address would make every connection attempt fail.
-fn connection_attempt_delay(connection_timeout: Option<Duration>, addr_count: usize) -> Duration {
-    let Some(timeout) = connection_timeout else {
+/// shortened so that every address has been tried by half of `budget`, the time left for the
+/// connect. Without the cap, a short connection timeout would expire before the next address is
+/// tried, and an unresponsive first address would make every connection attempt fail. With
+/// little time left, the delay tends to zero and the attempts start almost together.
+fn connection_attempt_delay(budget: Option<Duration>, addr_count: usize) -> Duration {
+    let Some(timeout) = budget else {
         return CONNECTION_ATTEMPT_DELAY;
     };
     let slots = u32::try_from(addr_count.max(1))
@@ -622,15 +623,25 @@ where
 }
 
 /// Resolves `host` and returns its addresses in dial order, with the delay between attempts to
-/// them. The time spent resolving counts against `connection_timeout`, so the delay is computed
-/// from what is left of it.
+/// them; see [`dial_plan`].
 async fn resolve_for_dial(
     host: &str,
     port: u16,
     connection_timeout: Option<Duration>,
 ) -> RedisResult<(Vec<SocketAddr>, Duration)> {
+    dial_plan(get_socket_addrs(host, port), connection_timeout).await
+}
+
+/// Runs `resolve` and returns the addresses it gives in dial order, with the delay between
+/// attempts to them. The time `resolve` takes counts against `connection_timeout`, so the delay
+/// is computed from what is left of it. Time the caller spent before this call, such as earlier
+/// retries under the same timeout, is not counted.
+async fn dial_plan<I: Iterator<Item = SocketAddr>>(
+    resolve: impl Future<Output = RedisResult<I>>,
+    connection_timeout: Option<Duration>,
+) -> RedisResult<(Vec<SocketAddr>, Duration)> {
     let started = ::tokio::time::Instant::now();
-    let socket_addrs = interleave_address_families(get_socket_addrs(host, port).await?);
+    let socket_addrs = interleave_address_families(resolve.await?);
     let remaining = connection_timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
     let delay = connection_attempt_delay(remaining, socket_addrs.len());
     Ok((socket_addrs, delay))
@@ -907,6 +918,28 @@ mod staggered_connect_tests {
             }
         }
         assert_eq!(accepted, CONNECTS);
+    }
+
+    /// Resolves to two addresses after `resolve_ms` and returns the planned attempt delay.
+    async fn planned_delay(timeout: Option<Duration>, resolve_ms: u64) -> Duration {
+        let resolve = async move {
+            ::tokio::time::sleep(Duration::from_millis(resolve_ms)).await;
+            Ok::<_, RedisError>(vec![addr("127.0.0.1:6379"), addr("127.0.0.2:6379")].into_iter())
+        };
+        dial_plan(resolve, timeout).await.unwrap().1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolving_time_counts_against_the_timeout() {
+        let one_second = Some(Duration::from_secs(1));
+        assert_eq!(planned_delay(one_second, 0).await, CONNECTION_ATTEMPT_DELAY);
+        // 100 ms left for 2 addresses: tried by 50 ms, so 25 ms apart.
+        assert_eq!(
+            planned_delay(one_second, 900).await,
+            Duration::from_millis(25)
+        );
+        assert_eq!(planned_delay(one_second, 2000).await, Duration::ZERO);
+        assert_eq!(planned_delay(None, 2000).await, CONNECTION_ATTEMPT_DELAY);
     }
 
     #[test]
