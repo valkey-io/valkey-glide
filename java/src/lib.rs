@@ -534,6 +534,30 @@ impl Drop for UnmarkOnDrop {
     }
 }
 
+/// The strong count of the `Arc<GlideSpan>` that Java hands over as `span_ptr`.
+/// Releasing it in `Drop` covers every exit, including a task that is dropped or panics.
+struct RootSpan(Arc<glide_core::GlideSpan>);
+
+impl RootSpan {
+    /// # Safety
+    /// `span_ptr` is 0 or a pointer from `createLeakedOtelSpan`, and the caller gives up its count.
+    unsafe fn take(span_ptr: jlong) -> Option<Self> {
+        (span_ptr != 0
+            && unsafe { glide_core::GlideOpenTelemetry::is_span_pointer_valid(span_ptr as u64) })
+        .then(|| RootSpan(unsafe { Arc::from_raw(span_ptr as *const glide_core::GlideSpan) }))
+    }
+}
+
+impl Drop for RootSpan {
+    fn drop(&mut self) {
+        // A second panic while unwinding aborts, and `GlideSpan::end` panics on a poisoned
+        // lock. The SDK span's own `Drop` ends it when this last owner goes away.
+        if !std::thread::panicking() {
+            self.0.end();
+        }
+    }
+}
+
 /// Returns the maximum total length in bytes of request arguments.
 ///
 /// This function is meant to be invoked by Java using JNI. This is used to ensure
@@ -1500,25 +1524,12 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
     span_ptr: jlong,
 ) {
     run_ffi(|| {
-        // Rust owns the span once Java passes it in. The spawned task ends and frees it;
-        // every synchronous error return below must do the same.
-        let release_span = move || {
-            if span_ptr != 0
-                && let Ok(span) =
-                    unsafe { glide_core::GlideOpenTelemetry::span_from_pointer(span_ptr as u64) }
-            {
-                span.end();
-                unsafe {
-                    drop(std::sync::Arc::from_raw(
-                        span_ptr as *const glide_core::GlideSpan,
-                    ));
-                }
-            }
-        };
+        // SAFETY: `span_ptr` comes from `createLeakedOtelSpan`, and Java never frees a span
+        // it has passed to this call.
+        let root_span = unsafe { RootSpan::take(span_ptr) };
 
         let Some(jvm) = get_jvm_or_complete_error(&mut env, callback_id, "executeBatchAsync")
         else {
-            release_span();
             return Some(());
         };
 
@@ -1536,7 +1547,6 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                     &format!("Failed to get request types length: {e}"),
                     0,
                 );
-                release_span();
                 return Some(());
             }
         };
@@ -1548,7 +1558,6 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                 &format!("Failed to read request types: {e}"),
                 0,
             );
-            release_span();
             return Some(());
         }
 
@@ -1623,7 +1632,6 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                     &format!("Failed to extract batch args: {e}"),
                     0,
                 );
-                release_span();
                 return Some(());
             }
         };
@@ -1684,15 +1692,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             match client_result {
                 Ok(mut client) => {
                     // Create "send_batch" child span for OTel tracing
-                    let mut send_batch_span: Option<glide_core::GlideSpan> = None;
-                    if span_ptr != 0
-                        && let Ok(root_span) = unsafe {
-                            glide_core::GlideOpenTelemetry::span_from_pointer(span_ptr as u64)
-                        }
-                        && let Ok(child) = root_span.add_span("send_batch")
-                    {
-                        send_batch_span = Some(child);
-                    }
+                    let send_batch_span = root_span
+                        .as_ref()
+                        .and_then(|root| root.0.add_span("send_batch").ok());
 
                     let result: Result<redis::Value, redis::RedisError> = async {
                         // Build the pipeline from the commands built above
@@ -1790,23 +1792,13 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                         child.end();
                     }
 
-                    // End OpenTelemetry root span if one was created
-                    if span_ptr != 0
-                        && let Ok(span) = unsafe {
-                            glide_core::GlideOpenTelemetry::span_from_pointer(span_ptr as u64)
-                        }
-                    {
-                        span.end();
-                        unsafe {
-                            std::sync::Arc::from_raw(span_ptr as *const glide_core::GlideSpan);
-                        }
-                    }
-
+                    drop(root_span);
                     // Clear before completing (see the command task).
                     drop(unmark_guard);
                     complete_callback(jvm, callback_id, result, !expect_utf8_bool);
                 }
                 Err(err) => {
+                    drop(root_span);
                     drop(unmark_guard);
                     complete_callback(
                         jvm,
@@ -3042,4 +3034,45 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_getCacheMetrics(
         Some(())
     })
     .unwrap_or(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RootSpan;
+    use jni::sys::jlong;
+    use std::sync::Arc;
+
+    fn handed_over(span: &Arc<glide_core::GlideSpan>) -> jlong {
+        Arc::into_raw(Arc::clone(span)) as jlong
+    }
+
+    #[test]
+    fn root_span_releases_the_handed_over_count() {
+        let kept = Arc::new(glide_core::GlideOpenTelemetry::new_span("test"));
+        let root = unsafe { RootSpan::take(handed_over(&kept)) };
+        assert!(root.is_some());
+        assert_eq!(Arc::strong_count(&kept), 2);
+
+        drop(root);
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn root_span_releases_the_handed_over_count_while_unwinding() {
+        let kept = Arc::new(glide_core::GlideOpenTelemetry::new_span("test"));
+        let span_ptr = handed_over(&kept);
+
+        let unwound = std::panic::catch_unwind(move || {
+            let _root = unsafe { RootSpan::take(span_ptr) };
+            panic!("unwind with the guard alive");
+        });
+
+        assert!(unwound.is_err());
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn root_span_takes_nothing_from_a_null_pointer() {
+        assert!(unsafe { RootSpan::take(0) }.is_none());
+    }
 }
