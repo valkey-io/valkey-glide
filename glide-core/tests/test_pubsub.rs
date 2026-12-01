@@ -7,9 +7,10 @@ mod constants;
 mod utilities;
 
 use glide_core::client::GlideClientForTests;
+use glide_core::pubsub::PubSubSubscriptionInfo;
 use redis::PubSubSubscriptionKind;
 use rstest::rstest;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use utilities::block_on_all;
 use utilities::cluster::{
@@ -30,6 +31,21 @@ const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Timeout for waiting for subscriptions to be re-established after migration.
 const RESUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for waiting for subscriptions to move to a new address after a topology change.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait until every channel of `kind` is subscribed on an address other than its one in
+/// `subs_before`.
+async fn wait_for_all_to_move(
+    setup: &PubSubTestSetup,
+    subs_before: &HashMap<String, PubSubSubscriptionInfo>,
+    channels: &[Vec<u8>],
+    kind: PubSubSubscriptionKind,
+) -> bool {
+    let subscriptions: Vec<_> = channels.iter().map(|c| (c.as_slice(), kind)).collect();
+    wait_for_subscriptions_to_move(setup, subs_before, &subscriptions, MOVE_TIMEOUT).await
+}
 
 #[rstest]
 #[case::one_channel(1)]
@@ -73,12 +89,11 @@ fn test_sharded_subscriptions_survive_slot_migrations(#[case] num_channels: usiz
         )
         .await;
 
-        let all_resubscribed = wait_for_pubsub_state(
-            &setup.synchronizer,
+        let all_resubscribed = wait_for_all_to_move(
+            &setup,
+            &subs_before,
+            &channels,
             PubSubSubscriptionKind::Sharded,
-            &channels.iter().cloned().collect(),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
         )
         .await;
         assert!(
@@ -157,16 +172,11 @@ fn test_exact_subscriptions_survive_slot_migrations(#[case] num_channels: usize)
         )
         .await;
 
-        // small sleep to allow for the synchronizer handle_topology to start and unsubscribe
-        // Otherwise we will pass the wait_for_pubsub_state immediately on the same address
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let all_resubscribed = wait_for_pubsub_state(
-            &setup.synchronizer,
+        let all_resubscribed = wait_for_all_to_move(
+            &setup,
+            &subs_before,
+            &channels,
             PubSubSubscriptionKind::Exact,
-            &channels.iter().cloned().collect(),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
         )
         .await;
         assert!(
@@ -245,16 +255,11 @@ fn test_pattern_subscriptions_survive_slot_migrations(#[case] num_patterns: usiz
         )
         .await;
 
-        // small sleep to allow for the synchronizer handle_topology to start and unsubscribe
-        // Otherwise we will pass the wait_for_pubsub_state immediately on the same address
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let all_resubscribed = wait_for_pubsub_state(
-            &setup.synchronizer,
+        let all_resubscribed = wait_for_all_to_move(
+            &setup,
+            &subs_before,
+            &patterns,
             PubSubSubscriptionKind::Pattern,
-            &patterns.iter().cloned().collect(),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
         )
         .await;
         assert!(
@@ -347,43 +352,20 @@ fn test_all_subscription_types_survive_same_slot_migration() {
             "Should have migrated to a different node"
         );
 
-        // small sleep to allow for the synchronizer handle_topology to start and unsubscribe
-        // Otherwise we will pass the wait_for_pubsub_state immediately on the same address
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let exact_resub = wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Exact,
-            &HashSet::from([exact_channel.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
+        let moved = wait_for_subscriptions_to_move(
+            &setup,
+            &subs_before,
+            &[
+                (exact_channel.as_slice(), PubSubSubscriptionKind::Exact),
+                (pattern.as_slice(), PubSubSubscriptionKind::Pattern),
+                (sharded_channel.as_slice(), PubSubSubscriptionKind::Sharded),
+            ],
+            MOVE_TIMEOUT,
         )
         .await;
-        let pattern_resub = wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Pattern,
-            &HashSet::from([pattern.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
-        )
-        .await;
-        let sharded_resub = wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Sharded,
-            &HashSet::from([sharded_channel.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
-        )
-        .await;
-
-        assert!(exact_resub, "Exact subscription should be re-established");
         assert!(
-            pattern_resub,
-            "Pattern subscription should be re-established"
-        );
-        assert!(
-            sharded_resub,
-            "Sharded subscription should be re-established"
+            moved,
+            "All subscriptions should be re-established on the new node"
         );
 
         let subs_after = setup.get_subscriptions_by_address();
@@ -475,32 +457,15 @@ fn test_all_subscription_types_survive_different_slot_migrations() {
             tokio::time::sleep(MIGRATION_DELAY).await;
         }
 
-        // small sleep to allow for the synchronizer handle_topology to start and unsubscribe
-        // Otherwise we will pass the wait_for_pubsub_state immediately on the same address
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Exact,
-            &HashSet::from([exact_channel.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
-        )
-        .await;
-        wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Pattern,
-            &HashSet::from([pattern.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
-        )
-        .await;
-        wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Sharded,
-            &HashSet::from([sharded_channel.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
+        wait_for_subscriptions_to_move(
+            &setup,
+            &subs_before,
+            &[
+                (exact_channel.as_slice(), PubSubSubscriptionKind::Exact),
+                (pattern.as_slice(), PubSubSubscriptionKind::Pattern),
+                (sharded_channel.as_slice(), PubSubSubscriptionKind::Sharded),
+            ],
+            MOVE_TIMEOUT,
         )
         .await;
 
@@ -627,7 +592,7 @@ fn test_all_subscription_types_survive_failover() {
                 (pattern.as_slice(), PubSubSubscriptionKind::Pattern),
                 (sharded_channel.as_slice(), PubSubSubscriptionKind::Sharded),
             ],
-            Duration::from_secs(30),
+            MOVE_TIMEOUT,
         )
         .await;
         assert!(moved, "Subscriptions should move to the new primary");
