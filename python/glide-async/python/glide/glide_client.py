@@ -692,7 +692,7 @@ async def _trio_pipe_reader(pipe_fd: int, token: object) -> None:
                 _async_pipe_registered = False
 
 
-class _ProviderNativeCreate:
+class _NativeCreate:
     """Own a native create result until the async caller adopts it."""
 
     def __init__(self, ffi, lib, args, native_create) -> None:
@@ -856,12 +856,17 @@ class BaseClient(CoreCommands):
             iam_config.credential_provider if iam_config is not None else None
         )
         if credential_provider is None:
-            await self._create_native_direct(
-                conn_req_bytes, client_type, pubsub_callback, address_resolver_callback
+            self._pipe_client_id = self._lib.glide_allocate_client_id()
+            self._core_client = await self._create_native(
+                self._lib.create_client,
+                conn_req_bytes,
+                len(conn_req_bytes),
+                client_type,
+                pubsub_callback,
+                address_resolver_callback,
+                self._pipe_client_id,
             )
         else:
-            import anyio
-
             credential_callback, credential_owner = create_credential_provider_callback(
                 self._ffi,
                 credential_provider,
@@ -874,13 +879,9 @@ class BaseClient(CoreCommands):
             # pipe routing, so provider-backed async clients use their reserved
             # high-half provider ID for both roles.
             self._pipe_client_id = credential_owner.callback_id
-            # Register before the offload so startup frames for this id reach
-            # this client; _setup_pipe registers it again on success.
-            _client_registry[self._pipe_client_id] = self
-            state = _ProviderNativeCreate(
-                self._ffi,
-                self._lib,
-                (
+            try:
+                core_client = await self._create_native(
+                    self._lib.create_client_with_credential_provider,
                     conn_req_bytes,
                     len(conn_req_bytes),
                     client_type,
@@ -888,12 +889,7 @@ class BaseClient(CoreCommands):
                     address_resolver_callback,
                     self._pipe_client_id,
                     credential_callback,
-                ),
-                self._lib.create_client_with_credential_provider,
-            )
-            try:
-                await anyio.to_thread.run_sync(state._run, abandon_on_cancel=True)
-                core_client = state._adopt()
+                )
                 with self._lock:
                     if self._is_closed:
                         adopt_client = False
@@ -906,15 +902,10 @@ class BaseClient(CoreCommands):
                     self._lib.close_client(core_client)
                     raise ClosingError("Client was closed during native creation.")
             except BaseException:
-                state._abandon()
                 credential_owner.close()
-                _client_registry.pop(self._pipe_client_id, None)
-                self._pipe_client_id = 0
                 raise
 
-            ClientLogger.log(
-                LogLevel.INFO, "connection info", "new connection established"
-            )
+        ClientLogger.log(LogLevel.INFO, "connection info", "new connection established")
 
         # Close the connection if the client is dropped without close(); holds no ref to self.
         self._core_client_finalizer = weakref.finalize(
@@ -927,49 +918,27 @@ class BaseClient(CoreCommands):
 
         return self
 
-    async def _create_native_direct(
-        self,
-        conn_req_bytes: bytes,
-        client_type: Any,
-        pubsub_callback: Any,
-        address_resolver_callback: Any,
-    ) -> None:
-        """Native creation without a credential provider.
+    async def _create_native(self, native_create: Any, *args: Any) -> Any:
+        """Run a blocking native create on a worker thread and return the client.
 
-        ``create_client`` blocks for the whole connection attempt, so run it on
-        a worker thread to keep the event loop free (issue #7773).
+        The native call blocks for the whole connection attempt, so it runs off
+        the event loop (issue #7773). The id is registered first so startup
+        frames reach this client; _setup_pipe registers it again on success.
         """
         import anyio
 
-        self._pipe_client_id = self._lib.glide_allocate_client_id()
-        state = _ProviderNativeCreate(
-            self._ffi,
-            self._lib,
-            (
-                conn_req_bytes,
-                len(conn_req_bytes),
-                client_type,
-                pubsub_callback,
-                address_resolver_callback,
-                self._pipe_client_id,
-            ),
-            self._lib.create_client,
-        )
-        # Register before the offload so startup frames for this id reach this
-        # client; _setup_pipe registers it again on success.
+        state = _NativeCreate(self._ffi, self._lib, args, native_create)
         _client_registry[self._pipe_client_id] = self
         try:
             # A cancel surfaces at once; state closes a client the worker
             # finishes after the caller gave up.
             await anyio.to_thread.run_sync(state._run, abandon_on_cancel=True)
-            self._core_client = state._adopt()
+            return state._adopt()
         except BaseException:
             state._abandon()
             _client_registry.pop(self._pipe_client_id, None)
             self._pipe_client_id = 0
             raise
-
-        ClientLogger.log(LogLevel.INFO, "connection info", "new connection established")
 
     def _setup_pipe_after_creation(self, provider_backed: bool) -> None:
         """Set up delivery and roll back only provider-backed direct failures."""
