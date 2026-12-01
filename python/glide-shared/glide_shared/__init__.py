@@ -108,6 +108,7 @@ from .commands.server_modules.ft_options.ft_search_options import (
     ReturnField,
     ShardScope,
 )
+from .commands.server_modules.graph import GraphResult, GraphStatistics
 from .commands.server_modules.json_options import (
     JsonArrIndexOptions,
     JsonArrPopOptions,
@@ -356,6 +357,9 @@ __all__ = [
     "ALL_SHARDED_CHANNELS",
     # Monitor
     "MonitorMsg",
+    # Graph
+    "GraphResult",
+    "GraphStatistics",
     # Json
     "json_batch",
     "JsonGetOptions",

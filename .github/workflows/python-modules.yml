@@ -15,12 +15,19 @@ on:
             - glide-core/src/**
             - glide-core/redis-rs/redis/src/**
             - python/glide-async/python/glide/async_commands/ft.py
+            - python/glide-async/python/glide/async_commands/glide_graph.py
             - python/glide-async/python/glide/async_commands/glide_json.py
             - python/glide-sync/glide_sync/sync_commands/ft.py
+            - python/glide-sync/glide_sync/sync_commands/glide_graph.py
+            - python/glide-async/python/glide/async_commands/core.py
+            - python/glide-sync/glide_sync/sync_commands/core.py
+            - ffi/src/**
             - python/glide-sync/glide_sync/sync_commands/glide_json.py
             - python/glide-shared/glide_shared/commands/server_modules/**
             - python/tests/async_tests/tests_server_modules/**
             - python/tests/sync_tests/tests_server_modules/**
+            - python/tests/test_graph_fixtures.py
+            - glide-core/tests/graph_fixtures/**
             - .github/workflows/python-modules.yml
             - .github/actions/build-python-wrapper/action.yml
             - .github/actions/ensure-clean-tree/action.yml
@@ -28,17 +35,26 @@ on:
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
+            - .github/actions/start-falkordb-docker/action.yml
+            - utils/start-falkordb-docker.sh
     pull_request:
         paths:
             - glide-core/src/**
             - glide-core/redis-rs/redis/src/**
             - python/glide-async/python/glide/async_commands/ft.py
+            - python/glide-async/python/glide/async_commands/glide_graph.py
             - python/glide-async/python/glide/async_commands/glide_json.py
             - python/glide-sync/glide_sync/sync_commands/ft.py
+            - python/glide-sync/glide_sync/sync_commands/glide_graph.py
+            - python/glide-async/python/glide/async_commands/core.py
+            - python/glide-sync/glide_sync/sync_commands/core.py
+            - ffi/src/**
             - python/glide-sync/glide_sync/sync_commands/glide_json.py
             - python/glide-shared/glide_shared/commands/server_modules/**
             - python/tests/async_tests/tests_server_modules/**
             - python/tests/sync_tests/tests_server_modules/**
+            - python/tests/test_graph_fixtures.py
+            - glide-core/tests/graph_fixtures/**
             - .github/workflows/python-modules.yml
             - .github/actions/build-python-wrapper/action.yml
             - .github/actions/ensure-clean-tree/action.yml
@@ -46,6 +62,8 @@ on:
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
+            - .github/actions/start-falkordb-docker/action.yml
+            - utils/start-falkordb-docker.sh
     workflow_dispatch:
         inputs:
             name:
@@ -122,6 +140,52 @@ jobs:
                   name: test-reports-modules-python-docker
                   path: |
                       python/pytest_report.html
+
+    # FalkorDB graph commands against FalkorDB servers (standalone with a replica,
+    # and a cluster). Pinned by version; bump it with glide-core.yml's graph job.
+    test-graph-linux:
+        name: Graph Tests (Linux)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 35
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Set up Python
+              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+              with:
+                  python-version: "3.12"
+
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      python/target
+                  key: x86_64-unknown-linux-gnu-python
+                  restore-keys: |
+                      x86_64-unknown-linux-gnu-glide-core
+                      x86_64-unknown-linux-gnu
+
+            - name: Build Python wrapper
+              uses: ./.github/actions/build-python-wrapper
+              with:
+                  os: ubuntu
+                  target: x86_64-unknown-linux-gnu
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+                  engine-version: "9.0"
+
+            - uses: ./.github/actions/start-falkordb-docker
+              with:
+                  image: falkordb/falkordb:6.2.1
+
+            - name: Run graph tests
+              working-directory: ./python
+              run: |
+                  python3 dev.py test --args \
+                    --standalone-endpoints="${GRAPH_STANDALONE_ENDPOINTS%%,*}" \
+                    --cluster-endpoints="$GRAPH_CLUSTER_ENDPOINTS" \
+                    -k "graph" \
+                    --async-backend=asyncio
 
     test-modules:
         if: github.repository_owner == 'valkey-io' && github.event_name == 'workflow_dispatch'

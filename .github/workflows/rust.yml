@@ -94,6 +94,42 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
               name: lint rust client
 
+    # valkey-glide follows SemVer and glide-core is an internal 0.x crate, so no
+    # glide-core or redis-rs type may appear in the client's public API. cargo-public-api
+    # reads rustdoc JSON, which needs a nightly toolchain; both are pinned, and
+    # bumped together in a reviewed PR.
+    public-api:
+        name: Public API - Rust client
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        env:
+            NIGHTLY: nightly-2026-06-29
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: ./.github/actions/install-rust
+
+            - uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Install cargo-public-api and its nightly toolchain
+              run: |
+                  rustup toolchain install "$NIGHTLY" --profile minimal
+                  cargo install cargo-public-api --locked --version 0.53.0
+
+            - name: No glide-core type in the public API
+              working-directory: ./rust
+              run: |
+                  cargo +"$NIGHTLY" public-api --simplified > "$RUNNER_TEMP/public-api.txt"
+                  # `redis` is the lib name of glide-core's redis-rs fork.
+                  if grep -nE '(glide_core|\bredis)::' "$RUNNER_TEMP/public-api.txt"; then
+                      echo "::error::glide-core or redis-rs types appear in valkey-glide's public API (listed above)"
+                      exit 1
+                  fi
+
     tests:
         name: Test - ${{ matrix.engine.type }} ${{ matrix.engine.version }}, ${{ matrix.host.arch }}
         runs-on: ${{ matrix.host.runner }}

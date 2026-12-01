@@ -1,0 +1,204 @@
+# Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
+"""Types and the reply decoder for FalkorDB graph commands, shared by the async
+and sync `glide_graph` modules.
+
+glide-core builds every graph server command and decodes FalkorDB's compact
+reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
+cell a `[tag, payload]` pair. This module turns that into Python values.
+"""
+
+from typing import Any, Dict, Iterator, List, Optional
+
+from glide_shared.constants import TEncodable
+from glide_shared.exceptions import RequestError
+
+# The tagged reply format this client decodes.
+_GRAPH_REPLY_FORMAT_VERSION = 1
+
+_NULL = 1
+_STRING = 2
+_INTEGER = 3
+_BOOLEAN = 4
+_DOUBLE = 5
+_LIST = 6
+_MAP = 10
+
+_COUNTERS = (
+    "labels_added",
+    "labels_removed",
+    "nodes_created",
+    "nodes_deleted",
+    "properties_set",
+    "properties_removed",
+    "relationships_created",
+    "relationships_deleted",
+    "indices_created",
+    "indices_deleted",
+)
+
+
+class _GraphRequest:
+    """Internal: a graph request type and its arguments. Only `glide_graph`
+    builds one; not part of the public API, and free to change."""
+
+    __slots__ = ("request_type", "args")
+
+    def __init__(self, request_type: int, args: List[TEncodable]) -> None:
+        self.request_type = request_type
+        self.args = args
+
+
+class GraphStatistics:
+    """Query statistics: the counters FalkorDB reports, each 0 when the server
+    didn't send its line, and every line as the server sent it."""
+
+    __slots__ = _COUNTERS + ("cached_execution", "internal_execution_time", "lines")
+
+    #: `Labels added`.
+    labels_added: int
+    #: `Labels removed`.
+    labels_removed: int
+    #: `Nodes created`.
+    nodes_created: int
+    #: `Nodes deleted`.
+    nodes_deleted: int
+    #: `Properties set`.
+    properties_set: int
+    #: `Properties removed`.
+    properties_removed: int
+    #: `Relationships created`.
+    relationships_created: int
+    #: `Relationships deleted`.
+    relationships_deleted: int
+    #: `Indices created`.
+    indices_created: int
+    #: `Indices deleted`.
+    indices_deleted: int
+    #: Whether the server reused a cached execution plan.
+    cached_execution: bool
+    #: `Query internal execution time`, in milliseconds.
+    internal_execution_time: float
+    #: Every statistics line, unchanged.
+    lines: List[str]
+
+    def __init__(self, raw: Dict[bytes, Any]) -> None:
+        for name in _COUNTERS:
+            setattr(self, name, int(raw.get(name.encode(), 0)))
+        self.cached_execution = bool(raw.get(b"cached_execution", False))
+        self.internal_execution_time = float(raw.get(b"internal_execution_time", 0.0))
+        self.lines = [_text(line) for line in raw.get(b"lines", [])]
+
+    def __repr__(self) -> str:
+        return f"GraphStatistics({self.lines!r})"
+
+
+class GraphResult:
+    """A query result: column names, rows and statistics.
+
+    Iterating converts each row when it is reached; `rows` and `as_dicts()`
+    convert every row on first access. Values are `None`, `str`, `int`, `bool`,
+    `float`, `list` and `dict`.
+
+    A query that returns a value this client version can't decode, such as a
+    node, fails with a `RequestError` naming the column.
+    """
+
+    __slots__ = ("columns", "statistics", "_raw_rows", "_rows")
+
+    columns: List[str]
+    statistics: GraphStatistics
+
+    def __init__(
+        self, columns: List[str], raw_rows: List[Any], statistics: GraphStatistics
+    ) -> None:
+        self.columns = columns
+        self.statistics = statistics
+        self._raw_rows = raw_rows
+        self._rows: Optional[List[List[Any]]] = None
+
+    def _row(self, raw_row: List[Any]) -> List[Any]:
+        if len(raw_row) != len(self.columns):
+            raise RequestError(
+                f"a graph row has {len(raw_row)} cells for {len(self.columns)} columns"
+            )
+        return [_value(cell, column) for cell, column in zip(raw_row, self.columns)]
+
+    @property
+    def rows(self) -> List[List[Any]]:
+        """Every row, as a list of values in column order."""
+        if self._rows is None:
+            self._rows = [self._row(raw) for raw in self._raw_rows]
+        return self._rows
+
+    def __iter__(self) -> Iterator[List[Any]]:
+        if self._rows is not None:
+            return iter(self._rows)
+        return (self._row(raw) for raw in self._raw_rows)
+
+    def __len__(self) -> int:
+        """The number of rows. A write that returns no rows is falsy even when
+        its statistics show changes."""
+        return len(self._raw_rows)
+
+    def as_dicts(self) -> List[Dict[str, Any]]:
+        """Every row as a dict from column name to value."""
+        return [dict(zip(self.columns, row)) for row in self.rows]
+
+    def __repr__(self) -> str:
+        return f"GraphResult(columns={self.columns!r}, rows={len(self)})"
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode()
+    if isinstance(value, str):
+        return value
+    raise RequestError(f"expected a graph string, got {type(value).__name__}")
+
+
+def _value(cell: Any, column: str) -> Any:
+    try:
+        return _decode(cell)
+    except RequestError as e:
+        raise RequestError(f"graph column `{column}`: {e}") from None
+    except (TypeError, ValueError, AttributeError, KeyError) as e:
+        # A shape core never sends; still a RequestError naming the column.
+        raise RequestError(
+            f"graph column `{column}`: malformed cell ({type(e).__name__})"
+        ) from None
+
+
+def _decode(cell: Any) -> Any:
+    if not isinstance(cell, list) or len(cell) != 2:
+        raise RequestError("expected a [tag, payload] graph cell")
+    tag, payload = cell
+    if tag == _NULL:
+        return None
+    if tag == _STRING:
+        return _text(payload)
+    if tag in (_INTEGER, _BOOLEAN, _DOUBLE):
+        return payload
+    if tag == _LIST:
+        return [_decode(item) for item in payload]
+    if tag == _MAP:
+        return {_text(key): _decode(value) for key, value in payload.items()}
+    raise RequestError(f"unknown graph value tag {tag}")
+
+
+def _decode_query_reply(reply: Any) -> GraphResult:
+    """Decodes the tagged query reply glide-core returns. The rows are
+    converted when read (see `GraphResult`)."""
+    if not isinstance(reply, list) or len(reply) != 4:
+        raise RequestError("unexpected graph reply from glide-core")
+    version, columns, rows, statistics = reply
+    if version != _GRAPH_REPLY_FORMAT_VERSION:
+        raise RequestError(
+            f"graph reply format {version}; this client supports "
+            f"{_GRAPH_REPLY_FORMAT_VERSION}"
+        )
+    try:
+        return GraphResult(
+            [_text(c) for c in columns], rows, GraphStatistics(statistics)
+        )
+    except (TypeError, ValueError, AttributeError) as e:
+        raise RequestError(f"malformed graph reply ({type(e).__name__})") from None

@@ -83,7 +83,7 @@ so code moving over from that crate keeps working.
 
 Commands **beyond** that table live in GLIDE **extension traits**
 (`src/commands/`): the remaining stream commands (`XREADGROUP`,
-`XAUTOCLAIM`, `XTRIM`, …), geo search, JSON, Pub/Sub, scripting/functions,
+`XAUTOCLAIM`, `XTRIM`, …), geo search, JSON, FalkorDB graph, Pub/Sub, scripting/functions,
 server & connection management, plus per-family extras (`LCS`, `SINTERCARD`,
 `ZRANGESTORE`, `BITFIELD`, `SORT`, `DUMP`/`RESTORE`, …). These keep rich
 concrete return types and never collide with unified-trait names, so both can
