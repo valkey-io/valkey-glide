@@ -55,9 +55,30 @@ impl Server {
             }
         };
 
-        // Give the server some time to start
-        std::thread::sleep(Duration::from_millis(500));
+        // The server is ready once it answers PING. A server started with requirepass
+        // answers with a NOAUTH error, which also counts.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !Self::answers_ping(port) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server did not answer PING on port {port}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         child
+    }
+
+    fn answers_ping(port: u16) -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        let mut reply = [0u8; 1];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .is_ok()
+            && stream.write_all(b"PING\r\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
     }
 }
 
