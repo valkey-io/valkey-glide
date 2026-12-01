@@ -690,19 +690,20 @@ async def _trio_pipe_reader(pipe_fd: int, token: object) -> None:
 
 
 class _ProviderNativeCreate:
-    """Own a provider-backed create result until the async caller adopts it."""
+    """Own a native create result until the async caller adopts it."""
 
-    def __init__(self, ffi, lib, args) -> None:
+    def __init__(self, ffi, lib, args, native_create) -> None:
         self.ffi = ffi
         self.lib = lib
         self.args = args
+        self.native_create = native_create
         self.lock = threading.Lock()
         self.abandoned = False
         self.core_client = None
         self.error: Optional[Exception] = None
 
     def _run(self) -> None:
-        response_ptr = self.lib.create_client_with_credential_provider(*self.args)
+        response_ptr = self.native_create(*self.args)
         core_client = None
         error: Optional[Exception] = None
         if response_ptr == self.ffi.NULL:
@@ -737,7 +738,7 @@ class _ProviderNativeCreate:
                 raise self.error
             core_client, self.core_client = self.core_client, None
         if core_client is None:
-            raise ClosingError("Provider-backed client creation produced no client.")
+            raise ClosingError("Client creation produced no client.")
         return core_client
 
     def _abandon(self) -> None:
@@ -746,75 +747,6 @@ class _ProviderNativeCreate:
             core_client, self.core_client = self.core_client, None
         if core_client is not None:
             self.lib.close_client(core_client)
-
-
-class _NativeDirectCreate:
-    """Own a direct (credential-less) create result until the caller adopts it.
-
-    Mirrors ``_ProviderNativeCreate``: the create call runs on a worker thread
-    with ``abandon_on_cancel=True``, so a cancelled awaiter stops waiting while
-    the worker may still be inside ``create_client``. The worker — not the
-    cancelled coroutine — therefore owns the response: it closes and frees
-    whatever the call produced if the awaiter abandoned it. Exactly one of
-    ``_run`` and ``_abandon`` releases the response.
-    """
-
-    def __init__(self, ffi: Any, lib: Any, args: Tuple[Any, ...]) -> None:
-        self.ffi = ffi
-        self.lib = lib
-        self.args = args
-        self.lock = threading.Lock()
-        self.abandoned = False
-        self.response_ptr: Any = ffi.NULL
-
-    def _release(self, response_ptr: Any) -> None:
-        """Close and free a response the caller will never adopt."""
-        if response_ptr == self.ffi.NULL:
-            return
-        response = self.ffi.cast("ConnectionResponse*", response_ptr)
-        if response.conn_ptr != self.ffi.NULL:
-            # The connection the worker established is live; close it or it
-            # leaks (issue #7773).
-            self.lib.close_client(response.conn_ptr)
-        self.lib.free_connection_response(response_ptr)
-
-    def _run(self) -> None:
-        response_ptr = self.lib.create_client(*self.args)
-        with self.lock:
-            if self.abandoned:
-                release_ptr, response_ptr = response_ptr, self.ffi.NULL
-            else:
-                self.response_ptr = response_ptr
-                release_ptr = self.ffi.NULL
-        if release_ptr != self.ffi.NULL:
-            self._release(release_ptr)
-
-    def _adopt(self) -> Any:
-        """Parse the response, free it, and hand the core client to the caller."""
-        with self.lock:
-            response_ptr, self.response_ptr = self.response_ptr, self.ffi.NULL
-        if response_ptr == self.ffi.NULL:
-            raise ClosingError("Failed to create client, response pointer is NULL.")
-        response = self.ffi.cast("ConnectionResponse*", response_ptr)
-        if response.conn_ptr != self.ffi.NULL:
-            core_client = response.conn_ptr
-            self.lib.free_connection_response(response_ptr)
-            return core_client
-        message = (
-            self.ffi.string(response.connection_error_message).decode(ENCODING)
-            if response.connection_error_message != self.ffi.NULL
-            else "Unknown error"
-        )
-        error_type = response.connection_error_type
-        self.lib.free_connection_response(response_ptr)
-        raise get_connection_error_class(error_type)(message)
-
-    def _abandon(self) -> None:
-        with self.lock:
-            self.abandoned = True
-            response_ptr, self.response_ptr = self.response_ptr, self.ffi.NULL
-        if response_ptr != self.ffi.NULL:
-            self._release(response_ptr)
 
 
 class BaseClient(CoreCommands):
@@ -938,11 +870,8 @@ class BaseClient(CoreCommands):
             # pipe routing, so provider-backed async clients use their reserved
             # high-half provider ID for both roles.
             self._pipe_client_id = credential_owner.callback_id
-            # Register the id before the offload: once native creation
-            # completes, startup frames for this id (e.g. replayed PubSub) can
-            # reach the shared pipe reader while a sibling client owns it — an
-            # unregistered id would have those frames freed as orphaned.
-            # _setup_pipe re-registers on success; roll back on failure.
+            # Register before the offload so startup frames for this id reach
+            # this client; _setup_pipe registers it again on success.
             _client_registry[self._pipe_client_id] = self
             state = _ProviderNativeCreate(
                 self._ffi,
@@ -956,6 +885,7 @@ class BaseClient(CoreCommands):
                     self._pipe_client_id,
                     credential_callback,
                 ),
+                self._lib.create_client_with_credential_provider,
             )
             try:
                 await anyio.to_thread.run_sync(state._run, abandon_on_cancel=True)
@@ -1002,16 +932,13 @@ class BaseClient(CoreCommands):
     ) -> None:
         """Native creation without a credential provider.
 
-        ``create_client`` blocks for the entire connection attempt inside the
-        C ABI, so it must not run on the event-loop thread — otherwise every
-        coroutine in the process stalls for the whole connect, success or
-        failure (issue #7773). Offload it to a worker thread, exactly like the
-        provider-backed path in ``create``.
+        ``create_client`` blocks for the whole connection attempt, so run it on
+        a worker thread to keep the event loop free (issue #7773).
         """
         import anyio
 
         self._pipe_client_id = self._lib.glide_allocate_client_id()
-        state = _NativeDirectCreate(
+        state = _ProviderNativeCreate(
             self._ffi,
             self._lib,
             (
@@ -1022,26 +949,17 @@ class BaseClient(CoreCommands):
                 address_resolver_callback,
                 self._pipe_client_id,
             ),
+            self._lib.create_client,
         )
-        # Register the id before the offload, exactly like the provider-backed
-        # path: startup frames for this id must route once native creation
-        # completes — an unregistered id would have them freed as orphaned.
-        # _setup_pipe re-registers on success; roll back on failure.
+        # Register before the offload so startup frames for this id reach this
+        # client; _setup_pipe registers it again on success.
         _client_registry[self._pipe_client_id] = self
         try:
-            # abandon_on_cancel=True, like the provider-backed path: a native
-            # asyncio cancellation (asyncio.wait_for, asyncio.timeout,
-            # TaskGroup) must surface immediately instead of waiting for the
-            # worker thread. ``state`` owns the result — the worker itself
-            # closes and frees whatever the call produced if the awaiter
-            # abandoned it, so a cancelled create never leaks a live
-            # connection or an unfreed ConnectionResponse.
+            # A cancel surfaces at once; state closes a client the worker
+            # finishes after the caller gave up.
             await anyio.to_thread.run_sync(state._run, abandon_on_cancel=True)
             self._core_client = state._adopt()
         except BaseException:
-            # If the worker already finished, release the response here; if it
-            # is still running, this only flags the result and the worker
-            # releases it when the call finishes. Exactly one side frees.
             state._abandon()
             _client_registry.pop(self._pipe_client_id, None)
             self._pipe_client_id = 0
