@@ -2396,79 +2396,116 @@ pub(crate) mod scope_pool_tests {
         pub(crate) port: u16,
     }
 
+    /// How many times `TestServer::spawn` retries on a fresh port when the
+    /// server process exits right after spawning (e.g. the port was taken between
+    /// `get_available_port` dropping its probe sockets and the server binding).
+    const SPAWN_ATTEMPTS: usize = 5;
+    /// Per-attempt bound for a live server process to start listening.
+    const LISTEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
     impl TestServer {
         pub(crate) fn start() -> Self {
-            let port = get_available_port();
-            // Use `redis-server` to match the integration harness
-            // (tests/utilities/mod.rs): it's present on every CI engine version,
-            // whereas `valkey-server` is absent on pre-rename legs (6.2).
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "127.0.0.1",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server for regression test");
-            Self { child, port }
+            Self::spawn("127.0.0.1", &[])
         }
 
         /// Like [`start`], but as a replica of the server on `primary_port`.
         fn start_replica_of(primary_port: u16) -> Self {
-            let port = get_available_port();
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "127.0.0.1",
-                    "--replicaof",
-                    "127.0.0.1",
-                    &primary_port.to_string(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server replica for regression test");
-            Self { child, port }
+            Self::spawn(
+                "127.0.0.1",
+                &["--replicaof", "127.0.0.1", &primary_port.to_string()],
+            )
         }
 
         /// Like [`start`], but binds the server to the IPv6 loopback `::1`.
         fn start_ipv6() -> Self {
-            let port = get_available_port();
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "::1",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server (::1) for regression test");
-            Self { child, port }
+            Self::spawn("::1", &[])
+        }
+
+        /// Spawn `redis-server` bound to `host` on a free port and wait until it
+        /// listens. Uses `redis-server` to match the integration harness
+        /// (tests/utilities/mod.rs): it's present on every CI engine version,
+        /// whereas `valkey-server` is absent on pre-rename legs (6.2).
+        ///
+        /// `get_available_port` drops its probe sockets before the server binds, so
+        /// another process can take the port in between; the server then exits
+        /// immediately. That is detected via `Child::try_wait` and retried on a
+        /// fresh port. A server that stays alive but never listens fails after
+        /// `LISTEN_TIMEOUT` with its stderr in the message.
+        fn spawn(host: &str, extra_args: &[&str]) -> Self {
+            let mut failures = Vec::new();
+            for _ in 0..SPAWN_ATTEMPTS {
+                let port = get_available_port();
+                let mut child = Command::new("redis-server")
+                    .args([
+                        "--port",
+                        &port.to_string(),
+                        "--daemonize",
+                        "no",
+                        "--save",
+                        "",
+                        "--appendonly",
+                        "no",
+                        "--bind",
+                        host,
+                    ])
+                    .args(extra_args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn redis-server for regression test");
+                let addr: SocketAddr = if host == "::1" {
+                    SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
+                } else {
+                    SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
+                };
+                let deadline = std::time::Instant::now() + LISTEN_TIMEOUT;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            failures.push(format!(
+                                "port {port}: redis-server exited early with {status}: {}",
+                                Self::take_stderr(&mut child)
+                            ));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => panic!("failed to poll redis-server on port {port}: {e}"),
+                    }
+                    if std::net::TcpStream::connect_timeout(
+                        &addr,
+                        std::time::Duration::from_millis(100),
+                    )
+                    .is_ok()
+                    {
+                        // Stderr is only read on failure; drop the pipe so a
+                        // chatty server can never block on a full pipe.
+                        drop(child.stderr.take());
+                        return Self { child, port };
+                    }
+                    if std::time::Instant::now() > deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "redis-server on port {port} is running but not listening after {LISTEN_TIMEOUT:?}; stderr: {}",
+                            Self::take_stderr(&mut child)
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            panic!(
+                "redis-server exited early on all {SPAWN_ATTEMPTS} attempts: {}",
+                failures.join("; ")
+            );
+        }
+
+        fn take_stderr(child: &mut Child) -> String {
+            use std::io::Read;
+            let mut out = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_string(&mut out);
+            }
+            out
         }
     }
 
@@ -2520,7 +2557,10 @@ pub(crate) mod scope_pool_tests {
     }
 
     pub(crate) async fn wait_for_server_ready(port: u16) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // `TestServer` already fails fast if the process dies, so this bound only
+        // covers a live server that is slow to accept a handshake on a loaded
+        // runner (hundreds of tests spawn servers concurrently).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             if let Ok(client) = redis::Client::open(format!("redis://127.0.0.1:{port}")) {
                 let opts = redis::GlideConnectionOptions {
