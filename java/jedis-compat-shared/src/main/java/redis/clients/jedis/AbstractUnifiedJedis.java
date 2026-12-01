@@ -817,7 +817,10 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
                             .get()
                     ? 1L
                     : 0L;
-        } catch (InterruptedException | ExecutionException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisException("DELEX operation interrupted", e);
+        } catch (ExecutionException e) {
             throw new JedisException("DELEX operation failed", e);
         }
     }
@@ -842,7 +845,10 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
                             .get()
                     ? 1L
                     : 0L;
-        } catch (InterruptedException | ExecutionException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisException("DELEX operation interrupted", e);
+        } catch (ExecutionException e) {
             throw new JedisException("DELEX operation failed", e);
         }
     }
