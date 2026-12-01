@@ -6937,6 +6937,13 @@ pub struct CmdInfo {
     /// * The batch fails if the route is multi-node, if the batch is atomic, if the batch also has
     ///   a batch-level route, or if the route's `slot_key` or `hostname` is not valid UTF-8 (use a
     ///   `SlotId` route for a binary key).
+    /// * The whole batch also fails, whatever `raise_on_error` is, if the route selects no
+    ///   connection, for example an address that isn't in the topology.
+    /// * A `MOVED` or `ASK` reply to the command is followed like any other redirect, so the
+    ///   command can end up on another node than the route selected.
+    ///
+    /// A caller that builds `CmdInfo` field by field must set this field: a caller written for the
+    /// layout without it still compiles, and leaves it uninitialised.
     pub route_info: *const RouteInfo,
 }
 

@@ -74,6 +74,9 @@ impl Pipeline {
     /// connection uses the route, and only when the pipeline has no pipeline-level route,
     /// which takes precedence. glide-core's `Client` rejects an atomic pipeline with routed
     /// commands, and one that also has a pipeline-level route.
+    ///
+    /// The whole pipeline fails if `route` selects no connection. A `MOVED` or `ASK` reply to
+    /// the command is followed like any other redirect.
     #[cfg(feature = "cluster")]
     pub fn add_command_with_route(
         &mut self,
