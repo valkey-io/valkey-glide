@@ -841,7 +841,7 @@ class BaseClient(CoreCommands):
         if self.config.address_resolver is not None:
             self._address_resolver_callback_ref = address_resolver_callback
 
-        # Record the creation process before entering provider-backed native creation.
+        # Record the creation process before entering native creation.
         self._create_pid = os.getpid()
 
         iam_config = (
@@ -1035,6 +1035,7 @@ class BaseClient(CoreCommands):
                     _async_pipe_read_fd = -1
                     _async_pipe_write_fd = -1
                     _async_pipe_init_pid = 0
+                    _client_registry.pop(self._pipe_client_id, None)
                     self._pipe_client_id = 0
                     pipe_setup_error = error
             # Detect stale registration: the loop that originally called
