@@ -5649,6 +5649,16 @@ impl Connect for MultiplexedConnection {
     where
         T: IntoConnectionInfo + Send + 'a,
     {
+        // The connect below is limited by `connection_timeout`; the dial needs it to space out
+        // attempts to several addresses.
+        let mut glide_connection_options = glide_connection_options;
+        glide_connection_options.connection_timeout = Some(
+            glide_connection_options
+                .connection_timeout
+                .map_or(connection_timeout, |timeout| {
+                    timeout.min(connection_timeout)
+                }),
+        );
         async move {
             let connection_info = info.into_connection_info()?;
             let client = crate::Client::open(connection_info)?;

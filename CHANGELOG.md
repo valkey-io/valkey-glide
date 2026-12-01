@@ -73,6 +73,7 @@
 * Core: With `maxDecompressedSize` set and `raiseOnError` false, batches return a size-limit error for each oversized reply and preserve the other replies ([#7601](https://github.com/valkey-io/valkey-glide/issues/7601))
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
 * Python: offload `GlideClient.create()` off the event-loop thread ([#7814](https://github.com/valkey-io/valkey-glide/pull/7814))
+* Core: When a host name resolves to several addresses, try them one after another, alternating IPv6 and IPv4, starting the next after 250 ms (less with a short connection timeout or many addresses) or as soon as the previous one fails, instead of connecting to all of them at once and dropping all but the first ([#7881](https://github.com/valkey-io/valkey-glide/issues/7881))
 
 ### Breaking Changes
 
