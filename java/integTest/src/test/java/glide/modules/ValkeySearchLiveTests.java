@@ -65,9 +65,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Live tests for the valkey-search 1.3 stable surface: INKEYS, FLOAT16/BFLOAT16 vector types,
- * FT.CREATE FILTER/SCORE_FIELD/NOHL, per-field UNF, and count's LIMIT 0 0 serialization, plus
- * scoring (WITHSCORES/SCORER, ADDSCORES), cursors (WITHCURSOR/FT.CURSOR), FT.HYBRID and LoadField
- * aliases.
+ * FT.CREATE FILTER/SCORE_FIELD, per-field UNF, and count's LIMIT 0 0 serialization, plus scoring
+ * (WITHSCORES/SCORER, ADDSCORES), cursors (WITHCURSOR/FT.CURSOR), FT.HYBRID and LoadField aliases.
  *
  * <p>Carries its own 1.3 capability probe (real command + a 1.3-only argument, classified by error
  * text, never a version string), unlike {@link VectorSearchTests}, which has none: that file's
@@ -840,7 +839,7 @@ public class ValkeySearchLiveTests {
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
-    public void ft_create_filter_score_field_no_highlight(BaseClient client) {
+    public void ft_create_filter_score_field(BaseClient client) {
         assumeInkeysSupported(client);
 
         String prefix = "{" + UUID.randomUUID() + "}:";
@@ -861,7 +860,6 @@ public class ValkeySearchLiveTests {
                                         .prefixes(new String[] {prefix})
                                         .filter("@age > 18")
                                         .scoreField("boost")
-                                        .noHighlight(true)
                                         .build())
                         .get());
 

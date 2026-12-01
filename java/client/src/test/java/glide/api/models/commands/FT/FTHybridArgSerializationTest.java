@@ -108,8 +108,6 @@ public class FTHybridArgSerializationTest {
 
     @Test
     public void testVsimArm_knnBlockOmittedWhenNoKnnSubArgsGiven() {
-        // Omitting the whole KNN block defaults K to 10 server-side -- the same default
-        // RediSearch documents.
         GlideString[] args = new FTHybridVsimArm("vec", "$q").toArgs();
         assertFalse(Arrays.asList(args).contains(gs("KNN")));
     }

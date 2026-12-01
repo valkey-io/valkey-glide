@@ -76,13 +76,6 @@ public class FTCreateOptions {
     private final String scoreField;
 
     /**
-     * Emits {@code NOHL}. valkey-search does not support highlighting at all, so this is a genuine
-     * no-op on this engine; the token is accepted but not even stored for FT.INFO to report.
-     * Implemented for wire compatibility with RediSearch clients.
-     */
-    @Builder.Default private final boolean noHighlight = false;
-
-    /**
      * Backward-compatible convenience constructor for callers that only need {@code dataType} and
      * {@code prefixes}. All other options use their defaults.
      *
@@ -103,7 +96,6 @@ public class FTCreateOptions {
         this.punctuation = null;
         this.filter = null;
         this.scoreField = null;
-        this.noHighlight = false;
     }
 
     public static FTCreateOptionsBuilder builder() {
@@ -170,9 +162,6 @@ public class FTCreateOptions {
         if (scoreField != null) {
             args.add(gs("SCORE_FIELD"));
             args.add(gs(scoreField));
-        }
-        if (noHighlight) {
-            args.add(gs("NOHL"));
         }
         return args.toArray(new GlideString[0]);
     }
