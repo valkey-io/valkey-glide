@@ -84,6 +84,10 @@ dist/
 *glide*.node
 build-ts/**
 yarn.lock
+# pnpm-pubsub-test depends on file:../.., so npm install and pnpm install
+# regenerate these from node/package.json on every run
+hybrid-node-tests/pnpm-pubsub-test/package-lock.json
+hybrid-node-tests/pnpm-pubsub-test/pnpm-lock.yaml
 
 # Protobuf
 src/ProtobufMessage*
