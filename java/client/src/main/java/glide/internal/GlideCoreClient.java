@@ -72,8 +72,6 @@ public class GlideCoreClient implements AutoCloseable {
 
     private static native void onNativeInit();
 
-    private static native void freeNativeBuffer(long id);
-
     private static final ConcurrentHashMap<Long, WeakReference<BaseClient>> clients =
             new ConcurrentHashMap<>();
 
@@ -103,20 +101,6 @@ public class GlideCoreClient implements AutoCloseable {
             BaseClient c = ref.get();
             if (c != null) c.__enqueuePubSubMessage(m);
         }
-    }
-
-    // Register cleanup action to free native memory when the given ByteBuffer is GC'd
-    static void registerNativeBufferCleaner(java.nio.ByteBuffer buffer, long id) {
-        if (buffer == null || id == 0) return;
-        PhantomReference<java.nio.ByteBuffer> ref = new PhantomReference<>(buffer, CLEANUP_QUEUE);
-        CLEANUP_ACTIONS.put(
-                ref,
-                () -> {
-                    try {
-                        freeNativeBuffer(id);
-                    } catch (Throwable ignored) {
-                    }
-                });
     }
 
     /** Handle for the native client resource. */
