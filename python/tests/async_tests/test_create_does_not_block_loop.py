@@ -306,6 +306,8 @@ class TestCancelledCreateDoesNotLeakConnection:
             server_thread = threading.Thread(target=_serve, daemon=True)
             server_thread.start()
 
+            cancelled = anyio.Event()
+
             async def _run_create() -> None:
                 # Backend-neutral cancellation: anyio's task cancellation
                 # reaches the offloaded create exactly like a native
@@ -314,6 +316,7 @@ class TestCancelledCreateDoesNotLeakConnection:
                     await GlideClient.create(config)
                     raise AssertionError("create completed before cancellation")
                 assert scope.cancelled_caught
+                cancelled.set()
 
             # The kernel backlog completes the TCP handshake even before the
             # server calls accept(), so the client reaches HELLO either way.
@@ -328,10 +331,11 @@ class TestCancelledCreateDoesNotLeakConnection:
                 await wait_for(
                     _accepted, "fake server never accepted the connection", timeout=5
                 )
-                # The worker is now blocked on the HELLO reply; the 0.2 s
-                # cancel window elapses before the server completes anything.
-                await anyio.sleep(0.4)
-                # Let the worker finish the handshake it is still in flight in.
+                # The worker is blocked on the HELLO reply. Release the server
+                # only after the create was cancelled, so the worker finishes
+                # its handshake after the caller gave up.
+                with anyio.fail_after(5):
+                    await cancelled.wait()
                 release.set()
                 await wait_for(
                     _server_done, "fake server thread never finished", timeout=15
