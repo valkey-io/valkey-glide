@@ -2,47 +2,22 @@
 
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
+
+from worktree_fixture import GitRepoTestCase
 
 SCRIPT = Path(__file__).with_name("validate-python-windows-changes.sh").resolve()
 
 
-class ValidatePythonWindowsChangesTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name)
-        self.git("init", "-q")
+class ValidatePythonWindowsChangesTests(GitRepoTestCase):
+    def populate(self):
         self.write(".gitignore", "target/\nwheels/\n")
         for package in ("glide-async", "glide-sync", "glide-shared"):
             self.write(f"python/{package}/pyproject.toml", 'dynamic = ["version"]\n')
-        self.git("add", ".")
-        self.git(
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "fixture",
-        )
 
-    def write(self, name, content):
-        path = self.repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-
-    def git(self, *args):
-        return subprocess.run(
-            ["git", *args], cwd=self.repo, check=True, capture_output=True, text=True
-        ).stdout
-
-    def validate(self, expected=0):
+    def validate(self, expected=0, cwd=None):
         result = subprocess.run(
-            ["bash", str(SCRIPT)], cwd=self.repo, capture_output=True, text=True
+            ["bash", str(SCRIPT)], cwd=cwd or self.repo, capture_output=True, text=True
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result.stdout
@@ -77,12 +52,7 @@ class ValidatePythonWindowsChangesTests(unittest.TestCase):
         self.assertIn("ffi/Cargo.lock", self.validate(expected=1))
 
     def test_unreadable_repository_is_rejected(self):
-        outside = tempfile.TemporaryDirectory()
-        self.addCleanup(outside.cleanup)
-        result = subprocess.run(
-            ["bash", str(SCRIPT)], cwd=outside.name, capture_output=True, text=True
-        )
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.validate(cwd=self.new_directory(), expected=128)
 
 
 if __name__ == "__main__":

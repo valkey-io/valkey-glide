@@ -3,8 +3,9 @@
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
+
+from worktree_fixture import GitRepoTestCase
 
 ACTION = Path(__file__).parents[1] / "actions/ensure-clean-tree/action.yml"
 SCRIPT = "\n".join(
@@ -13,70 +14,57 @@ SCRIPT = "\n".join(
 )
 
 
-class CleanTreeTests(unittest.TestCase):
-    def test_worktree_states(self):
-        for state in (
-            "clean",
-            "ignored",
-            "untracked",
-            "modified",
-            "staged",
-            "deleted",
-            "renamed",
-            "binary",
-        ):
-            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
+class CleanTreeTests(GitRepoTestCase):
+    def populate(self):
+        self.write(".gitignore", "ignored\n")
+        self.write("tracked", "original\n")
 
-                def git(*args):
-                    return subprocess.check_output(["git", *args], cwd=root)
+    def guard(self, expected):
+        before = self.status()
+        result = subprocess.run(
+            ["bash", "-c", SCRIPT],
+            cwd=self.repo,
+            env=dict(os.environ, INPUT_CONTEXT="fixture operation"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, expected, result.stderr)
+        if expected:
+            self.assertIn("Context: fixture operation", result.stdout)
+            self.assertIn("Worktree status", result.stdout)
+        self.assertEqual(before, self.status())
 
-                git("init", "-q")
-                (root / ".gitignore").write_text("ignored\n")
-                (root / "tracked").write_text("original\n")
-                git("add", ".")
-                git(
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "-qm",
-                    "fixture",
-                )
-                if state in ("ignored", "untracked"):
-                    (root / state).write_text("artifact")
-                elif state in ("modified", "staged", "binary"):
-                    (root / "tracked").write_bytes(
-                        b"changed\0" if state == "binary" else b"changed"
-                    )
-                    if state == "staged":
-                        git("add", "tracked")
-                elif state == "deleted":
-                    (root / "tracked").unlink()
-                elif state == "renamed":
-                    git("mv", "tracked", "renamed")
-                before = git("status", "--porcelain=v1", "--untracked-files=all")
-                result = subprocess.run(
-                    ["bash", "-c", SCRIPT],
-                    cwd=root,
-                    env=dict(os.environ, INPUT_CONTEXT="fixture operation"),
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(
-                    result.returncode,
-                    0 if state in ("clean", "ignored") else 1,
-                    result.stderr,
-                )
-                if result.returncode:
-                    self.assertIn("Context: fixture operation", result.stdout)
-                    self.assertIn("Worktree status", result.stdout)
-                self.assertEqual(
-                    before, git("status", "--porcelain=v1", "--untracked-files=all")
-                )
+    def test_clean_passes(self):
+        self.guard(0)
+
+    def test_ignored_file_passes(self):
+        self.write("ignored", "artifact")
+        self.guard(0)
+
+    def test_untracked_file_fails(self):
+        self.write("untracked", "artifact")
+        self.guard(1)
+
+    def test_modified_file_fails(self):
+        self.write("tracked", "changed")
+        self.guard(1)
+
+    def test_staged_change_fails(self):
+        self.write("tracked", "changed")
+        self.git("add", "tracked")
+        self.guard(1)
+
+    def test_deleted_file_fails(self):
+        (self.repo / "tracked").unlink()
+        self.guard(1)
+
+    def test_renamed_file_fails(self):
+        self.git("mv", "tracked", "renamed")
+        self.guard(1)
+
+    def test_binary_change_fails(self):
+        self.write("tracked", b"changed\0")
+        self.guard(1)
 
 
 if __name__ == "__main__":

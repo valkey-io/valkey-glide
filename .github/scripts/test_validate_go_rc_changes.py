@@ -1,22 +1,16 @@
 """Exercise the RC allowlist in isolated Git repositories (no server required)."""
 
-import os
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
+
+from worktree_fixture import GitRepoTestCase
 
 SCRIPT = Path(__file__).with_name("validate-go-rc-changes.sh").resolve()
 
 
-class ValidateGoRcChangesTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name) / "repo"
-        self.repo.mkdir()
-        self.env = dict(os.environ)
-        self.git("init", "-q")
+class ValidateGoRcChangesTests(GitRepoTestCase):
+    def populate(self):
         self.write(".gitignore", "ignored/\n")
         self.write("go/go.mod", "module example\n")
         self.write("go/go.sum", "original\n")
@@ -24,34 +18,11 @@ class ValidateGoRcChangesTests(unittest.TestCase):
         self.write("go/benchmarks/go.sum", "original\n")
         self.write("go/integTest/other_test.go", "package test\n")
         self.write("utils/cluster_manager.py", "# original\n")
-        self.git("add", ".")
-        self.git(
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "fixture",
-        )
 
-    def write(self, name, content):
-        path = self.repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-
-    def git(self, *args):
-        return subprocess.run(
-            ["git", *args], cwd=self.repo, check=True, capture_output=True, text=True
-        ).stdout
-
-    def run_script(self, argument="Go RC workload", expected=0):
+    def run_script(self, argument="Go RC workload", expected=0, cwd=None):
         result = subprocess.run(
             ["bash", str(SCRIPT), argument],
-            cwd=self.repo,
-            env=self.env,
+            cwd=cwd or self.repo,
             capture_output=True,
             text=True,
         )
@@ -107,16 +78,7 @@ class ValidateGoRcChangesTests(unittest.TestCase):
         self.run_script(expected=1)
 
     def test_unreadable_repository_is_rejected(self):
-        outside = tempfile.TemporaryDirectory()
-        self.addCleanup(outside.cleanup)
-        result = subprocess.run(
-            ["bash", str(SCRIPT), "Go RC workload"],
-            cwd=outside.name,
-            env=self.env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.run_script(cwd=self.new_directory(), expected=128)
 
 
 if __name__ == "__main__":

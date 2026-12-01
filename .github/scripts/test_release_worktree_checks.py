@@ -3,10 +3,9 @@
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+from worktree_fixture import ROOT, GitRepoTestCase
 
 
 def workflow_step(workflow, name):
@@ -70,46 +69,19 @@ ALLOWED_TRACKED = {
 }
 
 
-class ReleaseWorktreeChecksTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name)
+class ReleaseWorktreeChecksTests(GitRepoTestCase):
+    def populate(self):
         self.env = dict(os.environ, GITHUB_WORKSPACE=str(self.repo), **ATTRIBUTIONS)
-        self.git("init", "-q")
-        for name in (
+        self.copy_from_root(
             ".gitignore",
             "node/.gitignore",
             "python/.gitignore",
             "go/.gitignore",
             ".github/scripts/changed-paths.sh",
-        ):
-            self.write(name, (ROOT / name).read_text())
+        )
         for name in set(ALLOWED_TRACKED.values()):
             self.write(name, "original\n")
         self.write("unrelated-source.txt", "original\n")
-        self.git("add", ".")
-        self.git(
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "fixture",
-        )
-
-    def write(self, name, text="generated\n"):
-        path = self.repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-
-    def git(self, *args):
-        return subprocess.run(
-            ["git", *args], cwd=self.repo, check=True, capture_output=True, text=True
-        ).stdout
 
     def validate(self, policy, expected=0):
         before = self.git("status", "--porcelain=v1")
@@ -163,9 +135,7 @@ class ReleaseWorktreeChecksTests(unittest.TestCase):
                 )
 
     def test_unreadable_repository_fails(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        outside = Path(temp.name)
+        outside = self.new_directory()
         (outside / ".github/scripts").mkdir(parents=True)
         (outside / ".github/scripts/changed-paths.sh").write_text(
             (ROOT / ".github/scripts/changed-paths.sh").read_text()
@@ -236,18 +206,7 @@ class ReleaseWorktreeChecksTests(unittest.TestCase):
         # Release tags remove go/.gitignore, so its usual benchmark result ignore
         # rule is absent. The release command must select an external result file.
         (self.repo / "go/.gitignore").unlink()
-        self.git("add", "go/.gitignore")
-        self.git(
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "release fixture",
-        )
+        self.commit("release fixture")
         command = workflow_step("go-cd.yml", "test newly released go client")
         self.assertIn(
             '-resultsFile "$RUNNER_TEMP/go-release-benchmark-results.json"', command
