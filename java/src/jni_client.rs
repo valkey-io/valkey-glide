@@ -365,9 +365,7 @@ pub(crate) fn get_method_cache(env: &mut JNIEnv) -> Result<MethodCache> {
 /// disconnect: a client reconnects, a scoped connection does not.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorRendering {
-    /// [`error_message`]: a command on a client.
     Client,
-    /// [`glide_core::errors::scope_error_message`]: a command on a scoped connection.
     Scope,
 }
 
@@ -567,7 +565,6 @@ pub fn complete_callback(
     );
 }
 
-/// [`complete_callback`] for a command run on a scoped connection.
 pub fn complete_scope_callback(jvm: Arc<JavaVM>, callback_id: jlong, result: CallbackResult) {
     enqueue_callback(jvm, callback_id, result, false, ErrorRendering::Scope);
 }

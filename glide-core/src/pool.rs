@@ -1241,12 +1241,10 @@ pub struct ScopedConnection {
 /// What [`ScopePool::release`] does with a connection it reclaimed from a borrow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReleaseDisposition {
-    /// Back on the idle list with no round-trip.
     Reuse,
-    /// Socket killed and the slot freed. No cleanup command could make this
-    /// connection reusable.
+    /// No cleanup command could make this connection reusable.
     Discard,
-    /// Run the cleanup pipeline; its outcome decides between reuse and discard.
+    /// The cleanup pipeline's outcome decides between reuse and discard.
     Cleanup,
 }
 
@@ -1487,7 +1485,6 @@ impl ScopePool {
         let mut target_match_wrong_db = false;
 
         while let Some(conn) = self.idle.pop_back() {
-            // Evict if idle too long, or if the server hung up while it sat idle.
             let idle_duration = Instant::now().duration_since(conn.last_idle_at);
             if idle_duration > self.config.idle_timeout || conn.connection.is_closed() {
                 saturating_dec(&self.total_count);
@@ -2203,8 +2200,8 @@ mod release_disposition_tests {
         (conn, peer)
     }
 
-    /// Hang up on `peer` and wait until the connection's driver has seen the
-    /// end of its read stream.
+    /// Hang up on `peer`. The driver observes the EOF on a later poll, so the
+    /// flag is awaited rather than asserted.
     async fn hang_up(conn: &ScopedConnection, peer: DuplexStream) {
         drop(peer);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
@@ -2230,8 +2227,6 @@ mod release_disposition_tests {
         assert_eq!(conn.release_disposition(), ReleaseDisposition::Discard);
     }
 
-    /// An idle connection whose socket closed while it sat in the pool is evicted
-    /// on the next acquire, which then reserves a fresh slot.
     #[tokio::test]
     async fn acquire_evicts_a_closed_idle_connection() {
         let mut pool = ScopePool::new(ScopePoolConfig::default(), Vec::new(), 7_680);
