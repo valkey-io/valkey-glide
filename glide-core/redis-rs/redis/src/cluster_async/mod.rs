@@ -2256,6 +2256,16 @@ where
         glide_connection_options: GlideConnectionOptions,
     ) -> RedisResult<ConnectionMap<C>> {
         let expanded = Self::try_to_expand_initial_nodes(initial_nodes).await;
+        Self::connect_to_expanded_initial_nodes(expanded, params, glide_connection_options).await
+    }
+
+    /// Connects to the initial nodes that [`Self::try_to_expand_initial_nodes`] returned: each
+    /// seed address paired with one of its resolved socket addresses, if any.
+    async fn connect_to_expanded_initial_nodes(
+        expanded: Vec<(String, Option<SocketAddr>)>,
+        params: &ClusterParams,
+        glide_connection_options: GlideConnectionOptions,
+    ) -> RedisResult<ConnectionMap<C>> {
         let initial_nodes =
             prepare_initial_connection_addresses(expanded, params.address_resolver.as_deref());
         let connection_types = initial_node_connection_types(&initial_nodes);
@@ -7033,46 +7043,42 @@ pub(super) mod refresh_task_resolution_tests {
 
     #[tokio::test]
     async fn seed_with_several_addresses_gets_management_connection_when_kept() {
-        let addrs: Vec<SocketAddr> = match crate::aio::get_socket_addrs("localhost", 6379).await {
-            Ok(addrs) => addrs.collect(),
-            Err(_) => return,
-        };
-        if addrs.len() < 2 {
-            eprintln!("skipped: localhost doesn't resolve to several addresses");
-            return;
-        }
         let params = ClusterParams::default_for_test(None);
-        let seeds = [
-            "redis://localhost:6379".into_connection_info().unwrap(),
-            "redis://10.0.0.1:6380".into_connection_info().unwrap(),
-        ];
-        let connection_map = ClusterConnInner::<RecordingConnection>::create_initial_connections(
-            &seeds,
-            &params,
-            GlideConnectionOptions::default(),
-        )
-        .await
-        .expect("initial connection should succeed");
+        let node = |addr: &str, socket: &str| (addr.to_owned(), Some(socket.parse().unwrap()));
+        // `localhost:6379` resolved to two addresses, `10.0.0.1:6380` to itself.
+        let connection_map =
+            ClusterConnInner::<RecordingConnection>::connect_to_expanded_initial_nodes(
+                vec![
+                    node("localhost:6379", "[::1]:6379"),
+                    node("localhost:6379", "127.0.0.1:6379"),
+                    node("10.0.0.1:6380", "10.0.0.1:6380"),
+                ],
+                &params,
+                GlideConnectionOptions::default(),
+            )
+            .await
+            .expect("initial connection should succeed");
 
         // One node per address of `localhost`, with only a user connection; both connections
         // to the seed with a single address.
-        assert_eq!(connection_map.0.len(), addrs.len() + 1);
-        let mut kept = None;
+        let mut keys: Vec<_> = connection_map.0.iter().map(|e| e.key().clone()).collect();
+        keys.sort();
+        assert_eq!(keys, ["10.0.0.1:6380", "127.0.0.1:6379", "[::1]:6379"]);
         for entry in connection_map.0.iter() {
             let has_management = entry.value().management_connection.is_some();
-            if entry.key() == "10.0.0.1:6380" {
-                assert!(has_management, "{}", entry.key());
-            } else {
-                assert!(!has_management, "{}", entry.key());
-                kept = Some((entry.key().clone(), entry.value().clone()));
-            }
+            assert_eq!(
+                has_management,
+                entry.key() == "10.0.0.1:6380",
+                "{}",
+                entry.key()
+            );
         }
 
         // `refresh_slots` refreshes each node it keeps with `AllConnections`, which adds the
         // missing management connection.
-        let (address, node) = kept.unwrap();
+        let node = connection_map.0.get("127.0.0.1:6379").unwrap().clone();
         let node = get_or_create_conn(
-            &ReadyToDialAddress::new(address),
+            &ReadyToDialAddress::new("127.0.0.1:6379".to_owned()),
             Some(node),
             &params,
             RefreshConnectionType::AllConnections,
