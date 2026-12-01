@@ -541,7 +541,10 @@ def _detect_fork_and_reset() -> None:
         _async_pipe_loop = None
         _pipe_remainder = b""
         _trio_pipe_token = None
-        _client_registry.clear()
+        # Keep ids that creates still running in this process registered early.
+        for client_id, client in list(_client_registry.items()):
+            if getattr(client, "_create_pid", 0) != current_pid:
+                _client_registry.pop(client_id, None)
 
 
 def _drain_stale_pipe_frames():

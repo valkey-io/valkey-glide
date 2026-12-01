@@ -8,16 +8,20 @@ entire connection attempt. These tests pin the offloaded behavior: while a
 create attempt is in flight, a heartbeat coroutine on the same event loop
 must keep running; a create cancelled mid-flight must not leak the live
 connection its worker created; and the client id must be registered for
-shared-pipe routing before the offload, with rollback on failure.
+shared-pipe routing before the offload, with rollback on failure, and stay
+registered when a forked child resets its inherited pipe.
 """
 
+import os
 import socket
 import threading
 import time
+from types import SimpleNamespace
 from typing import Awaitable, Callable, List, Tuple
 
 import anyio
 import pytest
+from glide import glide_client
 from glide.glide_client import GlideClient, _client_registry
 from glide_shared.config import (
     AdvancedGlideClientConfiguration,
@@ -394,3 +398,27 @@ class TestCreateRegistersItsIdBeforeOffload:
         assert has_loop, "a routable client must know its event loop"
         leftover = set(seen[0]) & set(_client_registry.keys())
         assert not leftover, "failed create left its id"
+
+    def test_fork_reset_keeps_ids_registered_in_this_process(self, monkeypatch):
+        """In a forked child, the first _setup_pipe resets the inherited pipe
+        while other creates may already be registered; it must keep them."""
+        read_fd, write_fd = os.pipe()
+        parent_pid = os.getpid() + 1
+        inherited = SimpleNamespace(_create_pid=parent_pid)
+        connecting = SimpleNamespace(_create_pid=os.getpid())
+        registry = {1: inherited, 2: connecting}
+        monkeypatch.setattr(glide_client, "_client_registry", registry)
+        monkeypatch.setattr(glide_client, "_async_pipe_read_fd", read_fd)
+        monkeypatch.setattr(glide_client, "_async_pipe_write_fd", write_fd)
+        monkeypatch.setattr(glide_client, "_async_pipe_init_pid", parent_pid)
+        for name in (
+            "_async_pipe_registered",
+            "_async_pipe_loop",
+            "_pipe_remainder",
+            "_trio_pipe_token",
+        ):
+            monkeypatch.setattr(glide_client, name, getattr(glide_client, name))
+
+        glide_client._detect_fork_and_reset()
+
+        assert registry == {2: connecting}
