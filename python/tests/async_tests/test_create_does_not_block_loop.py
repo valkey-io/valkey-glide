@@ -107,6 +107,11 @@ async def _measure_max_loop_gap(
         # Let the heartbeat establish its cadence before the attempt starts.
         await anyio.sleep(0.02)
         await run_attempt()
+        # Wait for one more tick: on trio the cancel would otherwise land
+        # before the heartbeat records the gap that spans the attempt.
+        ticks = len(gaps)
+        while len(gaps) == ticks:
+            await anyio.sleep(0)
         tg.cancel_scope.cancel()
     return max(gaps, default=0.0)
 
