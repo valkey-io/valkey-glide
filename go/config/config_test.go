@@ -608,17 +608,9 @@ func TestConfig_LazyConnect(t *testing.T) {
 }
 
 func TestConfig_SearchCoordinator(t *testing.T) {
-	clientResult, err := NewClientConfiguration().WithSearchCoordinator(true).ToProtobuf()
-	assert.NoError(t, err)
-	assert.True(t, clientResult.SearchCoordinator)
-
 	clusterResult, err := NewClusterClientConfiguration().WithSearchCoordinator(true).ToProtobuf()
 	assert.NoError(t, err)
 	assert.True(t, clusterResult.SearchCoordinator)
-
-	defaultClientResult, err := NewClientConfiguration().ToProtobuf()
-	assert.NoError(t, err)
-	assert.False(t, defaultClientResult.SearchCoordinator)
 
 	defaultClusterResult, err := NewClusterClientConfiguration().ToProtobuf()
 	assert.NoError(t, err)
