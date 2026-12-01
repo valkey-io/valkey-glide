@@ -67,7 +67,7 @@ jobs:
                   print(f"OK: all {len(config.get('updates', []))} entries have cooldown.default-days == 7")
                   EOF
 
-            - name: Test the worktree validators
+            - name: Test the worktree checks
               run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
             - name: Validate engine runner classes
