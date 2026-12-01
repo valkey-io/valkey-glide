@@ -488,6 +488,7 @@ public class ConnectionManager {
             if (clusterConfig.getRecoveryRequestsQueueSize() != null) {
                 requestBuilder.setRecoveryRequestsQueueSize(clusterConfig.getRecoveryRequestsQueueSize());
             }
+            requestBuilder.setSearchCoordinator(clusterConfig.isSearchCoordinator());
         }
 
         requestBuilder.setRequestTimeout(requestTimeoutMs);
@@ -537,7 +538,6 @@ public class ConnectionManager {
                 ClientLibraryNameResolver.resolve(
                         configuration.getLibName(), configuration.getClientInfoTag()));
         requestBuilder.setLazyConnect(configuration.isLazyConnect());
-        requestBuilder.setSearchCoordinator(configuration.isSearchCoordinator());
 
         if (configuration.getDatabaseId() != null) {
             requestBuilder.setDatabaseId(configuration.getDatabaseId());

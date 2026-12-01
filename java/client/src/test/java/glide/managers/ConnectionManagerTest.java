@@ -473,18 +473,6 @@ public class ConnectionManagerTest {
         assertEquals(enabled, request.getSearchCoordinator(), "pooled search_coordinator");
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void buildConnectionRequest_carriesSearchCoordinator(boolean enabled) {
-        GlideClusterClientConfiguration clusterConfig =
-                GlideClusterClientConfiguration.builder().searchCoordinator(enabled).build();
-
-        ConnectionRequestOuterClass.ConnectionRequest request =
-                ConnectionManager.buildConnectionRequest(clusterConfig);
-
-        assertEquals(enabled, request.getSearchCoordinator());
-    }
-
     @Test
     void searchCoordinator_defaultsToFalse() {
         GlideClusterClientConfiguration clusterConfig =
