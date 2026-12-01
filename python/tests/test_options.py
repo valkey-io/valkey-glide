@@ -824,16 +824,6 @@ class TestFtCreateOptionsScoreField:
         assert args == ["FILTER", "@price>0", "SCORE_FIELD", "price"]
 
 
-class TestFtCreateOptionsNoHighlight:
-
-    def test_no_highlight_absent_by_default(self):
-        assert "NOHL" not in FtCreateOptions().to_args()
-
-    def test_no_highlight_emits_flag(self):
-        args = FtCreateOptions(no_highlight=True).to_args()
-        assert args == ["NOHL"]
-
-
 class TestFtCreateFieldUnfRequiresSortable:
     @pytest.mark.parametrize("field_class", [TextField, TagField, NumericField])
     def test_unf_without_sortable_raises(self, field_class):

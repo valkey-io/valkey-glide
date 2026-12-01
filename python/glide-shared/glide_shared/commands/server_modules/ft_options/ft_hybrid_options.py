@@ -159,8 +159,7 @@ class FtHybridVsimArm:
     The VSIM arm of an FT.HYBRID query: a vector similarity search against a vector field, run
     alongside the SEARCH arm and fused with it.
 
-    The query vector can be given two ways, mirroring ``redis-py``'s ``vector_data`` convention so
-    code written against RediSearch's typed client ports over with the same two call shapes:
+    The query vector can be given two ways:
 
     - As raw bytes (or any other `TEncodable`): the client generates an internal ``$``-prefixed
       PARAMS entry under the hood and references it on the wire. FT.HYBRID's VSIM clause has no
@@ -197,14 +196,12 @@ class FtHybridVsimArm:
                 literal vector bytes.
             k (Optional[int]): The number of nearest neighbours to return. Optional on the wire:
                 omitting the whole KNN block (which happens when `k`, `ef_runtime` and
-                `shard_k_ratio` are all unset) defaults to 10, the same default RediSearch
-                documents for FT.HYBRID's VSIM clause.
+                `shard_k_ratio` are all unset) defaults to 10.
             ef_runtime (Optional[int]): HNSW search-time effort parameter. Only valid when the KNN
                 block is written (RANGE is not currently supported by this typed API).
             shard_k_ratio (Optional[float]): Tunes how much of `k` each shard returns during a
                 cluster fanout. The server parses and accepts it but does not change query results,
-                only how much work each shard does to produce them. It is accepted here so a query
-                written for RediSearch is not rejected by this client.
+                only how much work each shard does to produce them.
             yield_score_as (Optional[TEncodable]): Exposes this arm's score (the vector distance)
                 under the given column name. See `FtHybridSearchArm.yield_score_as`'s docstring for
                 the LOAD-clause restriction that applies identically here.
@@ -447,7 +444,7 @@ class FtHybridFunction(FtHybridCombine):
     ``YIELD_SCORE_AS`` alias (if any), a positional default ``@__arm<i>_score``, and (for this
     SEARCH+VSIM two-arm shape) ``@__search_score`` / ``@__vector_score`` specifically.
 
-    This is a valkey-search extension not present in RediSearch's FT.HYBRID.
+    This is a valkey-search feature.
 
     Since: Valkey 9.1.0 and Valkey Search 1.3.0.
     """
@@ -547,8 +544,7 @@ class FtHybridOptions:
             with_cursor (Optional[FtWithCursor]): Requests a paged reply. See
                 `FtWithCursor`.
             local_only (Optional[bool]): Restricts the query to the local shard rather than fanning
-                out across the cluster. This is a valkey-search extension not present in RediSearch's
-                FT.HYBRID. LOCALONLY is accepted only before PARAMS on the wire, and the server rejects
+                out across the cluster. This is a valkey-search feature. LOCALONLY is accepted only before PARAMS on the wire, and the server rejects
                 it once PARAMS has been parsed. `to_args` always emits it before `params` and `clauses`,
                 so the order of the options does not affect it.
             timeout (Optional[int]): Overrides the timeout parameter of the module, in

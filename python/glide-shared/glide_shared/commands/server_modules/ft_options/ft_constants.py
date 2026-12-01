@@ -58,7 +58,6 @@ class FtCreateKeywords:
     WITHSUFFIXTRIE = "WITHSUFFIXTRIE"
     NOSUFFIXTRIE = "NOSUFFIXTRIE"
     WEIGHT = "WEIGHT"
-    NOHL = "NOHL"
 
 
 class FtSearchKeywords:

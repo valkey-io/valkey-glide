@@ -511,7 +511,6 @@ class FtCreateOptions:
         punctuation: Optional[TEncodable] = None,
         filter: Optional[TEncodable] = None,
         score_field: Optional[TEncodable] = None,
-        no_highlight: bool = False,
     ):
         """
         Initialize the FT.CREATE optional fields.
@@ -544,10 +543,6 @@ class FtCreateOptions:
                 `search.emulate-release` is 1.3.0 or later. Below that level the pair is omitted and
                 `default_score` reports the literal string "1". The scoring behavior is unaffected; only
                 FT.INFO's reporting is gated. Available since Valkey 9.1.0 and Valkey Search 1.3.0.
-            no_highlight (bool): Emits NOHL. valkey-search does not support highlighting, so the token
-                is accepted and the match result is discarded. The token is not stored for FT.INFO to
-                report. Implemented for wire compatibility with RediSearch clients. Available since Valkey
-                9.1.0 and Valkey Search 1.3.0.
         """
         self.data_type = data_type
         self.prefixes = prefixes
@@ -562,7 +557,6 @@ class FtCreateOptions:
         self.punctuation = punctuation
         self.filter = filter
         self.score_field = score_field
-        self.no_highlight = no_highlight
 
     def _validate_options(self) -> None:
         """Validate mutually exclusive options."""
@@ -621,6 +615,4 @@ class FtCreateOptions:
             args.extend([FtCreateKeywords.FILTER, self.filter])
         if self.score_field is not None:
             args.extend([FtCreateKeywords.SCORE_FIELD, self.score_field])
-        if self.no_highlight:
-            args.append(FtCreateKeywords.NOHL)
         return args

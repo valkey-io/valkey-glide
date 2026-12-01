@@ -1459,7 +1459,6 @@ class TestSyncFt:
         )
         assert ft.dropindex(glide_sync_client, index_skip) == OK
 
-        # SCORE — accepted for RediSearch interoperability (only 1.0 is valid).
         score_prefix = "{ft-create-score-" + str(uuid.uuid4()) + "}:"
         index_score = score_prefix + "index"
         assert (
@@ -3130,27 +3129,6 @@ class TestSyncFt:
         )
         assert result_past_end[0] == 10
         assert len(result_past_end) == 1
-
-        assert ft.dropindex(glide_sync_client, index) == OK
-
-    @pytest.mark.requires_search_1_3
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_ft_create_no_highlight(self, glide_sync_client: TSyncGlideClient):
-        prefix = "{ft-nohl-" + str(uuid.uuid4()) + "}:"
-        index = prefix + "index"
-
-        assert (
-            ft.create(
-                glide_sync_client,
-                index,
-                schema=[TextField("title")],
-                options=FtCreateOptions(
-                    data_type=DataType.HASH, prefixes=[prefix], no_highlight=True
-                ),
-            )
-            == OK
-        )
 
         assert ft.dropindex(glide_sync_client, index) == OK
 

@@ -1401,7 +1401,6 @@ class TestFt:
         )
         assert await ft.dropindex(glide_client, index_skip) == OK
 
-        # SCORE — accepted for RediSearch interoperability (only 1.0 is valid).
         score_prefix = "{ft-create-score-" + str(uuid.uuid4()) + "}:"
         index_score = score_prefix + "index"
         assert (
@@ -2959,27 +2958,6 @@ class TestFt:
         else:
             assert index_def[b"score_field"] == b"boost"
             assert b"default_score" in index_def
-
-        assert await ft.dropindex(glide_client, index) == OK
-
-    @pytest.mark.requires_search_1_3
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_ft_create_no_highlight(self, glide_client: TGlideClient):
-        prefix = "{ft-nohl-" + str(uuid.uuid4()) + "}:"
-        index = prefix + "index"
-
-        assert (
-            await ft.create(
-                glide_client,
-                index,
-                schema=[TextField("title")],
-                options=FtCreateOptions(
-                    data_type=DataType.HASH, prefixes=[prefix], no_highlight=True
-                ),
-            )
-            == OK
-        )
 
         assert await ft.dropindex(glide_client, index) == OK
 
