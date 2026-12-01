@@ -190,10 +190,8 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsRepliesWhenAPrimaryI
 	var timeoutErr *glide.TimeoutError
 	assert.ErrorAs(t, err, &timeoutErr)
 
-	result, err := client.InfoWithPartialResults(ctx, options.ClusterInfoOptions{})
+	replies, err := client.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
-	require.True(t, result.IsMultiValue())
-	replies := result.MultiValue()
 	assert.Len(t, replies, len(primaries))
 	assert.IsType(t, &glide.TimeoutError{}, replies[primaries[0]])
 	for _, address := range primaries[1:] {
@@ -201,15 +199,13 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsRepliesWhenAPrimaryI
 	}
 }
 
-func (suite *GlideTestSuite) TestInfoWithPartialResultsReturnsTheReplyOfASingleNode() {
-	t := suite.T()
-	result, err := suite.defaultClusterClient().InfoWithPartialResults(
+func (suite *GlideTestSuite) TestInfoWithPartialResultsRejectsAnOutOfRangeRoute() {
+	_, err := suite.defaultClusterClient().InfoWithPartialResults(
 		context.Background(),
-		options.ClusterInfoOptions{RouteOption: &options.RouteOption{Route: config.RandomRoute}},
+		options.InfoOptions{},
+		config.SimpleMultiNodeRoute(config.RandomRoute),
 	)
-	require.NoError(t, err)
-	assert.True(t, result.IsSingleValue())
-	assert.Contains(t, result.SingleValue(), "# Server")
+	assert.ErrorContains(suite.T(), err, "multi-node route")
 }
 
 func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeniedPrimary() {
@@ -245,9 +241,8 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeni
 	_, plainErr := denied.Info(ctx)
 	require.Error(t, plainErr)
 
-	result, err := denied.InfoWithPartialResults(ctx, options.ClusterInfoOptions{})
+	replies, err := denied.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
-	replies := result.MultiValue()
 	assert.Len(t, replies, len(primaries))
 	nodeErr, ok := replies[primaries[0]].(error)
 	require.True(t, ok, "%v", replies[primaries[0]])
@@ -290,9 +285,9 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsReturnsADisconnectErrorFo
 	_, err = admin.CustomCommandWithRoute(ctx, []string{"CLIENT", "KILL", "USER", username}, route)
 	require.NoError(t, err)
 
-	result, err := cutOff.InfoWithPartialResults(ctx, options.ClusterInfoOptions{})
+	replies, err := cutOff.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
-	assert.IsType(t, &glide.DisconnectError{}, result.MultiValue()[primaries[0]])
+	assert.IsType(t, &glide.DisconnectError{}, replies[primaries[0]])
 }
 
 func (suite *GlideTestSuite) TestClusterRegisterCustomClientInfoTag() {

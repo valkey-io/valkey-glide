@@ -57,16 +57,14 @@ func ExampleClusterClient_InfoWithOptions() {
 func ExampleClusterClient_InfoWithPartialResults() {
 	var client *ClusterClient = getExampleClusterClient() // example helper function
 
-	opts := options.ClusterInfoOptions{
-		InfoOptions: &options.InfoOptions{Sections: []constants.Section{constants.Cluster}},
-	}
+	opts := options.InfoOptions{Sections: []constants.Section{constants.Cluster}}
 
-	response, err := client.InfoWithPartialResults(context.Background(), opts)
+	response, err := client.InfoWithPartialResults(context.Background(), opts, nil)
 	if err != nil {
 		fmt.Println("Glide example failed with an error: ", err)
 	}
 
-	for address, reply := range response.MultiValue() {
+	for address, reply := range response {
 		switch reply := reply.(type) {
 		case *TimeoutError:
 			fmt.Println(address, "timed out")
