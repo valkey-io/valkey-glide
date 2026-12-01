@@ -2258,9 +2258,10 @@ where
         let expanded = Self::try_to_expand_initial_nodes(initial_nodes).await;
         let initial_nodes =
             prepare_initial_connection_addresses(expanded, params.address_resolver.as_deref());
+        let connection_types = initial_node_connection_types(&initial_nodes);
         let connections =
-            stream::iter(initial_nodes.iter().cloned())
-                .map(|(node_addr, socket_addr)| {
+            stream::iter(initial_nodes.iter().cloned().zip(connection_types))
+                .map(|((node_addr, socket_addr), connection_type)| {
                     let params: ClusterParams = params.clone();
                     let glide_connection_options = glide_connection_options.clone();
                     // set subscriptions to none, they will be applied upon the topology discovery
@@ -2285,7 +2286,7 @@ where
                             &ready_address,
                             params,
                             dial_socket_addr,
-                            RefreshConnectionType::AllConnections,
+                            connection_type,
                             None,
                             glide_connection_options,
                         )
@@ -4850,6 +4851,32 @@ where
     }
 }
 
+/// Picks the connections to open to each initial node.
+///
+/// A seed host name that resolves to several addresses becomes one initial node per address, and
+/// only the nodes found in the topology are kept. Those nodes get only a user connection, since a
+/// management connection to a node that is then dropped would be wasted; `refresh_slots` adds the
+/// management connection to each node it keeps. Any other seed is kept when it is in the topology,
+/// so it gets both connections at once.
+fn initial_node_connection_types(
+    initial_nodes: &[(String, Option<SocketAddr>)],
+) -> Vec<RefreshConnectionType> {
+    let mut nodes_per_seed: HashMap<&str, usize> = HashMap::new();
+    for (node_addr, _) in initial_nodes {
+        *nodes_per_seed.entry(node_addr.as_str()).or_default() += 1;
+    }
+    initial_nodes
+        .iter()
+        .map(|(node_addr, _)| {
+            if nodes_per_seed[node_addr.as_str()] > 1 {
+                RefreshConnectionType::OnlyUserConnection
+            } else {
+                RefreshConnectionType::AllConnections
+            }
+        })
+        .collect()
+}
+
 fn prepare_initial_connection_addresses(
     initial_nodes: Vec<(String, Option<SocketAddr>)>,
     resolver: Option<&dyn crate::types::AddressResolver>,
@@ -6794,6 +6821,31 @@ pub(super) mod refresh_task_resolution_tests {
         assert_eq!(candidates, vec![("127.0.0.1:6382".to_owned(), None)]);
         assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn only_seeds_with_several_addresses_get_user_only_connections() {
+        let node = |addr: &str, socket: Option<&str>| {
+            (
+                addr.to_owned(),
+                socket.map(|s| s.parse::<SocketAddr>().unwrap()),
+            )
+        };
+        let types = initial_node_connection_types(&[
+            node("localhost:6379", Some("[::1]:6379")),
+            node("10.0.0.1:6379", Some("10.0.0.1:6379")),
+            node("localhost:6379", Some("127.0.0.1:6379")),
+            node("unresolved:6379", None),
+        ]);
+        assert_eq!(
+            types,
+            vec![
+                RefreshConnectionType::OnlyUserConnection,
+                RefreshConnectionType::AllConnections,
+                RefreshConnectionType::OnlyUserConnection,
+                RefreshConnectionType::AllConnections,
+            ]
+        );
+    }
     // RecordingConnection uses process-wide gates because Connect has no test
     // context. Serialize the tests which exercise those gates and remove
     // permits left by a previous test before starting.
@@ -6977,6 +7029,58 @@ pub(super) mod refresh_task_resolution_tests {
             .collect();
         assert_eq!(keys, vec!["localhost:6379"]);
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn seed_with_several_addresses_gets_management_connection_when_kept() {
+        let addrs: Vec<SocketAddr> = match crate::aio::get_socket_addrs("localhost", 6379).await {
+            Ok(addrs) => addrs.collect(),
+            Err(_) => return,
+        };
+        if addrs.len() < 2 {
+            eprintln!("skipped: localhost doesn't resolve to several addresses");
+            return;
+        }
+        let params = ClusterParams::default_for_test(None);
+        let seeds = [
+            "redis://localhost:6379".into_connection_info().unwrap(),
+            "redis://10.0.0.1:6380".into_connection_info().unwrap(),
+        ];
+        let connection_map = ClusterConnInner::<RecordingConnection>::create_initial_connections(
+            &seeds,
+            &params,
+            GlideConnectionOptions::default(),
+        )
+        .await
+        .expect("initial connection should succeed");
+
+        // One node per address of `localhost`, with only a user connection; both connections
+        // to the seed with a single address.
+        assert_eq!(connection_map.0.len(), addrs.len() + 1);
+        let mut kept = None;
+        for entry in connection_map.0.iter() {
+            let has_management = entry.value().management_connection.is_some();
+            if entry.key() == "10.0.0.1:6380" {
+                assert!(has_management, "{}", entry.key());
+            } else {
+                assert!(!has_management, "{}", entry.key());
+                kept = Some((entry.key().clone(), entry.value().clone()));
+            }
+        }
+
+        // `refresh_slots` refreshes each node it keeps with `AllConnections`, which adds the
+        // missing management connection.
+        let (address, node) = kept.unwrap();
+        let node = get_or_create_conn(
+            &ReadyToDialAddress::new(address),
+            Some(node),
+            &params,
+            RefreshConnectionType::AllConnections,
+            GlideConnectionOptions::default(),
+        )
+        .await
+        .expect("refresh should succeed");
+        assert!(node.management_connection.is_some());
     }
 
     impl ConnectionLike for RecordingConnection {

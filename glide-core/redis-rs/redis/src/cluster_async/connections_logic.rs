@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 
 use futures::prelude::*;
 use futures_util::{future::BoxFuture, join};
-use tracing::warn;
+use tracing::{debug, warn};
 
 pub(crate) type ConnectionFuture<C> = futures::future::Shared<BoxFuture<'static, C>>;
 /// Cluster node for async connections
@@ -464,7 +464,10 @@ where
             match node.management_connection.clone() {
                 Some(connection) => check(connection.conn, timeout, "management").await,
                 None => {
-                    warn!("The management connection for node {} isn't set", address);
+                    // Expected for nodes created from a seed host name with several addresses, which
+                    // only get a user connection, and for nodes whose management connection failed,
+                    // which `failed_management_connection` has already warned about.
+                    debug!("The management connection for node {} isn't set", address);
                     true
                 }
             }

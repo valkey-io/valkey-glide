@@ -74,6 +74,7 @@
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
 * Python: offload `GlideClient.create()` off the event-loop thread ([#7814](https://github.com/valkey-io/valkey-glide/pull/7814))
 * Core: dial resolved addresses one at a time instead of racing them all ([#7929](https://github.com/valkey-io/valkey-glide/pull/7929))
+* Core: Cluster clients open only a user connection to each address of a seed host name that resolves to several addresses, and add the management connection to the seeds found in the topology ([#7881](https://github.com/valkey-io/valkey-glide/issues/7881))
 
 ### Breaking Changes
 
