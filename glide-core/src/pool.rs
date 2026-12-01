@@ -1590,6 +1590,10 @@ impl ScopePool {
         let mut mismatched: Vec<ScopedConnection> = Vec::new();
         let mut taken: Option<ScopedConnection> = None;
         while let Some(conn) = self.idle.pop_back() {
+            if conn.connection.is_closed() {
+                saturating_dec(&self.total_count);
+                continue;
+            }
             if conn.target == target && conn.state.selected_db != runtime_db {
                 taken = Some(conn);
                 break;
@@ -2250,6 +2254,25 @@ mod release_disposition_tests {
             1,
             "the evicted slot is freed; only the new reservation is counted"
         );
+    }
+
+    #[tokio::test]
+    async fn resync_evicts_a_closed_idle_connection() {
+        let mut pool = ScopePool::new(ScopePoolConfig::default(), Vec::new(), 7_680);
+        let (mut conn, peer) = fake_scoped_connection(ConnectionState::with_configured_db(1)).await;
+        conn.borrowed_at = None;
+        hang_up(&conn, peer).await;
+        pool.idle.push_back(conn);
+        pool.total_count.store(1, Ordering::Release);
+
+        let taken = pool.take_idle_for_resync(ScopeTarget::Standalone, 0);
+
+        assert!(
+            taken.is_none(),
+            "a closed idle connection must not be re-SELECTed"
+        );
+        assert!(pool.idle.is_empty());
+        assert_eq!(pool.total_count.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
