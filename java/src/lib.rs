@@ -540,18 +540,28 @@ struct RootSpan(Arc<glide_core::GlideSpan>);
 
 impl RootSpan {
     /// # Safety
-    /// `span_ptr` is 0 or a pointer from `createLeakedOtelSpan`, and the caller gives up its count.
+    /// `span_ptr` is 0, or comes from `Arc::into_raw` on an `Arc<GlideSpan>` (as
+    /// `createLeakedOtelSpan` does). The caller gives up that count and does not use the
+    /// pointer again.
     unsafe fn take(span_ptr: jlong) -> Option<Self> {
-        (span_ptr != 0
-            && unsafe { glide_core::GlideOpenTelemetry::is_span_pointer_valid(span_ptr as u64) })
-        .then(|| RootSpan(unsafe { Arc::from_raw(span_ptr as *const glide_core::GlideSpan) }))
+        // Checking 0 first keeps a call without a span out of the validator's warning log.
+        if span_ptr == 0
+            || !unsafe { glide_core::GlideOpenTelemetry::is_span_pointer_valid(span_ptr as u64) }
+        {
+            return None;
+        }
+        // SAFETY: the caller's contract above. Validation only rejects obviously bad values,
+        // so it must run before this, never after.
+        Some(RootSpan(unsafe {
+            Arc::from_raw(span_ptr as *const glide_core::GlideSpan)
+        }))
     }
 }
 
 impl Drop for RootSpan {
     fn drop(&mut self) {
-        // A second panic while unwinding aborts, and `GlideSpan::end` panics on a poisoned
-        // lock. The SDK span's own `Drop` ends it when this last owner goes away.
+        // While unwinding, skip `end`: it panics on a poisoned lock, and a second panic
+        // aborts. The SDK span ends itself when its last owner drops.
         if !std::thread::panicking() {
             self.0.end();
         }
@@ -3074,5 +3084,11 @@ mod tests {
     #[test]
     fn root_span_takes_nothing_from_a_null_pointer() {
         assert!(unsafe { RootSpan::take(0) }.is_none());
+    }
+
+    #[test]
+    fn root_span_takes_nothing_from_a_pointer_that_fails_validation() {
+        let misaligned: jlong = 0x1_0000_0001;
+        assert!(unsafe { RootSpan::take(misaligned) }.is_none());
     }
 }
