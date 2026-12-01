@@ -764,40 +764,6 @@ describe("GlideFt", () => {
                     }
                 });
 
-                it("FT.CREATE NOHL is accepted and the index resolves through FT.INFO", async () => {
-                    if (!capability) return;
-
-                    client = await GlideClusterClient.createClient(
-                        getClientConfigurationOption(
-                            cluster.getAddresses(),
-                            protocol,
-                        ),
-                    );
-                    const prefix = "{" + getRandomKey() + "}:";
-                    const indexName = prefix + "nohl_idx";
-
-                    await GlideFt.create(
-                        client,
-                        indexName,
-                        [{ type: "TEXT", name: "title" }],
-                        {
-                            dataType: "HASH",
-                            prefixes: [prefix],
-                            noHighlight: true,
-                        },
-                    );
-
-                    try {
-                        const info = (await GlideFt.info(
-                            client,
-                            indexName,
-                        )) as Record<string, unknown>;
-                        expect(String(info["index_name"])).toBe(indexName);
-                    } finally {
-                        await client.customCommand(["FT.DROPINDEX", indexName]);
-                    }
-                });
-
                 it("FT.AGGREGATE LOAD ... AS (LoadField) renames the column at >= 1.3.0, is rejected below it", async () => {
                     if (!capability) return;
 

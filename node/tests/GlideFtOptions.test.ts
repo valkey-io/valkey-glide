@@ -1060,13 +1060,12 @@ describe("GlideFt query option argv serialization", () => {
             },
         );
 
-        it("emits FILTER, SCORE_FIELD and NOHL", async () => {
+        it("emits FILTER and SCORE_FIELD", async () => {
             const { client, customCommand } = mockClient();
             const options: FtCreateOptions = {
                 dataType: "HASH",
                 filter: "@price > 0",
                 scoreField: "boost",
-                noHighlight: true,
             };
             await GlideFt.create(client, "idx", [], options);
             const args = customCommand.mock.calls[0][0] as string[];
@@ -1076,7 +1075,6 @@ describe("GlideFt query option argv serialization", () => {
                     "@price > 0",
                     "SCORE_FIELD",
                     "boost",
-                    "NOHL",
                 ]),
             );
         });

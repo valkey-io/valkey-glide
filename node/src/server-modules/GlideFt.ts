@@ -204,10 +204,6 @@ export class GlideFt {
             if (options.scoreField !== undefined) {
                 args.push("SCORE_FIELD", options.scoreField);
             }
-
-            if (options.noHighlight) {
-                args.push("NOHL");
-            }
         }
 
         args.push("SCHEMA");

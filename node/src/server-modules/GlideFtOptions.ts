@@ -202,12 +202,6 @@ export interface FtCreateOptions {
      * literal string "1" regardless of this option. The scoring behaviour itself is unaffected.
      */
     scoreField?: GlideString;
-    /**
-     * Emits `NOHL`. valkey-search does not support highlighting at all, so this is a genuine
-     * no-op on this engine; the token is accepted but not even stored for FT.INFO to report.
-     * Implemented for wire compatibility with RediSearch clients.
-     */
-    noHighlight?: boolean;
 }
 
 /** Additional parameters for {@link GlideFt.aggregate | FT.AGGREGATE} command. */
@@ -732,8 +726,7 @@ export interface FtHybridVsimArm {
     /**
      * The number of nearest neighbours to return. Confirmed live: optional on the wire --
      * omitting the whole KNN block (which happens when `k`, `efRuntime` and `shardKRatio` are
-     * all unset) defaults to 10, the same default RediSearch documents for FT.HYBRID's VSIM
-     * clause.
+     * all unset) defaults to 10.
      */
     k?: number;
     /**
@@ -747,8 +740,7 @@ export interface FtHybridVsimArm {
     /**
      * Tunes how much of `k` each shard returns during a cluster fanout. Confirmed live: parsed
      * and accepted but does not change query results, only how much work each shard does to
-     * produce them -- accepted here so a query written for RediSearch is not rejected by this
-     * client either.
+     * produce them.
      */
     shardKRatio?: number;
     /**
@@ -814,8 +806,7 @@ export interface FtHybridLinear {
  * alias (if any), a positional default `@__arm<i>_score`, and (for this SEARCH+VSIM two-arm
  * shape) `@__search_score` / `@__vector_score` specifically.
  *
- * This is a valkey-search extension not present in RediSearch's FT.HYBRID (included here anyway
- * rather than dropped).
+ * This is a valkey-search extension.
  */
 export interface FtHybridFunction {
     method: "FUNCTION";
@@ -880,8 +871,7 @@ export type FtHybridOptions = {
     withCursor?: FtWithCursor;
     /**
      * Restricts the query to the local shard rather than fanning out across the cluster. This is
-     * a valkey-search extension not present in RediSearch's FT.HYBRID (included here anyway
-     * rather than dropped). Confirmed live: LOCALONLY is accepted anywhere in this tail BEFORE
+     * a valkey-search extension. Confirmed live: LOCALONLY is accepted anywhere in this tail BEFORE
      * PARAMS (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument
      * `LOCALONLY`") once PARAMS has been parsed, regardless of what follows PARAMS. `GlideFt.hybrid`
      * always emits it before `params` and `clauses` (PARAMS always follows it immediately), so
