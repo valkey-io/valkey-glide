@@ -83,6 +83,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.logging.Level;
@@ -564,10 +565,10 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
     /** Convert a Jedis CompareCondition to GLIDE DelexOptions. */
     static DelexOptions convertCompareConditionToDelexOptions(CompareCondition condition) {
-        if (condition == null) {
-            throw new IllegalArgumentException("condition must not be null");
-        }
+        Objects.requireNonNull(condition, "condition");
         Object payload = condition.getPayload();
+        // Safe: CompareCondition can only be built by its valueEq/valueNe factories, which take a
+        // String or a byte[].
         GlideString value =
                 payload instanceof byte[]
                         ? GlideString.of((byte[]) payload)
@@ -578,7 +579,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             case VALUE_NOT_EQUAL:
                 return DelexOptions.onlyIfNotEqualTo(value);
             default:
-                throw new IllegalArgumentException("Unknown CompareCondition: " + condition);
+                throw new IllegalStateException("Unmapped CompareCondition: " + condition);
         }
     }
 

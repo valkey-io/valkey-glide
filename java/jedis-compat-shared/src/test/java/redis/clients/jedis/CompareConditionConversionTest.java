@@ -32,7 +32,7 @@ class CompareConditionConversionTest {
 
     @Test
     void nullsAreRejected() {
-        assertThrows(IllegalArgumentException.class, () -> args(null));
+        assertThrows(NullPointerException.class, () -> args(null));
         assertThrows(IllegalArgumentException.class, () -> CompareCondition.valueEq((String) null));
         assertThrows(IllegalArgumentException.class, () -> CompareCondition.valueNe((byte[]) null));
     }
