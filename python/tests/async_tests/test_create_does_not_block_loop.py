@@ -12,25 +12,22 @@ shared-pipe routing before the offload, with rollback on failure.
 """
 
 import socket
-import sys
 import threading
 import time
 from typing import Awaitable, Callable, List, Tuple
 
 import anyio
 import pytest
-from glide.glide_client import (
-    _FRAME_STRUCT,
-    _PUBSUB_SENTINEL,
-    GlideClient,
-    _client_registry,
-    _on_async_pipe_readable,
-)
+from glide.glide_client import GlideClient, _client_registry
 from glide_shared.config import (
     AdvancedGlideClientConfiguration,
+    AwsCredentials,
     GlideClientConfiguration,
+    IamAuthConfig,
     NodeAddress,
     ProtocolVersion,
+    ServerCredentials,
+    ServiceType,
     TlsAdvancedConfiguration,
 )
 from glide_shared.exceptions import ClosingError as GlideClosingError
@@ -77,18 +74,11 @@ def _slow_connect_config(port: int) -> GlideClientConfiguration:
     )
 
 
-def _refused_port_config() -> GlideClientConfiguration:
-    """Config pointing at a port the OS refuses immediately (no listener)."""
+def _refused_port() -> int:
+    """A local port with no listener, so connects are refused."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as socket_holder:
         socket_holder.bind(("127.0.0.1", 0))
-        refused_port = socket_holder.getsockname()[1]
-    return GlideClientConfiguration(
-        addresses=[NodeAddress("127.0.0.1", refused_port)],
-        protocol=ProtocolVersion.RESP3,
-        advanced_config=AdvancedGlideClientConfiguration(
-            connection_timeout=CONNECTION_TIMEOUT_MS
-        ),
-    )
+        return socket_holder.getsockname()[1]
 
 
 async def _measure_max_loop_gap(
@@ -351,124 +341,43 @@ class TestCancelledCreateDoesNotLeakConnection:
             listener.close()
 
 
-class _StubClient:
-    """Minimal client surface for shared-pipe routing tests.
+class TestCreateRegistersItsIdBeforeOffload:
+    @pytest.mark.parametrize("provider", [False, True], ids=["direct", "provider"])
+    async def test_create_routes_its_id_while_connecting_and_rolls_back(
+        self, provider
+    ):
+        """While native creation runs, the client id must already route on the
+        shared pipe, so startup frames are not freed as orphaned. A failed
+        create must remove the id again."""
+        before = set(_client_registry.keys())
+        seen: List[dict] = []
 
-    Only the attributes the frame handlers touch — no native client, no
-    loop: delivery falls through to inline handling and appends the message
-    to ``_pending_push_notifications``.
-    """
+        def resolver(host: str, port: int) -> Tuple[str, int]:
+            # Runs inside the native create call, before _setup_pipe. Holding
+            # the entries keeps the client alive, so a missed rollback shows.
+            seen.append({k: v for k, v in _client_registry.items() if k not in before})
+            return host, port
 
-    def __init__(self):
-        self._is_closed = False
-        self._loop = None
-        self._trio_token = None
-        self._pubsub_lock = threading.Lock()
-        self._pending_push_notifications = []
-
-        class _Config:
-            @staticmethod
-            def _get_pubsub_callback_and_context():
-                return (None, None)
-
-        self.config = _Config()
-
-
-def _inline_pubsub_message_payload(message: bytes, channel: bytes) -> bytes:
-    """Encode an inline PubSub Message frame payload.
-
-    Format: kind(4) msg_len(4) msg(...) ch_len(4) ch(...) pat_len(4) pat(...
-    — see ``glide_shared.ffi_helpers.parse_inline_pubsub``. kind 3 = Message.
-    """
-    return (
-        (3).to_bytes(4, sys.byteorder, signed=True)
-        + len(message).to_bytes(4, sys.byteorder)
-        + message
-        + len(channel).to_bytes(4, sys.byteorder)
-        + channel
-        + (0).to_bytes(4, sys.byteorder)
-    )
-
-
-class TestCreationRegistersRoutingBeforeOffload:
-    """The client id must route on the shared pipe before _setup_pipe runs.
-
-    Once native creation completes, startup frames for the id can reach the
-    pipe reader while a sibling client owns it; an id the reader does not
-    know gets its frames freed as orphaned. The fix registers the id before
-    the offload and rolls back on failure.
-    """
-
-    ROUTING_TEST_ID = 0x7C1D7E57
-
-    def test_startup_frame_for_registered_id_reaches_its_client(self):
-        """A PubSub frame for an id registered before _setup_pipe is
-        delivered to that client instead of being freed as orphaned."""
-        import os
-
-        module = sys.modules["glide.glide_client"]
-        original_read_fd = module._async_pipe_read_fd
-        original_write_fd = module._async_pipe_write_fd
-        original_remainder = module._pipe_remainder
-
-        stub = _StubClient()
-
-        read_fd, write_fd = -1, -1
-        try:
-            read_fd, write_fd = os.pipe()
-            os.set_blocking(read_fd, False)
-            module._async_pipe_read_fd = read_fd
-            module._async_pipe_write_fd = write_fd
-            module._pipe_remainder = b""
-
-            _client_registry[self.ROUTING_TEST_ID] = stub
-            payload = _inline_pubsub_message_payload(b"msg", b"chan")
-            frame = (
-                _FRAME_STRUCT.pack(
-                    self.ROUTING_TEST_ID, _PUBSUB_SENTINEL, len(payload), 0
-                )
-                + payload
-            )
-            os.write(write_fd, frame)
-            assert _on_async_pipe_readable(), "pipe reader consumed no frame"
-            assert len(stub._pending_push_notifications) == 1, (
-                "startup PubSub frame for the early-registered id was not "
-                "routed to its client — it would be freed as orphaned"
-            )
-            delivered = stub._pending_push_notifications[0]
-            assert delivered.message == b"msg"
-            assert delivered.channel == b"chan"
-        finally:
-            _client_registry.pop(self.ROUTING_TEST_ID, None)
-            module._async_pipe_read_fd = original_read_fd
-            module._async_pipe_write_fd = original_write_fd
-            module._pipe_remainder = original_remainder
-            for fd in (read_fd, write_fd):
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-
-    def test_failed_direct_create_rolls_back_its_registry_entry(self):
-        """A failed create must not leave a _client_registry entry behind.
-
-        Direct (credential-less) path — the provider-backed path shares the
-        same two-line registration/rollback in create(); local coverage of it
-        needs an IAM credential flow, which the CI integration tests run.
-        """
-        import anyio as _anyio
-        import glide.glide_client as module
-
-        keys_before = set(module._client_registry.keys())
-        config = _refused_port_config()
-
-        def attempt():
-            with pytest.raises((GlideClosingError, GlideConnectionError)):
-                _anyio.run(GlideClient.create, config)
-
-        attempt()
-        assert set(module._client_registry.keys()) == keys_before, (
-            "a failed create left its client id registered on the shared "
-            "pipe — startup frames would route to a dead client object"
+        iam = ServerCredentials(
+            username="iam-user",
+            iam_config=IamAuthConfig(
+                "cluster",
+                ServiceType.ELASTICACHE,
+                "us-east-1",
+                credential_provider=lambda: AwsCredentials("access", "secret"),
+            ),
         )
+        config = GlideClientConfiguration(
+            [NodeAddress("127.0.0.1", _refused_port())],
+            # IAM refuses plaintext before it connects.
+            use_tls=provider,
+            credentials=iam if provider else None,
+            address_resolver=resolver,
+            advanced_config=AdvancedGlideClientConfiguration(
+                connection_timeout=CONNECTION_TIMEOUT_MS
+            ),
+        )
+        with pytest.raises((GlideClosingError, GlideConnectionError)):
+            await GlideClient.create(config)
+        assert seen and len(seen[0]) == 1, "client id was not routable while connecting"
+        assert not set(seen[0]) & set(_client_registry.keys()), "failed create left its id"
