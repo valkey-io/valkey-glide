@@ -550,6 +550,7 @@ jobs:
               run: |
                   apk update
                   apk add bash git python3 jq
+                  git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
             - name: Checkout (via action)
               if: ${{ !(matrix.TARGET == 'aarch64-unknown-linux-musl') }}

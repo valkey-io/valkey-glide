@@ -560,6 +560,7 @@ jobs:
                     mkdir -p ~/.gradle
                     echo "org.gradle.java.installations.auto-download=false" >> ~/.gradle/gradle.properties
                   fi
+                  git config --global --add safe.directory "$GITHUB_WORKSPACE"
             # Replace `:` in the variable otherwise it can't be used in `upload-artifact`
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:

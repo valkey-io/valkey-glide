@@ -636,6 +636,12 @@ jobs:
               if: ${{matrix.host.TARGET == 'aarch64-unknown-linux-gnu' }}
               run: sudo chown -R "$USER:$USER" /home/ubuntu/action-runner-ilia/_work/valkey-glide
 
+            - name: Install git for musl
+              if: ${{ contains(matrix.host.TARGET, 'musl') }}
+              run: |
+                  apk add git
+                  git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
             - name: Checkout
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -645,12 +651,12 @@ jobs:
                   distribution: "temurin"
                   java-version: ${{ env.JAVA_VERSION }}
 
-            - name: Install git and Java for musl
+            - name: Install Java for musl
               if: ${{ contains(matrix.host.TARGET, 'musl') }}
               run: |
                   # Set environment variable to indicate container environment for Gradle
                   echo "GLIDE_CONTAINER_BUILD=true" >> "$GITHUB_ENV"
-                  apk add openjdk11 git bash curl
+                  apk add openjdk11 bash curl
                   export JAVA_HOME=/usr/lib/jvm/java-11-openjdk
                   # Create gradle user home and disable auto-download
                   mkdir -p ~/.gradle

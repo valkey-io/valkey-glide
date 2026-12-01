@@ -568,6 +568,7 @@ jobs:
               run: |
                   yum update
                   yum install -y git tar python3
+                  git config --global --add safe.directory "$GITHUB_WORKSPACE"
                   python3 -m ensurepip --upgrade
                   python3 -m pip install --upgrade pip
                   python3 -m pip install mypy-protobuf virtualenv
