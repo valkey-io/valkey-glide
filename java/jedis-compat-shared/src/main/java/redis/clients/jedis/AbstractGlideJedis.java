@@ -6,6 +6,7 @@ import static glide.utils.Java8Utils.createMap;
 import glide.api.GlideClient;
 import glide.api.models.GlideString;
 import glide.api.models.Script;
+import glide.api.models.commands.DelexOptions;
 import glide.api.models.commands.ExpireOptions;
 import glide.api.models.commands.GetExOptions;
 import glide.api.models.commands.InfoOptions.Section;
@@ -134,6 +135,7 @@ import redis.clients.jedis.resps.StreamInfo;
 import redis.clients.jedis.resps.StreamPendingEntry;
 import redis.clients.jedis.resps.StreamPendingSummary;
 import redis.clients.jedis.resps.Tuple;
+import redis.clients.jedis.util.CompareCondition;
 import redis.clients.jedis.util.GlideStringSetWrapper;
 import redis.clients.jedis.util.KeyValue;
 import redis.clients.jedis.util.Pool;
@@ -557,6 +559,26 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return ExpireOptions.NEW_EXPIRY_LESS_THAN_CURRENT;
             default:
                 throw new IllegalArgumentException("Unknown ExpiryOption: " + expiryOption);
+        }
+    }
+
+    /** Convert a Jedis CompareCondition to GLIDE DelexOptions. */
+    static DelexOptions convertCompareConditionToDelexOptions(CompareCondition condition) {
+        if (condition == null) {
+            throw new IllegalArgumentException("condition must not be null");
+        }
+        Object payload = condition.getPayload();
+        GlideString value =
+                payload instanceof byte[]
+                        ? GlideString.of((byte[]) payload)
+                        : GlideString.of((String) payload);
+        switch (condition.getCondition()) {
+            case VALUE_EQUAL:
+                return DelexOptions.onlyIfEqualTo(value);
+            case VALUE_NOT_EQUAL:
+                return DelexOptions.onlyIfNotEqualTo(value);
+            default:
+                throw new IllegalArgumentException("Unknown CompareCondition: " + condition);
         }
     }
 
@@ -1595,6 +1617,44 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                     GlideString[] glideKeys = convertToGlideStringArray(keys);
                     return glideClient.del(glideKeys).get();
                 });
+    }
+
+    /**
+     * Conditionally delete a string key, based on a comparison with its current value.
+     *
+     * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
+     * @param key the key to delete
+     * @param condition the condition that the current value must satisfy for the key to be deleted
+     * @return 1 if the key was deleted, 0 otherwise
+     * @since Valkey 9.2.0
+     */
+    public long delex(String key, CompareCondition condition) {
+        return executeCommandWithGlide(
+                "DELEX",
+                () ->
+                        glideClient.delex(key, convertCompareConditionToDelexOptions(condition)).get()
+                                ? 1L
+                                : 0L);
+    }
+
+    /**
+     * Conditionally delete a string key, based on a comparison with its current value.
+     *
+     * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
+     * @param key the key to delete
+     * @param condition the condition that the current value must satisfy for the key to be deleted
+     * @return 1 if the key was deleted, 0 otherwise
+     * @since Valkey 9.2.0
+     */
+    public long delex(final byte[] key, CompareCondition condition) {
+        return executeCommandWithGlide(
+                "DELEX",
+                () ->
+                        glideClient
+                                        .delex(GlideString.of(key), convertCompareConditionToDelexOptions(condition))
+                                        .get()
+                                ? 1L
+                                : 0L);
     }
 
     /**
