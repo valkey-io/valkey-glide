@@ -621,6 +621,21 @@ where
     }))
 }
 
+/// Resolves `host` and returns its addresses in dial order, with the delay between attempts to
+/// them. The time spent resolving counts against `connection_timeout`, so the delay is computed
+/// from what is left of it.
+async fn resolve_for_dial(
+    host: &str,
+    port: u16,
+    connection_timeout: Option<Duration>,
+) -> RedisResult<(Vec<SocketAddr>, Duration)> {
+    let started = ::tokio::time::Instant::now();
+    let socket_addrs = interleave_address_families(get_socket_addrs(host, port).await?);
+    let remaining = connection_timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+    let delay = connection_attempt_delay(remaining, socket_addrs.len());
+    Ok((socket_addrs, delay))
+}
+
 /// Logs the creation of a connection, including its type, the node, and optionally its IP address.
 fn log_conn_creation<T>(conn_type: &str, node: T, ip: Option<IpAddr>)
 where
@@ -649,8 +664,7 @@ pub(crate) async fn connect_simple<T: RedisRuntime>(
                     Some(socket_addr.ip()),
                 ));
             }
-            let socket_addrs = interleave_address_families(get_socket_addrs(host, port).await?);
-            let delay = connection_attempt_delay(connection_timeout, socket_addrs.len());
+            let (socket_addrs, delay) = resolve_for_dial(host, port, connection_timeout).await?;
             connect_staggered(socket_addrs, delay, |socket_addr| {
                 log_conn_creation("TCP", format!("{host}:{port}"), Some(socket_addr.ip()));
                 async move {
@@ -676,8 +690,7 @@ pub(crate) async fn connect_simple<T: RedisRuntime>(
                     Some(socket_addr.ip()),
                 ));
             }
-            let socket_addrs = interleave_address_families(get_socket_addrs(host, port).await?);
-            let delay = connection_attempt_delay(connection_timeout, socket_addrs.len());
+            let (socket_addrs, delay) = resolve_for_dial(host, port, connection_timeout).await?;
             connect_staggered(socket_addrs, delay, |socket_addr| {
                 log_conn_creation(
                     "TCP with TLS",
