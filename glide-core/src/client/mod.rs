@@ -709,6 +709,23 @@ impl std::ops::Deref for Client {
     }
 }
 
+/// Counts a request timeout in `glide.timeout_errors`, if telemetry is initialized.
+fn record_timeout_error() {
+    if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
+        log_error(
+            "OpenTelemetry:timeout_error",
+            format!("Failed to record timeout error: {e}"),
+        );
+    }
+}
+
+/// Counts `result` in `glide.timeout_errors` if it failed by timing out.
+fn record_if_timed_out<T>(result: &RedisResult<T>) {
+    if matches!(result, Err(e) if e.is_timeout()) {
+        record_timeout_error();
+    }
+}
+
 async fn run_with_timeout<T>(
     timeout: Option<Duration>,
     future: impl futures::Future<Output = RedisResult<T>> + Send,
@@ -717,13 +734,7 @@ async fn run_with_timeout<T>(
         Some(duration) => match tokio::time::timeout(duration, future).await {
             Ok(result) => result,
             Err(_) => {
-                // Record timeout error metric if telemetry is initialized
-                if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                    log_error(
-                        "OpenTelemetry:timeout_error",
-                        format!("Failed to record timeout error: {e}"),
-                    );
-                }
+                record_timeout_error();
                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
             }
         },
@@ -1874,7 +1885,9 @@ impl Client {
                 );
 
                 tokio::pin!(execute);
-                tokio::select! {
+                // The connection's response timeout runs alongside the watchdog with the same duration,
+                // and can fire first: count the timeout whichever timer noticed it.
+                let result = tokio::select! {
                     result = &mut execute => {
                         // Record latency into per-client tracker
                         if !is_blocking_cmd {
@@ -1955,17 +1968,13 @@ impl Client {
                                     2,
                                     event.to_string()
                                 );
-                                if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                                    log_error(
-                                        "OpenTelemetry:timeout_error",
-                                        format!("Failed to record timeout error: {e}"),
-                                    );
-                                }
                                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
                             }
                         }
                     }
-                }
+                };
+                record_if_timed_out(&result);
+                result
             }
             None => {
                 let execute = Self::execute_command_owned(
@@ -1998,11 +2007,8 @@ impl Client {
             {
                 self.unresettable.store(true, Ordering::Release);
             }
-            if timed_out && let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                log_error(
-                    "OpenTelemetry:timeout_error",
-                    format!("Failed to record timeout error: {e}"),
-                );
+            if timed_out {
+                record_timeout_error();
             }
             failure
         } else {
@@ -2142,14 +2148,13 @@ impl Client {
         // Send with timeout
         let raw_value = match request_timeout {
             Some(duration) => {
-                match tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
-                    .await
-                {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-                    }
-                }
+                // The command's own response timeout can fail it before this timer does.
+                let result =
+                    tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
+                        .await
+                        .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()));
+                record_if_timed_out(&result);
+                result?
             }
             None => connection.send_packed_command(&cmd_to_send).await?,
         };
