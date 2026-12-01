@@ -252,7 +252,7 @@ class CompressionConfiguration:
     Compression is NOT compatible with commands that manipulate or compare string data on the server side:
     - String manipulation: APPEND, GETRANGE, LCS, SETRANGE, STRLEN, SUBSTR
     - Value comparison: DELEX, DELIFEQ, and SET with IFEQ or IFNE
-    - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
+    - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT, INCREX
     - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
 
     Using these commands with compressed values will result in incorrect behavior or errors.

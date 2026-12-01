@@ -1645,6 +1645,46 @@ class TestCompressionIncompatibleCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_increx_custom_command_rejected(
+        self,
+        compression_client: TGlideClient,
+    ):
+        # INCREX has no typed wrapper. The rejection is client-side, so no
+        # minimum server version is required.
+        with pytest.raises(Exception) as exc_info:
+            await compression_client.custom_command(["INCREX", "key"])
+        assert_incompatible(exc_info)
+        assert "INCREX" in str(exc_info.value)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("is_atomic", [True, False])
+    async def test_increx_custom_command_batch_rejected(
+        self,
+        compression_client: TGlideClient,
+        is_atomic: bool,
+    ):
+        batch = (
+            Batch(is_atomic=is_atomic)
+            if isinstance(compression_client, GlideClient)
+            else ClusterBatch(is_atomic=is_atomic)
+        )
+        batch.custom_command(["INCREX", "key"])
+
+        with pytest.raises(Exception) as exc_info:
+            if isinstance(compression_client, GlideClient):
+                await cast(GlideClient, compression_client).exec(
+                    cast(Batch, batch), raise_on_error=True
+                )
+            else:
+                await cast(GlideClusterClient, compression_client).exec(
+                    cast(ClusterBatch, batch), raise_on_error=True
+                )
+        assert_incompatible(exc_info)
+        assert "INCREX" in str(exc_info.value)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize(
         "method, args, expected, min_version", INCOMPATIBLE_COMMANDS
     )

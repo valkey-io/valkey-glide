@@ -4,7 +4,7 @@ mod pool;
 
 use glide_core::client::{MonitorClient, MonitorLine, MonitorLineCallback, NodeAddress, TlsMode};
 use glide_core::cluster_scan_container::get_cluster_scan_cursor;
-use glide_core::compression::process_command_args_for_compression;
+use glide_core::compression::{CommandCompressionBehavior, process_command_args_for_compression};
 use glide_core::connection_request;
 use glide_core::errors::{RequestErrorType, error_message, error_type};
 use glide_core::otel_db_semantics::{set_db_attributes, set_db_batch_attributes};
@@ -522,37 +522,22 @@ fn process_command_for_compression(
     }
 
     let command_name = &all_args[0];
-    let command_str = String::from_utf8_lossy(command_name).to_uppercase();
-    let request_type = match command_str.as_str() {
-        "APPEND" => RequestType::Append,
-        "BITCOUNT" => RequestType::BitCount,
-        "BITFIELD" => RequestType::BitField,
-        "BITFIELD_RO" => RequestType::BitFieldReadOnly,
-        "BITOP" => RequestType::BitOp,
-        "BITPOS" => RequestType::BitPos,
-        "DECR" => RequestType::Decr,
-        "DECRBY" => RequestType::DecrBy,
-        "DELEX" => RequestType::DelEx,
-        "DELIFEQ" => RequestType::DelIfEq,
-        "GETBIT" => RequestType::GetBit,
-        "GETRANGE" => RequestType::GetRange,
-        "GETSET" => RequestType::GetSet,
-        "INCR" => RequestType::Incr,
-        "INCRBY" => RequestType::IncrBy,
-        "INCRBYFLOAT" => RequestType::IncrByFloat,
-        "LCS" => RequestType::LCS,
-        "MSET" => RequestType::MSet,
-        "MSETNX" => RequestType::MSetNX,
-        "PSETEX" => RequestType::PSetEx,
-        "SET" => RequestType::Set,
-        "SETBIT" => RequestType::SetBit,
-        "SETEX" => RequestType::SetEx,
-        "SETNX" => RequestType::SetNX,
-        "SETRANGE" => RequestType::SetRange,
-        "STRLEN" => RequestType::Strlen,
-        "SUBSTR" => RequestType::Substr,
-        _ => return Ok(()),
+    // Core's RequestType::from_command_name is the single source of truth for
+    // compression-relevant command names.
+    let command_str = String::from_utf8_lossy(command_name);
+    let request_type = match RequestType::from_command_name(&command_str) {
+        Some(request_type) => request_type,
+        None => return Ok(()),
     };
+
+    // GET, GETDEL, GETEX and MGET only decompress their reply, so there are no arguments to
+    // compress; return early so the original Cmd (and its span) is not rebuilt.
+    if matches!(
+        request_type.compression_behavior(),
+        CommandCompressionBehavior::DecompressValues
+    ) {
+        return Ok(());
+    }
 
     let mut args: Vec<Vec<u8>> = all_args[1..].to_vec();
     process_command_args_for_compression(&mut args, request_type, compression_manager_ref)?;
