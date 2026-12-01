@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	glide "github.com/valkey-io/valkey-glide/go/v2"
 	"github.com/valkey-io/valkey-glide/go/v2/config"
+	"github.com/valkey-io/valkey-glide/go/v2/interfaces"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 	"github.com/valkey-io/valkey-glide/go/v2/pipeline"
 )
@@ -1203,264 +1204,83 @@ func (suite *GlideTestSuite) TestCompressionSetNXViaCustomCommand() {
 // Incompatible Commands Tests
 // ============================================================================
 
-func (suite *GlideTestSuite) TestCompressionAppendIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("append_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "initial_value")
-	assert.NoError(t, err)
-
-	// APPEND should fail with compression enabled
-	_, err = client.Append(context.Background(), key, "_appended")
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionGetRangeIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("getrange_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, generateCompressibleText(1024))
-	assert.NoError(t, err)
-
-	// GETRANGE should fail with compression enabled
-	_, err = client.GetRange(context.Background(), key, 0, 10)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionSetRangeIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("setrange_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, generateCompressibleText(1024))
-	assert.NoError(t, err)
-
-	// SETRANGE should fail with compression enabled
-	_, err = client.SetRange(context.Background(), key, 5, "replacement")
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionStrlenIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("strlen_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, generateCompressibleText(1024))
-	assert.NoError(t, err)
-
-	// STRLEN should fail with compression enabled
-	_, err = client.Strlen(context.Background(), key)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionIncrIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("incr_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "100")
-	assert.NoError(t, err)
-
-	// INCR should fail with compression enabled
-	_, err = client.Incr(context.Background(), key)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionIncrByIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("incrby_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "100")
-	assert.NoError(t, err)
-
-	// INCRBY should fail with compression enabled
-	_, err = client.IncrBy(context.Background(), key, 10)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionIncrByFloatIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("incrbyfloat_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "100.5")
-	assert.NoError(t, err)
-
-	// INCRBYFLOAT should fail with compression enabled
-	_, err = client.IncrByFloat(context.Background(), key, 0.5)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionDecrIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("decr_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "100")
-	assert.NoError(t, err)
-
-	// DECR should fail with compression enabled
-	_, err = client.Decr(context.Background(), key)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionDecrByIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("decrby_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "100")
-	assert.NoError(t, err)
-
-	// DECRBY should fail with compression enabled
-	_, err = client.DecrBy(context.Background(), key, 10)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionGetBitIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("getbit_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "test_value")
-	assert.NoError(t, err)
-
-	// GETBIT should fail with compression enabled
-	_, err = client.GetBit(context.Background(), key, 0)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionSetBitIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("setbit_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "test_value")
-	assert.NoError(t, err)
-
-	// SETBIT should fail with compression enabled
-	_, err = client.SetBit(context.Background(), key, 0, 1)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionBitCountIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("bitcount_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "test_value")
-	assert.NoError(t, err)
-
-	// BITCOUNT should fail with compression enabled
-	_, err = client.BitCount(context.Background(), key)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
-}
-
-func (suite *GlideTestSuite) TestCompressionBitPosIncompatible() {
-	client := suite.compressionClient()
-	defer client.Close()
-
-	t := suite.T()
-
-	key := fmt.Sprintf("bitpos_test_%s", randomString(8))
-	_, err := client.Set(context.Background(), key, "test_value")
-	assert.NoError(t, err)
-
-	// BITPOS should fail with compression enabled
-	_, err = client.BitPos(context.Background(), key, 1)
-	assert.Error(t, err)
-	errMsg := strings.ToLower(err.Error())
-	assert.True(t, strings.Contains(errMsg, "incompatible") || strings.Contains(errMsg, "compression"),
-		"Error should mention incompatibility: %v", err)
-
-	client.Del(context.Background(), []string{key})
+func (suite *GlideTestSuite) TestCompressionIncompatibleCommands() {
+	ctx := context.Background()
+	type client = interfaces.BaseClientCommands
+	errOf := func(_ any, err error) error { return err }
+
+	// Commands that are incompatible with compression, called on a key that does not need to exist.
+	incompatibleCommands := []struct {
+		name string
+		call func(c client) error
+	}{
+		{name: "Append", call: func(c client) error {
+			return errOf(c.Append(ctx, "key", "0"))
+		}},
+		{name: "BitCount", call: func(c client) error {
+			return errOf(c.BitCount(ctx, "key"))
+		}},
+		{name: "BitPos", call: func(c client) error {
+			return errOf(c.BitPos(ctx, "key", 1))
+		}},
+		{name: "Decr", call: func(c client) error {
+			return errOf(c.Decr(ctx, "key"))
+		}},
+		{name: "DecrBy", call: func(c client) error {
+			return errOf(c.DecrBy(ctx, "key", 5))
+		}},
+		{name: "DelEx", call: func(c client) error {
+			return errOf(c.DelEx(ctx, "key", options.NewDelexOptionsOnlyIfEquals("10")))
+		}},
+		{name: "DelIfEq", call: func(c client) error {
+			return errOf(c.DelIfEq(ctx, "key", "10"))
+		}},
+		{name: "GetBit", call: func(c client) error {
+			return errOf(c.GetBit(ctx, "key", 0))
+		}},
+		{name: "GetRange", call: func(c client) error {
+			return errOf(c.GetRange(ctx, "key", 0, 0))
+		}},
+		{name: "Incr", call: func(c client) error {
+			return errOf(c.Incr(ctx, "key"))
+		}},
+		{name: "IncrBy", call: func(c client) error {
+			return errOf(c.IncrBy(ctx, "key", 5))
+		}},
+		{name: "IncrByFloat", call: func(c client) error {
+			return errOf(c.IncrByFloat(ctx, "key", 0.5))
+		}},
+		{name: "SetBit", call: func(c client) error {
+			return errOf(c.SetBit(ctx, "key", 0, 1))
+		}},
+		{name: "SetIfEq", call: func(c client) error {
+			return errOf(c.SetWithOptions(ctx, "key", "20", *options.NewSetOptions().SetOnlyIfEquals("10")))
+		}},
+		{name: "SetIfNe", call: func(c client) error {
+			return errOf(c.SetWithOptions(ctx, "key", "20", *options.NewSetOptions().SetOnlyIfNotEquals("20")))
+		}},
+		{name: "SetRange", call: func(c client) error {
+			return errOf(c.SetRange(ctx, "key", 1, "5"))
+		}},
+		{name: "Strlen", call: func(c client) error {
+			return errOf(c.Strlen(ctx, "key"))
+		}},
+	}
+
+	clients := map[string]client{
+		"standalone": suite.compressionClient(),
+		"cluster":    suite.compressionClusterClient(),
+	}
+
+	for clientName, c := range clients {
+		defer c.Close()
+
+		for _, command := range incompatibleCommands {
+			suite.T().Run(clientName+"/"+command.name, func(t *testing.T) {
+				assert.ErrorContains(t, command.call(c), "incompatible with compression")
+			})
+		}
+	}
 }
 
 func (suite *GlideTestSuite) TestCompressionIncompatibleCommandsWorkWithoutCompression() {
@@ -1468,73 +1288,139 @@ func (suite *GlideTestSuite) TestCompressionIncompatibleCommandsWorkWithoutCompr
 
 	t := suite.T()
 
+	ctx := context.Background()
 	key := fmt.Sprintf("no_compression_test_%s", randomString(8))
+	var err error
 
-	// Set initial value
-	_, err := client.Set(context.Background(), key, "100")
-	assert.NoError(t, err)
-
-	// All these commands should work without compression
-	// INCR
-	incrResult, err := client.Incr(context.Background(), key)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(101), incrResult)
-
-	// INCRBY
-	incrByResult, err := client.IncrBy(context.Background(), key, 10)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(111), incrByResult)
-
-	// DECR
-	decrResult, err := client.Decr(context.Background(), key)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(110), decrResult)
-
-	// DECRBY
-	decrByResult, err := client.DecrBy(context.Background(), key, 10)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(100), decrByResult)
-
-	// STRLEN
-	_, err = client.Set(context.Background(), key, "hello")
-	assert.NoError(t, err)
-	strlenResult, err := client.Strlen(context.Background(), key)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(5), strlenResult)
+	// All these commands should work without compression.
+	// Each command runs against the key set to "10".
 
 	// APPEND
-	appendResult, err := client.Append(context.Background(), key, " world")
+	_, err = client.Set(ctx, key, "10")
 	assert.NoError(t, err)
-	assert.Equal(t, int64(11), appendResult)
-
-	// GETRANGE
-	getrangeResult, err := client.GetRange(context.Background(), key, 0, 4)
+	appendResult, err := client.Append(ctx, key, "0")
 	assert.NoError(t, err)
-	assert.Equal(t, "hello", getrangeResult)
-
-	// SETRANGE
-	setrangeResult, err := client.SetRange(context.Background(), key, 6, "WORLD")
-	assert.NoError(t, err)
-	assert.Equal(t, int64(11), setrangeResult)
-
-	// GETBIT
-	_, err = client.Set(context.Background(), key, "\x00")
-	assert.NoError(t, err)
-	getbitResult, err := client.GetBit(context.Background(), key, 0)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(0), getbitResult)
-
-	// SETBIT
-	setbitResult, err := client.SetBit(context.Background(), key, 0, 1)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(0), setbitResult)
+	assert.Equal(t, int64(3), appendResult)
 
 	// BITCOUNT
-	bitcountResult, err := client.BitCount(context.Background(), key)
+	_, err = client.Set(ctx, key, "10")
 	assert.NoError(t, err)
-	assert.GreaterOrEqual(t, bitcountResult, int64(0))
+	bitCountResult, err := client.BitCount(ctx, key)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(5), bitCountResult)
 
-	client.Del(context.Background(), []string{key})
+	// BITPOS
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	bitPosResult, err := client.BitPos(ctx, key, 1)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(2), bitPosResult)
+
+	// DECR
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	decrResult, err := client.Decr(ctx, key)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(9), decrResult)
+
+	// DECRBY
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	decrByResult, err := client.DecrBy(ctx, key, 5)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(5), decrByResult)
+
+	// GETBIT
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	getBitResult, err := client.GetBit(ctx, key, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(0), getBitResult)
+
+	// GETRANGE
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	getRangeResult, err := client.GetRange(ctx, key, 0, 0)
+	assert.NoError(t, err)
+	assert.Equal(t, "1", getRangeResult)
+
+	// INCR
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	incrResult, err := client.Incr(ctx, key)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(11), incrResult)
+
+	// INCRBY
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	incrByResult, err := client.IncrBy(ctx, key, 5)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(15), incrByResult)
+
+	// INCRBYFLOAT
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	incrByFloatResult, err := client.IncrByFloat(ctx, key, 0.5)
+	assert.NoError(t, err)
+	assert.Equal(t, float64(10.5), incrByFloatResult)
+
+	// SETBIT
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	setBitResult, err := client.SetBit(ctx, key, 0, 1)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(0), setBitResult)
+
+	// SETRANGE
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	setRangeResult, err := client.SetRange(ctx, key, 1, "5")
+	assert.NoError(t, err)
+	assert.Equal(t, int64(2), setRangeResult)
+
+	// STRLEN
+	_, err = client.Set(ctx, key, "10")
+	assert.NoError(t, err)
+	strlenResult, err := client.Strlen(ctx, key)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(2), strlenResult)
+
+	if compareServerVersions(suite.serverVersion, "8.1.0") >= 0 {
+		// SET with IFEQ
+		_, err = client.Set(ctx, key, "10")
+		assert.NoError(t, err)
+		setIfEqResult, err := client.SetWithOptions(ctx, key, "20", *options.NewSetOptions().SetOnlyIfEquals("10"))
+		assert.NoError(t, err)
+		assert.Equal(t, "OK", setIfEqResult.Value())
+	}
+
+	if compareServerVersions(suite.serverVersion, "9.0.0") >= 0 {
+		// DELIFEQ
+		_, err = client.Set(ctx, key, "10")
+		assert.NoError(t, err)
+		delIfEqResult, err := client.DelIfEq(ctx, key, "10")
+		assert.NoError(t, err)
+		assert.True(t, delIfEqResult)
+	}
+
+	if compareServerVersions(suite.serverVersion, "9.2.0") >= 0 {
+		// DELEX
+		_, err = client.Set(ctx, key, "10")
+		assert.NoError(t, err)
+		delExResult, err := client.DelEx(ctx, key, options.NewDelexOptionsOnlyIfEquals("10"))
+		assert.NoError(t, err)
+		assert.True(t, delExResult)
+
+		// SET with IFNE
+		_, err = client.Set(ctx, key, "10")
+		assert.NoError(t, err)
+		setIfNeResult, err := client.SetWithOptions(ctx, key, "20", *options.NewSetOptions().SetOnlyIfNotEquals("20"))
+		assert.NoError(t, err)
+		assert.Equal(t, "OK", setIfNeResult.Value())
+	}
+
+	client.Del(ctx, []string{key})
 }
 
 // ============================================================================

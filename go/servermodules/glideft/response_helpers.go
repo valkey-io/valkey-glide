@@ -5,6 +5,7 @@ package glideft
 import (
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/valkey-io/valkey-glide/go/v2/models"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
@@ -93,6 +94,7 @@ func parseFtSearchResponse(
 	err error,
 	withSortKeys bool,
 	opts *options.FtSearchOptions,
+	query string,
 ) (models.FtSearchResult, error) {
 	if err != nil {
 		return models.FtSearchResult{}, err
@@ -100,6 +102,8 @@ func parseFtSearchResponse(
 	if result == nil {
 		return models.FtSearchResult{}, nil
 	}
+
+	withScores := opts != nil && opts.WithScores
 
 	arr, ok := result.([]any)
 	if !ok {
@@ -128,36 +132,86 @@ func parseFtSearchResponse(
 
 	docs := make([]models.FtSearchDocument, 0, len(docsMap))
 	for key, val := range docsMap {
-		doc := models.FtSearchDocument{Key: key}
-
-		if withSortKeys {
-			pair, ok := val.([]any)
-			if !ok || len(pair) < 2 {
-				return models.FtSearchResult{}, fmt.Errorf(
-					"expected [sortKey, fieldMap] for WITHSORTKEYS doc %q, got %T", key, val,
-				)
-			}
-			if sk, ok := pair[0].(string); ok {
-				doc.SortKey = sk
-			}
-			if fm, ok := pair[1].(map[string]any); ok {
-				doc.Fields = fm
-			} else {
-				doc.Fields = map[string]any{}
-			}
-		} else {
-			if fm, ok := val.(map[string]any); ok {
-				doc.Fields = fm
-			} else {
-				doc.Fields = map[string]any{}
-			}
+		doc, err := parseFtSearchDocumentValue(key, val, withScores, withSortKeys)
+		if err != nil {
+			return models.FtSearchResult{}, err
 		}
-
 		docs = append(docs, doc)
 	}
 
-	sortDocuments(docs, opts, withSortKeys)
+	sortDocuments(docs, opts, withSortKeys, query)
 	return models.FtSearchResult{TotalResults: count, Documents: docs}, nil
+}
+
+func parseFtSearchDocumentValue(key string, val any, withScores, withSortKeys bool) (models.FtSearchDocument, error) {
+	doc := models.FtSearchDocument{Key: key}
+
+	if !withScores && !withSortKeys {
+		if fm, ok := val.(map[string]any); ok {
+			doc.Fields = fm
+		} else {
+			doc.Fields = map[string]any{}
+		}
+		return doc, nil
+	}
+
+	tuple, ok := val.([]any)
+	if !ok {
+		return models.FtSearchDocument{}, fmt.Errorf(
+			"expected a tuple-shaped value for doc %q (WithScores=%v, WithSortKeys=%v), got %T",
+			key, withScores, withSortKeys, val,
+		)
+	}
+
+	switch len(tuple) {
+	case 2:
+		if withScores {
+			score, err := parseFtScore(key, tuple[0])
+			if err != nil {
+				return models.FtSearchDocument{}, err
+			}
+			doc.Score = &score
+		} else if sk, ok := tuple[0].(string); ok {
+			doc.SortKey = sk
+		}
+		if fm, ok := tuple[1].(map[string]any); ok {
+			doc.Fields = fm
+		} else {
+			doc.Fields = map[string]any{}
+		}
+	case 3:
+		score, err := parseFtScore(key, tuple[0])
+		if err != nil {
+			return models.FtSearchDocument{}, err
+		}
+		doc.Score = &score
+		if sk, ok := tuple[1].(string); ok {
+			doc.SortKey = sk
+		}
+		if fm, ok := tuple[2].(map[string]any); ok {
+			doc.Fields = fm
+		} else {
+			doc.Fields = map[string]any{}
+		}
+	default:
+		return models.FtSearchDocument{}, fmt.Errorf(
+			"unexpected tuple length %d for doc %q (WithScores=%v, WithSortKeys=%v)",
+			len(tuple), key, withScores, withSortKeys,
+		)
+	}
+	return doc, nil
+}
+
+func parseFtScore(key string, v any) (float64, error) {
+	s, ok := v.(string)
+	if !ok {
+		return 0, fmt.Errorf("unexpected score type for doc %q: %T, expected string", key, v)
+	}
+	score, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, fmt.Errorf("unparseable score %q for doc %q: %w", s, key, err)
+	}
+	return score, nil
 }
 
 // parseFtAggregateResponse parses the generic response from FT.AGGREGATE.
@@ -187,4 +241,35 @@ func parseFtAggregateResponse(result any, err error) ([]map[string]any, error) {
 		results = append(results, m)
 	}
 	return results, nil
+}
+
+func parseCursorWrappedAggregateResponse(result any, err error) ([]map[string]any, int64, error) {
+	if err != nil {
+		return nil, 0, err
+	}
+	if result == nil {
+		return nil, 0, errors.New("unexpected WITHCURSOR response: nil")
+	}
+
+	arr, ok := result.([]any)
+	if !ok {
+		return nil, 0, fmt.Errorf("unexpected WITHCURSOR response type: %T, expected []any", result)
+	}
+	if len(arr) != 2 {
+		return nil, 0, fmt.Errorf(
+			"unexpected WITHCURSOR response: expected a 2-element [rows, cursorId] array, got %d elements",
+			len(arr),
+		)
+	}
+
+	cursorID, ok := arr[1].(int64)
+	if !ok {
+		return nil, 0, fmt.Errorf("unexpected WITHCURSOR cursorId type: %T, expected int64", arr[1])
+	}
+
+	rows, err := parseFtAggregateResponse(arr[0], nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rows, cursorID, nil
 }

@@ -5,6 +5,7 @@ package glideft
 import (
 	"context"
 
+	"github.com/valkey-io/valkey-glide/go/v2/config"
 	"github.com/valkey-io/valkey-glide/go/v2/models"
 )
 
@@ -31,20 +32,28 @@ type standaloneClient interface {
 // clusterClient is the interface for cluster client FT operations.
 type clusterClient interface {
 	CustomCommand(ctx context.Context, args []string) (models.ClusterValue[any], error)
+	CustomCommandWithRoute(ctx context.Context, args []string, route config.Route) (models.ClusterValue[any], error)
 }
 
 func execStandalone(client standaloneClient, ctx context.Context, args []string) (any, error) {
 	return client.CustomCommand(ctx, args)
 }
 
-func execCluster(client clusterClient, ctx context.Context, args []string) (any, error) {
-	result, err := client.CustomCommand(ctx, args)
+func unwrapClusterValue(result models.ClusterValue[any], err error) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	if result.IsSingleValue() {
 		return result.SingleValue(), nil
 	}
 	return result.MultiValue(), nil
+}
+
+func execCluster(client clusterClient, ctx context.Context, args []string) (any, error) {
+	return unwrapClusterValue(client.CustomCommand(ctx, args))
+}
+
+func execClusterPrimaryPinned(client clusterClient, ctx context.Context, indexName string, args []string) (any, error) {
+	route := config.NewSlotKeyRoute(config.SlotTypePrimary, indexName)
+	return unwrapClusterValue(client.CustomCommandWithRoute(ctx, args, route))
 }
