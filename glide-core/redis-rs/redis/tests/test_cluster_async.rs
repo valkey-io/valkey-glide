@@ -9651,6 +9651,69 @@ mod cluster_async {
         );
     }
 
+    /// With server-assisted client-side caching on, a ready single-node route is not sent on the
+    /// fast path: the event loop sends it, as before the fast path, so a read that follows the
+    /// client's own write is cached as it was (see `InnerCore::fast_path_connection`). The first
+    /// GET is the connection's first use and the second a later one: without the gate each would
+    /// take a different branch of `route_on_fast_path`'s `Shared::peek`.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_is_off_with_server_assisted_cache() {
+        let name = "fast_path_server_assisted_cache";
+        let gets: Recorded<Vec<SenderTask>> = Default::default();
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).server_assisted_cache(true),
+            name,
+            {
+                let gets = gets.clone();
+                move |cmd: &[u8], _| {
+                    respond_startup(name, cmd)?;
+                    if !contains_slice(cmd, b"GET") {
+                        return Err(Ok(Value::Nil));
+                    }
+                    gets.lock().unwrap().push(tokio::task::try_id());
+                    Err(Ok(Value::BulkString(b"123".to_vec().into())))
+                }
+            },
+        );
+
+        let (caller, replies) = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let mut connection = connection;
+                let mut replies = Vec::new();
+                for _ in 0..2 {
+                    // Key-routed: SpecificNode, and the node's connection is in the map.
+                    replies.push(
+                        cmd("GET")
+                            .arg("test")
+                            .query_async::<_, Option<i32>>(&mut connection)
+                            .await,
+                    );
+                }
+                (tokio::task::id(), replies)
+            })
+            .await
+            .expect("caller task panicked")
+        });
+
+        assert_eq!(replies, vec![Ok(Some(123)), Ok(Some(123))]);
+        let gets = gets.lock().unwrap();
+        assert_eq!(gets.len(), 2, "each GET is sent once: {gets:?}");
+        for sender in gets.iter() {
+            assert!(
+                sender.is_some() && *sender != Some(caller),
+                "with server-assisted caching on, a GET must be sent by the event loop task, \
+                 got {sender:?} (caller {caller:?})"
+            );
+        }
+    }
+
     /// A MOVED reply to a fast-path attempt re-enters the event loop's retry machinery: the retry
     /// follows the redirect, from the event loop task, and counts as the request's first retry.
     #[test]

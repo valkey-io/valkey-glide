@@ -414,7 +414,8 @@ where
         // loop as the request's first attempt (`Message::first_attempt_error`): it joins the event
         // loop's in-flight requests as an attempt the event loop had dispatched would, so retry
         // counting, MOVED/ASK redirects, slot refresh and reconnects handle it the same way, after
-        // any recovery in progress. Everything else takes the event loop as before.
+        // any recovery in progress. Everything else, and every request while server-assisted
+        // client-side caching is on, takes the event loop as before.
         let mut first_attempt_error = None;
         let fast_path = if self.sender.is_closed() {
             None
@@ -748,6 +749,10 @@ pub(crate) struct InnerCore<C> {
     /// every request goes through the event loop, so the recovery queue (buffering or fail-fast)
     /// applies to it as before. A gate, not a lock: see `InnerCore::is_in_recovery`.
     in_recovery: AtomicBool,
+    /// `ClusterParams::server_assisted_cache`, fixed for the client's life, so the fast path
+    /// reads it without taking `cluster_params`' lock. While it is set, every request goes
+    /// through the event loop (see `InnerCore::fast_path_connection`).
+    server_assisted_cache: bool,
     cluster_params: ParkingLotRwLock<ClusterParams>,
     pending_requests_tx: mpsc::UnboundedSender<PendingRequest<C>>,
     pending_requests_rx: std::sync::Mutex<mpsc::UnboundedReceiver<PendingRequest<C>>>,
@@ -905,6 +910,11 @@ where
     /// `routing` on, or `None` to send it through the event loop.
     ///
     /// Only a [`SingleNodeRoutingInfo::SpecificNode`] route qualifies, and only when:
+    /// - server-assisted client-side caching (`CLIENT TRACKING ... BCAST`) is off
+    ///   (`server_assisted_cache`). The key's replica sends its own, later invalidation of the
+    ///   client's write, which cancels or evicts a fill that started before it; the fast path
+    ///   sends a read sooner after a write, so a key the client has just written would rarely be
+    ///   cached. With it on, the event loop sends every request, as before the fast path;
     /// - the event loop is not in recovery (`in_recovery`);
     /// - no writer (a slot refresh, a connection refresh, a MOVED slot update) holds the slot
     ///   map's lock or waits for it;
@@ -924,7 +934,7 @@ where
         else {
             return None;
         };
-        if self.is_in_recovery() {
+        if self.server_assisted_cache || self.is_in_recovery() {
             return None;
         }
         // Never wait for the slot map's lock on the caller's task: while a writer (a slot
@@ -1580,6 +1590,7 @@ mod iam_token_refresh_tests {
         let (pending_requests_tx, pending_requests_rx) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::default())),
             cluster_params: ParkingLotRwLock::new(params),
             pending_requests_tx,
@@ -2141,6 +2152,7 @@ where
         let (pending_tx, pending_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: cluster_params.server_assisted_cache,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 Default::default(),
                 connections,
@@ -6526,6 +6538,7 @@ mod circular_moved_address_normalization_tests {
 
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -6623,6 +6636,7 @@ mod circular_moved_address_normalization_tests {
             mpsc::unbounded_channel::<PendingRequest<crate::aio::MultiplexedConnection>>();
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -6905,6 +6919,7 @@ pub(super) mod refresh_task_resolution_tests {
         let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 connection_map,
@@ -7078,6 +7093,7 @@ pub(super) mod refresh_task_resolution_tests {
 
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -7132,6 +7148,7 @@ pub(super) mod refresh_task_resolution_tests {
 
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -7258,6 +7275,7 @@ pub(super) mod refresh_task_resolution_tests {
         let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 connections,
@@ -7974,6 +7992,7 @@ pub(super) mod refresh_task_resolution_tests {
         cluster_params.address_resolver = Some(Arc::new(InitialRecoveryResolver));
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
