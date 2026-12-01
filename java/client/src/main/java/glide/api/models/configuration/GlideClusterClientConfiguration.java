@@ -53,8 +53,8 @@ public class GlideClusterClientConfiguration extends BaseClientConfiguration {
     private final Integer recoveryRequestsQueueSize;
 
     /**
-     * Routes {@code FT.SEARCH}, {@code FT.AGGREGATE} and {@code FT.PROFILE} to a random slot
-     * instead of the slot owned by the index, spreading queries across the shards of a cluster.
+     * Routes {@code FT.SEARCH}, {@code FT.AGGREGATE} and {@code FT.PROFILE} to a random slot instead
+     * of the slot owned by the index, spreading queries across the shards of a cluster.
      *
      * <p>When {@code true}, these commands, without {@code WITHCURSOR} or {@code LOCALONLY}, are
      * routed to a random slot and may be served by a replica when the configured {@code readFrom}
