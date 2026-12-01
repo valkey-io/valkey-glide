@@ -542,12 +542,10 @@ def _detect_fork_and_reset() -> None:
         _pipe_remainder = b""
         _trio_pipe_token = None
         # Keep the early entries of creates still running in this process.
-        # Walk a copy of the raw dict, since other threads may add or pop
-        # entries meanwhile; typeshed does not declare WeakValueDictionary.data.
-        snapshot = _client_registry.data.copy()  # type: ignore[attr-defined]
-        for client_id, ref in snapshot.items():
+        # Walk a snapshot, since other threads may add or pop entries meanwhile.
+        for ref in _client_registry.valuerefs():
             if getattr(ref(), "_create_pid", 0) != current_pid:
-                _client_registry.pop(client_id, None)
+                _client_registry.pop(ref.key, None)
 
 
 def _drain_stale_pipe_frames():
@@ -698,18 +696,16 @@ async def _trio_pipe_reader(pipe_fd: int, token: object) -> None:
 class _NativeCreate:
     """Own a native create result until the async caller adopts it."""
 
-    def __init__(self, ffi, lib, args, native_create) -> None:
+    def __init__(self, ffi, lib) -> None:
         self.ffi = ffi
         self.lib = lib
-        self.args = args
-        self.native_create = native_create
         self.lock = threading.Lock()
         self.abandoned = False
         self.core_client = None
         self.error: Optional[Exception] = None
 
-    def _run(self) -> None:
-        response_ptr = self.native_create(*self.args)
+    def _run(self, native_create, *args) -> None:
+        response_ptr = native_create(*args)
         core_client = None
         error: Optional[Exception] = None
         if response_ptr == self.ffi.NULL:
@@ -930,12 +926,14 @@ class BaseClient(CoreCommands):
         """
         import anyio
 
-        state = _NativeCreate(self._ffi, self._lib, args, native_create)
+        state = _NativeCreate(self._ffi, self._lib)
         _client_registry[self._pipe_client_id] = self
         try:
             # A cancel surfaces at once; state closes a client the worker
             # finishes after the caller gave up.
-            await anyio.to_thread.run_sync(state._run, abandon_on_cancel=True)
+            await anyio.to_thread.run_sync(
+                state._run, native_create, *args, abandon_on_cancel=True
+            )
             return state._adopt()
         except BaseException:
             state._abandon()
