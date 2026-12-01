@@ -1270,11 +1270,12 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 	require.NoError(suite.T(), err)
 	defer killClient.Close()
 
-	// Start a goroutine to kill the function; it sends its last kill error when it stops.
-	killDone := make(chan error, 1)
+	// Start a goroutine to kill the function; read its last kill result only after killDone closes.
+	var killResult string
+	var killErr error
+	killDone := make(chan struct{})
 	go func() {
-		var killErr error
-		defer func() { killDone <- killErr }()
+		defer close(killDone)
 		timeout := time.After(4 * time.Second)
 		killTicker := time.NewTicker(100 * time.Millisecond) // interval of 100ms for kill attempts
 		defer killTicker.Stop()
@@ -1284,7 +1285,7 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 			case <-timeout:
 				return
 			case <-killTicker.C:
-				_, killErr = killClient.FunctionKill(context.Background())
+				killResult, killErr = killClient.FunctionKill(context.Background())
 				if readOnly && killErr == nil {
 					return
 				}
@@ -1297,10 +1298,12 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 
 	// Call the function - this should block until killed and return a script kill error
 	_, err = testClient.FCallWithKeysAndArgs(context.Background(), funcName, []string{key}, []string{})
-	killErr := <-killDone
+	<-killDone
 	if readOnly {
 		require.Error(suite.T(), err)
 		assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "script killed"))
+		assert.NoError(suite.T(), killErr)
+		assert.Equal(suite.T(), "OK", killResult)
 	} else {
 		assert.NoError(suite.T(), err)
 		require.Error(suite.T(), killErr)
