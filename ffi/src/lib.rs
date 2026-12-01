@@ -4608,6 +4608,7 @@ fn apply_json_options(
         request.lazy_connect = enabled;
     }
 
+    // Handle search_coordinator
     if let Some(coordinator) = obj.get("search_coordinator") {
         let enabled = coordinator
             .as_bool()
