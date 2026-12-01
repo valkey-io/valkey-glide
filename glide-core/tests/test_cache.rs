@@ -1821,31 +1821,19 @@ pub(crate) mod test_cache {
             // created directly, not through `setup_test_basics`, which would also build and
             // drop an extra client on the same cache; a dropped tracking connection flushes
             // the cache.
-            let (mut writer, backing) = if use_cluster {
-                let cluster = RedisCluster::new(false, &None, Some(3), Some(0));
-                let writer =
-                    create_cluster_client(Some(&cluster), TestConfiguration::default()).await;
-                (writer, BackingServer::Cluster(Some(cluster)))
+            let backing = if use_cluster {
+                BackingServer::Cluster(Some(RedisCluster::new(false, &None, Some(3), Some(0))))
             } else {
-                let server = RedisServer::new(standalone_server_type(false));
-                let backing = BackingServer::Standalone(Some(server));
-                let writer = create_client(&backing, TestConfiguration::default()).await;
-                (writer, backing)
+                BackingServer::Standalone(Some(RedisServer::new(standalone_server_type(false))))
             };
+            let mut writer = create_client(&backing, TestConfiguration::default()).await;
 
             let key = generate_random_string(10);
             let mut set_cmd = redis::Cmd::new();
             set_cmd.arg("SET").arg(&key).arg("value");
             writer.send_command(&mut set_cmd, None).await.unwrap();
 
-            let mut cached_client = if use_cluster {
-                let BackingServer::Cluster(cluster) = &backing else {
-                    unreachable!()
-                };
-                create_cluster_client(cluster.as_ref(), cached_configuration).await
-            } else {
-                create_client(&backing, cached_configuration).await
-            };
+            let mut cached_client = create_client(&backing, cached_configuration).await;
 
             // Populate cache
             let mut get_cmd = redis::Cmd::new();
