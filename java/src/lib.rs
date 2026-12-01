@@ -550,8 +550,8 @@ impl RootSpan {
         {
             return None;
         }
-        // SAFETY: the caller's contract above. Validation only rejects obviously bad values,
-        // so it must run before this, never after.
+        // SAFETY: the caller's contract above. The validation only screens out obviously
+        // bad values; it does not make the pointer valid.
         Some(RootSpan(unsafe {
             Arc::from_raw(span_ptr as *const glide_core::GlideSpan)
         }))
@@ -560,8 +560,8 @@ impl RootSpan {
 
 impl Drop for RootSpan {
     fn drop(&mut self) {
-        // While unwinding, skip `end`: it panics on a poisoned lock, and a second panic
-        // aborts. The SDK span ends itself when its last owner drops.
+        // `end` panics on a poisoned lock, and a panic while unwinding aborts. The SDK span
+        // ends itself when its last owner drops.
         if !std::thread::panicking() {
             self.0.end();
         }
