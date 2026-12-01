@@ -1422,6 +1422,37 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_no_primary_error_includes_replication_info() {
+        let mut listeners: Vec<std::net::TcpListener> =
+            (0..2).map(|_| get_listener_on_available_port()).collect();
+        let mocks: Vec<ServerMock> = (0..2)
+            .map(|_| {
+                ServerMock::new_with_listener(create_replica_response(), listeners.pop().unwrap())
+            })
+            .collect();
+        let addresses = get_mock_addresses(&mocks);
+        let connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        block_on_all(async {
+            let error =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .map_err(ConnectionError::Standalone)
+                    .expect_err("client creation should fail without a primary");
+            let err_msg = error.to_string();
+            assert!(err_msg.contains("No primary node found"), "{err_msg}");
+            for address in &addresses {
+                assert!(
+                    err_msg.contains(&format!("{address}: role:slave")),
+                    "{err_msg}"
+                );
+            }
+        });
+    }
+
+    #[rstest]
     #[case("ACL", &["SETUSER", "foo"])]
     #[case("SELECT", &["1"])]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
