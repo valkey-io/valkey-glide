@@ -172,10 +172,15 @@ docker exec "${PREFIX}-cluster-${CLUSTER_PORT_START}" "$CLI_BIN" --cluster creat
 for port in $CLUSTER_PORTS; do
     wait_for "${PREFIX}-cluster-${port}" "$port" "cluster state" \
         cluster_ok "${PREFIX}-cluster-${port}" "$port"
-    if cli "${PREFIX}-cluster-${port}" "$port" ROLE | head -1 | grep -qE "^(slave|replica)$"; then
-        wait_for "${PREFIX}-cluster-${port}" "$port" "cluster replica" \
-            replica_ready "${PREFIX}-cluster-${port}" "$port"
-    fi
+    # Read the reply first, as in replica_ready: under pipefail, `cli | head -1`
+    # would skip the replica wait when the CLI fails or gets SIGPIPE.
+    role=$(cli "${PREFIX}-cluster-${port}" "$port" ROLE)
+    case "${role%%$'\n'*}" in
+        slave | replica)
+            wait_for "${PREFIX}-cluster-${port}" "$port" "cluster replica" \
+                replica_ready "${PREFIX}-cluster-${port}" "$port"
+            ;;
+    esac
 done
 
 STANDALONE_ENDPOINTS="127.0.0.1:${STANDALONE_PORT},127.0.0.1:${REPLICA_PORT}"
