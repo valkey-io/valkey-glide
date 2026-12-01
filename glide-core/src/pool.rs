@@ -2252,6 +2252,11 @@ pub(crate) mod release_disposition_tests {
         );
         assert!(pool.idle.is_empty());
         assert!(registry.is_empty());
+        assert_eq!(
+            pool.total_count.load(Ordering::Acquire),
+            1,
+            "the evicted slot is freed; only the new reservation is counted"
+        );
     }
 
     #[tokio::test]
@@ -2515,6 +2520,7 @@ pub(crate) mod scope_pool_tests {
         ScopeReservation, ScopeTarget, saturating_dec,
     };
     use super::{ScopeMutex, ScopePoolHandle};
+    use redis::aio::ConnectionLike as _;
     use std::net::SocketAddr;
     use std::process::{Child, Command, Stdio};
 
@@ -2937,6 +2943,20 @@ pub(crate) mod scope_pool_tests {
         crate::scope::execute_scope_command(scope_id, "PING", &[], None)
             .await
             .expect_err("PING on a killed connection must fail");
+        // The PING's error can reach the caller before the driver reads the EOF
+        // that sets `is_closed`; a borrower releasing in that window is the
+        // acquire-side eviction's job, so this test waits for the flag.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !registry
+            .get(&scope_id)
+            .is_some_and(|entry| entry.kill_handle.is_closed())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "driver did not observe the killed connection"
+            );
+            tokio::task::yield_now().await;
+        }
         {
             let mut pool = pool_arc.lock();
             assert!(

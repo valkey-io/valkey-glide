@@ -863,7 +863,12 @@ where
         let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
             .map(Ok)
             .forward(sink);
-        let f = Abortable::new(f, abort_registration).map(|_| ());
+        // However the driver ends (read EOF, write error, abort), no request can
+        // be sent afterwards, so the connection is closed from that point.
+        let closed_on_exit = is_stream_closed.clone();
+        let f = Abortable::new(f, abort_registration).map(move |_| {
+            closed_on_exit.store(true, Ordering::Relaxed);
+        });
         (
             Pipeline {
                 sender,
@@ -1042,7 +1047,10 @@ where
         self.push_manager.store(Arc::new(push_manager));
     }
 
-    /// Checks if the pipeline is closed.
+    /// Whether the pipeline can no longer carry a request: the driver has exited
+    /// or was killed. A request that failed on this connection may be reported to
+    /// its caller before the driver exits, so a caller can see the failure while
+    /// this still reads `false`.
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -1765,6 +1773,25 @@ mod tests {
             .await
             .unwrap();
         (connection, command_rx, response_tx, driver)
+    }
+
+    /// A write failure ends the driver without the read stream ever ending, so
+    /// `is_closed` must come from the driver's exit, not only from a read EOF.
+    #[tokio::test]
+    async fn write_failure_marks_the_connection_closed() {
+        let (connection, command_rx, _response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        drop(command_rx);
+
+        let mut ping = crate::cmd("PING");
+        ping.arg("x");
+        connection
+            .send_packed_command(&ping)
+            .await
+            .expect_err("a write into a closed sink must fail");
+        driver.await.expect("driver task must not panic");
+
+        assert!(connection.is_closed());
     }
 
     fn asking_get(key: &str, fenced: bool) -> Cmd {
