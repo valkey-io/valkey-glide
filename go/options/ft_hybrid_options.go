@@ -114,15 +114,14 @@ type FtHybridVsimArm struct {
 	VectorParam string
 	// K is the number of nearest neighbours to return. Optional on the wire -- omitting the
 	// whole KNN block (which happens when K, EfRuntime and ShardKRatio are all unset) defaults
-	// to 10 server-side, the same default RediSearch documents for FT.HYBRID's VSIM clause.
+	// to 10 server-side.
 	K *int
 	// EfRuntime is the HNSW search-time effort parameter. Only valid when the KNN block is
 	// written (RANGE is not currently supported by this typed API).
 	EfRuntime *int
 	// ShardKRatio tunes how much of K each shard returns during a cluster fanout. Parsed and
 	// accepted but does not change query results, only how much work each shard does to produce
-	// them -- accepted here so a query written for RediSearch is not rejected by this client
-	// either.
+	// them.
 	ShardKRatio *float64
 	// YieldScoreAs exposes this arm's score (the vector distance) under the given column name.
 	// See [FtHybridSearchArm.YieldScoreAs] for the LOAD-clause restriction that applies
@@ -284,8 +283,7 @@ func (c *FtHybridLinear) ToArgs() ([]string, error) {
 // YieldScoreAs alias (if any), a positional default "@__arm<i>_score", and (for this SEARCH+VSIM
 // two-arm shape) "@__search_score" / "@__vector_score" specifically.
 //
-// This is a valkey-search extension not present in RediSearch's FT.HYBRID (included here anyway
-// rather than dropped).
+// This is a valkey-search extension.
 type FtHybridFunction struct {
 	// Expr is the fusion expression, as a raw string (e.g. "@__search_score + @__vector_score"
 	// or, with explicit arm aliases, "@ss + @vs").
@@ -357,8 +355,7 @@ type FtHybridOptions struct {
 	// WithCursor requests a paged reply. See [FtWithCursor].
 	WithCursor *FtWithCursor
 	// LocalOnly restricts the query to the local shard rather than fanning out across the
-	// cluster. This is a valkey-search extension not present in RediSearch's FT.HYBRID (included
-	// here anyway rather than dropped). LOCALONLY is accepted anywhere in this tail BEFORE PARAMS
+	// cluster. This is a valkey-search extension. LOCALONLY is accepted anywhere in this tail BEFORE PARAMS
 	// (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument
 	// `LOCALONLY`") once PARAMS has been parsed, regardless of what follows PARAMS. ToArgs always
 	// emits it before Params and Clauses (PARAMS always follows it immediately), so this

@@ -129,12 +129,11 @@ func TestVectorFieldFlatToArgs_DefaultsToFloat32(t *testing.T) {
 	assert.Contains(t, args, "FLOAT32")
 }
 
-func TestFtCreateOptionsToArgs_FilterScoreFieldNoHighlight(t *testing.T) {
+func TestFtCreateOptionsToArgs_FilterScoreField(t *testing.T) {
 	opts := &FtCreateOptions{
-		DataType:    constants.IndexDataTypeHash,
-		Filter:      "@price > 0",
-		ScoreField:  "boost",
-		NoHighlight: true,
+		DataType:   constants.IndexDataTypeHash,
+		Filter:     "@price > 0",
+		ScoreField: "boost",
 	}
 	args, err := opts.ToArgs()
 	assert.NoError(t, err)
@@ -142,14 +141,6 @@ func TestFtCreateOptionsToArgs_FilterScoreFieldNoHighlight(t *testing.T) {
 	assert.Equal(t, "@price > 0", args[fIdx+1])
 	sIdx := slices.Index(args, "SCORE_FIELD")
 	assert.Equal(t, "boost", args[sIdx+1])
-	assert.Contains(t, args, "NOHL")
-}
-
-func TestFtCreateOptionsToArgs_NoHighlightOmittedWhenUnset(t *testing.T) {
-	opts := &FtCreateOptions{DataType: constants.IndexDataTypeHash}
-	args, err := opts.ToArgs()
-	assert.NoError(t, err)
-	assert.NotContains(t, args, "NOHL")
 }
 
 func TestFtCreateOptionsToArgs_EmptyFilterOmitsFilter(t *testing.T) {

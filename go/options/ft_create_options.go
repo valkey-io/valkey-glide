@@ -419,10 +419,6 @@ type FtCreateOptions struct {
 	// search.emulate-release is at least 1.3.0; below that level the pair is omitted and
 	// default_score reports the literal string "1" regardless of this option.
 	ScoreField string
-	// NoHighlight emits NOHL. valkey-search does not support highlighting at all, so this is a
-	// genuine no-op on this engine; the token is accepted but not even stored for FT.INFO to
-	// report. Implemented for wire compatibility with RediSearch clients.
-	NoHighlight bool
 }
 
 // ToArgs returns the command arguments for FtCreateOptions.
@@ -472,9 +468,6 @@ func (o *FtCreateOptions) ToArgs() ([]string, error) {
 	}
 	if o.ScoreField != "" {
 		args = append(args, "SCORE_FIELD", o.ScoreField)
-	}
-	if o.NoHighlight {
-		args = append(args, "NOHL")
 	}
 	return args, nil
 }
