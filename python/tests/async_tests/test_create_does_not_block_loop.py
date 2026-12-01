@@ -16,7 +16,7 @@ import os
 import socket
 import threading
 import time
-from types import SimpleNamespace
+import weakref
 from typing import Awaitable, Callable, List, Tuple
 
 import anyio
@@ -402,11 +402,18 @@ class TestCreateRegistersItsIdBeforeOffload:
     def test_fork_reset_keeps_ids_registered_in_this_process(self, monkeypatch):
         """In a forked child, the first _setup_pipe resets the inherited pipe
         while other creates may already be registered; it must keep them."""
+
+        class Client:
+            def __init__(self, create_pid: int) -> None:
+                self._create_pid = create_pid
+
         read_fd, write_fd = os.pipe()
         parent_pid = os.getpid() + 1
-        inherited = SimpleNamespace(_create_pid=parent_pid)
-        connecting = SimpleNamespace(_create_pid=os.getpid())
-        registry = {1: inherited, 2: connecting}
+        inherited = Client(parent_pid)
+        connecting = Client(os.getpid())
+        registry: "weakref.WeakValueDictionary[int, Client]" = (
+            weakref.WeakValueDictionary({1: inherited, 2: connecting})
+        )
         monkeypatch.setattr(glide_client, "_client_registry", registry)
         monkeypatch.setattr(glide_client, "_async_pipe_read_fd", read_fd)
         monkeypatch.setattr(glide_client, "_async_pipe_write_fd", write_fd)
@@ -421,4 +428,4 @@ class TestCreateRegistersItsIdBeforeOffload:
 
         glide_client._detect_fork_and_reset()
 
-        assert registry == {2: connecting}
+        assert dict(registry) == {2: connecting}

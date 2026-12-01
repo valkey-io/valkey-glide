@@ -541,9 +541,12 @@ def _detect_fork_and_reset() -> None:
         _async_pipe_loop = None
         _pipe_remainder = b""
         _trio_pipe_token = None
-        # Keep ids that creates still running in this process registered early.
-        for client_id, client in list(_client_registry.items()):
-            if getattr(client, "_create_pid", 0) != current_pid:
+        # Keep the early entries of creates still running in this process.
+        # Walk a copy of the raw dict, since other threads may add or pop
+        # entries meanwhile; typeshed does not declare WeakValueDictionary.data.
+        snapshot = _client_registry.data.copy()  # type: ignore[attr-defined]
+        for client_id, ref in snapshot.items():
+            if getattr(ref(), "_create_pid", 0) != current_pid:
                 _client_registry.pop(client_id, None)
 
 
