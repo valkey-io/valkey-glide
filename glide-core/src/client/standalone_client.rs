@@ -745,6 +745,22 @@ impl StandaloneClient {
                 None => {
                     let mut errors = addresses_and_errors;
                     if errors.is_empty() {
+                        // Every node connected but none reported `role:master`. Show what each
+                        // provided node answered so the cause is visible. `nodes` and
+                        // `replication_infos` line up for the provided addresses; nodes found by
+                        // discovery come after them and have no entry here.
+                        let replies = nodes
+                            .iter()
+                            .zip(&replication_infos)
+                            .map(|(node, info)| {
+                                let info = info.as_deref().map_or_else(
+                                    || "<no reply>".to_string(),
+                                    |info| info.trim().replace("\r\n", ", "),
+                                );
+                                format!("{}: {info}", node.node_address())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
                         errors.insert(
                             0,
                             (
@@ -752,6 +768,7 @@ impl StandaloneClient {
                                 RedisError::from((
                                     redis::ErrorKind::ClientError,
                                     "No primary node found",
+                                    format!("INFO REPLICATION replies: {replies}"),
                                 )),
                             ),
                         )
