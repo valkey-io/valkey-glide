@@ -3,6 +3,7 @@ name: Java Prepare Deployment
 on:
     pull_request:
         paths:
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/json_matrices/**

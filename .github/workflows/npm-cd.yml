@@ -5,6 +5,7 @@ name: NPM - Continuous Deployment
 on:
     pull_request:
         paths:
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/json_matrices/**
             - .github/workflows/npm-cd.yml
     push:
