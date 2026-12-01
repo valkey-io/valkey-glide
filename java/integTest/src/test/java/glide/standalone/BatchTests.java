@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import glide.BatchTestUtilities.BatchBuilder;
 import glide.api.GlideClient;
 import glide.api.models.Batch;
+import glide.api.models.BatchCommand;
 import glide.api.models.GlideString;
 import glide.api.models.commands.InfoOptions.Section;
 import glide.api.models.commands.SortOptions;
@@ -286,6 +287,41 @@ public class BatchTests {
         for (int i = 1; i <= commandCount; i++) {
             assertArrayEquals(expectedValues, (Object[]) result[i]);
         }
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClientsWithAtomic")
+    public void test_batch_malformed_command_rejected(GlideClient client, boolean isAtomic) {
+        // The typed Batch methods cannot build these shapes; the live command list can, and the
+        // native side must reject them before anything is sent.
+        int get = new Batch(false).get("k").getCommands().get(0).getRequestType();
+        assertBatchRejected(
+                client,
+                isAtomic,
+                new BatchCommand(0, new byte[0][]),
+                "Invalid request type in batch: request_type=0");
+        assertBatchRejected(
+                client, isAtomic, new BatchCommand(get, null), "null args for batch command 1");
+        assertBatchRejected(
+                client,
+                isAtomic,
+                new BatchCommand(get, new byte[][] {null}),
+                "null arg 0 for batch command 1");
+    }
+
+    @SneakyThrows
+    private static void assertBatchRejected(
+            GlideClient client, boolean isAtomic, BatchCommand malformed, String reason) {
+        String key = UUID.randomUUID().toString();
+        Batch batch = new Batch(isAtomic).set(key, "value");
+        batch.getCommands().add(malformed);
+
+        ExecutionException e =
+                assertThrows(ExecutionException.class, () -> client.exec(batch, true).get());
+        assertInstanceOf(RequestException.class, e.getCause());
+        assertEquals("Failed to extract batch args: " + reason, e.getCause().getMessage());
+        assertNull(client.get(key).get());
     }
 
     @SneakyThrows
