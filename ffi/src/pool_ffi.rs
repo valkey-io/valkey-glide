@@ -1704,6 +1704,8 @@ mod watchdog_gating_tests {
         assert!(!arms("GRAPH.RO_QUERY", &["g", "RETURN 1"]));
         assert!(!arms("GRAPH.EXPLAIN", &["g", "RETURN 1"]));
         assert!(!arms("GRAPH.PROFILE", &["g", "RETURN 1"]));
+        assert!(!arms("GRAPH.MEMORY", &["USAGE", "g"]));
+        assert!(!arms("GRAPH.RECORD", &["g", "RETURN 1"]));
         assert!(arms("GRAPH.DELETE", &["g"]));
     }
 

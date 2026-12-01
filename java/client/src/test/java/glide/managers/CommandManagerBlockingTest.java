@@ -82,6 +82,8 @@ public class CommandManagerBlockingTest {
                 "GRAPH.RO_QUERY",
                 "GRAPH.EXPLAIN",
                 "GRAPH.PROFILE",
+                "GRAPH.MEMORY",
+                "GRAPH.RECORD",
                 "graph.query",
                 "BLPOP"
             })

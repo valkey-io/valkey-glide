@@ -825,12 +825,12 @@ fn get_timeout_from_cmd_arg(
 }
 
 /// Returns true for commands that can legitimately run long on the server: commands
-/// with a blocking timeout, such as `BLPOP` or `XREAD BLOCK`, FalkorDB's graph
-/// queries, and RDMA transfers (which must not be cut short). They are excluded from
-/// latency tracking (they distort p99), and the pool abandon monitor skips clients
-/// executing them. If one fails with an I/O error, timeout or dropped connection, its
-/// pooled client is discarded rather than reused, and its scoped connection is
-/// treated as poisoned.
+/// with a blocking timeout, such as `BLPOP` or `XREAD BLOCK`, the FalkorDB graph
+/// commands the server flags `blocking`, and RDMA transfers (which must not be cut
+/// short). They are excluded from latency tracking (they distort p99), and the pool
+/// abandon monitor skips clients executing them. If one fails with an I/O error,
+/// timeout or dropped connection, its pooled client is discarded rather than
+/// reused, and its scoped connection is treated as poisoned.
 pub fn is_blocking_command(cmd: &Cmd) -> bool {
     let command = cmd.command().unwrap_or_default();
     is_blocking_cmd_named(cmd, &command)
@@ -878,11 +878,13 @@ fn is_blocking_upper_name(upper_name: &[u8]) -> bool {
         // region and loses the caller's buffer.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => true,
         // FalkorDB flags these `blocking`: it runs them on its own worker threads,
-        // and a query can legitimately run far longer than an ordinary command.
+        // and a query, or a `GRAPH.MEMORY USAGE` walk of a large graph, can
+        // legitimately run far longer than an ordinary command.
         // Being here keeps them out of latency tracking and stops the pool
         // abandon monitor and the scope watchdog from cutting them short. The
         // request timeout from `get_request_timeout` still applies.
-        b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE" => true,
+        b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE"
+        | b"GRAPH.MEMORY" | b"GRAPH.RECORD" => true,
         _ => false,
     }
 }
@@ -7332,14 +7334,17 @@ mod tests {
     }
 
     #[test]
-    fn test_graph_queries_count_as_blocking() {
-        // FalkorDB 6.2 flags exactly these four graph commands `blocking`
-        // (checked with COMMAND INFO on 6.2.0 and 6.2.1).
+    fn test_server_flagged_graph_commands_count_as_blocking() {
+        // FalkorDB 6.2 flags exactly these six graph commands `blocking`
+        // (checked with COMMAND INFO on 6.2.0 and 6.2.1;
+        // `test_graph_blocking_list_matches_server_flags` checks it on a server).
         for name in [
             "GRAPH.QUERY",
             "GRAPH.RO_QUERY",
             "GRAPH.EXPLAIN",
             "GRAPH.PROFILE",
+            "GRAPH.MEMORY",
+            "GRAPH.RECORD",
         ] {
             let mut cmd = Cmd::new();
             cmd.arg(name).arg("g").arg("RETURN 1");
@@ -7360,7 +7365,9 @@ mod tests {
             "GRAPH.DELETE",
             "GRAPH.CONSTRAINT",
             "GRAPH.LIST",
-            "GRAPH.MEMORY",
+            "GRAPH.CONFIG",
+            "GRAPH.UDF",
+            "GRAPH.INFO",
         ] {
             let mut cmd = Cmd::new();
             cmd.arg(name).arg("g");
@@ -7371,15 +7378,28 @@ mod tests {
 
     #[test]
     fn test_graph_query_timeout_is_unchanged_by_blocking() {
-        // Being on the blocking list must not drop the request timeout: a graph
-        // query still gets the client's configured timeout.
-        let mut cmd = Cmd::new();
-        cmd.arg("GRAPH.QUERY").arg("g").arg("RETURN 1");
+        // Being on the blocking list must not drop the request timeout: every
+        // blocking graph command still gets the client's configured timeout.
         let default_timeout = Duration::from_millis(250);
-        assert_eq!(
-            get_request_timeout(&cmd, default_timeout).unwrap(),
-            Some(default_timeout)
-        );
+        for args in [
+            &["GRAPH.QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.RO_QUERY", "g", "RETURN 1"],
+            &["GRAPH.EXPLAIN", "g", "RETURN 1"],
+            &["GRAPH.PROFILE", "g", "RETURN 1"],
+            &["GRAPH.MEMORY", "USAGE", "g"],
+            &["GRAPH.RECORD", "g", "RETURN 1"],
+        ] {
+            let mut cmd = Cmd::new();
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            assert_eq!(
+                get_request_timeout(&cmd, default_timeout).unwrap(),
+                Some(default_timeout),
+                "{}",
+                args[0]
+            );
+        }
     }
 
     #[test]

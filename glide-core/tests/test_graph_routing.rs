@@ -22,7 +22,7 @@ mod utilities;
 #[cfg(test)]
 mod graph_routing {
     use super::utilities::*;
-    use glide_core::client::Client;
+    use glide_core::client::{Client, is_blocking_command_name};
     use glide_core::connection_request::{ProtocolVersion, ReadFrom};
     use redis::cluster_routing::is_resend_unsafe;
     use redis::cluster_topology::get_slot;
@@ -567,6 +567,22 @@ mod graph_routing {
         }
     }
 
+    /// Every `GRAPH.*` command the node at `endpoint` has, upper-cased.
+    fn graph_command_names(endpoint: &(String, u16)) -> Vec<String> {
+        let Value::Array(names) = send_to(
+            endpoint,
+            &["COMMAND", "LIST", "FILTERBY", "PATTERN", "graph.*"],
+        ) else {
+            panic!("COMMAND LIST: expected an array");
+        };
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|name| text(name).to_ascii_uppercase())
+            .collect();
+        assert!(names.iter().any(|name| name == "GRAPH.QUERY"), "{names:?}");
+        names
+    }
+
     /// The graph writes the cluster client never resends after an ambiguous I/O
     /// error are the commands the server flags `write`, apart from three
     /// documented exceptions. A FalkorDB release that adds a `write` command fails
@@ -577,17 +593,7 @@ mod graph_routing {
     #[timeout(TEST_TIMEOUT)]
     fn test_graph_write_list_matches_server_flags() {
         let primary = &endpoints(Servers::Standalone)[0];
-        let Value::Array(names) = send_to(
-            primary,
-            &["COMMAND", "LIST", "FILTERBY", "PATTERN", "graph.*"],
-        ) else {
-            panic!("COMMAND LIST: expected an array");
-        };
-        let names: Vec<String> = names
-            .into_iter()
-            .map(|name| text(name).to_ascii_uppercase())
-            .collect();
-        assert!(names.iter().any(|name| name == "GRAPH.QUERY"), "{names:?}");
+        let names = graph_command_names(primary);
 
         let unsafe_to_resend = |name: &str| is_resend_unsafe(name.as_bytes());
         for name in &names {
@@ -615,6 +621,29 @@ mod graph_routing {
                 }
                 _ => assert_eq!(unsafe_to_resend(name), write, "{name}: {flags:?}"),
             }
+        }
+    }
+
+    /// The graph commands glide-core treats as blocking are exactly the ones the
+    /// server flags `blocking`. A FalkorDB release that flags another command
+    /// fails here until `is_blocking_upper_name` (and Java's
+    /// `BLOCKING_COMMAND_NAMES`) list it.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_graph_blocking_list_matches_server_flags() {
+        let primary = &endpoints(Servers::Standalone)[0];
+        let names = graph_command_names(primary);
+
+        for name in &names {
+            let flags = command_flags(primary, name);
+            let server_blocking = flags.iter().any(|flag| flag == "blocking");
+            assert_eq!(
+                is_blocking_command_name(name.as_bytes(), &[]),
+                server_blocking,
+                "{name}: {flags:?}"
+            );
         }
     }
 

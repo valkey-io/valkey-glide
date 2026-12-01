@@ -65,7 +65,9 @@ public class CommandManager {
                             "GRAPH.QUERY",
                             "GRAPH.RO_QUERY",
                             "GRAPH.EXPLAIN",
-                            "GRAPH.PROFILE"));
+                            "GRAPH.PROFILE",
+                            "GRAPH.MEMORY",
+                            "GRAPH.RECORD"));
 
     /** Core client connection. */
     private final GlideCoreClient coreClient;
