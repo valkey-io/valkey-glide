@@ -1497,8 +1497,11 @@ def test_connection_error_class_maps_only_configuration_type():
     [(None, False), (False, False), (True, True)],
 )
 def test_search_coordinator_in_protobuf_request(configured, expected):
-    config = GlideClusterClientConfiguration(
-        [NodeAddress("127.0.0.1")], search_coordinator=configured
+    addresses = [NodeAddress("127.0.0.1")]
+    config = (
+        GlideClusterClientConfiguration(addresses)
+        if configured is None
+        else GlideClusterClientConfiguration(addresses, search_coordinator=configured)
     )
     request = config._create_a_protobuf_conn_request(cluster_mode=True)
     assert request.search_coordinator is expected
