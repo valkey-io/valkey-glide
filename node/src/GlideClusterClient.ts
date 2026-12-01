@@ -323,12 +323,13 @@ export type GlideClusterClientConfiguration = BaseClientConfiguration & {
      * - **Default**: `false` – search commands use the default index-slot routing.
      *
      * @remarks
-     * Queries sent with
-     * `WITHCURSOR` or `LOCALONLY` are not affected and keep their default routing. The queries are
-     * eligible to be served by replicas according to the configured `readFrom` strategy.
+     * Queries sent with `WITHCURSOR` or `LOCALONLY` are not affected and keep their default
+     * routing. Only the slot changes; the configured `readFrom` strategy still picks the node
+     * within that shard.
      *
      * Requires the valkey-search coordinator to be running on **every** shard. Without it, queries
-     * fail with an `Index not found` error on shards that do not hold the index.
+     * fail with an `Index not found` error on shards that do not hold the index, or, when the index
+     * exists on every primary, return only the documents of the shard they reach.
      *
      * @example
      * ```typescript

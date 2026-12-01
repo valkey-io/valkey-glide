@@ -1845,10 +1845,12 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
             `FT.AGGREGATE` and `FT.PROFILE`. Cluster mode only.
 
             When set to `True`, these commands (without `WITHCURSOR` or `LOCALONLY`) are routed to a random slot,
-            eligible for replicas, which spreads queries across the shards of the cluster.
+            which spreads queries across the shards of the cluster. Only the slot changes; `read_from` still picks
+            the node within that shard.
 
             Requires the valkey-search coordinator to be running on every shard. Without it, queries fail with
-            `Index not found` on shards that do not hold the index.
+            `Index not found` on shards that do not hold the index, or, when the index exists on every primary,
+            return only the documents of the shard they reach.
 
             If not set, the commands are routed by the slot of the index name (equivalent to `False`).
 
