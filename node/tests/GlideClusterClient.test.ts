@@ -648,11 +648,18 @@ describe("GlideClusterClient", () => {
             let cutOff: GlideClusterClient | undefined;
 
             try {
+                // A request that reaches the connection as it is killed can
+                // wait about 2.5 s for the client's reconnect attempt before
+                // it fails with a connection error, so a short timeout would
+                // report the node as timed out.
                 cutOff = await GlideClusterClient.createClient(
                     getClientConfigurationOption(
                         cluster.getAddresses(),
                         protocol,
-                        { credentials: { username, password } },
+                        {
+                            credentials: { username, password },
+                            requestTimeout: 5000,
+                        },
                     ),
                 );
                 const primaries = Object.keys(await cutOff.info()).sort();
@@ -684,6 +691,24 @@ describe("GlideClusterClient", () => {
                     route: "allNodes",
                 });
             }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "info with allowPartialResults returns a string for a single-node route",
+        async () => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            const result = await client.info({
+                route: "randomNode",
+                allowPartialResults: true,
+            });
+            expect(result).toEqual(expect.stringContaining("# Server"));
         },
         TIMEOUT,
     );
