@@ -238,11 +238,12 @@ jobs:
               working-directory: ./glide-core
               run: cargo clean -p glide-core -p glide-core-engine -p glide-logger -p glide-telemetry -p glide-rdma -p glide-libfabric-sys
 
-    # Routing of raw FalkorDB GRAPH.* commands, against real FalkorDB servers.
+    # FalkorDB graph commands against real FalkorDB servers: routing of raw
+    # GRAPH.* commands, and typed graph queries.
     # A full-matrix run (nightly or requested) also runs the FalkorDB module on
     # Valkey 7.2, 8.0, 8.1 and 9.0; otherwise only on the image's own Valkey 9.2.
     test-graph:
-        name: Graph routing (${{ matrix.falkordb }} on Valkey${{ matrix.valkey != 'bundled' && format(' {0}', matrix.valkey) || '' }})
+        name: Graph (${{ matrix.falkordb }} on Valkey${{ matrix.valkey != 'bundled' && format(' {0}', matrix.valkey) || '' }})
         runs-on: ubuntu-24.04
         timeout-minutes: 30
         strategy:
@@ -284,9 +285,9 @@ jobs:
                   image: ${{ env.FALKORDB_IMAGE }}
                   valkey-image: ${{ matrix.valkey != 'bundled' && format('valkey/valkey:{0}', matrix.valkey) || '' }}
 
-            - name: Run graph routing tests
+            - name: Run graph tests
               working-directory: ./glide-core
-              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing -- --ignored
+              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing --test test_graph_query -- --ignored
 
             - name: Server logs
               if: failure()

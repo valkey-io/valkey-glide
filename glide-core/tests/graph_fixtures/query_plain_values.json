@@ -1,0 +1,75 @@
+{
+  "about": "Shared graph reply fixtures (R1a: plain values). 'server_reply' is FalkorDB 6.2.1's compact reply, captured under RESP2; RESP3 sends the same values (only the statistics' timings differ between calls), and core's tagged form is the same under both protocols; 'tagged' is what glide-core returns the bindings, [format version, columns, rows, statistics]; 'expected' is the decoded value every binding must produce. Values are typed JSON: nil, int, bulk, double, bool, array and map ([[key, value], ...]). Regenerate 'tagged' with GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query fixtures.",
+  "cases": [
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["i","max","neg","s","empty","unicode","d","whole","small","large","t","f","z"],"rows":[[1,9223372036854775807,-42,"x","","héllo ✓",0.3,1.0,-0.0025,1e+300,true,false,null]],"statistics":{"cached_execution":false,"internal_execution_time":0.049833,"nodes_created":0}},
+      "name": "scalars",
+      "query": "RETURN 1 AS i, 9223372036854775807 AS max, -42 AS neg, 'x' AS s, '' AS empty, 'héllo ✓' AS unicode, 0.1 + 0.2 AS d, 1.0 AS whole, -0.0025 AS small, 1.0e300 AS large, true AS t, false AS f, null AS z",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"i"}]},{"array":[{"int":1},{"bulk":"max"}]},{"array":[{"int":1},{"bulk":"neg"}]},{"array":[{"int":1},{"bulk":"s"}]},{"array":[{"int":1},{"bulk":"empty"}]},{"array":[{"int":1},{"bulk":"unicode"}]},{"array":[{"int":1},{"bulk":"d"}]},{"array":[{"int":1},{"bulk":"whole"}]},{"array":[{"int":1},{"bulk":"small"}]},{"array":[{"int":1},{"bulk":"large"}]},{"array":[{"int":1},{"bulk":"t"}]},{"array":[{"int":1},{"bulk":"f"}]},{"array":[{"int":1},{"bulk":"z"}]}]},{"array":[{"array":[{"array":[{"int":3},{"int":1}]},{"array":[{"int":3},{"int":9223372036854775807}]},{"array":[{"int":3},{"int":-42}]},{"array":[{"int":2},{"bulk":"x"}]},{"array":[{"int":2},{"bulk":""}]},{"array":[{"int":2},{"bulk":"héllo ✓"}]},{"array":[{"int":5},{"bulk":"0.3"}]},{"array":[{"int":5},{"bulk":"1"}]},{"array":[{"int":5},{"bulk":"-0.0025"}]},{"array":[{"int":5},{"bulk":"1e+300"}]},{"array":[{"int":4},{"bulk":"true"}]},{"array":[{"int":4},{"bulk":"false"}]},{"array":[{"int":1},{"nil":null}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.049833 milliseconds"},{"bulk":"Graph version: 1"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"i"},{"bulk":"max"},{"bulk":"neg"},{"bulk":"s"},{"bulk":"empty"},{"bulk":"unicode"},{"bulk":"d"},{"bulk":"whole"},{"bulk":"small"},{"bulk":"large"},{"bulk":"t"},{"bulk":"f"},{"bulk":"z"}]},{"array":[{"array":[{"array":[{"int":3},{"int":1}]},{"array":[{"int":3},{"int":9223372036854775807}]},{"array":[{"int":3},{"int":-42}]},{"array":[{"int":2},{"bulk":"x"}]},{"array":[{"int":2},{"bulk":""}]},{"array":[{"int":2},{"bulk":"héllo ✓"}]},{"array":[{"int":5},{"double":0.3}]},{"array":[{"int":5},{"double":1.0}]},{"array":[{"int":5},{"double":-0.0025}]},{"array":[{"int":5},{"double":1e+300}]},{"array":[{"int":4},{"bool":true}]},{"array":[{"int":4},{"bool":false}]},{"array":[{"int":1},{"nil":null}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.049833}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.049833 milliseconds"},{"bulk":"Graph version: 1"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["l","empty_list","m","empty_map","nested"],"rows":[[[1,"a",[2],null,1.5],[],{"a":"c","b":1,"n":{"x":[true]}},{},[{"k":null}]]]},
+      "name": "collections",
+      "query": "RETURN [1, 'a', [2], null, 1.5] AS l, [] AS empty_list, {b: 1, a: 'c', n: {x: [true]}} AS m, {} AS empty_map, [{k: null}] AS nested",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"l"}]},{"array":[{"int":1},{"bulk":"empty_list"}]},{"array":[{"int":1},{"bulk":"m"}]},{"array":[{"int":1},{"bulk":"empty_map"}]},{"array":[{"int":1},{"bulk":"nested"}]}]},{"array":[{"array":[{"array":[{"int":6},{"array":[{"array":[{"int":3},{"int":1}]},{"array":[{"int":2},{"bulk":"a"}]},{"array":[{"int":6},{"array":[{"array":[{"int":3},{"int":2}]}]}]},{"array":[{"int":1},{"nil":null}]},{"array":[{"int":5},{"bulk":"1.5"}]}]}]},{"array":[{"int":6},{"array":[]}]},{"array":[{"int":10},{"array":[{"bulk":"b"},{"array":[{"int":3},{"int":1}]},{"bulk":"a"},{"array":[{"int":2},{"bulk":"c"}]},{"bulk":"n"},{"array":[{"int":10},{"array":[{"bulk":"x"},{"array":[{"int":6},{"array":[{"array":[{"int":4},{"bulk":"true"}]}]}]}]}]}]}]},{"array":[{"int":10},{"array":[]}]},{"array":[{"int":6},{"array":[{"array":[{"int":10},{"array":[{"bulk":"k"},{"array":[{"int":1},{"nil":null}]}]}]}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.027791 milliseconds"},{"bulk":"Graph version: 1"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"l"},{"bulk":"empty_list"},{"bulk":"m"},{"bulk":"empty_map"},{"bulk":"nested"}]},{"array":[{"array":[{"array":[{"int":6},{"array":[{"array":[{"int":3},{"int":1}]},{"array":[{"int":2},{"bulk":"a"}]},{"array":[{"int":6},{"array":[{"array":[{"int":3},{"int":2}]}]}]},{"array":[{"int":1},{"nil":null}]},{"array":[{"int":5},{"double":1.5}]}]}]},{"array":[{"int":6},{"array":[]}]},{"array":[{"int":10},{"map":[[{"bulk":"b"},{"array":[{"int":3},{"int":1}]}],[{"bulk":"a"},{"array":[{"int":2},{"bulk":"c"}]}],[{"bulk":"n"},{"array":[{"int":10},{"map":[[{"bulk":"x"},{"array":[{"int":6},{"array":[{"array":[{"int":4},{"bool":true}]}]}]}]]}]}]]}]},{"array":[{"int":10},{"map":[]}]},{"array":[{"int":6},{"array":[{"array":[{"int":10},{"map":[[{"bulk":"k"},{"array":[{"int":1},{"nil":null}]}]]}]}]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.027791}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.027791 milliseconds"},{"bulk":"Graph version: 1"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["x","half"],"rows":[[1,0.5],[2,1.0],[3,1.5]]},
+      "name": "several_rows",
+      "query": "UNWIND range(1, 3) AS x RETURN x, x * 0.5 AS half",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"x"}]},{"array":[{"int":1},{"bulk":"half"}]}]},{"array":[{"array":[{"array":[{"int":3},{"int":1}]},{"array":[{"int":5},{"bulk":"0.5"}]}]},{"array":[{"array":[{"int":3},{"int":2}]},{"array":[{"int":5},{"bulk":"1"}]}]},{"array":[{"array":[{"int":3},{"int":3}]},{"array":[{"int":5},{"bulk":"1.5"}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.063208 milliseconds"},{"bulk":"Graph version: 1"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"x"},{"bulk":"half"}]},{"array":[{"array":[{"array":[{"int":3},{"int":1}]},{"array":[{"int":5},{"double":0.5}]}]},{"array":[{"array":[{"int":3},{"int":2}]},{"array":[{"int":5},{"double":1.0}]}]},{"array":[{"array":[{"int":3},{"int":3}]},{"array":[{"int":5},{"double":1.5}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.063208}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.063208 milliseconds"},{"bulk":"Graph version: 1"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["x"],"rows":[]},
+      "name": "no_rows",
+      "query": "UNWIND [] AS x RETURN x",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"x"}]}]},{"array":[]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.014250 milliseconds"},{"bulk":"Graph version: 1"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"x"}]},{"array":[]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.01425}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.014250 milliseconds"},{"bulk":"Graph version: 1"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.QUERY",
+      "expected": {"columns":[],"rows":[],"statistics":{"cached_execution":true,"internal_execution_time":0.108917,"nodes_created":0}},
+      "name": "no_columns",
+      "query": "MATCH (n:NoSuchLabel) SET n.x = 1",
+      "server_reply": {"array":[{"array":[{"bulk":"Cached execution: 1"},{"bulk":"Query internal execution time: 0.108917 milliseconds"},{"bulk":"Graph version: 2"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[]},{"array":[]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":true}],[{"bulk":"internal_execution_time"},{"double":0.108917}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 1"},{"bulk":"Query internal execution time: 0.108917 milliseconds"},{"bulk":"Graph version: 2"}]}]]}]}
+    }
+  ],
+  "decode_errors": [
+    {
+      "error": ["column `a`","node (tag 8)"],
+      "name": "node_before_r2a",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"a"}]}]},{"array":[{"array":[{"array":[{"int":8},{"array":[{"int":0},{"array":[]},{"array":[]}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
+    },
+    {
+      "error": ["column `v`","unknown graph value tag 99"],
+      "name": "unknown_tag",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]}]},{"array":[{"array":[{"array":[{"int":99},{"nil":null}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
+    }
+  ],
+  "format_version": 1,
+  "tagged_errors": [
+    {
+      "error": "graph reply format 2",
+      "name": "unknown_format_version",
+      "tagged": {"array":[{"int":2},{"array":[{"bulk":"v"}]},{"array":[{"array":[{"array":[{"int":3},{"int":1}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.0}],[{"bulk":"lines"},{"array":[]}]]}]}
+    },
+    {
+      "error": "unknown graph value tag 99",
+      "name": "unknown_tag",
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"v"}]},{"array":[{"array":[{"array":[{"int":99},{"nil":null}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.0}],[{"bulk":"lines"},{"array":[]}]]}]}
+    },
+    {
+      "error": "unknown graph value tag 99",
+      "name": "unknown_tag_in_a_list",
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"v"}]},{"array":[{"array":[{"array":[{"int":6},{"array":[{"array":[{"int":99},{"nil":null}]}]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.0}],[{"bulk":"lines"},{"array":[]}]]}]}
+    }
+  ]
+}

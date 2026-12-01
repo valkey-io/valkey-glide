@@ -1654,12 +1654,58 @@ impl Client {
             crate::rdma::refuse_direct_command(cmd)?;
             // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
             self.reconcile_iam_before_dispatch().await?;
+            // A typed graph call: core completes the server command and decodes
+            // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
+            // Boxed: the cold branch would otherwise add its future's size to
+            // every command's inline future.
+            if cmd.is_typed_graph_call() {
+                return Box::pin(self.send_graph_command_ungated(cmd, routing))
+                    .await
+                    .map(crate::graph::GraphReply::into_value);
+            }
             // The uppercased command name, computed once (on the stack) and reused
             // by every name-based check below instead of one `Routable::command()`
             // allocation per check.
             let cmd_name = CmdName::of(cmd);
             self.send_command_ungated(cmd, cmd_name, routing).await
         }
+    }
+
+    /// Sends a typed graph call and returns core's decoded reply, for the Rust
+    /// client, which converts it to its own types. The other bindings send the
+    /// same marked command through [`Self::send_command`], which returns the
+    /// tagged form of this reply.
+    ///
+    /// `cmd` must be marked with `Cmd::set_typed_graph_call`, as
+    /// [`crate::graph::typed_command`] builds it.
+    pub async fn send_graph_command(
+        &mut self,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<crate::graph::GraphReply> {
+        if !cmd.is_typed_graph_call() {
+            return Err(RedisError::from((
+                ErrorKind::ClientError,
+                "send_graph_command takes a typed graph command",
+            )));
+        }
+        self.reject_if_pool_discarded()?;
+        self.reconcile_iam_before_dispatch().await?;
+        self.send_graph_command_ungated(cmd, routing).await
+    }
+
+    /// The graph hook: completes the server command, sends it through the
+    /// normal path (routing table, request timeout) and decodes the reply. An
+    /// error reply returns before decoding.
+    async fn send_graph_command_ungated(
+        &mut self,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<crate::graph::GraphReply> {
+        let kind = crate::graph::prepare(cmd)?;
+        let cmd_name = CmdName::of(cmd);
+        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        crate::graph::finish(kind, reply)
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -2534,6 +2580,7 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
+                crate::graph::refuse_typed_in_batch(cmd)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -2648,6 +2695,7 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
+                crate::graph::refuse_typed_in_batch(cmd)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;

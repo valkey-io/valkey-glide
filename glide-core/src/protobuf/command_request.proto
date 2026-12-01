@@ -496,6 +496,11 @@ enum RequestType {
     FtHybrid                       = 2114;
     FtCursorRead                   = 2115;
     FtCursorDel                    = 2116;
+
+    // FalkorDB graph commands: typed calls that glide-core builds and decodes.
+    // Only ever appended: never renumber or reuse a value.
+    GraphQuery                     = 2201;
+    GraphRoQuery                   = 2202;
 }
 
 message Command {
