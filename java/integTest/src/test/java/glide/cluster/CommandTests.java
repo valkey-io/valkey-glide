@@ -652,31 +652,15 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void config_reset_stat(GlideClusterClient clusterClient) {
-        // This test previously read "total_net_input_bytes" from INFO STATS, reset the stats, and
-        // asserted the value dropped. That metric counts every byte the node reads from all of its
-        // sockets, including the continuous cluster-bus gossip traffic that keeps arriving between
-        // the reset and the follow-up read. Because gossip is not routed through the client command
-        // path, CONFIG RESETSTAT does not stop it, so the post-reset value could exceed the
-        // pre-reset value and the assertion flaked (see issue #4574).
-        //
-        // Instead measure "total_commands_processed", which the server increments only on the client
-        // command path and zeroes on CONFIG RESETSTAT. Cluster-bus gossip never touches this counter,
-        // so the measurement is deterministic. To make the pre-reset value a controlled floor, a
-        // fixed number of commands is issued to a single pinned node before the reset; after the
-        // reset only the reset and the measuring INFO round trip are processed on that node, leaving
-        // the post-reset value far below the floor.
-
-        // Pin every operation to one node so the before/after reads observe the same counter.
+        // total_net_input_bytes also counts cluster-bus gossip, which CONFIG RESETSTAT cannot stop.
+        // total_commands_processed counts client commands only, so use it on one pinned node.
         ClusterValue<String> data = clusterClient.info(new Section[] {STATS}).get();
         final String firstNodeAddress = getFirstKeyFromMultiValue(data);
         final String[] hostPort = firstNodeAddress.split(":");
-        final ByAddressRoute route =
-                new ByAddressRoute(hostPort[0], Integer.parseInt(hostPort[1]));
+        final ByAddressRoute route = new ByAddressRoute(hostPort[0], Integer.parseInt(hostPort[1]));
 
-        // Deterministically inflate the command counter on the pinned node so the pre-reset value is
-        // a known floor of at least COMMANDS_BEFORE_RESET.
-        final int COMMANDS_BEFORE_RESET = 100;
-        for (int i = 0; i < COMMANDS_BEFORE_RESET; i++) {
+        // Raise the counter well above what the reset and the next INFO add.
+        for (int i = 0; i < 100; i++) {
             clusterClient.ping(route).get();
         }
 
