@@ -3225,8 +3225,7 @@ mod tests {
 
     /// Real fork() with no explicit reinit after it returns (the sync Python client's child
     /// path): the fork reinit clears the inherited instance, so `global()` starts a fresh one
-    /// and a registration in the child still fires. Standalone requests rely on this: they arm
-    /// no other timer.
+    /// and a registration in the child still fires.
     #[cfg(unix)]
     #[test]
     #[serial]

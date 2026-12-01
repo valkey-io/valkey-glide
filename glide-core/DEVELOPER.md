@@ -118,7 +118,7 @@ The watchdog is a **pure timer** — `register()` returns a `TimeoutReceiver` fu
 
 **Timeout accuracy**: a timeout fires at the first 1 ms tick boundary at or after its deadline. It never fires early; it fires less than one tick (1 ms) late, plus the wake-up latency of the watchdog thread (well under a tick on Linux; coarser on platforms whose sleeps have a coarser granularity).
 
-**Standalone clients** rely on the watchdog alone for the request deadline (`Cmd::deadline_enforced_by_caller`); the multiplexed connection does not arm a second tokio timer. Cluster sub-requests keep their per-node timer.
+**A second deadline**: the connection's own receive timer (the per-node timer in cluster mode) is armed with the same request timeout and races the watchdog; whichever fires first times the request out. If the watchdog thread is gone, that timer alone bounds the request.
 
 **Fork safety**: an instance inherited across `fork()` has no thread. A `pthread_atfork` child handler clears the global watchdog slot inside `fork()`, and on Linux the slot sits on a `MADV_WIPEONFORK` page, so the kernel zeroes it even in a child that skipped the handler. The child's next `TimeoutWatchdog::global()` then starts a fresh instance (new thread and inbox shards). The inherited one is leaked without being touched, so inbox mutexes a parent thread held at fork time cannot block the child.
 

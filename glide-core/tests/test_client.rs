@@ -4769,10 +4769,10 @@ pub(crate) mod shared_client_tests {
         pause
     }
 
-    /// With the standalone per-request tokio receive timer removed, every timed-out command
-    /// must still come back as a real timeout (`is_timeout()`), never early. Many concurrent
-    /// commands make any lost or late watchdog firing observable. The cluster arm keeps its
-    /// per-node timer and must still report `is_timeout()` too.
+    /// Every timed-out command must come back as a real timeout (`is_timeout()`), never early
+    /// and not late, with 64 commands in flight. The connection's receive timer races the
+    /// watchdog in both arms, so this bounds whichever fires first. A lost or late watchdog
+    /// firing is caught by the watchdog's own tests (`tests/test_timeout_watchdog.rs`), not here.
     #[rstest]
     #[serial_test::serial]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
@@ -4790,8 +4790,8 @@ pub(crate) mod shared_client_tests {
             .await;
             // Every primary is paused, so all keys below are stalled.
             let pause = pause_server(&test_basics.server, 1500).await;
-            // Far below the 1.5 s pause: a late or lost watchdog firing shows up here, while
-            // 64 concurrent requests on a loaded CI host still have ample slack.
+            // Far below the 1.5 s pause, with ample slack for 64 concurrent requests on a
+            // loaded CI host.
             let upper = std::time::Duration::from_millis(REQUEST_TIMEOUT_MS + 500);
             let mut handles = Vec::new();
             for i in 0..64 {
@@ -4821,9 +4821,9 @@ pub(crate) mod shared_client_tests {
     /// End-to-end timeout timing: a request times out no earlier than its timeout, and not
     /// grossly late. The upper bound is timeout + one tick + a 50 ms allowance for scheduling
     /// on loaded CI hosts, so this cannot check the one-tick bound itself (the watchdog's
-    /// deterministic bucket-rounding unit test does). In the cluster arm the per-node
-    /// connection timer of the same duration races the watchdog, so that arm bounds whichever
-    /// fires first.
+    /// deterministic bucket-rounding unit test does). The connection's receive timer of the
+    /// same duration races the watchdog, so this bounds whichever fires first; the watchdog's
+    /// own lateness is checked in `tests/test_timeout_watchdog.rs`.
     #[rstest]
     #[serial_test::serial]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
@@ -4864,40 +4864,9 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// Only standalone requests rely on the watchdog alone (no connection receive timer). A
-    /// cluster sub-request outlives the caller's future inside the cluster event loop, so it
-    /// must keep its per-node timer.
-    #[rstest]
-    #[serial_test::serial]
-    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
-    fn test_request_deadline_enforced_by_caller_only_for_standalone(
-        #[values(false, true)] use_cluster: bool,
-    ) {
-        block_on_all(async move {
-            let test_basics = setup_test_basics(
-                use_cluster,
-                TestConfiguration {
-                    request_timeout: Some(250),
-                    shared_server: true,
-                    ..Default::default()
-                },
-            )
-            .await;
-            assert_eq!(
-                test_basics
-                    .client
-                    .request_deadline_enforced_by_caller()
-                    .await,
-                !use_cluster,
-                "use_cluster={use_cluster}"
-            );
-        });
-    }
-
     /// Dead-watchdog fallback through `dispatch`: with the global watchdog's thread gone, a
-    /// request to a stalled server must still fail as a timeout at its deadline. Standalone
-    /// requests arm no connection timer, so `dispatch` must bound them itself; cluster requests
-    /// fall back to their per-node timer.
+    /// request to a stalled server must still fail as a timeout at its deadline, bounded by
+    /// the connection's own receive timer (standalone) or per-node timer (cluster).
     #[rstest]
     #[serial_test::serial]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
@@ -4941,56 +4910,6 @@ pub(crate) mod shared_client_tests {
             assert!(
                 elapsed < timeout + std::time::Duration::from_millis(500),
                 "fallback did not bound the request: {elapsed:?}"
-            );
-            pause.end().await;
-        });
-    }
-
-    /// The cluster arm of `dispatch` must not tell the connection to skip its receive timer:
-    /// after the watchdog times the caller out, the sub-request stays queued in the cluster
-    /// event loop (holding its in-flight slot) until that timer fires. Without the timer it
-    /// would hold the slot until the server answered, here when the 2 s pause ends.
-    #[rstest]
-    #[serial_test::serial]
-    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
-    fn test_cluster_sub_request_keeps_its_timer_after_watchdog_timeout() {
-        const REQUEST_TIMEOUT_MS: u64 = 100;
-        block_on_all(async move {
-            let mut test_basics = setup_test_basics(
-                true,
-                TestConfiguration {
-                    request_timeout: Some(REQUEST_TIMEOUT_MS as u32),
-                    shared_server: true,
-                    ..Default::default()
-                },
-            )
-            .await;
-            let idle = test_basics.client.available_inflight_count();
-            let pause = pause_server(&test_basics.server, 2000).await;
-            let start = std::time::Instant::now();
-            let err = test_basics
-                .client
-                .send_command(redis::cmd("GET").arg("wd_cluster_slot"), None)
-                .await
-                .expect_err("must time out while the server is paused");
-            assert!(err.is_timeout(), "expected a timeout, got: {err:?}");
-            // The per-node timer releases the slot about one timeout after the send; allow
-            // generous slack, but far less than the 2 s pause.
-            let release_bound = std::time::Duration::from_millis(1000);
-            while test_basics.client.available_inflight_count() != idle {
-                assert!(
-                    start.elapsed() < release_bound,
-                    "in-flight slot still held after {:?}: the sub-request has no timer",
-                    start.elapsed()
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            // Also when the first sample was already idle: a release seen only after a stall
-            // past the bound could be the server's answer at the end of the pause.
-            let released_by = start.elapsed();
-            assert!(
-                released_by < release_bound,
-                "in-flight slot release observed only after {released_by:?}"
             );
             pause.end().await;
         });
