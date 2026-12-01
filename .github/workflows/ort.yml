@@ -408,6 +408,7 @@ jobs:
         needs: run-ort
         if: ${{ always() && needs.run-ort.result != 'skipped' }}
         runs-on: ubuntu-24.04
+        permissions: {}
         steps:
             # Analysis/tool failures remain non-blocking. Worktree violations do not.
             - name: Enforce worktree and attribution scope outcomes
