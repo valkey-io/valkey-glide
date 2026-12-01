@@ -105,7 +105,8 @@ async def _measure_max_loop_gap(
     async with anyio.create_task_group() as tg:
         tg.start_soon(heartbeat)
         # Let the heartbeat establish its cadence before the attempt starts.
-        await anyio.sleep(0.02)
+        while len(gaps) < 3:
+            await anyio.sleep(HEARTBEAT_INTERVAL_S)
         await run_attempt()
         # Wait for one more tick: on trio the cancel would otherwise land
         # before the heartbeat records the gap that spans the attempt.
@@ -214,11 +215,13 @@ def _parse_resp_commands(buffer: bytes) -> Tuple[List[bytes], int]:
     return names, i
 
 
-def _fake_resp3_server(conn: socket.socket, release: threading.Event) -> bool:
+def _fake_resp3_server(
+    conn: socket.socket, received: threading.Event, release: threading.Event
+) -> bool:
     """Serve one stalled-then-completed RESP3 handshake.
 
-    Phase 1: read the client's HELLO and hold the reply, so the
-    ``create_client`` call blocks on the socket with no reply in flight.
+    Phase 1: read the client's HELLO, set ``received`` and hold the reply, so
+    the ``create_client`` call blocks on the socket with no reply in flight.
     Phase 2: once ``release`` is set (after the awaiting task was cancelled),
     complete the handshake — HELLO, the CLIENT SETINFO pipeline, and the
     INFO REPLICATION the topology discovery runs — so the worker thread
@@ -246,6 +249,7 @@ def _fake_resp3_server(conn: socket.socket, release: threading.Event) -> bool:
             if not names:
                 continue
             if not released:
+                received.set()
                 if not release.wait(10):
                     return False
                 released = True
@@ -290,8 +294,8 @@ class TestCancelledCreateDoesNotLeakConnection:
                 ),
             )
 
+            received = threading.Event()
             release = threading.Event()
-            accepted = threading.Event()
             server_result: List[bool] = []
 
             def _serve() -> None:
@@ -300,40 +304,37 @@ class TestCancelledCreateDoesNotLeakConnection:
                 except OSError:
                     server_result.append(False)
                     return
-                accepted.set()
-                server_result.append(_fake_resp3_server(conn, release))
+                server_result.append(_fake_resp3_server(conn, received, release))
 
             server_thread = threading.Thread(target=_serve, daemon=True)
             server_thread.start()
 
+            scope = anyio.CancelScope()
             cancelled = anyio.Event()
 
             async def _run_create() -> None:
                 # Backend-neutral cancellation: anyio's task cancellation
                 # reaches the offloaded create exactly like a native
                 # asyncio.wait_for / trio fail_after would.
-                with anyio.move_on_after(0.2) as scope:
+                with scope:
                     await GlideClient.create(config)
                     raise AssertionError("create completed before cancellation")
                 assert scope.cancelled_caught
                 cancelled.set()
 
-            # The kernel backlog completes the TCP handshake even before the
-            # server calls accept(), so the client reaches HELLO either way.
-            async def _accepted() -> bool:
-                return accepted.is_set()
+            async def _received() -> bool:
+                return received.is_set()
 
             async def _server_done() -> bool:
                 return not server_thread.is_alive()
 
             async with anyio.create_task_group() as tg:
                 tg.start_soon(_run_create)
-                await wait_for(
-                    _accepted, "fake server never accepted the connection", timeout=5
-                )
-                # The worker is blocked on the HELLO reply. Release the server
-                # only after the create was cancelled, so the worker finishes
-                # its handshake after the caller gave up.
+                await wait_for(_received, "fake server never got HELLO", timeout=5)
+                # The worker is blocked on the HELLO reply. Cancel the create,
+                # then release the server, so the worker finishes its
+                # handshake after the caller gave up.
+                scope.cancel()
                 with anyio.fail_after(5):
                     await cancelled.wait()
                 release.set()
@@ -352,9 +353,7 @@ class TestCancelledCreateDoesNotLeakConnection:
 
 class TestCreateRegistersItsIdBeforeOffload:
     @pytest.mark.parametrize("provider", [False, True], ids=["direct", "provider"])
-    async def test_create_routes_its_id_while_connecting_and_rolls_back(
-        self, provider
-    ):
+    async def test_create_routes_its_id_while_connecting_and_rolls_back(self, provider):
         """While native creation runs, the client id must already route on the
         shared pipe and the client must know its event loop, so startup frames
         are neither freed as orphaned nor handled on the pipe reader's thread.
@@ -391,7 +390,7 @@ class TestCreateRegistersItsIdBeforeOffload:
             await GlideClient.create(config)
         assert seen and len(seen[0]) == 1, "client id was not routable while connecting"
         (client,) = seen[0].values()
-        assert (
-            client._loop is not None or client._trio_token is not None
-        ), "a routable client must know its event loop, or its callbacks run on the pipe reader's thread"
-        assert not set(seen[0]) & set(_client_registry.keys()), "failed create left its id"
+        has_loop = client._loop is not None or client._trio_token is not None
+        assert has_loop, "a routable client must know its event loop"
+        leftover = set(seen[0]) & set(_client_registry.keys())
+        assert not leftover, "failed create left its id"
