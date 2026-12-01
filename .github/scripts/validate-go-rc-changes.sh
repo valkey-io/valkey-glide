@@ -1,19 +1,8 @@
 #!/usr/bin/env bash
-# Run from the repository root. Record imports before the RC patch, then validate
-# after the patch and workload using the same RUNNER_TEMP and RC_VERSION.
+# Run from the repository root after the RC patch or the RC workload.
 set -eo pipefail
 
-if [[ "${1:-}" == --record-import-paths ]]; then
-    # Per-file -exec keeps an empty match list successful with pipefail on macOS.
-    find go/integTest -name '*.go' -type f \
-        -exec grep -lF 'github.com/valkey-io/valkey-glide/go/v2/internal/interfaces' {} \; \
-        | sort > "$RUNNER_TEMP/go-rc-import-paths"
-    exit 0
-fi
-
-label="${1:?Usage: validate-go-rc-changes.sh <label> | --record-import-paths}"
-rc_major="${RC_VERSION#v}"
-rc_major="${rc_major%%.*}"
+label="${1:?Usage: validate-go-rc-changes.sh <label>}"
 changed_paths_file="$(mktemp)"
 trap 'rm -f "$changed_paths_file"' EXIT
 bash "$(dirname "${BASH_SOURCE[0]}")/changed-paths.sh" > "$changed_paths_file"
@@ -22,16 +11,6 @@ unexpected_paths=()
 while IFS= read -r -d '' path; do
     case "$path" in
         go/go.mod|go/go.sum|go/benchmarks/go.mod|go/benchmarks/go.sum)
-            ;;
-        go/integTest/*.go)
-            if ! grep -Fxq "$path" "$RUNNER_TEMP/go-rc-import-paths"; then
-                unexpected_paths+=("$path")
-            fi
-            ;;
-        utils/cluster_manager.py)
-            if (( rc_major >= 2 )); then
-                unexpected_paths+=("$path")
-            fi
             ;;
         *)
             unexpected_paths+=("$path")

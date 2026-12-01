@@ -202,10 +202,6 @@ jobs:
               with:
                   context: Go RC pre-script baseline
 
-            - name: Record declared RC import edit paths
-              if: ${{ inputs.rc-version }}
-              run: bash .github/scripts/validate-go-rc-changes.sh --record-import-paths
-
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -216,8 +212,6 @@ jobs:
 
             - name: Validate RC worktree changes
               if: ${{ inputs.rc-version }}
-              env:
-                  RC_VERSION: ${{ inputs.rc-version }}
               run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - uses: ./.github/actions/setup-dns-tests
@@ -262,8 +256,6 @@ jobs:
 
             - name: Validate final RC worktree changes
               if: ${{ inputs.rc-version }}
-              env:
-                  RC_VERSION: ${{ inputs.rc-version }}
               run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
 
             - name: Ensure build and tests leave the worktree clean
@@ -418,10 +410,6 @@ jobs:
               with:
                   context: Go RC pre-script baseline
 
-            - name: Record declared RC import edit paths
-              if: ${{ inputs.rc-version }}
-              run: bash .github/scripts/validate-go-rc-changes.sh --record-import-paths
-
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -432,8 +420,6 @@ jobs:
 
             - name: Validate RC worktree changes
               if: ${{ inputs.rc-version }}
-              env:
-                  RC_VERSION: ${{ inputs.rc-version }}
               run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - uses: ./.github/actions/setup-dns-tests
@@ -460,8 +446,6 @@ jobs:
 
             - name: Validate final RC worktree changes
               if: ${{ inputs.rc-version }}
-              env:
-                  RC_VERSION: ${{ inputs.rc-version }}
               run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
 
             - name: Ensure container build and tests leave the worktree clean
@@ -531,10 +515,6 @@ jobs:
               with:
                   context: Go RC pre-script baseline
 
-            - name: Record declared RC import edit paths
-              if: ${{ inputs.rc-version }}
-              run: bash .github/scripts/validate-go-rc-changes.sh --record-import-paths
-
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -545,8 +525,6 @@ jobs:
 
             - name: Validate RC worktree changes
               if: ${{ inputs.rc-version }}
-              env:
-                  RC_VERSION: ${{ inputs.rc-version }}
               run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - name: Install & build & test
@@ -563,8 +541,6 @@ jobs:
 
             - name: Validate final RC worktree changes
               if: ${{ inputs.rc-version }}
-              env:
-                  RC_VERSION: ${{ inputs.rc-version }}
               run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
 
             - name: Ensure long-timeout tests leave the worktree clean

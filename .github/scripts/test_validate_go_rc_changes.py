@@ -7,7 +7,6 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("validate-go-rc-changes.sh").resolve()
-IMPORT = "github.com/valkey-io/valkey-glide/go/v2/internal/interfaces"
 
 
 class ValidateGoRcChangesTests(unittest.TestCase):
@@ -16,14 +15,13 @@ class ValidateGoRcChangesTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name) / "repo"
         self.repo.mkdir()
-        self.env = dict(os.environ, RUNNER_TEMP=self.temp.name, RC_VERSION="v2.0.0-rc1")
+        self.env = dict(os.environ)
         self.git("init", "-q")
         self.write(".gitignore", "ignored/\n")
         self.write("go/go.mod", "module example\n")
         self.write("go/go.sum", "original\n")
         self.write("go/benchmarks/go.mod", "module example/benchmarks\n")
         self.write("go/benchmarks/go.sum", "original\n")
-        self.write("go/integTest/import_test.go", f'import "{IMPORT}"\n')
         self.write("go/integTest/other_test.go", "package test\n")
         self.write("utils/cluster_manager.py", "# original\n")
         self.git("add", ".")
@@ -38,7 +36,6 @@ class ValidateGoRcChangesTests(unittest.TestCase):
             "-qm",
             "fixture",
         )
-        self.run_script("--record-import-paths")
 
     def write(self, name, content):
         path = self.repo / name
@@ -65,29 +62,13 @@ class ValidateGoRcChangesTests(unittest.TestCase):
         self.write("ignored/artifact", "generated\n")
         self.run_script()
 
-    def test_records_only_matching_go_files(self):
-        self.write("go/integTest/nested/matching.go", IMPORT)
-        self.write("go/integTest/not_go.txt", IMPORT)
-        self.run_script("--record-import-paths")
-        recorded = (Path(self.temp.name) / "go-rc-import-paths").read_text()
-        self.assertEqual(
-            recorded.splitlines(),
-            ["go/integTest/import_test.go", "go/integTest/nested/matching.go"],
-        )
-
-    def test_no_matching_imports_records_empty_list(self):
-        self.write("go/integTest/import_test.go", "package test\n")
-        self.run_script("--record-import-paths")
-        self.assertEqual((Path(self.temp.name) / "go-rc-import-paths").read_text(), "")
-
     def test_declared_changes_pass_staged_and_unstaged(self):
         self.write("go/go.mod", "updated\n")
         self.write("go/go.sum", "updated\n")
-        self.write("go/integTest/import_test.go", "package test\n")
         self.git("add", "go/go.mod")
         self.run_script()
 
-    def test_undeclared_go_file_is_rejected(self):
+    def test_integ_test_edit_is_rejected(self):
         self.write("go/integTest/other_test.go", "changed\n")
         self.assertIn("go/integTest/other_test.go", self.run_script(expected=1))
 
@@ -101,20 +82,12 @@ class ValidateGoRcChangesTests(unittest.TestCase):
         self.assertIn("?? go/benchmarks/unexpected.go", self.run_script(expected=1))
 
     def test_new_go_file_is_rejected(self):
-        self.write("go/integTest/new_test.go", IMPORT)
+        self.write("go/integTest/new_test.go", "package test\n")
         self.assertIn("?? go/integTest/new_test.go", self.run_script(expected=1))
 
-    def test_cluster_manager_exemption_depends_on_major_version(self):
+    def test_cluster_manager_edit_is_rejected(self):
         self.write("utils/cluster_manager.py", "# changed\n")
-        for version, expected in (
-            ("v1.3.0-rc1", 0),
-            ("1.3.0", 0),
-            ("v2.0.0-rc1", 1),
-            ("3.0.0", 1),
-        ):
-            with self.subTest(version=version):
-                self.env["RC_VERSION"] = version
-                self.run_script(expected=expected)
+        self.assertIn("utils/cluster_manager.py", self.run_script(expected=1))
 
     def test_unexpected_tracked_change_reports_label_and_preserves_state(self):
         self.write(".gitignore", "# changed\n")
