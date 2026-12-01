@@ -803,6 +803,12 @@ class BaseClient(CoreCommands):
             self._is_asyncio = True
 
         self._loop = asyncio.get_running_loop() if self._is_asyncio else None
+        if not self._is_asyncio:
+            import trio
+
+            # Set before the id is registered so startup PubSub frames hop to
+            # this trio run instead of running on the pipe reader's thread.
+            self._trio_token = trio.lowlevel.current_trio_token()
 
         # Build connection request
         conn_req = _create_async_connection_request(config)
@@ -853,16 +859,11 @@ class BaseClient(CoreCommands):
         else:
             import anyio
 
-            trio_token = None
-            if not self._is_asyncio:
-                import trio
-
-                trio_token = trio.lowlevel.current_trio_token()
             credential_callback, credential_owner = create_credential_provider_callback(
                 self._ffi,
                 credential_provider,
                 event_loop=self._loop,
-                trio_token=trio_token,
+                trio_token=self._trio_token,
                 allow_async=True,
                 provider_owner=self,
             )

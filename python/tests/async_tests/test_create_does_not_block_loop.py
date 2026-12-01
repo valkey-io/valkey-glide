@@ -347,8 +347,9 @@ class TestCreateRegistersItsIdBeforeOffload:
         self, provider
     ):
         """While native creation runs, the client id must already route on the
-        shared pipe, so startup frames are not freed as orphaned. A failed
-        create must remove the id again."""
+        shared pipe and the client must know its event loop, so startup frames
+        are neither freed as orphaned nor handled on the pipe reader's thread.
+        A failed create must remove the id again."""
         before = set(_client_registry.keys())
         seen: List[dict] = []
 
@@ -380,4 +381,8 @@ class TestCreateRegistersItsIdBeforeOffload:
         with pytest.raises((GlideClosingError, GlideConnectionError)):
             await GlideClient.create(config)
         assert seen and len(seen[0]) == 1, "client id was not routable while connecting"
+        (client,) = seen[0].values()
+        assert (
+            client._loop is not None or client._trio_token is not None
+        ), "a routable client must know its event loop, or its callbacks run on the pipe reader's thread"
         assert not set(seen[0]) & set(_client_registry.keys()), "failed create left its id"
