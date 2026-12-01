@@ -12,6 +12,7 @@ import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     Optional,
@@ -304,10 +305,22 @@ _response_thread_pool = None
 if _FREE_THREADED:
     from concurrent.futures import ThreadPoolExecutor
 
-    _response_thread_pool = ThreadPoolExecutor(
-        max_workers=min(os.cpu_count() or 4, 8),
-        thread_name_prefix="glide-resp-parser",
-    )
+    def _new_response_thread_pool() -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
+            max_workers=min(os.cpu_count() or 4, 8),
+            thread_name_prefix="glide-resp-parser",
+        )
+
+    _response_thread_pool = _new_response_thread_pool()
+
+    def _reset_response_thread_pool_after_fork() -> None:
+        # The child has none of the pool's worker threads, so work submitted to the
+        # inherited executor would never run. The old executor is left to the GC.
+        global _response_thread_pool
+        _response_thread_pool = _new_response_thread_pool()
+
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_reset_response_thread_pool_after_fork)
 
 
 def _free_orphaned_frame(request_id, response_ptr, arena_or_err):
@@ -738,6 +751,8 @@ class _ProviderNativeCreate:
 class BaseClient(CoreCommands):
     # Class default: ClientPool builds its adapters without __init__ and owns their lifetime.
     _core_client_finalizer: Optional["weakref.finalize"] = None
+    # Set by ClientPool on a borrowed client: close() ends the borrow instead.
+    _pool_release: Optional[Callable[[], None]] = None
 
     def __init__(self, config: BaseClientConfiguration):
         """To create a new client, use the `create` classmethod"""
@@ -1491,6 +1506,9 @@ class BaseClient(CoreCommands):
             raise RuntimeError(
                 "Cannot close a client from its own credential provider callback"
             )
+        if self._pool_release is not None:
+            self._pool_release()
+            return
         with self._lock:
             if self._is_closed:
                 return
@@ -1577,6 +1595,7 @@ class BaseClient(CoreCommands):
         """
         from .isolated_scope import AsyncIsolatedScope
 
+        self._check_same_process()
         if self._is_closed:
             raise ClosingError("Client is closed.")
 
