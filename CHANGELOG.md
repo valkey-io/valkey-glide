@@ -6,11 +6,13 @@
 
 * FFI, Go, Java, Node, Python: expose the `search_coordinator` connection option to spread `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` across cluster shards ([#7907](https://github.com/valkey-io/valkey-glide/pull/7907))
 * Core: opt-in per-node results for multi-node commands ([#7751](https://github.com/valkey-io/valkey-glide/pull/7751))
+* Java: infoWithPartialResults for the cluster client ([#7754](https://github.com/valkey-io/valkey-glide/pull/7754))
 * Core: per-node partial results in the redis-rs cluster fan-out ([#7819](https://github.com/valkey-io/valkey-glide/pull/7819))
 * Node: allowPartialResults option for cluster info() ([#7753](https://github.com/valkey-io/valkey-glide/pull/7753))
 * Node: valkey-search 1.3 stable surface ([#7378](https://github.com/valkey-io/valkey-glide/pull/7378))
 * Rust: Add `NX`/`XX` key existence check to `HSETEX` via `HashFieldExpirationOptions::set_key_existence_check` ([#7874](https://github.com/valkey-io/valkey-glide/pull/7874))
 * Java: Add valkey-search 1.3 support, including scoring, cursors, and `FT.HYBRID` ([#7379](https://github.com/valkey-io/valkey-glide/pull/7379))
+* Java: Add `NX`/`XX` key condition to `HSETEX` in the Jedis compatibility layer ([#7923](https://github.com/valkey-io/valkey-glide/pull/7923))
 * Rust: Add `HGETDEL` and `DELIFEQ` commands ([#6145](https://github.com/valkey-io/valkey-glide/issues/6145), [#6146](https://github.com/valkey-io/valkey-glide/issues/6146))
 * Python: Add CPython 3.15 wheels for the async and sync clients ([#7321](https://github.com/valkey-io/valkey-glide/issues/7321))
 * Python: The sync client can register CUDA device memory, such as a CUDA `torch.Tensor` or CuPy array, for RDMA when `RdmaConfiguration.device_memory` is set ([#7812](https://github.com/valkey-io/valkey-glide/pull/7812))
@@ -22,9 +24,12 @@
 * Core: With a replica `ReadFrom`, a standalone batch `SELECT` or `RESET` ran on the primary only, so replica reads kept returning the previous database. The client now selects the database on each replica in the background, and reads skip a replica until it has ([#7486](https://github.com/valkey-io/valkey-glide/issues/7486))
 * Core/FFI: Add opt-in RDMA transfers to and from CUDA device memory, with no copy through host memory, enabled by `RdmaConfig.device_memory` ([#7609](https://github.com/valkey-io/valkey-glide/pull/7609))
 * Core: add a `search_coordinator` option to route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
+* Core, Go: InfoWithPartialResults for the cluster client ([#7756](https://github.com/valkey-io/valkey-glide/pull/7756))
+* Python: allow_partial_results option for cluster info() ([#7757](https://github.com/valkey-io/valkey-glide/pull/7757))
 
 ### Fixes
 
+* Core: reject empty commands, including inside batches, so they no longer shift later replies to the wrong request ([#7666](https://github.com/valkey-io/valkey-glide/issues/7666))
 * Core: handle groups named consumers in XINFO STREAM FULL ([#7781](https://github.com/valkey-io/valkey-glide/pull/7781))
 * Core: respect command option boundaries in reply conversion ([#7748](https://github.com/valkey-io/valkey-glide/pull/7748))
 * Core, Rust: reject an OpenTelemetry config with no exporter ([#7718](https://github.com/valkey-io/valkey-glide/pull/7718))
@@ -32,6 +37,7 @@
 * Python: avoid deprecation warning on legacy module introspection ([#7452](https://github.com/valkey-io/valkey-glide/pull/7452))
 * Node: validate cursor in GlideClusterClient.scan ([#7610](https://github.com/valkey-io/valkey-glide/pull/7610))
 * Core: restore constant-time argument lookup for cluster routing ([#7882](https://github.com/valkey-io/valkey-glide/pull/7882))
+* Core/FFI: count every request timeout in glide.timeout_errors ([#7845](https://github.com/valkey-io/valkey-glide/pull/7845))
 * Core: keep timeout watchdog pending counts isolated from retired workers and losing singleton initialization candidates ([#7762](https://github.com/valkey-io/valkey-glide/pull/7762))
 * Core: prevent missed refresh completion notifications ([#7766](https://github.com/valkey-io/valkey-glide/pull/7766))
 * Core, Go, Java, Node, Python: bind pooled-client handles to their borrow ([#7863](https://github.com/valkey-io/valkey-glide/pull/7863))

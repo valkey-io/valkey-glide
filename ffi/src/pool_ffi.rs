@@ -42,6 +42,7 @@ fn scope_watchdog_timeout(
     p99: Option<std::time::Duration>,
 ) -> RedisError {
     scope::log_scope_watchdog_timeout(command, configured_timeout, actual_elapsed, p99);
+    let _ = GlideOpenTelemetry::record_timeout_error();
     std::io::Error::from(std::io::ErrorKind::TimedOut).into()
 }
 
