@@ -133,6 +133,7 @@ import glide.api.models.configuration.ClusterSubscriptionConfiguration;
 import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.configuration.PubSubState;
 import glide.api.models.configuration.PubSubStateImpl;
+import glide.api.models.configuration.RequestRoutingConfiguration.MultiNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SimpleSingleNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
@@ -528,36 +529,34 @@ public class GlideClusterClient extends BaseClient
     }
 
     @Override
-    public CompletableFuture<ClusterValue<Object>> infoWithPartialResults() {
+    public CompletableFuture<Map<String, Object>> infoWithPartialResults() {
         return infoWithPartialResults(new Section[0]);
     }
 
     @Override
-    public CompletableFuture<ClusterValue<Object>> infoWithPartialResults(@NonNull Route route) {
+    public CompletableFuture<Map<String, Object>> infoWithPartialResults(
+            @NonNull MultiNodeRoute route) {
         return infoWithPartialResults(new Section[0], route);
     }
 
     @Override
-    public CompletableFuture<ClusterValue<Object>> infoWithPartialResults(
+    public CompletableFuture<Map<String, Object>> infoWithPartialResults(
             @NonNull Section[] sections) {
         return commandManager.submitNewCommandWithPartialResults(
                 Info,
                 Stream.of(sections).map(Enum::toString).toArray(String[]::new),
                 null,
-                response -> ClusterValue.of(handleMapResponse(response)));
+                this::handleMapResponse);
     }
 
     @Override
-    public CompletableFuture<ClusterValue<Object>> infoWithPartialResults(
-            @NonNull Section[] sections, @NonNull Route route) {
+    public CompletableFuture<Map<String, Object>> infoWithPartialResults(
+            @NonNull Section[] sections, @NonNull MultiNodeRoute route) {
         return commandManager.submitNewCommandWithPartialResults(
                 Info,
                 Stream.of(sections).map(Enum::toString).toArray(String[]::new),
                 route,
-                response ->
-                        route instanceof SingleNodeRoute
-                                ? ClusterValue.of(handleStringResponse(response))
-                                : ClusterValue.of(handleMapResponse(response)));
+                this::handleMapResponse);
     }
 
     @Override

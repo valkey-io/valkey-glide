@@ -665,18 +665,18 @@ public class GlideClusterClientTest {
         // setup
         Map<String, Object> testPayload = createMap("addr1", "addr1 result");
         String[] arguments = new String[] {"STATS"};
-        CompletableFuture<ClusterValue<Object>> testResponse = new CompletableFuture<>();
-        testResponse.complete(ClusterValue.of(testPayload));
-        when(commandManager.<ClusterValue<Object>>submitNewCommandWithPartialResults(
+        CompletableFuture<Map<String, Object>> testResponse = new CompletableFuture<>();
+        testResponse.complete(testPayload);
+        when(commandManager.<Map<String, Object>>submitNewCommandWithPartialResults(
                         eq(Info), eq(arguments), eq(null), any()))
                 .thenReturn(testResponse);
 
         // exercise
-        CompletableFuture<ClusterValue<Object>> response =
+        CompletableFuture<Map<String, Object>> response =
                 service.infoWithPartialResults(new Section[] {Section.STATS});
 
         // verify
-        assertEquals(testPayload, response.get().getMultiValue());
+        assertEquals(testPayload, response.get());
     }
 
     @SneakyThrows
@@ -685,16 +685,16 @@ public class GlideClusterClientTest {
         // setup
         Map<String, Object> primariesPayload = createMap("addr1", "addr1 result");
         Map<String, Object> allNodesPayload = createMap("addr2", "addr2 result");
-        when(commandManager.<ClusterValue<Object>>submitNewCommandWithPartialResults(
+        when(commandManager.<Map<String, Object>>submitNewCommandWithPartialResults(
                         eq(Info), eq(new String[0]), eq(null), any()))
-                .thenReturn(CompletableFuture.completedFuture(ClusterValue.of(primariesPayload)));
-        when(commandManager.<ClusterValue<Object>>submitNewCommandWithPartialResults(
+                .thenReturn(CompletableFuture.completedFuture(primariesPayload));
+        when(commandManager.<Map<String, Object>>submitNewCommandWithPartialResults(
                         eq(Info), eq(new String[0]), eq(ALL_NODES), any()))
-                .thenReturn(CompletableFuture.completedFuture(ClusterValue.of(allNodesPayload)));
+                .thenReturn(CompletableFuture.completedFuture(allNodesPayload));
 
         // exercise and verify
-        assertEquals(primariesPayload, service.infoWithPartialResults().get().getMultiValue());
-        assertEquals(allNodesPayload, service.infoWithPartialResults(ALL_NODES).get().getMultiValue());
+        assertEquals(primariesPayload, service.infoWithPartialResults().get());
+        assertEquals(allNodesPayload, service.infoWithPartialResults(ALL_NODES).get());
     }
 
     @SneakyThrows

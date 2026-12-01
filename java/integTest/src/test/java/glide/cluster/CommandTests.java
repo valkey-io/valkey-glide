@@ -567,8 +567,7 @@ public class CommandTests {
                         assertThrows(ExecutionException.class, () -> client.info().get());
                 assertInstanceOf(TimeoutException.class, error.getCause());
 
-                Map<String, Object> replies =
-                        client.infoWithPartialResults(new Section[0]).get().getMultiValue();
+                Map<String, Object> replies = client.infoWithPartialResults(new Section[0]).get();
                 assertEquals(new HashSet<>(primaries), replies.keySet());
                 assertInstanceOf(TimeoutException.class, replies.get(paused));
                 for (String address : primaries.subList(1, primaries.size())) {
@@ -587,16 +586,6 @@ public class CommandTests {
                         },
                         "paused primary did not recover");
             }
-        }
-    }
-
-    @Test
-    @SneakyThrows
-    public void infoWithPartialResults_with_a_single_node_route_returns_the_reply() {
-        try (GlideClusterClient client =
-                GlideClusterClient.createClient(commonClusterClientConfig().build()).get()) {
-            Object single = client.infoWithPartialResults(new Section[0], RANDOM).get().getSingleValue();
-            assertTrue(((String) single).contains("# Server"));
         }
     }
 
@@ -640,7 +629,7 @@ public class CommandTests {
                         assertThrows(ExecutionException.class, () -> denied.info().get());
                 assertInstanceOf(RequestException.class, plain.getCause());
 
-                Map<String, Object> replies = denied.infoWithPartialResults().get().getMultiValue();
+                Map<String, Object> replies = denied.infoWithPartialResults().get();
                 assertEquals(new HashSet<>(primaries), replies.keySet());
                 Object error = replies.get(deniedPrimary);
                 assertInstanceOf(RequestException.class, error);
@@ -688,7 +677,7 @@ public class CommandTests {
                 admin.customCommand(new String[] {"ACL", "SETUSER", username, "off"}, route).get();
                 admin.customCommand(new String[] {"CLIENT", "KILL", "USER", username}, route).get();
 
-                Map<String, Object> replies = cutOff.infoWithPartialResults().get().getMultiValue();
+                Map<String, Object> replies = cutOff.infoWithPartialResults().get();
                 assertInstanceOf(ConnectionException.class, replies.get(lost));
             } finally {
                 admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
