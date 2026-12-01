@@ -13,6 +13,7 @@ import {
     AZ_AFFINITY_READ_FROM_STRATEGIES,
     ConditionalChange,
     ConfigurationError,
+    GlideClusterClient,
     GlideClusterClientConfiguration,
     HashFieldConditionalChange,
     HSetExOptions,
@@ -241,28 +242,24 @@ describe("Client library identification requests", () => {
 describe("Search coordinator configuration", () => {
     const addresses = [{ host: "localhost", port: 6379 }];
 
-    it("defaults searchCoordinator to false in the connection request", () => {
-        const request = new RequestClient().buildRequest({ addresses });
+    const decodeClusterRequest = (
+        options: GlideClusterClientConfiguration,
+    ): connection_request.ConnectionRequest =>
+        connection_request.ConnectionRequest.decode(
+            GlideClusterClient.serializeConfig(options).bytes,
+        );
 
-        expect(request.searchCoordinator).toBe(false);
+    it("defaults searchCoordinator to false in the cluster connection request", () => {
+        expect(decodeClusterRequest({ addresses }).searchCoordinator).toBe(
+            false,
+        );
     });
 
-    it("maps searchCoordinator=true into the connection request", () => {
-        const request = new RequestClient().buildRequest({
-            addresses,
-            searchCoordinator: true,
-        });
-
-        expect(request.searchCoordinator).toBe(true);
-    });
-
-    it("maps searchCoordinator=false into the connection request", () => {
-        const request = new RequestClient().buildRequest({
-            addresses,
-            searchCoordinator: false,
-        });
-
-        expect(request.searchCoordinator).toBe(false);
+    it("maps searchCoordinator=true into the cluster connection request", () => {
+        expect(
+            decodeClusterRequest({ addresses, searchCoordinator: true })
+                .searchCoordinator,
+        ).toBe(true);
     });
 });
 
