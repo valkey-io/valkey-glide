@@ -150,7 +150,7 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
                     capture_output=True,
                     text=True,
                 )
-                self.assertNotEqual(result.returncode, 0, f"{policy}: {result.stdout}")
+                self.assertEqual(result.returncode, 128, f"{policy}: {result.stdout}")
 
     def test_ignored_build_artifacts_pass(self):
         self.write("ffi/target/generated.txt")

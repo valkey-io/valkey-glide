@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run from the repository root after the RC patch or the RC workload.
 set -eo pipefail
 
 label="${1:?Usage: validate-go-rc-changes.sh <label>}"

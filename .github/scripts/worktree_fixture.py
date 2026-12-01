@@ -11,24 +11,19 @@ ROOT = Path(__file__).resolve().parents[2]
 class GitRepoTestCase(unittest.TestCase):
     """A test case backed by a fresh Git repository under a temporary directory.
 
-    Subclasses populate the tree in ``populate`` and ``setUp`` commits it as the
-    fixture. ``new_repo`` replaces the repository mid-test for cases that need
-    several independent trees.
+    Subclasses write the tree in ``populate``; ``setUp`` commits it as the fixture.
     """
 
     def setUp(self):
-        self.new_repo()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        self.git("init", "-q")
         self.populate()
         self.commit("fixture")
 
     def populate(self):
         """Write the files that ``setUp`` commits as the fixture."""
-
-    def new_repo(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.repo = Path(temp.name)
-        self.git("init", "-q")
 
     def new_directory(self):
         """A temporary directory outside any Git repository."""
