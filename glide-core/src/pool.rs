@@ -2478,10 +2478,21 @@ pub(crate) mod scope_pool_tests {
     /// without `--test-threads=1`); bind-checking avoids that and cross-process
     /// collisions on a shared runner. `valkey-server`'s `--port` needs a concrete
     /// port, so binding to port 0 and reading it back is not an option here.
+    /// Ports are drawn below Linux's ephemeral range (32768-60999), and each port is handed out
+    /// at most once per process, because the servers are spawned without waiting for them to bind.
     fn get_available_port() -> u16 {
+        use once_cell::sync::Lazy;
+        use rand::Rng;
         use socket2::{Domain, Socket, Type};
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        static HANDED_OUT: Lazy<Mutex<HashSet<u16>>> = Lazy::new(Default::default);
+        let mut handed_out = HANDED_OUT.lock().unwrap();
         for _ in 0..100 {
-            let port = rand::random::<u16>().max(6379);
+            let port = rand::thread_rng().gen_range(10000..32768);
+            if handed_out.contains(&port) {
+                continue;
+            }
             let sock4 = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
             if sock4
                 .bind(
@@ -2507,6 +2518,7 @@ pub(crate) mod scope_pool_tests {
             {
                 continue;
             }
+            handed_out.insert(port);
             return port;
         }
         panic!("failed to find an available port for the test server");
