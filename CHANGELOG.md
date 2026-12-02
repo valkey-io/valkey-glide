@@ -30,7 +30,7 @@
 
 ### Fixes
 
-* Go: return OK from FunctionKill and fix the flaky function kill test ([#7949](https://github.com/valkey-io/valkey-glide/pull/7949))
+* Go: return OK from FunctionKill and fix the flaky function kill tests ([#7949](https://github.com/valkey-io/valkey-glide/pull/7949))
 * Go: initialize pubsub handlers before client registration ([#7822](https://github.com/valkey-io/valkey-glide/pull/7822))
 * Core: reject empty commands, including inside batches, so they no longer shift later replies to the wrong request ([#7666](https://github.com/valkey-io/valkey-glide/issues/7666))
 * Core: handle groups named consumers in XINFO STREAM FULL ([#7781](https://github.com/valkey-io/valkey-glide/pull/7781))
