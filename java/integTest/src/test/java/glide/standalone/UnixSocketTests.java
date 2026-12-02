@@ -15,121 +15,37 @@ import glide.api.models.pool.ClientPool;
 import glide.api.models.pool.ClientPoolConfig;
 import glide.api.models.pool.PooledGlideClient;
 import glide.api.models.scope.IsolatedScope;
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import glide.cluster.ValkeyCluster;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Stream;
 import lombok.SneakyThrows;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** Each test's server listens only on a Unix domain socket ({@code --port 0}). */
+/** The server listens only on a Unix domain socket ({@code --port 0}). */
 @Timeout(60)
 public class UnixSocketTests {
 
-    private Path directory;
-    private String socketPath;
-    private String cliBinary;
-    private Process server;
+    private static ValkeyCluster server;
+    private static String socketPath;
 
-    @BeforeEach
+    @BeforeAll
     @SneakyThrows
-    public void startServer() {
+    public static void startServer() {
         assumeTrue(!isWindows(), "Unix domain sockets are not supported on Windows");
-        String serverBinary = findExecutable("valkey-server", "redis-server");
-        cliBinary = findExecutable("valkey-cli", "redis-cli");
-        // Unix socket paths are limited to ~104-108 bytes, so avoid long TMPDIRs.
-        directory = Files.createTempDirectory(Paths.get("/tmp"), "glide-uds-");
-        socketPath = directory.resolve("valkey.sock").toString();
-        Path log = directory.resolve("server.log");
-        Path output = directory.resolve("server.out");
-        server =
-                new ProcessBuilder(
-                                serverBinary,
-                                "--port",
-                                "0",
-                                "--unixsocket",
-                                socketPath,
-                                "--unixsocketperm",
-                                "700",
-                                "--dir",
-                                directory.toString(),
-                                "--logfile",
-                                log.toString(),
-                                "--save",
-                                "",
-                                "--appendonly",
-                                "no")
-                        .redirectErrorStream(true)
-                        .redirectOutput(ProcessBuilder.Redirect.to(output.toFile()))
-                        .start();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (!serverAnswersPing()) {
-            if (System.nanoTime() > deadline || !server.isAlive()) {
-                Path logFile = Files.exists(log) ? log : output;
-                String logText = new String(Files.readAllBytes(logFile), StandardCharsets.UTF_8);
-                throw new IllegalStateException("server did not listen on " + socketPath + ":\n" + logText);
-            }
-            Thread.sleep(50);
-        }
+        server = new ValkeyCluster(false, false, 1, 0, null, null, false, true);
+        socketPath = server.getNodesAddr().get(0).getUnixSocketPath();
     }
 
-    @AfterEach
+    @AfterAll
     @SneakyThrows
-    public void stopServer() {
+    public static void stopServer() {
         if (server != null) {
-            server.destroyForcibly().waitFor();
-        }
-        if (directory != null) {
-            try (Stream<Path> paths = Files.walk(directory)) {
-                paths.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
-            }
-        }
-    }
-
-    private static String findExecutable(String... names) {
-        for (String name : names) {
-            for (String dir : System.getenv("PATH").split(File.pathSeparator)) {
-                Path candidate = Paths.get(dir, name);
-                if (Files.isExecutable(candidate)) {
-                    return candidate.toString();
-                }
-            }
-        }
-        throw new IllegalStateException(String.join("/", names) + " is not installed locally");
-    }
-
-    /** Pings the server through its socket with the CLI (Java 8 has no Unix socket API). */
-    private boolean serverAnswersPing() {
-        Process ping = null;
-        try {
-            ping =
-                    new ProcessBuilder(cliBinary, "-s", socketPath, "PING").redirectErrorStream(true).start();
-            if (!ping.waitFor(2, TimeUnit.SECONDS)) {
-                return false;
-            }
-            try (BufferedReader reader =
-                    new BufferedReader(
-                            new InputStreamReader(ping.getInputStream(), StandardCharsets.UTF_8))) {
-                return "PONG".equals(reader.readLine());
-            }
-        } catch (Exception e) {
-            return false;
-        } finally {
-            if (ping != null) {
-                ping.destroyForcibly();
-            }
+            server.close();
         }
     }
 
