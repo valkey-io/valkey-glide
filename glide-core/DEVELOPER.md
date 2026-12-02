@@ -139,7 +139,7 @@ Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
 | `cmd` | The Valkey command that timed out |
 | `node` | The resolved target node address (or `"unknown"` if routing didn't complete) |
 | `cause` | Classified root cause (see below) |
-| `phase` | `Queued` = command never left the client; `Sent` = command was sent, awaiting response |
+| `phase` | `Queued` = command is not on the wire (not sent yet, or waiting to retry); `Sent` = command was sent, awaiting response |
 | `elapsed` | Actual wall-clock time since submission |
 | `configured` | The timeout duration that was set |
 | `pending` | Total commands registered with the watchdog at fire time |
@@ -154,6 +154,7 @@ Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
 |-------|---------|----------------|
 | `ServerUnresponsive` | Command was sent but the server didn't respond | Check server health, network, slow queries |
 | `ClientBackpressure` | Command never left the client (phase=Queued) | Tokio runtime is starved or connection pool is exhausted |
+| `WaitingToRetry` | An attempt failed and the command timed out before its retry was sent (phase=Queued, `retries` > 0), for example while sleeping before a cluster retry | Look for the failure the client is retrying (node down, failover, topology change) |
 | `SystemOverload` | >100 commands pending across many nodes | Local resource exhaustion (CPU, memory, FDs) |
 
 ### Inflight Trend

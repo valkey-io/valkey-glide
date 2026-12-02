@@ -1063,13 +1063,13 @@ impl Cmd {
         self.inflight_tracker = None;
     }
 
-    /// Mark the command as sent and record the resolved node address.
-    /// Called from the routing layer after connection resolution.
-    /// Zero heap allocation for addresses ≤63 bytes (inline storage).
-    /// Record a retry attempt on this command.
+    /// Record a retry attempt on this command. The command is queued again
+    /// until the retry sends it, so the watchdog reports a timeout in between
+    /// (the wait before the retry) as waiting to retry, not as sent.
     #[inline]
     pub fn mark_retry(&self) {
         self.watchdog_retry_count.fetch_add(1, Ordering::Relaxed);
+        self.watchdog_phase.store(PHASE_QUEUED, Ordering::Release);
     }
 }
 
