@@ -4431,8 +4431,8 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
-    it.each([16384, 70000, -1])(
-        "rejects out-of-range slot ID %p for command and batch",
+    it.each([16384, 70000, -1, 2 ** 32, 1.5])(
+        "rejects invalid slot ID %p for command and batch",
         async (invalidSlot) => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
