@@ -43,7 +43,6 @@ import {
     Logger,
     MemoryStats,
     MemoryStatsDb,
-    NodeAddress,
     ProtocolVersion,
     ReturnTypeMap,
     ScoreFilter,
@@ -712,8 +711,10 @@ export const getClientConfigurationOption = (
 ): BaseClientConfiguration => {
     return {
         // In Unix socket mode the cluster reports each node's socket path as its host.
-        addresses: addresses.map(([host, port]): NodeAddress =>
-            host.startsWith("/") ? { unixSocketPath: host } : { host, port },
+        addresses: addresses.map(([host, port]) =>
+            host.startsWith("/")
+                ? { host: "", unixSocketPath: host }
+                : { host, port },
         ),
         protocol,
         useTLS: global.TLS ?? false,

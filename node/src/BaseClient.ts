@@ -543,6 +543,20 @@ function validateConnectionBackoff(
 }
 
 /**
+ * Converts `addresses` for the connection request. A Unix domain socket address sends only its
+ * path, so its `host` and `port` are ignored.
+ *
+ * @internal
+ */
+export function toRequestAddresses(
+    addresses: BaseClientConfiguration["addresses"] | undefined,
+): connection_request.INodeAddress[] | undefined {
+    return addresses?.map(({ host, port, unixSocketPath }) =>
+        unixSocketPath != null ? { unixSocketPath } : { host, port },
+    );
+}
+
+/**
  * Writes a {@link MutualTls} value into the connection request. The byte
  * variant sets `client_cert` / `client_key` (proto fields 22/23); the path
  * variant sets `client_cert_path` / `client_key_path` / `cert_reload`
@@ -954,36 +968,6 @@ export enum NodeDiscoveryMode {
 }
 
 /**
- * Address of a node: a host and optional port, or the path of the server's Unix domain socket.
- *
- * A socket address is for standalone clients only, and is not supported on Windows, with TLS,
- * with `NodeDiscoveryMode.DiscoverAll`, or mixed with TCP addresses.
- *
- * @example
- * ```typescript
- * const tcp: NodeAddress = { host: "localhost", port: 6379 };
- * const socket: NodeAddress = { unixSocketPath: "/run/valkey/valkey.sock" };
- * ```
- */
-export type NodeAddress =
-    | {
-          host: string;
-          /**
-           * If port isn't supplied, 6379 will be used
-           */
-          port?: number;
-          unixSocketPath?: never;
-      }
-    | {
-          /**
-           * Absolute path of the server's Unix domain socket.
-           */
-          unixSocketPath: string;
-          host?: never;
-          port?: never;
-      };
-
-/**
  * Configuration settings for creating a client. Shared settings for standalone and cluster clients.
  *
  * @remarks
@@ -1092,7 +1076,19 @@ export interface BaseClientConfiguration {
      * ]
      * ```
      */
-    addresses: NodeAddress[];
+    addresses: {
+        host: string;
+        /**
+         * If port isn't supplied, 6379 will be used
+         */
+        port?: number;
+        /**
+         * Absolute path of the server's Unix domain socket. When set, `host` and `port` are
+         * ignored. Standalone clients only; not supported on Windows, with TLS, with
+         * `NodeDiscoveryMode.DiscoverAll`, or mixed with TCP addresses.
+         */
+        unixSocketPath?: string;
+    }[];
     /**
      * Index of the logical database to connect to.
      *
@@ -10217,7 +10213,7 @@ export class BaseClient {
                 options.libName,
                 options.clientInfoTag,
             ),
-            addresses: options.addresses,
+            addresses: toRequestAddresses(options.addresses),
             tlsMode: options.useTLS
                 ? connection_request.TlsMode.SecureTls
                 : connection_request.TlsMode.NoTls,

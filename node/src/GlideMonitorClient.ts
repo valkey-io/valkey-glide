@@ -2,7 +2,7 @@
 
 import { closeMonitorClient, createMonitorClient } from "../build-ts/native";
 import { connection_request } from "../build-ts/ProtobufMessage";
-import { BaseClientConfiguration } from "./BaseClient.js";
+import { BaseClientConfiguration, toRequestAddresses } from "./BaseClient.js";
 import { resolveClientLibraryName } from "./ClientLibraryNameResolver.js";
 import { ConfigurationError } from "./Errors.js";
 
@@ -133,7 +133,7 @@ export class GlideMonitorClient {
         options: BaseClientConfiguration,
     ): connection_request.IConnectionRequest {
         return connection_request.ConnectionRequest.create({
-            addresses: options.addresses,
+            addresses: toRequestAddresses(options.addresses),
             tlsMode: options.useTLS
                 ? connection_request.TlsMode.SecureTls
                 : connection_request.TlsMode.NoTls,

@@ -21,7 +21,6 @@ import {
     HSetExOptions,
     Logger,
     MAX_REQUEST_ARGS_LEN,
-    NodeAddress,
     ReadFrom,
     applyTlsAdvancedConfiguration,
     loadClientCertificateAndKeyFromFile,
@@ -272,7 +271,10 @@ describe("Unix domain socket addresses", () => {
     it("rejects a monitor mixing TCP and socket addresses before connecting", async () => {
         await expect(
             GlideMonitorClient.create({
-                addresses: [{ host: "localhost" }, { unixSocketPath }],
+                addresses: [
+                    { host: "localhost" },
+                    { host: "", unixSocketPath },
+                ],
             }),
         ).rejects.toThrow(
             new ConfigurationError(
@@ -281,22 +283,15 @@ describe("Unix domain socket addresses", () => {
         );
     });
 
-    (process.platform === "win32" ? it.skip : it)(
-        "surfaces the core's rejection of a host given with a socket path",
-        async () => {
-            await expect(
-                GlideClient.createClient({
-                    // Only reachable from untyped callers; the type forbids it.
-                    addresses: [
-                        {
-                            host: "localhost",
-                            unixSocketPath,
-                        } as unknown as NodeAddress,
-                    ],
-                }),
-            ).rejects.toThrow("must not also set a host or port");
-        },
-    );
+    it("sends only the socket path for a Unix domain socket address", () => {
+        const { addresses } = connection_request.ConnectionRequest.decode(
+            GlideClient.serializeConfig({
+                addresses: [{ host: "localhost", port: 6379, unixSocketPath }],
+            }).bytes,
+        );
+
+        expect(addresses).toEqual([{ unixSocketPath }]);
+    });
 });
 
 describe("ReadFrom strategy configuration", () => {
