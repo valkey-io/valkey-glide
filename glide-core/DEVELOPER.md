@@ -146,6 +146,7 @@ Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
 | `inflight` | Format: `at_register→at_timeout`. Shows how backpressure changed during the timeout window |
 | `p99` | Recent p99 latency for this client (from the last 4096 commands) |
 | `suggested_timeout` | 3× observed p99, floored at the configured timeout |
+| `retries` | Failed attempts so far on this command; omitted when 0 |
 | `rss` | Process resident set size in MB at fire time (Linux/macOS) |
 
 ### Timeout Causes
