@@ -543,7 +543,8 @@ def _detect_fork_and_reset() -> None:
         _trio_pipe_token = None
         # Keep creates still running here (snapshot: other threads may write).
         for ref in _client_registry.valuerefs():
-            if getattr(ref(), "_create_pid", 0) != current_pid:
+            client = ref()
+            if client is None or client._create_pid != current_pid:
                 _client_registry.pop(ref.key, None)
 
 
@@ -755,6 +756,8 @@ class BaseClient(CoreCommands):
     _core_client_finalizer: Optional["weakref.finalize"] = None
     # Set by ClientPool on a borrowed client: close() ends the borrow instead.
     _pool_release: Optional[Callable[[], None]] = None
+    # Class default for ClientPool adapters built without __init__; 0 means no owner pid.
+    _create_pid: int = 0
 
     def __init__(self, config: BaseClientConfiguration):
         """To create a new client, use the `create` classmethod"""
@@ -783,7 +786,7 @@ class BaseClient(CoreCommands):
         self._pubsub_lock = threading.Lock()
         self._pending_push_notifications: List[PubSubMsg] = []
         self._pipe_client_id: int = 0
-        self._create_pid: int = 0
+        self._create_pid = 0
         self._is_asyncio: bool = True
 
     @classmethod

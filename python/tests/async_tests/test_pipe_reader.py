@@ -279,7 +279,11 @@ def test_fork_reset_keeps_clients_created_in_this_process(monkeypatch):
     inherited._create_pid = os.getpid() + 1
     connecting = pipe.BaseClient(Mock(rdma=None))
     connecting._create_pid = os.getpid()
-    registry = weakref.WeakValueDictionary({1: inherited, 2: connecting})
+    # ClientPool builds adapters without __init__; the class default pid 0 drops them.
+    uninitialised = object.__new__(pipe.BaseClient)
+    registry = weakref.WeakValueDictionary(
+        {1: inherited, 2: connecting, 3: uninitialised}
+    )
     read_fd, write_fd = os.pipe()
     monkeypatch.setattr(pipe, "_client_registry", registry)
     monkeypatch.setattr(pipe, "_async_pipe_read_fd", read_fd)
