@@ -7,6 +7,7 @@ from glide.glide_client import GlideClient, GlideClusterClient
 from glide_shared.commands.command_args import ObjectType
 from glide_shared.config import ProtocolVersion
 from glide_shared.exceptions import RequestError
+from glide_shared.exceptions import TimeoutError as GlideTimeoutError
 from glide_shared.routes import ByAddressRoute
 
 from tests.async_tests.conftest import create_client
@@ -53,6 +54,28 @@ async def is_cluster_ready(client: GlideClusterClient, count: int) -> bool:
         await anyio.sleep(0.2)
 
     return True
+
+
+# Scan the whole keyspace with allow_non_covered_slots=True and return the keys found.
+# While the core is refreshing its topology after a node was forgotten, a scan request can hit the
+# client request timeout. A timed out scan has an unknown state in the core, so restart the scan
+# from the beginning and retry until the deadline instead of failing the test.
+async def scan_allowing_non_covered_slots(
+    client: GlideClusterClient, timeout: float = 60
+) -> List[bytes]:
+    deadline = anyio.current_time() + timeout
+    while True:
+        cursor = ClusterScanCursor()
+        results: List[bytes] = []
+        try:
+            while not cursor.is_finished():
+                result = await client.scan(cursor, allow_non_covered_slots=True)
+                results.extend(cast(List[bytes], result[1]))
+                cursor = cast(ClusterScanCursor, result[0])
+            return results
+        except GlideTimeoutError:
+            if anyio.current_time() > deadline:
+                raise
 
 
 # The slots not covered testing is messing with the cluster by removing a node, and then scanning the cluster
@@ -373,12 +396,18 @@ class TestScan:
         await is_cluster_ready(glide_client_scoped, len(all_other_addresses))
         # Iterate scan until error is returned, as it might take time for the inner core to forget the missing node
         cursor = ClusterScanCursor()
+        deadline = anyio.current_time() + 60
         while True:
             try:
                 while not cursor.is_finished():
                     result = await glide_client_scoped.scan(cursor)
                     cursor = cast(ClusterScanCursor, result[0])
                 # Reset cursor for next iteration
+                cursor = ClusterScanCursor()
+            except GlideTimeoutError:
+                # The core may be busy refreshing the topology, restart the scan
+                if anyio.current_time() > deadline:
+                    raise
                 cursor = ClusterScanCursor()
             except RequestError as e_info:
                 assert (
@@ -387,12 +416,7 @@ class TestScan:
                 )
                 break
         # Scan with allow_non_covered_slots=True
-        while not cursor.is_finished():
-            result = await glide_client_scoped.scan(
-                cursor, allow_non_covered_slots=True
-            )
-            cursor = cast(ClusterScanCursor, result[0])
-        assert cursor.is_finished()
+        await scan_allowing_non_covered_slots(glide_client_scoped)
         # check the keys we can get with keys command, and scan from the beginning
         keys = []
         for address in all_other_addresses:
@@ -404,14 +428,7 @@ class TestScan:
             )
             keys.extend(cast(List[bytes], result_keys))
 
-        cursor = ClusterScanCursor()
-        results = []
-        while not cursor.is_finished():
-            result = await glide_client_scoped.scan(
-                cursor, allow_non_covered_slots=True
-            )
-            results.extend(cast(List[bytes], result[1]))
-            cursor = cast(ClusterScanCursor, result[0])
+        results = await scan_allowing_non_covered_slots(glide_client_scoped)
         assert set(keys) == set(results)
 
     # Standalone scan tests
