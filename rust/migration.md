@@ -189,22 +189,21 @@ let entries = client.xreadgroup("grp", "c1", &[("s", ">")], Some(options)).await
 
 `zpopmin`, `zpopmax`, `zrevrange_withscores`, `zrevrangebyscore_withscores`, and
 `zrevrangebyscore_limit_withscores` return `Vec<(String, f64)>` instead of
-`Vec<String>`. Valkey's RESP3 reply (GLIDE's default protocol) nests each
-member with its score, which redis-rs's typed `Vec<String>` cannot decode.
-GLIDE returns `(member, score)` pairs for both RESP2 and RESP3.
+`Vec<String>`. GLIDE returns their replies as `(member, score)` pairs on both
+RESP2 and RESP3, which redis-rs's typed `Vec<String>` cannot decode.
 
 `blmpop` returns `Option<(String, Vec<String>)>` instead of
 `Option<[String; 2]>`, matching `lmpop`. Its reply is a key and a list of
 elements, which `[String; 2]` cannot decode.
 
-### Deprecated sorted set commands send `ZRANGE`
+### Score and reverse range methods send `ZRANGE`
 
 The methods `zrangebyscore`, `zrangebyscore_withscores`, `zrangebyscore_limit`,
 `zrangebyscore_limit_withscores`, `zrevrange`, `zrevrange_withscores`,
 `zrevrangebyscore`, `zrevrangebyscore_withscores`, `zrevrangebyscore_limit`,
 and `zrevrangebyscore_limit_withscores` send the equivalent `ZRANGE` command using
-`BYSCORE`, `REV`, and `LIMIT` under the hood (`zrevrangebylex*` continues to send
-`ZREVRANGEBYLEX`).
+`BYSCORE`, `REV`, and `LIMIT` under the hood. `zrangebylex*` and
+`zrevrangebylex*` still send `ZRANGEBYLEX` and `ZREVRANGEBYLEX`.
 
 This ensures replies with `WITHSCORES` are normalized to a map of member to score
 identically across both RESP2 and RESP3. Callers using the generic traits
