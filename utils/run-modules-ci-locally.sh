@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Reproduces the "Modules Tests (Linux)" job from each language's own
 # <lang>-modules.yml on this machine, as closely as possible, against an
-# overridable module image. Written to avoid pinning a new CI image; this
-# proves 1.3 support via a local run of the SAME job against a
-# 1.3-bearing image instead. Shared across every language's port branch,
-# so this file is a single source of truth per language, selected via
+# overridable module image. Its default matches the image pinned by the
+# shared CI action. Shared across every language's port branch, so this
+# file is a single source of truth per language, selected via
 # MODULES_TEST_LANG, rather than N language branches each overwriting the
 # whole script and colliding with each other and with Python's own
 # CI-sync guard (tests/test_ci_workflow_sync.py pins this file's Python
@@ -15,7 +14,7 @@
 # .github/actions/start-valkey-docker/action.yml via
 # utils/start-valkey-docker-modules.sh on EVERY path, including the
 # emulate-release override (an earlier version hand-
-# rolled a second bring-up for that case, so the 9.2.0-rc2 proof didn't
+# rolled a second bring-up for that case, so the original 9.2.0-rc2 proof didn't
 # actually exercise CI's startup code -- fixed by giving the shared script
 # a SEARCH_MODULE_ARGS hook instead of forking the bring-up logic).
 #
@@ -25,9 +24,9 @@
 # module predates the `--emulate-release` arg and aborts boot if given one,
 # so EMULATE_RELEASE="" is mandatory whenever IMAGE=9.1.3, not an
 # independent axis.)
-#   utils/run-modules-ci-locally.sh                                       # 1: 9.2.0-rc2, emulate-release 1.3.0 (default; run-proof)
+#   utils/run-modules-ci-locally.sh                                       # 1: 9.2.0, emulate-release 1.3.0 (default; run-proof)
 #   IMAGE=valkey/valkey-bundle:9.1.3 EMULATE_RELEASE="" utils/run-modules-ci-locally.sh   # 2: 9.1.3, search 1.2.1 (skip-proof)
-#   EMULATE_RELEASE="" utils/run-modules-ci-locally.sh                    # 3: 9.2.0-rc2, module's own default emulate-release (1.0.0)
+#   EMULATE_RELEASE="" utils/run-modules-ci-locally.sh                    # 3: 9.2.0, module's own default emulate-release
 #
 # MODULES_TEST_LANG selects which language's test tail runs (default
 # "python", preserving every existing caller's behaviour byte-for-byte):
@@ -66,7 +65,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRATCH_DIR="${REPO_ROOT}/.module-ci-local-scratch"
 mkdir -p "$SCRATCH_DIR"
 
-IMAGE="${IMAGE:-valkey/valkey-bundle:9.2.0-rc2}"
+IMAGE="${IMAGE:-valkey/valkey-bundle:9.2.0}"
 ENGINE_VERSION="${ENGINE_VERSION:-9.0}"
 CLUSTER_PORT_START="${CLUSTER_PORT_START:-8001}"
 STANDALONE_PORT="${STANDALONE_PORT:-6389}"
@@ -76,7 +75,7 @@ STANDALONE_PORT="${STANDALONE_PORT:-6389}"
 # parser registers the bare name and does not know about the prefix).
 # Confirmed by source (src/valkey_search_options.cc:883,
 # vmsdk/src/module_config.cc:179) and empirically against both a local
-# macOS build and the valkey/valkey-bundle:9.2.0-rc2 Docker image.
+# macOS build and the valkey/valkey-bundle:9.2.0 Docker image.
 # The 1.3.0 baseline. Set to an empty string to start at the module's own
 # default instead (useful for the 9.1.3 skip-proof run, where the module is
 # too old to accept this arg at all).

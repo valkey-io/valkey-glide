@@ -9,7 +9,7 @@ description: >
 inputs:
     engine-version:
         description: >
-            Valkey engine version (e.g. 9.1).
+            Valkey engine version (e.g. 9.2).
         required: true
     cluster-port-start:
         description: >
@@ -35,7 +35,7 @@ runs:
           env:
               IMAGE_OVERRIDE: ${{ inputs.image }}
           run: |
-              DEFAULT_IMAGE="valkey/valkey-bundle:9.1.3"
+              DEFAULT_IMAGE="valkey/valkey-bundle:9.2.0"
               IMAGE="${IMAGE_OVERRIDE:-$DEFAULT_IMAGE}"
               echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
               echo "Using Docker image: $IMAGE"
