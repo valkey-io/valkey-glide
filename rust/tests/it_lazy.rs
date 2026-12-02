@@ -41,29 +41,18 @@ async fn standalone_lazy_resp3() {
 /// the first command. (If construction fails instead, lazy is not deferring.)
 #[tokio::test]
 async fn standalone_lazy_defers_connection_error() {
-    // A port nothing is listening on: bind an ephemeral port, then release it.
-    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("bind ephemeral port")
-        .port();
-    let cfg = GlideClientConfiguration::with_address("127.0.0.1", dead_port)
+    let cfg = GlideClientConfiguration::with_address("127.0.0.1", common::free_port())
         .lazy_connect(true)
         .request_timeout(Duration::from_millis(500))
         .connection_timeout(Duration::from_millis(500));
-    match GlideClient::connect(cfg).await {
-        Ok(c) => {
-            // Deferred: construction succeeded; the command must fail.
-            let res: glide::ValkeyResult<Option<String>> = c.get(common::key("k")).await;
-            assert!(
-                matches!(res, Err(glide::GlideError::Connection(_))),
-                "expected first command to fail with GlideError::Connection against a dead server, got {res:?}"
-            );
-        }
-        Err(_) => {
-            // Some builds validate eagerly even when lazy; acceptable — the point
-            // is construction-vs-command behaviour is exercised.
-        }
-    }
+    let c = GlideClient::connect(cfg)
+        .await
+        .expect("lazy construction defers the connect");
+    let res: glide::ValkeyResult<Option<String>> = c.get(common::key("k")).await;
+    assert!(
+        matches!(res, Err(glide::GlideError::Connection(_))),
+        "expected first command to fail with GlideError::Connection against a dead server, got {res:?}"
+    );
 }
 
 /// A lazy cluster client connects on first use and works normally.
