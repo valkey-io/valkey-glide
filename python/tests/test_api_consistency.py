@@ -192,7 +192,6 @@ EXCLUDED_TESTS_FILENAMES = {
         "test_async_scope_backends.py",
         "test_async_pool_backends.py",
         "test_pipe_reader.py",
-        # Async-only: create() must not block the event loop (#7773)
         "test_create_does_not_block_loop.py",
     ],
     "sync_only": [

@@ -541,8 +541,7 @@ def _detect_fork_and_reset() -> None:
         _async_pipe_loop = None
         _pipe_remainder = b""
         _trio_pipe_token = None
-        # Keep the early entries of creates still running in this process.
-        # Walk a snapshot, since other threads may add or pop entries meanwhile.
+        # Keep creates still running here (snapshot: other threads may write).
         for ref in _client_registry.valuerefs():
             if getattr(ref(), "_create_pid", 0) != current_pid:
                 _client_registry.pop(ref.key, None)
@@ -808,8 +807,7 @@ class BaseClient(CoreCommands):
         if not self._is_asyncio:
             import trio
 
-            # Set before the id is registered so startup PubSub frames hop to
-            # this trio run instead of running on the pipe reader's thread.
+            # Before the id is registered, so startup frames reach this trio run.
             self._trio_token = trio.lowlevel.current_trio_token()
 
         # Build connection request
@@ -918,19 +916,12 @@ class BaseClient(CoreCommands):
         return self
 
     async def _create_native(self, native_create: Any, *args: Any) -> Any:
-        """Run a blocking native create on a worker thread and return the client.
-
-        The native call blocks for the whole connection attempt, so it runs off
-        the event loop (issue #7773). The id is registered first so startup
-        frames reach this client; _setup_pipe registers it again on success.
-        """
+        """Create off the event loop; the early id lets startup frames route here."""
         import anyio
 
         state = _NativeCreate(self._ffi, self._lib)
         _client_registry[self._pipe_client_id] = self
         try:
-            # A cancel surfaces at once; state closes a client the worker
-            # finishes after the caller gave up.
             await anyio.to_thread.run_sync(
                 state._run, native_create, *args, abandon_on_cancel=True
             )
