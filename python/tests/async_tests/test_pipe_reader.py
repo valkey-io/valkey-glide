@@ -299,6 +299,21 @@ def test_fork_reset_keeps_clients_created_in_this_process(monkeypatch):
     assert dict(registry) == {2: connecting}
 
 
+def test_failed_pipe_creation_unregisters_the_client(monkeypatch):
+    client = pipe.BaseClient(Mock(rdma=None))
+    client._pipe_client_id = 7
+    monkeypatch.setattr(pipe.os, "pipe", Mock(side_effect=OSError("no fds")))
+    monkeypatch.setattr(pipe, "_client_registry", {7: client})
+    monkeypatch.setattr(pipe, "_async_pipe_read_fd", -1)
+    monkeypatch.setattr(pipe, "_async_pipe_write_fd", -1)
+    monkeypatch.setattr(pipe, "_async_pipe_init_pid", 0)
+    monkeypatch.setattr(pipe, "_async_pipe_registered", False)
+
+    assert isinstance(client._setup_pipe(), OSError)
+
+    assert pipe._client_registry == {}
+
+
 def test_windows_reader_survives_unexpected_read_failure(monkeypatch, pipe_client):
     read = Mock(side_effect=[RuntimeError("read failed"), True, False])
     monkeypatch.setattr(pipe, "_on_async_pipe_readable", read)
