@@ -274,6 +274,31 @@ def test_client_registry_does_not_keep_clients_alive():
     assert 7 not in pipe._client_registry
 
 
+def test_fork_reset_keeps_clients_created_in_this_process(monkeypatch):
+    inherited = pipe.BaseClient(Mock(rdma=None))
+    inherited._create_pid = os.getpid() + 1
+    connecting = pipe.BaseClient(Mock(rdma=None))
+    connecting._create_pid = os.getpid()
+    registry = weakref.WeakValueDictionary({1: inherited, 2: connecting})
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(pipe, "_client_registry", registry)
+    monkeypatch.setattr(pipe, "_async_pipe_read_fd", read_fd)
+    monkeypatch.setattr(pipe, "_async_pipe_write_fd", write_fd)
+    monkeypatch.setattr(pipe, "_async_pipe_init_pid", inherited._create_pid)
+    # The reset rebinds these; setattr restores them after the test.
+    for name in (
+        "_async_pipe_registered",
+        "_async_pipe_loop",
+        "_pipe_remainder",
+        "_trio_pipe_token",
+    ):
+        monkeypatch.setattr(pipe, name, getattr(pipe, name))
+
+    pipe._detect_fork_and_reset()
+
+    assert dict(registry) == {2: connecting}
+
+
 def test_windows_reader_survives_unexpected_read_failure(monkeypatch, pipe_client):
     read = Mock(side_effect=[RuntimeError("read failed"), True, False])
     monkeypatch.setattr(pipe, "_on_async_pipe_readable", read)
