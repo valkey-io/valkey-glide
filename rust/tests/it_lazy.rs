@@ -97,3 +97,27 @@ async fn cluster_lazy_defers_connection_error() {
         "expected first command to fail with GlideError::Connection against a dead server, got {res:?}"
     );
 }
+
+/// A config error that only the lazy standalone connect detects fails the first
+/// command with a configuration error, not a connection error.
+#[tokio::test]
+async fn standalone_lazy_config_error_is_a_configuration_error() {
+    let certs_without_tls =
+        GlideClientConfiguration::with_address("127.0.0.1", common::free_port()).tls_ca_cert(
+            b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_vec(),
+        );
+    let no_addresses = GlideClientConfiguration::new(vec![]);
+    for (case, cfg) in [
+        ("certificates without TLS", certs_without_tls),
+        ("no addresses", no_addresses),
+    ] {
+        let c = GlideClient::connect(cfg.lazy_connect(true))
+            .await
+            .unwrap_or_else(|e| panic!("{case}: lazy construction defers the connect: {e:?}"));
+        let res: glide::ValkeyResult<Option<String>> = c.get(common::key("k")).await;
+        assert!(
+            matches!(res, Err(glide::GlideError::Configuration(_))),
+            "{case}: expected GlideError::Configuration, got {res:?}"
+        );
+    }
+}
