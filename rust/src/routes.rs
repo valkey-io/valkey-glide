@@ -36,6 +36,7 @@ impl SlotType {
 
 /// A route to several nodes, each of which returns its own reply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MultiNodeRoute {
     /// All nodes (primaries and replicas).
     AllNodes,
