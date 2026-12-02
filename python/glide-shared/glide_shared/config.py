@@ -1839,6 +1839,18 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+        search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH`,
+            `FT.AGGREGATE` and `FT.PROFILE`. Cluster mode only.
+
+            When set to `True`, these commands (without `WITHCURSOR` or `LOCALONLY`) are routed to a random slot,
+            which spreads queries across the shards of the cluster. Only the slot changes; `read_from` still picks
+            the node within that shard.
+
+            Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be running on
+            every shard. Without it, queries fail with `Index not found` on shards that do not hold the index,
+            or, when the index exists on every primary, return only the documents of the shard they reach.
+
+            If not set, the commands are routed by the slot of the index name (equivalent to `False`).
 
     Note:
         Currently, the reconnection strategy in cluster mode is not configurable, and exponential backoff
@@ -1913,6 +1925,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        search_coordinator: Optional[bool] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1939,6 +1952,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         self.periodic_checks = periodic_checks
         self.pubsub_subscriptions = pubsub_subscriptions
         self.recovery_requests_queue_size = recovery_requests_queue_size
+        self.search_coordinator = search_coordinator
 
     def _create_a_protobuf_conn_request(
         self, cluster_mode: bool = False
@@ -1979,6 +1993,8 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
             request.lazy_connect = self.lazy_connect
         if self.recovery_requests_queue_size is not None:
             request.recovery_requests_queue_size = self.recovery_requests_queue_size
+        if self.search_coordinator is not None:
+            request.search_coordinator = self.search_coordinator
         return request
 
     def _get_pubsub_callback_and_context(
