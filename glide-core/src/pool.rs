@@ -1485,8 +1485,12 @@ impl ScopePool {
         let mut target_match_wrong_db = false;
 
         while let Some(conn) = self.idle.pop_back() {
+            if conn.connection.is_closed() {
+                self.drop_closed_idle(conn);
+                continue;
+            }
             let idle_duration = Instant::now().duration_since(conn.last_idle_at);
-            if idle_duration > self.config.idle_timeout || conn.connection.is_closed() {
+            if idle_duration > self.config.idle_timeout {
                 saturating_dec(&self.total_count);
                 continue;
             }
@@ -1554,6 +1558,20 @@ impl ScopePool {
         }
     }
 
+    /// Free the slot of an idle connection whose socket closed while it sat in
+    /// the pool. Dropping `conn` releases the pipeline; the driver is already gone.
+    fn drop_closed_idle(&self, conn: ScopedConnection) {
+        saturating_dec(&self.total_count);
+        glide_logger::log_debug(
+            "pool",
+            format!(
+                "Dropped closed idle scope connection to {:?} (idle {:?})",
+                conn.target,
+                Instant::now().duration_since(conn.last_idle_at)
+            ),
+        );
+    }
+
     /// Reserve one slot against `max_total` without consulting idle connections.
     /// Returns `None` if closed or at capacity.
     pub fn reserve_slot(&mut self) -> Option<ScopeReservation> {
@@ -1592,7 +1610,7 @@ impl ScopePool {
         let mut evicted = false;
         while let Some(conn) = self.idle.pop_back() {
             if conn.connection.is_closed() {
-                saturating_dec(&self.total_count);
+                self.drop_closed_idle(conn);
                 evicted = true;
                 continue;
             }
