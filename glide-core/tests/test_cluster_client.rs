@@ -1554,4 +1554,139 @@ mod cluster_client_tests {
             }
         });
     }
+
+    /// `CLUSTER SLOTS` calls in `INFO commandstats` of every node. Redis 6.2 counts every
+    /// `CLUSTER` subcommand under `cmdstat_cluster`.
+    async fn cluster_slots_calls(admin: &mut Client) -> usize {
+        let mut info = redis::cmd("INFO");
+        info.arg("commandstats");
+        let all_nodes = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
+        let reply = admin
+            .send_command(&mut info, Some(all_nodes))
+            .await
+            .unwrap();
+        let per_node: HashMap<String, String> = redis::from_owned_redis_value(reply).unwrap();
+        per_node
+            .values()
+            .flat_map(|stats| stats.lines())
+            .filter(|line| {
+                line.starts_with("cmdstat_cluster|slots:") || line.starts_with("cmdstat_cluster:")
+            })
+            .filter_map(|line| {
+                line.split("calls=")
+                    .nth(1)?
+                    .split(',')
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .sum()
+    }
+
+    /// Whether a `CLUSTER NODES` slot token (`0-5460`, `5461`, or a `[...]` migration marker)
+    /// covers `slot`.
+    fn covers_slot(token: &str, slot: u16) -> bool {
+        let (low, high) = token.split_once('-').unwrap_or((token, token));
+        match (low.parse::<u16>(), high.parse::<u16>()) {
+            (Ok(low), Ok(high)) => (low..=high).contains(&slot),
+            _ => false,
+        }
+    }
+
+    /// A MOVED reply triggers a throttled slot refresh. The client refreshed its slots when it
+    /// connected, so the default rate limit (15 s plus up to 15 s of jitter) skips the refresh,
+    /// and a 1 s limit lets it run once the last refresh is more than 1 s old.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_slots_refresh_rate_limit_lets_a_moved_reply_refresh_the_slots(
+        #[values(true, false)] with_rate_limit: bool,
+    ) {
+        block_on_all(async move {
+            let cluster = RedisCluster::new(false, &None, Some(3), Some(0));
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: false,
+                ..Default::default()
+            };
+            let request = |slots_refresh_rate_limit| {
+                let mut request: glide_core::client::ConnectionRequest =
+                    create_connection_request(&cluster.get_server_addresses(), &configuration)
+                        .into();
+                request.periodic_checks = Some(glide_core::client::PeriodicCheck::Disabled);
+                request.slots_refresh_rate_limit = slots_refresh_rate_limit;
+                request
+            };
+            let mut admin = Client::new(request(None), None).await.unwrap();
+            let rate_limit = with_rate_limit.then_some(glide_core::client::SlotsRefreshRateLimit {
+                interval_ms: 1000,
+                max_jitter_ms: 0,
+            });
+            let mut client = Client::new(request(rate_limit), None).await.unwrap();
+
+            // Move the empty slot of a fresh key to another primary behind the client's back.
+            let key = "{slots_refresh_rate_limit}key";
+            let slot = redis::cluster_topology::get_slot(key.as_bytes());
+            let mut cluster_nodes = redis::cmd("CLUSTER");
+            cluster_nodes.arg("NODES");
+            let random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+            let nodes: String = redis::from_owned_redis_value(
+                admin
+                    .send_command(&mut cluster_nodes, Some(random))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            // (node id, address, owns the slot) of every primary
+            let primaries: Vec<(String, String, bool)> = nodes
+                .lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                .filter(|fields| fields.len() >= 8 && fields[2].contains("master"))
+                .map(|fields| {
+                    let address = fields[1].split('@').next().unwrap().to_string();
+                    let owns = fields[8..].iter().any(|token| covers_slot(token, slot));
+                    (fields[0].to_string(), address, owns)
+                })
+                .collect();
+            let (target_id, _, _) = primaries.iter().find(|(_, _, owns)| !owns).unwrap();
+            for (_, address, _) in &primaries {
+                let mut setslot = redis::cmd("CLUSTER");
+                setslot.arg("SETSLOT").arg(slot).arg("NODE").arg(target_id);
+                admin
+                    .send_command(&mut setslot, Some(node_route(address)))
+                    .await
+                    .unwrap();
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            for (_, address, _) in &primaries {
+                let mut reset = redis::cmd("CONFIG");
+                reset.arg("RESETSTAT");
+                admin
+                    .send_command(&mut reset, Some(node_route(address)))
+                    .await
+                    .unwrap();
+            }
+
+            // The GET reaches the previous owner, which replies MOVED.
+            let mut get = redis::cmd("GET");
+            get.arg(key);
+            assert_eq!(
+                client.send_command(&mut get, None).await.unwrap(),
+                Value::Nil
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut calls = cluster_slots_calls(&mut admin).await;
+            while calls == 0 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                calls = cluster_slots_calls(&mut admin).await;
+            }
+            assert_eq!(
+                calls > 0,
+                with_rate_limit,
+                "CLUSTER SLOTS calls after the MOVED reply: {calls}"
+            );
+        });
+    }
 }

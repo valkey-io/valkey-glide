@@ -66,6 +66,7 @@ pub struct ConnectionRequest {
     pub address_resolver: Option<Arc<dyn AddressResolver>>,
     pub client_circuit_breaker: Option<ClientCircuitBreakerConfig>,
     pub search_coordinator: bool,
+    pub slots_refresh_rate_limit: Option<SlotsRefreshRateLimit>,
 }
 
 /// Default connection timeout used when not specified in the request.
@@ -217,6 +218,22 @@ impl std::fmt::Debug for IamAuthenticationConfig {
             )
             .finish()
     }
+}
+
+/// The smallest accepted [`SlotsRefreshRateLimit::interval_ms`]. While slot refreshes keep
+/// failing, the cluster connection starts a new throttled refresh as soon as one fails, so the
+/// limit is what spaces those attempts out.
+pub const MIN_SLOTS_REFRESH_INTERVAL_MS: u64 = 1000;
+
+/// How often a cluster client may run a throttled slot refresh: the periodic topology checks and
+/// the refreshes that request errors trigger. `None` in [`ConnectionRequest`] keeps the redis-rs
+/// default (`DEFAULT_SLOTS_REFRESH_WAIT_DURATION` plus up to `DEFAULT_SLOTS_REFRESH_MAX_JITTER_MILLI`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotsRefreshRateLimit {
+    /// A throttled refresh within this many milliseconds of the previous refresh is skipped.
+    pub interval_ms: u64,
+    /// Upper bound of the random jitter, in milliseconds, added to `interval_ms` on each check.
+    pub max_jitter_ms: u64,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -669,6 +686,12 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             pubsub_reconciliation_interval_ms,
             read_only,
             search_coordinator: value.search_coordinator,
+            slots_refresh_rate_limit: value.slots_refresh_rate_limit.as_ref().map(|limit| {
+                SlotsRefreshRateLimit {
+                    interval_ms: limit.interval_ms.into(),
+                    max_jitter_ms: limit.max_jitter_ms.into(),
+                }
+            }),
             node_discovery_mode,
             // Address resolver is not set from protobuf - it's set programmatically
             address_resolver: None,
@@ -736,6 +759,28 @@ mod tests {
                     "device_memory = {asked:?}"
                 );
             }
+        }
+
+        #[test]
+        fn slots_refresh_rate_limit_is_unset_unless_requested() {
+            let mut proto_request = protobuf::ConnectionRequest::new();
+            assert_eq!(
+                ConnectionRequest::from(proto_request.clone()).slots_refresh_rate_limit,
+                None
+            );
+            proto_request.slots_refresh_rate_limit =
+                ::protobuf::MessageField::some(protobuf::SlotsRefreshRateLimit {
+                    interval_ms: 1000,
+                    max_jitter_ms: 500,
+                    ..Default::default()
+                });
+            assert_eq!(
+                ConnectionRequest::from(proto_request).slots_refresh_rate_limit,
+                Some(crate::client::SlotsRefreshRateLimit {
+                    interval_ms: 1000,
+                    max_jitter_ms: 500,
+                })
+            );
         }
 
         #[test]

@@ -712,6 +712,47 @@ class PeriodicChecksStatus(Enum):
     """
 
 
+class SlotsRefreshRateLimit:
+    """
+    Represents how often a cluster client may run a throttled slot refresh.
+
+    Throttled refreshes are the periodic topology checks and the refreshes that request errors
+    trigger, for example after a node leaves the cluster. A throttled refresh that comes within
+    `interval_ms`, plus a random jitter of up to `max_jitter_ms`, of the previous refresh is skipped.
+    Until the next refresh runs, the client keeps routing to the slot owners it knows, including a
+    removed node.
+
+    A shorter interval notices a removed node sooner, but every client queries the cluster topology
+    more often while nodes fail or move. Keep a non-zero jitter when many clients connect to the
+    same cluster. If not set, the client uses 15 seconds plus up to 15 seconds of jitter.
+
+    Attributes:
+        interval_ms (int): The minimum time in milliseconds between two throttled slot refreshes.
+            Must be at least 1000.
+        max_jitter_ms (int): The upper bound in milliseconds of the random jitter added to
+            `interval_ms`. Defaults to 0.
+    """
+
+    MIN_INTERVAL_MS = 1000
+
+    def __init__(self, interval_ms: int, max_jitter_ms: int = 0) -> None:
+        for name, value, minimum in (
+            ("interval_ms", interval_ms, self.MIN_INTERVAL_MS),
+            ("max_jitter_ms", max_jitter_ms, 0),
+        ):
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or not minimum <= value <= MAX_UINT32
+            ):
+                raise ConfigurationError(
+                    f"SlotsRefreshRateLimit {name} must be an integer between {minimum} "
+                    f"and {MAX_UINT32}; got {value!r}"
+                )
+        self.interval_ms = interval_ms
+        self.max_jitter_ms = max_jitter_ms
+
+
 class TlsAdvancedConfiguration:
     """
     Advanced TLS configuration for standalone and cluster clients.
@@ -1727,6 +1768,8 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
         pubsub_reconciliation_interval (Optional[int]): The interval in milliseconds between PubSub subscription
             reconciliation attempts. The reconciliation process ensures that the client's desired subscriptions
             match the actual subscriptions on the server.
+        slots_refresh_rate_limit (Optional[SlotsRefreshRateLimit]): How often the client may run a throttled slot
+            refresh. See `SlotsRefreshRateLimit`.
     """
 
     def __init__(
@@ -1736,11 +1779,13 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
         refresh_topology_from_initial_nodes: bool = False,
         tcp_nodelay: Optional[bool] = None,
         pubsub_reconciliation_interval: Optional[int] = None,
+        slots_refresh_rate_limit: Optional[SlotsRefreshRateLimit] = None,
     ):
         super().__init__(
             connection_timeout, tls_config, tcp_nodelay, pubsub_reconciliation_interval
         )
         self.refresh_topology_from_initial_nodes = refresh_topology_from_initial_nodes
+        self.slots_refresh_rate_limit = slots_refresh_rate_limit
 
     def _create_a_protobuf_conn_request(
         self, request: ConnectionRequest
@@ -1750,6 +1795,13 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
         request.refresh_topology_from_initial_nodes = (
             self.refresh_topology_from_initial_nodes
         )
+        if self.slots_refresh_rate_limit is not None:
+            request.slots_refresh_rate_limit.interval_ms = (
+                self.slots_refresh_rate_limit.interval_ms
+            )
+            request.slots_refresh_rate_limit.max_jitter_ms = (
+                self.slots_refresh_rate_limit.max_jitter_ms
+            )
         return request
 
 

@@ -19,6 +19,7 @@ from glide_shared.config import (
     PeriodicChecksManualInterval,
     PeriodicChecksStatus,
     ReadFrom,
+    SlotsRefreshRateLimit,
     TlsAdvancedConfiguration,
 )
 from glide_shared.connection_request import (
@@ -608,6 +609,52 @@ def test_refresh_topology_from_initial_nodes_in_cluster_config():
     )
     request = config._create_a_protobuf_conn_request(cluster_mode=True)
     assert request.refresh_topology_from_initial_nodes is True
+
+
+@pytest.mark.parametrize("interval_ms, max_jitter_ms", [(1000, 500), (1000, 0)])
+def test_slots_refresh_rate_limit_in_cluster_config(interval_ms, max_jitter_ms):
+    """Test slots_refresh_rate_limit configuration in GlideClusterClientConfiguration."""
+    config = GlideClusterClientConfiguration(
+        [NodeAddress("127.0.0.1")],
+        advanced_config=AdvancedGlideClusterClientConfiguration(
+            slots_refresh_rate_limit=SlotsRefreshRateLimit(
+                interval_ms=interval_ms, max_jitter_ms=max_jitter_ms
+            )
+        ),
+    )
+    request = config._create_a_protobuf_conn_request(cluster_mode=True)
+    assert request.HasField("slots_refresh_rate_limit")
+    assert request.slots_refresh_rate_limit.interval_ms == interval_ms
+    assert request.slots_refresh_rate_limit.max_jitter_ms == max_jitter_ms
+
+
+def test_slots_refresh_rate_limit_unset_by_default():
+    """The core default applies when slots_refresh_rate_limit is not set."""
+    config = GlideClusterClientConfiguration(
+        [NodeAddress("127.0.0.1")],
+        advanced_config=AdvancedGlideClusterClientConfiguration(),
+    )
+    request = config._create_a_protobuf_conn_request(cluster_mode=True)
+    assert not request.HasField("slots_refresh_rate_limit")
+
+
+@pytest.mark.parametrize(
+    "interval_ms, max_jitter_ms",
+    [
+        (999, 0),
+        (2**32, 0),
+        (1000, -1),
+        (1000, 2**32),
+        (True, 0),
+        (1000.0, 0),
+        (1000, 1.5),
+    ],
+)
+def test_slots_refresh_rate_limit_rejects_values_out_of_range(
+    interval_ms, max_jitter_ms
+):
+    with pytest.raises(ConfigurationError):
+        SlotsRefreshRateLimit(interval_ms=interval_ms, max_jitter_ms=max_jitter_ms)
 
 
 # Test constants

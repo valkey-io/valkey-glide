@@ -119,6 +119,17 @@ message PubSubSubscriptions
     map<uint32, PubSubChannelsOrPatterns> channels_or_patterns_by_type = 1;
 }
 
+// How often a cluster client may run a throttled slot refresh: the periodic topology checks and
+// the refreshes that request errors trigger. A throttled refresh within interval_ms, plus a random
+// jitter of up to max_jitter_ms, of the previous refresh is skipped. interval_ms must be at least
+// MIN_SLOTS_REFRESH_INTERVAL_MS (glide-core/src/client/types.rs). When unset, the core uses
+// DEFAULT_SLOTS_REFRESH_WAIT_DURATION and DEFAULT_SLOTS_REFRESH_MAX_JITTER_MILLI
+// (glide-core/redis-rs/redis/src/cluster_topology.rs).
+message SlotsRefreshRateLimit {
+    uint32 interval_ms = 1;
+    uint32 max_jitter_ms = 2;
+}
+
 message ClientSideCache {
     string cache_id = 1;
     uint64 max_cache_kb = 2;
@@ -187,6 +198,7 @@ message ConnectionRequest {
     optional string credential_provider_key = 35;
     optional RdmaConfig rdma_config = 36;
     bool search_coordinator = 37;
+    optional SlotsRefreshRateLimit slots_refresh_rate_limit = 38;
 }
 
 // Configuration for automatic reloading of the mTLS client certificate and key

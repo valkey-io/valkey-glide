@@ -3373,6 +3373,14 @@ async fn create_cluster_client(
 
     builder = builder.search_coordinator(request.search_coordinator);
 
+    if let Some(limit) = request.slots_refresh_rate_limit {
+        validate_slots_refresh_rate_limit(&limit)?;
+        builder = builder.slots_refresh_rate_limit(
+            Duration::from_millis(limit.interval_ms),
+            limit.max_jitter_ms,
+        );
+    }
+
     // Pass the address resolver to the builder for use during topology refresh
     if let Some(resolver) = address_resolver.clone() {
         builder = builder.address_resolver(resolver);
@@ -3609,6 +3617,17 @@ fn sanitized_request_string(request: &ConnectionRequest) -> String {
         String::new()
     };
 
+    let slots_refresh_rate_limit = request
+        .slots_refresh_rate_limit
+        .filter(|_| request.cluster_mode_enabled)
+        .map(|limit| {
+            format!(
+                "\nSlots refresh rate limit: {}ms plus up to {}ms of jitter",
+                limit.interval_ms, limit.max_jitter_ms
+            )
+        })
+        .unwrap_or_default();
+
     let pubsub_subscriptions = request
         .pubsub_subscriptions
         .as_ref()
@@ -3655,8 +3674,23 @@ fn sanitized_request_string(request: &ConnectionRequest) -> String {
     let rdma = request.rdma.log_summary();
 
     format!(
-        "\nAddresses: {addresses}{tls_mode}{cluster_mode}{request_timeout}{connection_timeout}{rfr_strategy}{connection_retry_strategy}{database_id}{protocol}{client_name}{periodic_checks}{pubsub_subscriptions}{inflight_requests_limit}{recovery_requests_queue_size}{node_discovery_mode}{client_cert_paths}{cert_reload}{rdma}",
+        "\nAddresses: {addresses}{tls_mode}{cluster_mode}{request_timeout}{connection_timeout}{rfr_strategy}{connection_retry_strategy}{database_id}{protocol}{client_name}{periodic_checks}{slots_refresh_rate_limit}{pubsub_subscriptions}{inflight_requests_limit}{recovery_requests_queue_size}{node_discovery_mode}{client_cert_paths}{cert_reload}{rdma}",
     )
+}
+
+/// Rejects a slots refresh rate limit whose interval is below [`MIN_SLOTS_REFRESH_INTERVAL_MS`].
+fn validate_slots_refresh_rate_limit(limit: &SlotsRefreshRateLimit) -> RedisResult<()> {
+    if limit.interval_ms < MIN_SLOTS_REFRESH_INTERVAL_MS {
+        return Err(RedisError::from((
+            ErrorKind::InvalidClientConfig,
+            "Slots refresh rate limit interval is too short",
+            format!(
+                "{}ms; the minimum is {MIN_SLOTS_REFRESH_INTERVAL_MS}ms",
+                limit.interval_ms
+            ),
+        )));
+    }
+    Ok(())
 }
 
 /// Rejects a command with no arguments. The server sends no reply to it, which would
@@ -4897,14 +4931,17 @@ mod tests {
         });
     }
 
+    use super::validate_slots_refresh_rate_limit;
     use crate::client::types::{
-        ConnectionRequest, ConnectionRetryStrategy, NodeAddress, OTelMetadata, ReadFrom, TlsMode,
+        ConnectionRequest, ConnectionRetryStrategy, MIN_SLOTS_REFRESH_INTERVAL_MS, NodeAddress,
+        OTelMetadata, ReadFrom, SlotsRefreshRateLimit, TlsMode,
     };
     use crate::client::{
         BLOCKING_CMD_TIMEOUT_EXTENSION, ClientShared, RequestTimeoutOption, TimeUnit,
         get_request_timeout, is_blocking_command, is_blocking_command_name,
         partial_results_failure, partial_results_margin,
     };
+    use redis::ErrorKind;
 
     use super::{
         AddressResolver, Client, ClientWrapper, ConnectionError, LazyClient, credentials,
@@ -5185,6 +5222,40 @@ mod tests {
             sanitized.contains("Addresses: unix:/tmp/valkey.sock, 10.0.0.1:6380"),
             "{sanitized}"
         );
+    }
+
+    #[test]
+    fn test_sanitized_request_string_shows_slots_refresh_rate_limit_for_cluster_only() {
+        let limit = Some(SlotsRefreshRateLimit {
+            interval_ms: 1000,
+            max_jitter_ms: 500,
+        });
+        let line = "Slots refresh rate limit: 1000ms plus up to 500ms of jitter";
+        for (cluster_mode_enabled, slots_refresh_rate_limit, shown) in [
+            (true, limit, true),
+            (false, limit, false),
+            (true, None, false),
+        ] {
+            let request = ConnectionRequest {
+                cluster_mode_enabled,
+                slots_refresh_rate_limit,
+                ..Default::default()
+            };
+            let sanitized = sanitized_request_string(&request);
+            assert_eq!(sanitized.contains(line), shown, "{sanitized}");
+        }
+    }
+
+    #[test]
+    fn test_slots_refresh_rate_limit_rejects_an_interval_below_the_minimum() {
+        let limit = |interval_ms| SlotsRefreshRateLimit {
+            interval_ms,
+            max_jitter_ms: 0,
+        };
+        let error = validate_slots_refresh_rate_limit(&limit(MIN_SLOTS_REFRESH_INTERVAL_MS - 1))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
+        assert!(validate_slots_refresh_rate_limit(&limit(MIN_SLOTS_REFRESH_INTERVAL_MS)).is_ok());
     }
 
     #[cfg(unix)]

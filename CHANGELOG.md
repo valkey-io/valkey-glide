@@ -29,6 +29,7 @@
 * Core, Go: InfoWithPartialResults for the cluster client ([#7756](https://github.com/valkey-io/valkey-glide/pull/7756))
 * Python: allow_partial_results option for cluster info() ([#7757](https://github.com/valkey-io/valkey-glide/pull/7757))
 * Java: build batch commands once from the JNI arrays instead of copying each argument through jni-rs ([#7866](https://github.com/valkey-io/valkey-glide/pull/7866))
+* Core, Python: Add `SlotsRefreshRateLimit` to configure the cluster slots refresh rate limit ([#7950](https://github.com/valkey-io/valkey-glide/issues/7950))
 
 ### Fixes
 
