@@ -1811,20 +1811,34 @@ mod tests {
         assert!(connection.is_closed());
     }
 
-    /// Drives `PipelineSink::start_send` by hand so the flag is read between the
-    /// request's failure being sent and the `Forward` completing, the window a
-    /// caller woken by that failure runs in.
-    #[tokio::test]
-    async fn write_failure_marks_closed_before_the_request_is_failed() {
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
-        let (_response_tx, response_rx) = futures_mpsc::channel(1);
-        drop(command_rx);
+    /// A waker that records `flag` at the moment it is woken. `oneshot::Sender::send`
+    /// wakes the registered receiver synchronously, so the recorded value is what a
+    /// caller woken by the request's failure would read.
+    struct FlagAtWake {
+        flag: Arc<AtomicBool>,
+        seen: std::sync::Mutex<Option<bool>>,
+    }
+
+    impl std::task::Wake for FlagAtWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.seen.lock().unwrap() = Some(self.flag.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Drives `PipelineSink` by hand: `poll_ready`, then `start_send` of one
+    /// request whose reply has `FlagAtWake` registered. Asserts the request is
+    /// failed, the driver would exit, and the flag was already set when the
+    /// failure woke the caller.
+    fn assert_closed_before_request_failed<T, SinkItem>(sink_stream: T, input: SinkItem)
+    where
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+    {
         let is_stream_closed = Arc::new(AtomicBool::new(false));
-        let sink = PipelineSink::new::<crate::cmd::SendBuf>(
-            ResponseSink {
-                command_tx,
-                response_rx,
-            },
+        let sink = PipelineSink::new::<SinkItem>(
+            sink_stream,
             Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
             None,
             is_stream_closed.clone(),
@@ -1833,16 +1847,28 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
         );
         let mut sink = Box::pin(sink);
-        let waker = futures_util::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
+        let noop = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&noop);
         assert!(matches!(
             sink.as_mut().poll_ready(&mut cx),
             Poll::Ready(Ok(()))
         ));
 
         let (output, mut reply) = oneshot::channel();
+        let at_wake = Arc::new(FlagAtWake {
+            flag: is_stream_closed.clone(),
+            seen: std::sync::Mutex::new(None),
+        });
+        let reply_waker = std::task::Waker::from(at_wake.clone());
+        assert!(
+            Pin::new(&mut reply)
+                .poll(&mut Context::from_waker(&reply_waker))
+                .is_pending(),
+            "the reply waker must be registered before the request is failed"
+        );
+
         let sent = sink.as_mut().start_send(PipelineMessage {
-            input: crate::cmd("PING").get_packed_command().into(),
+            input,
             output,
             pipeline_response_count: None,
             is_transaction: false,
@@ -1850,12 +1876,49 @@ mod tests {
             asking: false,
         });
 
-        assert!(sent.is_err(), "a write into a closed sink must fail");
+        assert!(sent.is_err(), "the sink error must end the driver");
         assert!(
             matches!(reply.try_recv(), Ok(Err(_))),
             "the request must be failed"
         );
-        assert!(is_stream_closed.load(Ordering::Relaxed));
+        assert_eq!(
+            *at_wake.seen.lock().unwrap(),
+            Some(true),
+            "the caller woken by the failure must read is_closed() == true"
+        );
+    }
+
+    /// `ResponseSink::poll_ready` is always ready, so the failure comes from
+    /// `start_send`.
+    #[test]
+    fn start_send_failure_marks_closed_before_the_request_is_failed() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        drop(command_rx);
+        assert_closed_before_request_failed(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            crate::cmd::SendBuf::from(crate::cmd("PING").get_packed_command()),
+        );
+    }
+
+    /// `StallingSink::poll_ready` fails once its receiver is gone, so the error is
+    /// parked in `PipelineSink::error` and taken by `start_send`.
+    #[test]
+    fn poll_ready_failure_marks_closed_before_the_request_is_failed() {
+        let (inner_tx, inner_rx) = futures_mpsc::channel(1);
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        drop(inner_rx);
+        assert_closed_before_request_failed(
+            StallingSink {
+                stall: Arc::new(AtomicBool::new(false)),
+                inner_tx,
+                inner_rx: response_rx,
+            },
+            crate::cmd("PING").get_packed_command(),
+        );
     }
 
     /// `ResponseSink`'s stream does not end after an `Err` item, so the only store
