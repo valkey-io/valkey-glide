@@ -665,7 +665,8 @@ public class ClusterBatchTests {
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClientsWithAtomic")
-    public void slot_id_route_out_of_range_rejected(GlideClusterClient clusterClient, boolean isAtomic) {
+    public void slot_id_route_out_of_range_rejected(
+            GlideClusterClient clusterClient, boolean isAtomic) {
         for (int invalidSlot : new int[] {16384, 70000, -1}) {
             SingleNodeRoute route = new SlotIdRoute(invalidSlot, SlotType.PRIMARY);
 
