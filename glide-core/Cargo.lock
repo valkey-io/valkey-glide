@@ -1252,6 +1252,8 @@ dependencies = [
  "tokio",
  "tokio-retry2 0.6.2",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "urlencoding",
  "uuid",
  "versions",

@@ -395,7 +395,8 @@ fn match_upper(input: &[u8], table: &[(&[u8], &'static str)]) -> Option<&'static
 /// The phase a command was in when the timeout fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandPhase {
-    /// Command was queued but never sent to the server (client-side bottleneck).
+    /// Command was not sent to the server: queued in the client, or, after a
+    /// failed attempt (`retry_count > 0`), waiting for its retry.
     Queued,
     /// Command was sent to the server, awaiting response.
     Sent,
@@ -513,18 +514,40 @@ fn get_rss_inner() -> Option<u64> {
     }
 }
 
+impl TimeoutEvent {
+    /// The command failed an attempt and had not been sent again: it timed out
+    /// waiting to retry (the wait before the retry, or the retry's routing), not
+    /// queued behind client backpressure. The log and the circuit breaker's
+    /// error counts report it as `WaitingToRetry` in place of `cause`.
+    fn is_waiting_to_retry(&self) -> bool {
+        self.phase == CommandPhase::Queued && self.retry_count > 0
+    }
+
+    /// The diagnosis as the circuit breaker counts it.
+    pub(crate) fn kind(&self) -> &'static str {
+        if self.is_waiting_to_retry() {
+            return "TimeoutWaitingToRetry";
+        }
+        match self.cause {
+            TimeoutCause::ServerUnresponsive { .. } => "TimeoutServerUnresponsive",
+            TimeoutCause::ClientBackpressure { .. } => "TimeoutClientBackpressure",
+            TimeoutCause::SystemOverload { .. } => "TimeoutSystemOverload",
+        }
+    }
+}
+
 impl std::fmt::Display for TimeoutEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Timeout: cmd={} node={} cause=", self.command, self.node)?;
+        if self.is_waiting_to_retry() {
+            f.write_str("WaitingToRetry")?;
+        } else {
+            write!(f, "{:?}", self.cause)?;
+        }
         write!(
             f,
-            "Timeout: cmd={} node={} cause={:?} phase={:?} \
-             elapsed={:?} configured={:?}",
-            self.command,
-            self.node,
-            self.cause,
-            self.phase,
-            self.actual_elapsed,
-            self.configured_timeout,
+            " phase={:?} elapsed={:?} configured={:?}",
+            self.phase, self.actual_elapsed, self.configured_timeout,
         )?;
         write!(f, " pending={}", self.pending_commands)?;
         if let (Some(at_reg), Some(at_fire)) = (self.inflight_at_register, self.inflight_at_timeout)
@@ -1091,6 +1114,42 @@ mod tests {
         assert_eq!(elected.pending.load(), 2);
         assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
+
+    // ── Diagnosis ────────────────────────────────────────────────────────
+
+    /// A command still queued after a failed attempt timed out waiting to retry;
+    /// with no attempt yet it is client backpressure. The log and the circuit
+    /// breaker's count say the same.
+    #[rstest::rstest]
+    #[case::no_attempt_yet(0, "cause=ClientBackpressure {", "TimeoutClientBackpressure")]
+    #[case::after_a_failed_attempt(1, "cause=WaitingToRetry phase=Queued", "TimeoutWaitingToRetry")]
+    fn queued_command_diagnosis(
+        #[case] retry_count: u8,
+        #[case] logged: &str,
+        #[case] counted: &str,
+    ) {
+        let event = TimeoutEvent {
+            cause: TimeoutCause::ClientBackpressure {
+                queue_depth: 0,
+                scheduling_delay: Duration::from_millis(500),
+            },
+            command: "MGET",
+            node: "unknown".to_owned(),
+            phase: CommandPhase::Queued,
+            configured_timeout: Duration::from_millis(500),
+            actual_elapsed: Duration::from_millis(500),
+            pending_commands: 0,
+            recent_p99_latency: None,
+            rss_bytes: None,
+            suggested_timeout: None,
+            inflight_at_register: None,
+            inflight_at_timeout: None,
+            retry_count,
+        };
+        let line = event.to_string();
+        assert!(line.contains(logged), "{line}");
+        assert_eq!(event.kind(), counted);
     }
 
     // ── Latency Tracker ──────────────────────────────────────────────────

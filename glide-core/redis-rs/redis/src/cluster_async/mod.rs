@@ -3579,8 +3579,16 @@ where
                 }
             };
         }
+        let mut sent = false;
         for request in requests.into_iter().flatten() {
+            sent = true;
             let _ = core.pending_requests_tx.send(request);
+        }
+        if sent {
+            // Mark the command as sent for watchdog diagnostics. A multi-slot
+            // command's parts are commands of their own, so only this marks it.
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
         }
 
         let result = if partial_results {
