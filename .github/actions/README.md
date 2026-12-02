@@ -132,6 +132,7 @@ Starts standalone and cluster Valkey servers with modules (Search, JSON, Bloom, 
 |------|----------|---------|-------------|
 | `engine-version` | Yes | - | Valkey engine version (e.g., `9.1`) |
 | `cluster-port-start` | No | `8001` | Starting port for cluster nodes (uses 6 consecutive ports) |
+| `image` | No | pinned `valkey/valkey-bundle` tag | Override the Docker image tag; leave unset unless reproducing against a different module version |
 
 #### Outputs
 
