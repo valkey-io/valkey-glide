@@ -188,8 +188,6 @@ matrix_test!(zrangebyscore_withscores_typed_with_float, c, {
     assert!(err.message().contains("usize"));
 });
 
-// TODO #7633: Decode the generic replies into `HashMap<String, f64>` (which fails on RESP3 until
-// the commands send `ZRANGE`), and cover `zrevrange_withscores` and `zrevrangebyscore_withscores`.
 matrix_test!(zrangebyscore_withscores_untyped_with_float, c, {
     let k = common::key("z");
     let _: usize = c
@@ -257,29 +255,53 @@ matrix_test!(zrevrange_withscores, c, {
         .await
         .unwrap();
     assert_eq!(r, vec![("a".to_string(), 1.0)]);
+});
 
-    // Generic-trait tests from #7633: ZRANGE ... WITHSCORES normalizes to a map of member
-    // to score on both RESP2 and RESP3, decoding into HashMap<String, f64>.
-    let r_generic: std::collections::HashMap<String, f64> =
+// The `*_withscores` methods send `ZRANGE ... WITHSCORES`, which glide-core returns as an ordered
+// member/score map on both RESP2 and RESP3.
+matrix_test!(withscores_generic_reply_is_map, c, {
+    let k = common::key("z");
+    let _: usize = c
+        .zadd_multiple(&k, &[(1.0, "a"), (2.5, "b"), (3.0, "d")])
+        .await
+        .unwrap();
+    let map = |pairs: &[(&str, f64)]| {
+        glide::ValkeyValue::Map(
+            pairs
+                .iter()
+                .map(|&(m, s)| {
+                    (
+                        glide::ValkeyValue::BulkString(m.as_bytes().to_vec().into()),
+                        glide::ValkeyValue::Double(s),
+                    )
+                })
+                .collect(),
+        )
+    };
+    let v: glide::ValkeyValue =
         glide::AsyncCommands::zrangebyscore_withscores(&c, &k, "-inf", "+inf")
             .await
             .unwrap();
-    let mut expected_map = std::collections::HashMap::new();
-    expected_map.insert("a".to_string(), 1.0);
-    expected_map.insert("b".to_string(), 2.5);
-    assert_eq!(r_generic, expected_map);
-
-    let r_rev_generic: std::collections::HashMap<String, f64> =
-        glide::AsyncCommands::zrevrange_withscores(&c, &k, 0, -1)
+    assert_eq!(v, map(&[("a", 1.0), ("b", 2.5), ("d", 3.0)]));
+    let v: glide::ValkeyValue =
+        glide::AsyncCommands::zrangebyscore_limit_withscores(&c, &k, "-inf", "+inf", 1, 1)
             .await
             .unwrap();
-    assert_eq!(r_rev_generic, expected_map);
-
-    let r_revbyscore_generic: std::collections::HashMap<String, f64> =
+    assert_eq!(v, map(&[("b", 2.5)]));
+    let v: glide::ValkeyValue = glide::AsyncCommands::zrevrange_withscores(&c, &k, 0, -1)
+        .await
+        .unwrap();
+    assert_eq!(v, map(&[("d", 3.0), ("b", 2.5), ("a", 1.0)]));
+    let v: glide::ValkeyValue =
         glide::AsyncCommands::zrevrangebyscore_withscores(&c, &k, "+inf", "-inf")
             .await
             .unwrap();
-    assert_eq!(r_revbyscore_generic, expected_map);
+    assert_eq!(v, map(&[("d", 3.0), ("b", 2.5), ("a", 1.0)]));
+    let v: glide::ValkeyValue =
+        glide::AsyncCommands::zrevrangebyscore_limit_withscores(&c, &k, "+inf", "-inf", 0, 2)
+            .await
+            .unwrap();
+    assert_eq!(v, map(&[("d", 3.0), ("b", 2.5)]));
 });
 
 matrix_test!(zrangebyscore, c, {
