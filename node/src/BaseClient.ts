@@ -1062,7 +1062,7 @@ export enum NodeDiscoveryMode {
  */
 export interface BaseClientConfiguration {
     /**
-     * DNS Addresses and ports of known nodes in the cluster.
+     * DNS Addresses and ports of known nodes in the cluster, or the Unix domain socket of a standalone server.
      * If the server is in cluster mode the list can be partial, as the client will attempt to map out the cluster and find all nodes.
      * If the server is in standalone mode, only nodes whose addresses were provided will be used by the client.
      *
