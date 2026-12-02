@@ -41,6 +41,7 @@ public class Protocol {
         GETEX,
         EXISTS,
         DEL,
+        DELEX,
         UNLINK,
         TYPE,
         FLUSHDB,
@@ -523,6 +524,8 @@ public class Protocol {
         MAXAGE,
         FXX,
         FNX,
+        IFEQ,
+        IFNE,
         // Additional cluster keywords
         ADDSLOTS,
         ADDSLOTSRANGE,

@@ -49,6 +49,7 @@ import redis.clients.jedis.params.AbstractScanParams;
 import redis.clients.jedis.params.AbstractSetParams;
 import redis.clients.jedis.params.AbstractSortingParams;
 import redis.clients.jedis.resps.ScanResult;
+import redis.clients.jedis.util.CompareCondition;
 import redis.clients.jedis.util.JedisURIHelper;
 
 /**
@@ -795,6 +796,60 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
             return baseClient.del(new GlideString[] {GlideString.of(key)}).get();
         } catch (InterruptedException | ExecutionException e) {
             throw new JedisException("DEL operation failed", e);
+        }
+    }
+
+    /**
+     * <b><a href="https://valkey.io/commands/delex">DELEX Command</a></b> Conditionally delete a
+     * string key, based on a comparison with its current value.
+     *
+     * @param key the key to delete
+     * @param condition the condition that the current value must satisfy for the key to be deleted
+     * @return 1 if the key was deleted, 0 otherwise
+     * @throws JedisException if the operation fails
+     * @since Valkey 9.2.0
+     */
+    public long delex(String key, CompareCondition condition) {
+        checkNotClosed();
+        try {
+            return baseClient
+                            .delex(key, AbstractGlideJedis.convertCompareConditionToDelexOptions(condition))
+                            .get()
+                    ? 1L
+                    : 0L;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisException("DELEX operation interrupted", e);
+        } catch (ExecutionException e) {
+            throw new JedisException("DELEX operation failed", e);
+        }
+    }
+
+    /**
+     * <b><a href="https://valkey.io/commands/delex">DELEX Command</a></b> Conditionally delete a
+     * string key, based on a comparison with its current value.
+     *
+     * @param key the key to delete
+     * @param condition the condition that the current value must satisfy for the key to be deleted
+     * @return 1 if the key was deleted, 0 otherwise
+     * @throws JedisException if the operation fails
+     * @since Valkey 9.2.0
+     */
+    public long delex(byte[] key, CompareCondition condition) {
+        checkNotClosed();
+        try {
+            return baseClient
+                            .delex(
+                                    GlideString.of(key),
+                                    AbstractGlideJedis.convertCompareConditionToDelexOptions(condition))
+                            .get()
+                    ? 1L
+                    : 0L;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisException("DELEX operation interrupted", e);
+        } catch (ExecutionException e) {
+            throw new JedisException("DELEX operation failed", e);
         }
     }
 

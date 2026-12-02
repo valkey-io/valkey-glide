@@ -247,23 +247,17 @@ class CompressionConfiguration:
     """
     Represents the compression configuration for automatic compression of values.
 
-    WARNING: This feature is experimental and not recommended for production use.
+    For supported commands, see `compression_behavior() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
 
-    Compression is NOT compatible with commands that manipulate or compare string data on the server side:
-    - String manipulation: APPEND, GETRANGE, LCS, SETRANGE, STRLEN, SUBSTR
-    - Value comparison: DELEX, DELIFEQ, and SET with IFEQ or IFNE
-    - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
-    - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
-
-    Using these commands with compressed values will result in incorrect behavior or errors.
+    For incompatible commands, see `compression_incompatibility_reason() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
 
     Attributes:
         enabled (bool): Whether compression is enabled. Defaults to False.
         backend (CompressionBackend): The compression backend to use. Defaults to CompressionBackend.ZSTD.
         compression_level (Optional[int]): The compression level to use. If not set, the backend's default level will be used.
             Valid ranges are backend-specific and validated by the Rust core.
-            ZSTD default is 3
-            LZ4 default is 0
+            ZSTD: -131072 to 22 (default 3)
+            LZ4: -128 to 12 (default 0)
         min_compression_size (int): The minimum size in bytes for values to be compressed. Values smaller than this will not be compressed. Defaults to 64 bytes.
         max_decompressed_size (Optional[int]): Maximum allowed size in bytes for decompressed data.
             This limit prevents decompression bombs (maliciously crafted compressed data that expands to huge sizes).
@@ -1165,10 +1159,10 @@ class BaseClientConfiguration:
             If not set, connections are established immediately during client creation (equivalent to `False`).
 
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
-            ⚠️ WARNING: This feature is experimental and not recommended for production use.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
-            Compression is NOT compatible with server-side string manipulation commands (APPEND, GETRANGE, etc.).
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
 
         client_side_cache (Optional[ClientSideCache]): Configuration for client-side caching.
@@ -1551,6 +1545,8 @@ class GlideClientConfiguration(BaseClientConfiguration):
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
         read_only (bool): When True, enables read-only mode for the standalone client.
             In read-only mode:
@@ -1830,6 +1826,8 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
         client_side_cache (Optional[ClientSideCache]): Configuration for client-side caching.
             See `ClientSideCache` for caching behavior details, supported commands, and expiration semantics.
