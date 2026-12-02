@@ -3464,7 +3464,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Set test data and perform GET operations
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
                     await client_for_testing_az.set(key, "testvalue");
 
                     for (let i = 0; i < get_calls; i++) {
@@ -3655,7 +3655,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Perform GET operations against slot 12182.
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
 
                     for (let i = 0; i < get_calls; i++) {
                         await client_for_testing_az.get(key);
