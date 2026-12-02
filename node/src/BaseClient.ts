@@ -1265,6 +1265,11 @@ export interface BaseClientConfiguration {
      * automatically compressed before being sent to the server and
      * decompressed when retrieved.
      *
+     * Some commands are rejected when compression is enabled because they
+     * operate on compressed bytes. For incompatible commands and their reasons,
+     * see
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @example
      * ```typescript
      * const client = await GlideClient.createClient({

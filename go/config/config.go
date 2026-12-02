@@ -771,7 +771,7 @@ func (config *ClientConfiguration) WithDatabaseId(id int) *ClientConfiguration {
 
 // WithCompressionConfiguration sets the compression configuration for the client.
 // When configured, values sent to the server will be automatically compressed if they
-// meet the minimum size threshold.
+// meet the minimum size threshold. Compressed values are decompressed on retrieval. See [CompressionConfiguration].
 func (config *ClientConfiguration) WithCompressionConfiguration(
 	compressionConfig *CompressionConfiguration,
 ) *ClientConfiguration {
@@ -1072,7 +1072,7 @@ func (config *ClusterClientConfiguration) WithDatabaseId(id int) *ClusterClientC
 
 // WithCompressionConfiguration sets the compression configuration for the cluster client.
 // When configured, values sent to the server will be automatically compressed if they
-// meet the minimum size threshold.
+// meet the minimum size threshold. Compressed values are decompressed on retrieval. See [CompressionConfiguration].
 func (config *ClusterClientConfiguration) WithCompressionConfiguration(
 	compressionConfig *CompressionConfiguration,
 ) *ClusterClientConfiguration {
