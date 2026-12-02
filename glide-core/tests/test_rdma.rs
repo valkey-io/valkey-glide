@@ -269,6 +269,10 @@ mod dma_tests {
                 port,
                 unix_socket_path: None,
             }],
+            // The 2s default connection timeout is too tight for a loaded CI
+            // runner; this test is about the error text, not connect latency.
+            connection_timeout: Some(30_000),
+            request_timeout: Some(10_000),
             ..Default::default()
         };
         let mut client = Client::new(request, None)
