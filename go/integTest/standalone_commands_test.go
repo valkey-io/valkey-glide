@@ -1306,8 +1306,8 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 		assert.Equal(suite.T(), "OK", killResult)
 	} else {
 		assert.NoError(suite.T(), err)
-		require.Error(suite.T(), killErr)
-		assert.True(suite.T(), strings.Contains(strings.ToLower(killErr.Error()), "unkillable"))
+		assert.Error(suite.T(), killErr)
+		assert.True(suite.T(), killErr != nil && strings.Contains(strings.ToLower(killErr.Error()), "unkillable"))
 	}
 
 	// Wait for the server to be idle again
