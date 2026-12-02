@@ -14482,7 +14482,8 @@ public class SharedCommandTests {
         BitFieldSet overflowSet = new BitFieldSet(u2, offset1, -10);
         BitFieldGet overflowGet = new BitFieldGet(u2, offset1);
 
-        client.set(key1, foobar); // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        client.set(key1, foobar).get();
 
         // SET tests
         assertArrayEquals(
@@ -14654,7 +14655,8 @@ public class SharedCommandTests {
         BitFieldSet overflowSet = new BitFieldSet(u2, offset1, -10);
         BitFieldGet overflowGet = new BitFieldGet(u2, offset1);
 
-        client.set(key1, foobar); // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        client.set(key1, foobar).get();
 
         // SET tests
         assertArrayEquals(

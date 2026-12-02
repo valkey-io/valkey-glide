@@ -1566,9 +1566,13 @@ public class CommandTests {
         List<String> setKeys = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
             String key = "{key}-set-" + i + "-" + matchPattern;
-            regularClient.sadd(
-                    gs(key),
-                    new GlideString[] {gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())});
+            regularClient
+                    .sadd(
+                            gs(key),
+                            new GlideString[] {
+                                gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())
+                            })
+                    .get();
             setKeys.add(key);
         }
 
@@ -1653,9 +1657,13 @@ public class CommandTests {
         List<GlideString> setKeys = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
             GlideString key = gs("{key}-set-" + i + "-" + matchPattern);
-            regularClient.sadd(
-                    key,
-                    new GlideString[] {gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())});
+            regularClient
+                    .sadd(
+                            key,
+                            new GlideString[] {
+                                gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())
+                            })
+                    .get();
             setKeys.add(key);
         }
 
