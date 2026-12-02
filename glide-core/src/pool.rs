@@ -1589,9 +1589,11 @@ impl ScopePool {
         }
         let mut mismatched: Vec<ScopedConnection> = Vec::new();
         let mut taken: Option<ScopedConnection> = None;
+        let mut evicted = false;
         while let Some(conn) = self.idle.pop_back() {
             if conn.connection.is_closed() {
                 saturating_dec(&self.total_count);
+                evicted = true;
                 continue;
             }
             if conn.target == target && conn.state.selected_db != runtime_db {
@@ -1602,6 +1604,11 @@ impl ScopePool {
         }
         for conn in mismatched.into_iter().rev() {
             self.idle.push_back(conn);
+        }
+        // The acquirer that asked for this resync is waiting on `wakeup`; a freed
+        // slot with nothing to resync is its cue to retry.
+        if evicted {
+            self.wakeup.notify_waiters();
         }
         taken
     }
@@ -2979,6 +2986,13 @@ pub(crate) mod scope_pool_tests {
                 pool.release(scope_id, registry),
                 "release must succeed for an in-use scope"
             );
+            // Asserted here, before the next acquire can evict it, so this proves the
+            // release path discarded the connection rather than the acquire path.
+            assert!(
+                pool.idle.is_empty(),
+                "release must discard the killed connection, not re-idle it"
+            );
+            assert_eq!(pool.total_count.load(Ordering::Acquire), 0);
         }
 
         let acquired = pool_arc
