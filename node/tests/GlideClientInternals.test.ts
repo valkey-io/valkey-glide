@@ -269,19 +269,30 @@ describe("Unix domain socket addresses", () => {
     const unixSocketPath = "/run/valkey/valkey.sock";
 
     it("rejects a monitor mixing TCP and socket addresses before connecting", async () => {
-        await expect(
-            GlideMonitorClient.create({
-                addresses: [
-                    { host: "localhost" },
-                    { host: "", unixSocketPath },
-                ],
-            }),
-        ).rejects.toThrow(
-            new ConfigurationError(
-                "Unix domain socket addresses cannot be combined with TCP addresses",
-            ),
+        const created = GlideMonitorClient.create({
+            addresses: [{ host: "localhost" }, { host: "", unixSocketPath }],
+        });
+
+        await expect(created).rejects.toBeInstanceOf(ConfigurationError);
+        await expect(created).rejects.toThrow(
+            "Unix domain socket addresses cannot be combined with TCP addresses",
         );
     });
+
+    (process.platform === "win32" ? it.skip : it)(
+        "rejects a monitor's socket address with TLS as a ConfigurationError",
+        async () => {
+            const created = GlideMonitorClient.create({
+                addresses: [{ host: "", unixSocketPath }],
+                useTLS: true,
+            });
+
+            await expect(created).rejects.toBeInstanceOf(ConfigurationError);
+            await expect(created).rejects.toThrow(
+                "TLS is not supported over Unix domain sockets",
+            );
+        },
+    );
 
     it("sends only the socket path for a Unix domain socket address", () => {
         const { addresses } = connection_request.ConnectionRequest.decode(

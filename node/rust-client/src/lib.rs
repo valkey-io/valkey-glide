@@ -3294,7 +3294,6 @@ pub fn create_monitor_client<'a>(
             "Monitor clients do not support IAM authentication or credential_provider_key",
         ));
     }
-    let (deferred, promise) = env.create_deferred()?;
     let proto_addr = conn_req
         .addresses
         .first()
@@ -3325,6 +3324,15 @@ pub fn create_monitor_client<'a>(
         },
         ..Default::default()
     };
+    // Only the request validation is a configuration error, as in the FFI's monitor. Connection
+    // setup failures in `MonitorClient::new` stay `Status::Unknown`.
+    MonitorClient::validate(&address, &redis_conn_info, tls_mode).map_err(|e| {
+        napi::Error::new(
+            Status::InvalidArg,
+            format!("Failed to create monitor client: {e}"),
+        )
+    })?;
+    let (deferred, promise) = env.create_deferred()?;
     let _client_name = conn_req.client_name.to_string(); // TODO: pass to MonitorClient::new once its signature supports it
     // Weak mode calls napi_unref_threadsafe_function, so monitor callbacks do not keep
     // the Node.js event loop alive while the monitor client is open.
