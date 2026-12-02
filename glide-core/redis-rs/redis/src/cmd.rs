@@ -1063,13 +1063,12 @@ impl Cmd {
         self.inflight_tracker = None;
     }
 
-    /// Record a retry attempt on this command. The command is queued again
-    /// until the retry sends it, so the watchdog reports a timeout in between
-    /// (the wait before the retry) as waiting to retry, not as sent.
+    /// Record a failed attempt on this command. It does not change the phase:
+    /// the cluster connection sets it back to queued only when it keeps the
+    /// command for a retry, so a failure that is not retried still reads as sent.
     #[inline]
     pub fn mark_retry(&self) {
         self.watchdog_retry_count.fetch_add(1, Ordering::Relaxed);
-        self.watchdog_phase.store(PHASE_QUEUED, Ordering::Release);
     }
 }
 
