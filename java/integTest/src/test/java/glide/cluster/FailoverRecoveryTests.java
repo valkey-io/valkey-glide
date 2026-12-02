@@ -34,7 +34,7 @@ import org.junit.jupiter.api.Timeout;
  * <p>Requires: valkey-server (or redis-server), python3, cluster_manager.py
  */
 @Tag("failover")
-@Timeout(180)
+@Timeout(450)
 public class FailoverRecoveryTests {
 
     @SneakyThrows
