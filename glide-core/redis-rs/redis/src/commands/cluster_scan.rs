@@ -924,12 +924,22 @@ mod tests {
     }
 
     #[test]
-    fn next_slot_ignores_unscanned_slots_before_from() {
+    fn skipping_non_covered_slots_only_searches_forward() {
+        use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
+
+        // The core's slot map is empty, so every slot is non-covered. Slot 3 is left
+        // unscanned: a skip that searches from slot 0 again would mark it.
+        let core = core_with_non_idempotent_resolver();
         let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
-        for slot in (0..70).filter(|&slot| slot != 3) {
+        for slot in 0..3 {
             mark_slot_as_scanned(&mut scanned_slots_map, slot);
         }
 
-        assert_eq!(next_slot(&scanned_slots_map, 4), 70);
+        let result = next_address_to_scan(&core, 4, &mut scanned_slots_map, true).unwrap();
+
+        assert_eq!(result, NextNodeResult::AllSlotsCompleted);
+        let mut expected = [u64::MAX; BITS_ARRAY_SIZE as usize];
+        expected[0] &= !(1 << 3);
+        assert_eq!(scanned_slots_map, expected);
     }
 }
