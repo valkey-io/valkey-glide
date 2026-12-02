@@ -327,9 +327,10 @@ export type GlideClusterClientConfiguration = BaseClientConfiguration & {
      * routing. Only the slot changes; the configured `readFrom` strategy still picks the node
      * within that shard.
      *
-     * Requires the valkey-search coordinator to be running on **every** shard. Without it, queries
-     * fail with an `Index not found` error on shards that do not hold the index, or, when the index
-     * exists on every primary, return only the documents of the shard they reach.
+     * Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be
+     * running on **every** shard. Without it, queries fail with an `Index not found` error on
+     * shards that do not hold the index, or, when the index exists on every primary, return only
+     * the documents of the shard they reach.
      *
      * @example
      * ```typescript

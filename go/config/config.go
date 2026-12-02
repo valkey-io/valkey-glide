@@ -1000,9 +1000,9 @@ func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *Clu
 // LOCALONLY) to a random slot instead of the slot of the index name, so queries spread across shards. It changes only the
 // slot; the configured ReadFrom strategy still picks the node within that shard. Defaults to false.
 //
-// Requires the valkey-search coordinator to be running on every shard. Without it, queries fail with "Index not found" on
-// shards that do not hold the index, or, when the index exists on every primary, return only the documents of the shard
-// they reach.
+// Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be running on every shard. Without
+// it, queries fail with "Index not found" on shards that do not hold the index, or, when the index exists on every primary,
+// return only the documents of the shard they reach.
 func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinator bool) *ClusterClientConfiguration {
 	config.searchCoordinator = searchCoordinator
 	return config
