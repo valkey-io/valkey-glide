@@ -42,10 +42,6 @@ type baseField struct {
 	Name     string
 	Alias    string
 	Sortable bool
-	// Unf, if set, keeps the sorted value in its original (un-normalized) form, e.g. preserving
-	// case for TEXT/TAG fields that would otherwise be lowercased for sorting (valkey-search
-	// 1.3.0). Requires Sortable to also be set.
-	Unf bool
 }
 
 func (f *baseField) baseArgs(ft fieldType) []string {
@@ -55,19 +51,6 @@ func (f *baseField) baseArgs(ft fieldType) []string {
 	}
 	args = append(args, string(ft))
 	return args
-}
-
-func sortableUnfArgs(args []string, sortable bool, unf bool) ([]string, error) {
-	if unf && !sortable {
-		return nil, errors.New("unf requires Sortable to be set")
-	}
-	if sortable {
-		args = append(args, "SORTABLE")
-		if unf {
-			args = append(args, "UNF")
-		}
-	}
-	return args, nil
 }
 
 // TextField represents a full-text search field.
@@ -100,9 +83,6 @@ func (f *TextField) SetAlias(alias string) *TextField { f.Alias = alias; return 
 // SetSortable enables sorting on this field.
 func (f *TextField) SetSortable(sortable bool) *TextField { f.Sortable = sortable; return f }
 
-// SetUnf keeps the sorted value in its original (un-normalized) form. Requires SetSortable(true).
-func (f *TextField) SetUnf(unf bool) *TextField { f.Unf = unf; return f }
-
 // SetNoStem disables stemming when indexing the field.
 func (f *TextField) SetNoStem(nostem bool) *TextField { f.NoStem = nostem; return f }
 
@@ -132,9 +112,8 @@ func (f *TextField) ToArgs() ([]string, error) {
 	} else if f.NoSuffixTrie {
 		args = append(args, "NOSUFFIXTRIE")
 	}
-	args, err := sortableUnfArgs(args, f.Sortable, f.Unf)
-	if err != nil {
-		return nil, err
+	if f.Sortable {
+		args = append(args, "SORTABLE")
 	}
 	return args, nil
 }
@@ -163,9 +142,6 @@ func (f *TagField) SetAlias(alias string) *TagField { f.Alias = alias; return f 
 // SetSortable enables sorting on this field.
 func (f *TagField) SetSortable(sortable bool) *TagField { f.Sortable = sortable; return f }
 
-// SetUnf keeps the sorted value in its original (un-normalized) form. Requires SetSortable(true).
-func (f *TagField) SetUnf(unf bool) *TagField { f.Unf = unf; return f }
-
 // SetSeparator sets the tag separator character.
 func (f *TagField) SetSeparator(sep string) *TagField { f.Separator = sep; return f }
 
@@ -181,9 +157,8 @@ func (f *TagField) ToArgs() ([]string, error) {
 	if f.CaseSensitive {
 		args = append(args, "CASESENSITIVE")
 	}
-	args, err := sortableUnfArgs(args, f.Sortable, f.Unf)
-	if err != nil {
-		return nil, err
+	if f.Sortable {
+		args = append(args, "SORTABLE")
 	}
 	return args, nil
 }
@@ -208,15 +183,11 @@ func (f *NumericField) SetAlias(alias string) *NumericField { f.Alias = alias; r
 // SetSortable enables sorting on this field.
 func (f *NumericField) SetSortable(sortable bool) *NumericField { f.Sortable = sortable; return f }
 
-// SetUnf keeps the sorted value in its original (un-normalized) form. Requires SetSortable(true).
-func (f *NumericField) SetUnf(unf bool) *NumericField { f.Unf = unf; return f }
-
 // ToArgs returns the command arguments for this NumericField.
 func (f *NumericField) ToArgs() ([]string, error) {
 	args := f.baseArgs(fieldTypeNumeric)
-	args, err := sortableUnfArgs(args, f.Sortable, f.Unf)
-	if err != nil {
-		return nil, err
+	if f.Sortable {
+		args = append(args, "SORTABLE")
 	}
 	return args, nil
 }

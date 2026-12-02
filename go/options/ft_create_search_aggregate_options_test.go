@@ -60,51 +60,6 @@ func TestFtSearchOptionsToArgs_LimitStillWorks(t *testing.T) {
 	assert.Equal(t, []string{"LIMIT", "5", "10"}, args[idx:idx+3])
 }
 
-func TestTextFieldToArgs_SortableThenUnf(t *testing.T) {
-	f := NewTextField("title").SetSortable(true).SetUnf(true)
-	args, err := f.ToArgs()
-	assert.NoError(t, err)
-	idx := slices.Index(args, "SORTABLE")
-	assert.GreaterOrEqual(t, idx, 0)
-	assert.Equal(t, "UNF", args[idx+1])
-}
-
-func TestTextFieldToArgs_UnfWithoutSortableErrors(t *testing.T) {
-	f := NewTextField("title").SetUnf(true)
-	_, err := f.ToArgs()
-	assert.ErrorContains(t, err, "unf requires Sortable")
-}
-
-func TestTagFieldToArgs_SortableThenUnf(t *testing.T) {
-	f := NewTagField("tags").SetSortable(true).SetUnf(true)
-	args, err := f.ToArgs()
-	assert.NoError(t, err)
-	idx := slices.Index(args, "SORTABLE")
-	assert.GreaterOrEqual(t, idx, 0)
-	assert.Equal(t, "UNF", args[idx+1])
-}
-
-func TestTagFieldToArgs_UnfWithoutSortableErrors(t *testing.T) {
-	f := NewTagField("tags").SetUnf(true)
-	_, err := f.ToArgs()
-	assert.ErrorContains(t, err, "unf requires Sortable")
-}
-
-func TestNumericFieldToArgs_SortableThenUnf(t *testing.T) {
-	f := NewNumericField("price").SetSortable(true).SetUnf(true)
-	args, err := f.ToArgs()
-	assert.NoError(t, err)
-	idx := slices.Index(args, "SORTABLE")
-	assert.GreaterOrEqual(t, idx, 0)
-	assert.Equal(t, "UNF", args[idx+1])
-}
-
-func TestNumericFieldToArgs_UnfWithoutSortableErrors(t *testing.T) {
-	f := NewNumericField("price").SetUnf(true)
-	_, err := f.ToArgs()
-	assert.ErrorContains(t, err, "unf requires Sortable")
-}
-
 func TestVectorFieldFlatToArgs_Float16Type(t *testing.T) {
 	f := NewVectorFieldFlat("vec", constants.DistanceMetricL2, 2).
 		SetType(constants.VectorDataTypeFloat16)

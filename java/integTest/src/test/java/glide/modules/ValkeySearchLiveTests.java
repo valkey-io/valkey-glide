@@ -65,7 +65,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Live tests for the valkey-search 1.3 stable surface: INKEYS, FLOAT16/BFLOAT16 vector types,
- * FT.CREATE FILTER/SCORE_FIELD, per-field UNF, and count's LIMIT 0 0 serialization, plus scoring
+ * FT.CREATE FILTER/SCORE_FIELD, and count's LIMIT 0 0 serialization, plus scoring
  * (WITHSCORES/SCORER, ADDSCORES), cursors (WITHCURSOR/FT.CURSOR), FT.HYBRID and LoadField aliases.
  *
  * <p>Carries its own 1.3 capability probe (real command + a 1.3-only argument, classified by error
@@ -844,8 +844,7 @@ public class ValkeySearchLiveTests {
 
         String prefix = "{" + UUID.randomUUID() + "}:";
         String indexName = prefix + "parity_idx";
-        FieldInfo titleField =
-                new FieldInfo("title", new TextField(false, null, false, false, true, true));
+        FieldInfo titleField = new FieldInfo("title", new TextField(false, null, false, false, true));
         FieldInfo boostField = new FieldInfo("boost", new NumericField());
         FieldInfo ageField = new FieldInfo("age", new NumericField());
 
@@ -966,70 +965,6 @@ public class ValkeySearchLiveTests {
                             + highScore
                             + " low="
                             + lowScore);
-        } finally {
-            FT.dropindex(client, indexName).get();
-        }
-    }
-
-    @SneakyThrows
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClients")
-    public void ft_create_sortable_unf(BaseClient client) {
-        assumeInkeysSupported(client);
-
-        String prefix = "{ft-unf-" + UUID.randomUUID() + "}:";
-        String indexName = prefix + "index";
-        FieldInfo titleField =
-                new FieldInfo("title", new TextField(false, null, false, false, true, true));
-
-        assertEquals(
-                OK,
-                FT.create(
-                                client,
-                                indexName,
-                                new FieldInfo[] {titleField},
-                                FTCreateOptions.builder()
-                                        .dataType(DataType.HASH)
-                                        .prefixes(new String[] {prefix})
-                                        .build())
-                        .get());
-        try {
-            Map<String, Object> info = FT.info(client, indexName).get();
-            Object attributesRaw = info.get("attributes");
-            Object attribute0 = ((Object[]) attributesRaw)[0];
-            assertEquals("1", String.valueOf(readMapField(attribute0, "SORTABLE")));
-            assertEquals("1", String.valueOf(readMapField(attribute0, "UNF")));
-
-            String lowerKey = prefix + "1";
-            String upperKey = prefix + "2";
-            Map<String, String> lowerFields = new HashMap<>();
-            lowerFields.put("title", "apple");
-            Map<String, String> upperFields = new HashMap<>();
-            upperFields.put("title", "Banana");
-            if (client instanceof GlideClusterClient) {
-                ((GlideClusterClient) client).hset(lowerKey, lowerFields).get();
-                ((GlideClusterClient) client).hset(upperKey, upperFields).get();
-            } else {
-                ((GlideClient) client).hset(lowerKey, lowerFields).get();
-                ((GlideClient) client).hset(upperKey, upperFields).get();
-            }
-            Thread.sleep(1000);
-
-            Object[] result =
-                    FT.search(
-                                    client,
-                                    indexName,
-                                    "*",
-                                    FTSearchOptions.builder().sortBy("title", FTSearchOptions.SortOrder.ASC).build())
-                            .get();
-            @SuppressWarnings("unchecked")
-            Map<GlideString, Object> resultMap = (Map<GlideString, Object>) result[1];
-            List<GlideString> orderedKeys = new ArrayList<>(resultMap.keySet());
-            // ASCII order: uppercase 'B' (0x42) sorts before lowercase 'a' (0x61), matching
-            // Python's test_ft_create_sortable_unf. Mirrors Python's documented finding that UNF
-            // is parsed/stored/round-tripped but does not change observed SORTBY order on this
-            // engine build.
-            assertEquals(Arrays.asList(gs(upperKey), gs(lowerKey)), orderedKeys);
         } finally {
             FT.dropindex(client, indexName).get();
         }
@@ -1306,7 +1241,7 @@ public class ValkeySearchLiveTests {
                                 client,
                                 index,
                                 new FieldInfo[] {
-                                    new FieldInfo("title", new TextField(true, null, false, false, false, false)),
+                                    new FieldInfo("title", new TextField(true, null, false, false, false)),
                                     new FieldInfo("price", new NumericField(true))
                                 },
                                 FTCreateOptions.builder()

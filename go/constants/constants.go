@@ -469,8 +469,6 @@ const (
 	// POLICY ADHOC").
 	HybridFilterPolicyAdhoc HybridFilterPolicy = "ADHOC"
 	// HybridFilterPolicyBatches evaluates the filter in batches drawn from the vector index.
-	// Required for BatchSize to be set on FtHybridVsimFilter ("BATCH_SIZE requires POLICY
-	// BATCHES").
 	HybridFilterPolicyBatches HybridFilterPolicy = "BATCHES"
 )
 

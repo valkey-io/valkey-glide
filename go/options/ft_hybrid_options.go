@@ -22,24 +22,12 @@ type FtHybridVsimFilter struct {
 	// this forces the wire-level counted VSIM FILTER form, required for the server to recognise
 	// POLICY at all.
 	Policy constants.HybridFilterPolicy
-	// BatchSize tunes how many candidates POLICY BATCHES draws per batch. Requires
-	// Policy=[constants.HybridFilterPolicyBatches]. The value is accepted but currently
-	// discarded by the server (valkey-search issue #1457), so this currently has no observable
-	// effect; included for forward compatibility and because the server still validates its
-	// presence/ordering against Policy.
-	BatchSize *int
 }
 
 func (f *FtHybridVsimFilter) toArgs() ([]string, error) {
-	if f.BatchSize != nil && f.Policy != constants.HybridFilterPolicyBatches {
-		return nil, errors.New("BatchSize requires Policy=HybridFilterPolicyBatches")
-	}
 	subArgs := []string{}
 	if f.Policy != "" {
 		subArgs = append(subArgs, "POLICY", string(f.Policy))
-	}
-	if f.BatchSize != nil {
-		subArgs = append(subArgs, "BATCH_SIZE", strconv.Itoa(*f.BatchSize))
 	}
 	if len(subArgs) == 0 {
 		return []string{"FILTER", f.Expression}, nil
@@ -113,16 +101,12 @@ type FtHybridVsimArm struct {
 	// must be set.
 	VectorParam string
 	// K is the number of nearest neighbours to return. Optional on the wire -- omitting the
-	// whole KNN block (which happens when K, EfRuntime and ShardKRatio are all unset) defaults
+	// whole KNN block (which happens when K and EfRuntime are both unset) defaults
 	// to 10 server-side.
 	K *int
 	// EfRuntime is the HNSW search-time effort parameter. Only valid when the KNN block is
 	// written (RANGE is not currently supported by this typed API).
 	EfRuntime *int
-	// ShardKRatio tunes how much of K each shard returns during a cluster fanout. Parsed and
-	// accepted but does not change query results, only how much work each shard does to produce
-	// them.
-	ShardKRatio *float64
 	// YieldScoreAs exposes this arm's score (the vector distance) under the given column name.
 	// See [FtHybridSearchArm.YieldScoreAs] for the LOAD-clause restriction that applies
 	// identically here.
@@ -168,16 +152,13 @@ func (a *FtHybridVsimArm) ToArgs(generatedParamName string) ([]string, error) {
 	}
 
 	args := []string{"VSIM", "@" + a.Field, paramRef}
-	if a.K != nil || a.EfRuntime != nil || a.ShardKRatio != nil {
+	if a.K != nil || a.EfRuntime != nil {
 		subArgs := []string{}
 		if a.K != nil {
 			subArgs = append(subArgs, "K", strconv.Itoa(*a.K))
 		}
 		if a.EfRuntime != nil {
 			subArgs = append(subArgs, "EF_RUNTIME", strconv.Itoa(*a.EfRuntime))
-		}
-		if a.ShardKRatio != nil {
-			subArgs = append(subArgs, "SHARD_K_RATIO", strconv.FormatFloat(*a.ShardKRatio, 'g', -1, 64))
 		}
 		args = append(args, "KNN", strconv.Itoa(len(subArgs)))
 		args = append(args, subArgs...)

@@ -430,7 +430,7 @@ func Example_ftCreateFilterScoreField() {
 	result, err := glideft.FtCreate(
 		ctx, client, index,
 		[]options.Field{
-			options.NewTextField("title").SetSortable(true).SetUnf(true),
+			options.NewTextField("title").SetSortable(true),
 			options.NewNumericField("boost"),
 		},
 		&options.FtCreateOptions{

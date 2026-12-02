@@ -2655,7 +2655,7 @@ func (suite *GlideTestSuite) TestModuleFtCreateFilterScoreField() {
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewTextField("title").SetSortable(true).SetUnf(true),
+			options.NewTextField("title").SetSortable(true),
 			options.NewNumericField("boost"),
 		},
 		&options.FtCreateOptions{
