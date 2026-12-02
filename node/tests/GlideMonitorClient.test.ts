@@ -249,6 +249,37 @@ describe("GlideMonitorClient", () => {
         10000,
     );
 
+    (process.platform === "win32" ? it.skip : it)(
+        "monitor connects over a Unix domain socket",
+        async () => {
+            const socketCluster = await ValkeyCluster.createCluster(
+                false,
+                1,
+                0,
+                getServerVersion,
+                false,
+                undefined,
+                undefined,
+                false,
+                true,
+            );
+
+            try {
+                // The server listens only on its socket (`--port 0`), so connecting proves the monitor used it.
+                const monitor = await GlideMonitorClient.create(
+                    getClientConfigurationOption(
+                        socketCluster.getAddresses(),
+                        ProtocolVersion.RESP2,
+                    ),
+                );
+                await monitor.close();
+            } finally {
+                await socketCluster.close();
+            }
+        },
+        40000,
+    );
+
     it("monitor close is idempotent", async () => {
         const config = getClientConfigurationOption(
             cluster.getAddresses(),
