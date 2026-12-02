@@ -488,8 +488,11 @@ export async function waitForNotBusy(client: GlideClusterClient | GlideClient) {
     } while (isBusy);
 }
 
+// Re-exported so a suite reads the same flag as `itRequiresTcp`, not a stale compiled copy.
+export { UNIX_SOCKET_MODE };
+
 /**
- * `it` for a test that needs TCP: an IP address, a hostname, TLS or replication.
+ * `it` for a test that needs TCP: an IP address or hostname, replication, or cluster mode.
  * Skipped with `GLIDE_TEST_UNIX_SOCKET=1`.
  */
 export const itRequiresTcp = UNIX_SOCKET_MODE ? it.skip : it;

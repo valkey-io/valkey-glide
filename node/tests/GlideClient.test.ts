@@ -13,7 +13,7 @@ import {
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { UNIX_SOCKET_MODE, ValkeyCluster } from "../../utils/TestUtils.js";
+import { ValkeyCluster } from "../../utils/TestUtils.js";
 import {
     BaseClient,
     Batch,
@@ -56,6 +56,7 @@ import {
     itRequiresTcp,
     parseEndpoints,
     socketDrainDelay,
+    UNIX_SOCKET_MODE,
     validateBatchResponse,
     waitFor,
     waitForNotBusy,
