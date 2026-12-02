@@ -405,6 +405,8 @@ where
                     if let Some(disconnect_notifier) = self.as_mut().project().disconnect_notifier {
                         disconnect_notifier.notify_disconnect();
                     }
+                    // Stored here as well as on driver exit: returning `Err` drops the
+                    // in-flight senders, and a woken caller must not read `false`.
                     self.is_stream_closed.store(true, Ordering::Relaxed);
                     return Poll::Ready(Err(()));
                 }
@@ -863,8 +865,8 @@ where
         let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
             .map(Ok)
             .forward(sink);
-        // However the driver ends (read EOF, write error, abort), no request can
-        // be sent afterwards, so the connection is closed from that point.
+        // However the driver future completes (read EOF, write error, `kill()`), no
+        // request can be sent afterwards, so the connection is closed from that point.
         let closed_on_exit = is_stream_closed.clone();
         let f = Abortable::new(f, abort_registration).map(move |_| {
             closed_on_exit.store(true, Ordering::Relaxed);
@@ -1049,7 +1051,7 @@ where
 
     /// Whether the pipeline can no longer carry a request: the driver has exited
     /// or was killed. A request that failed on this connection may be reported to
-    /// its caller before the driver exits, so a caller can see the failure while
+    /// its caller before this flag is set, so a caller can see the failure while
     /// this still reads `false`.
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
@@ -1789,7 +1791,10 @@ mod tests {
             .send_packed_command(&ping)
             .await
             .expect_err("a write into a closed sink must fail");
-        driver.await.expect("driver task must not panic");
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("driver must exit after a write failure")
+            .expect("driver task must not panic");
 
         assert!(connection.is_closed());
     }
