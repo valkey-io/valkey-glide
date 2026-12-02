@@ -65,6 +65,7 @@ import redis.clients.jedis.resps.StreamInfo;
 import redis.clients.jedis.resps.StreamPendingEntry;
 import redis.clients.jedis.resps.StreamPendingSummary;
 import redis.clients.jedis.resps.Tuple;
+import redis.clients.jedis.util.CompareCondition;
 import redis.clients.jedis.util.KeyValue;
 
 /**
@@ -762,6 +763,31 @@ public class JedisTest {
         assertEquals(2, result, "UNLINK should return 2 for two deleted keys");
         assertNull(jedis.get(key1), "Key1 should not exist after unlink");
         assertNull(jedis.get(key2), "Key2 should not exist after unlink");
+    }
+
+    @Test
+    void delex_command() {
+        // Server-side DELEX semantics are covered by SharedCommandTests; this verifies that each
+        // delex overload forwards the condition and maps the reply to 1/0.
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "DELEX requires Valkey 9.2.0 or higher");
+
+        // String key: IFNE on a matching value keeps the key, IFEQ deletes it
+        String key = UUID.randomUUID().toString();
+        jedis.set(key, "value");
+        assertEquals(0, jedis.delex(key, CompareCondition.valueNe("value")));
+        assertEquals("value", jedis.get(key));
+        assertEquals(1, jedis.delex(key, CompareCondition.valueEq("value")));
+        assertFalse(jedis.exists(key));
+
+        // Binary key and value: non-UTF-8 bytes are sent unchanged
+        byte[] rawKey = {(byte) 0xC3, (byte) 0x28, (byte) 0xFF, 0x00, 0x7F};
+        byte[] rawValue = {(byte) 0xFF, (byte) 0xFE, 0x00, (byte) 0x80};
+        jedis.set(rawKey, rawValue);
+        assertEquals(0, jedis.delex(rawKey, CompareCondition.valueNe(rawValue)));
+        assertArrayEquals(rawValue, jedis.get(rawKey));
+        assertEquals(1, jedis.delex(rawKey, CompareCondition.valueEq(rawValue)));
+        assertFalse(jedis.exists(rawKey));
     }
 
     @Test

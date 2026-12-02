@@ -463,9 +463,7 @@ The package is optional and only needed when `enable_trace_context_propagation=T
 
 ---
 
-## Compression Configuration (EXPERIMENTAL)
-
-**⚠️ WARNING: This feature is experimental and can result in incorrect responses from certain commands without careful use.**
+## Compression Configuration
 
 Valkey GLIDE supports automatic compression and decompression of string values to reduce memory usage and network bandwidth.
 
@@ -476,7 +474,7 @@ Valkey GLIDE supports automatic compression and decompression of string values t
 - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
 - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
 
-Using these commands with compressed values will result in incorrect behavior or errors.
+When compression is enabled, the client rejects these commands with an error before sending them. This only covers requests from that client: other clients, GLIDE clients without compression, and Lua scripts or functions can still run them on compressed keys. See [Data Compression](https://glide.valkey.io/concepts/client-features/compression/).
 
 ### Basic Compression Setup
 
@@ -486,10 +484,11 @@ from glide import GlideClientConfiguration, NodeAddress, GlideClient, Compressio
 
 config = GlideClientConfiguration(
     addresses=[NodeAddress("localhost", 6379)],
-    compression_configuration=CompressionConfiguration(
+    compression=CompressionConfiguration(
+        enabled=True,
         backend=CompressionBackend.ZSTD,  # or CompressionBackend.LZ4
         min_compression_size=64,  # Only compress values >= 64 bytes
-        compression_level=3  # ZSTD: 1-22, LZ4: -128 to 12
+        compression_level=3  # ZSTD: -131072 to 22 (default 3), LZ4: -128 to 12 (default 0)
     )
 )
 client = await GlideClient.create(config)
@@ -499,7 +498,8 @@ from glide_sync import GlideClientConfiguration, NodeAddress, GlideClient, Compr
 
 config = GlideClientConfiguration(
     addresses=[NodeAddress("localhost", 6379)],
-    compression_configuration=CompressionConfiguration(
+    compression=CompressionConfiguration(
+        enabled=True,
         backend=CompressionBackend.ZSTD,
         min_compression_size=64,
         compression_level=3
@@ -511,10 +511,10 @@ client = GlideClient.create(config)
 ### Supported Commands
 
 **Write Commands** (automatic compression):
-- SET, MSET, SETEX, PSETEX, SETNX
+- SET, SETEX, PSETEX, SETNX, MSET, MSETNX, GETSET
 
 **Read Commands** (automatic decompression):
-- GET, MGET, GETEX, GETDEL
+- GET, GETDEL, GETEX, GETSET, MGET, and SET with the GET option
 
 ### Monitoring Compression
 
