@@ -411,6 +411,12 @@ where
                     return Poll::Ready(Err(()));
                 }
             };
+            // A read error is fatal to the stream (server errors arrive as
+            // `Value::ServerError`, not `Err`), and `FramedRead` yields `None` on
+            // the next poll. Store before the error reaches a caller, as at EOF.
+            if item.is_err() {
+                self.is_stream_closed.store(true, Ordering::Relaxed);
+            }
             // A response (or push) arrived from the server: record liveness so
             // producers blocked on a full channel can tell "slow" from "dead".
             self.progress.fetch_add(1, Ordering::Relaxed);
@@ -1057,9 +1063,8 @@ where
     }
 
     /// Whether the pipeline can no longer carry a request: the driver has exited
-    /// or was killed. Set before a write failure or the read EOF is reported to
-    /// any caller. A read error that arrives before the EOF (a reset, a parse
-    /// error) is reported first, so a caller woken by one can still read `false`.
+    /// or was killed. Set before the failure that ends the driver (write error,
+    /// read error, EOF) is reported to any caller.
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -1851,6 +1856,30 @@ mod tests {
             "the request must be failed"
         );
         assert!(is_stream_closed.load(Ordering::Relaxed));
+    }
+
+    /// `ResponseSink`'s stream does not end after an `Err` item, so the only store
+    /// that can run here is the one in `poll_read`'s error arm.
+    #[tokio::test]
+    async fn read_error_marks_the_connection_closed() {
+        let (connection, mut command_rx, mut response_tx, _driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+
+        let sent = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.send_packed_command(&crate::cmd("PING")).await }
+        });
+        command_rx.recv().await.expect("command must be sent");
+        response_tx
+            .try_send(Err(RedisError::from(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            ))))
+            .unwrap();
+
+        sent.await
+            .unwrap()
+            .expect_err("a read error must fail the request");
+        assert!(connection.is_closed());
     }
 
     fn asking_get(key: &str, fenced: bool) -> Cmd {

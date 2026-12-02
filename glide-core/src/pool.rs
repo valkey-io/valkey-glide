@@ -2984,20 +2984,12 @@ pub(crate) mod scope_pool_tests {
         crate::scope::execute_scope_command(scope_id, "PING", &[], None)
             .await
             .expect_err("PING on a killed connection must fail");
-        // A reset read before the EOF reaches the caller before `is_closed` is set;
-        // a borrower releasing in that window is the acquire-side eviction's job,
-        // so this test waits for the flag.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !registry
-            .get(&scope_id)
-            .is_some_and(|entry| entry.kill_handle.is_closed())
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "driver did not observe the killed connection"
-            );
-            tokio::task::yield_now().await;
-        }
+        assert!(
+            registry
+                .get(&scope_id)
+                .is_some_and(|entry| entry.kill_handle.is_closed()),
+            "the connection must read closed by the time its failure is reported"
+        );
         {
             let mut pool = pool_arc.lock();
             assert!(
