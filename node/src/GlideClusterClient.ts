@@ -21,11 +21,7 @@ import {
     isGlideRecord,
     restoreErrorPrototype,
 } from "./BaseClient";
-import {
-    ConnectionError, // eslint-disable-line @typescript-eslint/no-unused-vars
-    RequestError,
-    TimeoutError, // eslint-disable-line @typescript-eslint/no-unused-vars
-} from "./Errors";
+import { RequestError } from "./Errors";
 import { ClusterBatch } from "./Batch";
 import {
     ClientPauseMode,
@@ -1197,10 +1193,7 @@ export class GlideClusterClient extends BaseClient {
             false,
             true,
         );
-        const result = convertGlideRecordToRecord(res) as Record<
-            string,
-            string | RequestError
-        >;
+        const result = convertGlideRecordToRecord(res);
         Object.values(result).forEach(restoreErrorPrototype);
         return result;
     }

@@ -706,6 +706,26 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
+    it(
+        "infoWithPartialResults queries all nodes",
+        async () => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            const nodes = await client.info({ route: "allNodes" });
+            const replies = await client.infoWithPartialResults({
+                route: "allNodes",
+            });
+            expect(Object.keys(replies).sort()).toEqual(
+                Object.keys(nodes).sort(),
+            );
+        },
+        TIMEOUT,
+    );
+
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
         `route by address reaches correct node_%p`,
         async (protocol) => {
