@@ -93,7 +93,7 @@ describe("PubSub", () => {
         ]);
         cmdCluster = _cmdCluster;
         cmeCluster = _cmeCluster;
-    }, 40000);
+    }, TIMEOUT);
     afterEach(async () => {
         if (cmdCluster) {
             await flushAndCloseClient(false, cmdCluster.getAddresses());
