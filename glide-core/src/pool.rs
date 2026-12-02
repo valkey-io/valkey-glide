@@ -1647,10 +1647,10 @@ impl ScopePool {
     /// Returns `false` without side effects if `scope_id` is unknown or was
     /// already released. Otherwise, in order of precedence: a connection a
     /// command still holds, or any connection of a closed pool, is discarded; a
-    /// clean connection goes straight back to idle with no round-trip; an armed
-    /// blocking waiter or a failed re-auth discards, because no cleanup command
-    /// can undo either; anything else dirty runs the cleanup pipeline and
-    /// discards if it fails. Every discard kills the socket.
+    /// closed socket, an armed blocking waiter or a failed re-auth is discarded,
+    /// because no cleanup command can undo any of them; a clean connection goes
+    /// straight back to idle with no round-trip; anything else dirty runs the
+    /// cleanup pipeline and discards if it fails. Every discard kills the socket.
     pub fn release(&mut self, scope_id: u64, registry: &DashMap<u64, ScopeEntry>) -> bool {
         let released = self.release_inner(scope_id, registry);
         if released {
