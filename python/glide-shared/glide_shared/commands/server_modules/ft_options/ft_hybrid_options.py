@@ -444,7 +444,7 @@ class FtHybridFunction(FtHybridCombine):
     ``YIELD_SCORE_AS`` alias (if any), a positional default ``@__arm<i>_score``, and (for this
     SEARCH+VSIM two-arm shape) ``@__search_score`` / ``@__vector_score`` specifically.
 
-    This is a valkey-search feature.
+    This is a valkey-search extension.
 
     Since: Valkey 9.1.0 and Valkey Search 1.3.0.
     """
@@ -544,8 +544,8 @@ class FtHybridOptions:
             with_cursor (Optional[FtWithCursor]): Requests a paged reply. See
                 `FtWithCursor`.
             local_only (Optional[bool]): Restricts the query to the local shard rather than fanning
-                out across the cluster. This is a valkey-search feature. LOCALONLY is accepted only before PARAMS on the wire, and the server rejects
-                it once PARAMS has been parsed. `to_args` always emits it before `params` and `clauses`,
+                out across the cluster. This is a valkey-search extension. LOCALONLY is accepted only
+                before PARAMS on the wire, and the server rejects it once PARAMS has been parsed. `to_args` always emits it before `params` and `clauses`,
                 so the order of the options does not affect it.
             timeout (Optional[int]): Overrides the timeout parameter of the module, in
                 milliseconds.

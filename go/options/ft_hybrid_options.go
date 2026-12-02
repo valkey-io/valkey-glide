@@ -355,8 +355,8 @@ type FtHybridOptions struct {
 	// WithCursor requests a paged reply. See [FtWithCursor].
 	WithCursor *FtWithCursor
 	// LocalOnly restricts the query to the local shard rather than fanning out across the
-	// cluster. This is a valkey-search extension. LOCALONLY is accepted anywhere in this tail BEFORE PARAMS
-	// (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument
+	// cluster. This is a valkey-search extension. LOCALONLY is accepted anywhere in this tail
+	// BEFORE PARAMS (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument
 	// `LOCALONLY`") once PARAMS has been parsed, regardless of what follows PARAMS. ToArgs always
 	// emits it before Params and Clauses (PARAMS always follows it immediately), so this
 	// restriction is handled transparently regardless of the order this struct's fields were set
