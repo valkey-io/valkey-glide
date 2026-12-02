@@ -208,6 +208,24 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsRejectsAnOutOfRangeRoute(
 	assert.ErrorContains(suite.T(), err, "multi-node route")
 }
 
+func (suite *GlideTestSuite) TestInfoWithPartialResultsQueriesAllNodes() {
+	t := suite.T()
+	ctx := context.Background()
+	client := suite.defaultClusterClient()
+	nodes, err := client.InfoWithOptions(
+		ctx,
+		options.ClusterInfoOptions{RouteOption: &options.RouteOption{Route: config.AllNodes}},
+	)
+	require.NoError(t, err)
+
+	replies, err := client.InfoWithPartialResults(ctx, options.InfoOptions{}, config.AllNodes)
+	require.NoError(t, err)
+	assert.Len(t, replies, len(nodes.MultiValue()))
+	for address := range nodes.MultiValue() {
+		assert.Contains(t, replies[address], "# Server")
+	}
+}
+
 func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeniedPrimary() {
 	t := suite.T()
 	ctx := context.Background()
