@@ -2140,7 +2140,7 @@ mod connection_state_tests {
 }
 
 #[cfg(test)]
-pub(crate) mod release_disposition_tests {
+mod release_disposition_tests {
     use super::{
         AuthGeneration, ConnectionState, ReleaseDisposition, ScopeAcquire, ScopePool,
         ScopePoolConfig, ScopeTarget, ScopedConnection,
@@ -2154,9 +2154,7 @@ pub(crate) mod release_disposition_tests {
     /// A scoped connection over an in-memory stream, with the peer end returned so
     /// a test can hang up on it. RESP2 with no credentials limits the connection
     /// setup to the two CLIENT SETINFO commands answered below.
-    pub(crate) async fn fake_scoped_connection(
-        state: ConnectionState,
-    ) -> (ScopedConnection, DuplexStream) {
+    async fn fake_scoped_connection(state: ConnectionState) -> (ScopedConnection, DuplexStream) {
         let (ours, peer) = tokio::io::duplex(1024);
         let mut info: redis::ConnectionInfo =
             "redis://127.0.0.1:1".parse().expect("connection info");
@@ -2207,7 +2205,7 @@ pub(crate) mod release_disposition_tests {
 
     /// Hang up on `peer` and wait until the connection's driver has seen the
     /// end of its read stream.
-    pub(crate) async fn hang_up(conn: &ScopedConnection, peer: DuplexStream) {
+    async fn hang_up(conn: &ScopedConnection, peer: DuplexStream) {
         drop(peer);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while !conn.connection.is_closed() {
