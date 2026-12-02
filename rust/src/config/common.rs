@@ -169,7 +169,9 @@ impl NodeDiscoveryMode {
 
 /// A server address (host + port).
 ///
-/// Mirrors Python `NodeAddress`. Defaults to `localhost:6379`.
+/// Mirrors Python `NodeAddress`. Defaults to `localhost:6379`. For a Unix domain socket, use
+/// [`GlideClientConfiguration::with_unix_socket`](crate::GlideClientConfiguration::with_unix_socket)
+/// instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeAddress {
     /// Hostname or IP address.
