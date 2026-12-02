@@ -3374,7 +3374,6 @@ async fn create_cluster_client(
     builder = builder.search_coordinator(request.search_coordinator);
 
     if let Some(limit) = request.slots_refresh_rate_limit {
-        validate_slots_refresh_rate_limit(&limit)?;
         builder = builder.slots_refresh_rate_limit(
             Duration::from_millis(limit.interval_ms),
             limit.max_jitter_ms,
@@ -3678,19 +3677,21 @@ fn sanitized_request_string(request: &ConnectionRequest) -> String {
     )
 }
 
-/// Rejects a slots refresh rate limit whose interval is below [`MIN_SLOTS_REFRESH_INTERVAL_MS`].
-fn validate_slots_refresh_rate_limit(limit: &SlotsRefreshRateLimit) -> RedisResult<()> {
-    if limit.interval_ms < MIN_SLOTS_REFRESH_INTERVAL_MS {
-        return Err(RedisError::from((
-            ErrorKind::InvalidClientConfig,
-            "Slots refresh rate limit interval is too short",
-            format!(
-                "{}ms; the minimum is {MIN_SLOTS_REFRESH_INTERVAL_MS}ms",
+/// Rejects a cluster request whose slots refresh rate limit interval is below
+/// [`MIN_SLOTS_REFRESH_INTERVAL_MS`]. Standalone clients ignore the limit, so their requests pass.
+fn validate_slots_refresh_rate_limit(request: &ConnectionRequest) -> Result<(), String> {
+    match request.slots_refresh_rate_limit {
+        Some(limit)
+            if request.cluster_mode_enabled
+                && limit.interval_ms < MIN_SLOTS_REFRESH_INTERVAL_MS =>
+        {
+            Err(format!(
+                "slots refresh rate limit interval must be at least {MIN_SLOTS_REFRESH_INTERVAL_MS}ms, got {}ms",
                 limit.interval_ms
-            ),
-        )));
+            ))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Rejects a command with no arguments. The server sends no reply to it, which would
@@ -3770,6 +3771,7 @@ impl Client {
                 })
             })?;
         }
+        validate_slots_refresh_rate_limit(&request).map_err(ConnectionError::Configuration)?;
         validate_unix_socket_addresses(&request).map_err(ConnectionError::Configuration)?;
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
@@ -4931,7 +4933,6 @@ mod tests {
         });
     }
 
-    use super::validate_slots_refresh_rate_limit;
     use crate::client::types::{
         ConnectionRequest, ConnectionRetryStrategy, MIN_SLOTS_REFRESH_INTERVAL_MS, NodeAddress,
         OTelMetadata, ReadFrom, SlotsRefreshRateLimit, TlsMode,
@@ -4941,7 +4942,6 @@ mod tests {
         get_request_timeout, is_blocking_command, is_blocking_command_name,
         partial_results_failure, partial_results_margin,
     };
-    use redis::ErrorKind;
 
     use super::{
         AddressResolver, Client, ClientWrapper, ConnectionError, LazyClient, credentials,
@@ -5244,18 +5244,6 @@ mod tests {
             let sanitized = sanitized_request_string(&request);
             assert_eq!(sanitized.contains(line), shown, "{sanitized}");
         }
-    }
-
-    #[test]
-    fn test_slots_refresh_rate_limit_rejects_an_interval_below_the_minimum() {
-        let limit = |interval_ms| SlotsRefreshRateLimit {
-            interval_ms,
-            max_jitter_ms: 0,
-        };
-        let error = validate_slots_refresh_rate_limit(&limit(MIN_SLOTS_REFRESH_INTERVAL_MS - 1))
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
-        assert!(validate_slots_refresh_rate_limit(&limit(MIN_SLOTS_REFRESH_INTERVAL_MS)).is_ok());
     }
 
     #[cfg(unix)]
@@ -5662,6 +5650,58 @@ mod tests {
                 );
                 assert!(!message.contains("InvalidClientConfig"), "{message}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_new_rejects_slots_refresh_interval_below_min_before_client_creation() {
+        let request = |cluster_mode_enabled, lazy_connect, interval_ms| ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled,
+            lazy_connect,
+            slots_refresh_rate_limit: Some(SlotsRefreshRateLimit {
+                interval_ms,
+                max_jitter_ms: 0,
+            }),
+            ..Default::default()
+        };
+        let below_min = MIN_SLOTS_REFRESH_INTERVAL_MS - 1;
+
+        for lazy_connect in [true, false] {
+            let error = match Client::new(request(true, lazy_connect, below_min), None).await {
+                Ok(_) => panic!(
+                    "interval {below_min}ms should fail client creation (lazy: {lazy_connect})"
+                ),
+                Err(error) => error,
+            };
+
+            assert!(
+                matches!(error, ConnectionError::Configuration(_)),
+                "unexpected error (lazy: {lazy_connect}): {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!(
+                    "slots refresh rate limit interval must be at least {MIN_SLOTS_REFRESH_INTERVAL_MS}ms, got {below_min}ms"
+                )),
+                "{message}"
+            );
+        }
+
+        // The minimum itself is accepted, and standalone clients ignore the limit.
+        for (cluster_mode_enabled, interval_ms) in
+            [(true, MIN_SLOTS_REFRESH_INTERVAL_MS), (false, below_min)]
+        {
+            let result = Client::new(request(cluster_mode_enabled, true, interval_ms), None).await;
+            assert!(
+                result.is_ok(),
+                "cluster: {cluster_mode_enabled}, interval: {interval_ms}ms: {:?}",
+                result.err()
+            );
         }
     }
 
