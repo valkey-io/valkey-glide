@@ -80,7 +80,7 @@ Visit our official Valkey GLIDE's documentation [site](https://glide.valkey.io/o
 - [Modules API](https://glide.valkey.io/concepts/client-features/modules/)
 - [Batching (Pipeline and Transaction)](https://glide.valkey.io/concepts/client-features/batch-commands/)
 - [OpenTelemetry](https://glide.valkey.io/concepts/client-features/open-telemetry/)
-- [Compression (EXPERIMENTAL)](https://glide.valkey.io/concepts/client-features/compression/)
+- [Compression](https://glide.valkey.io/concepts/client-features/compression/)
 - [Client-Side Caching](https://glide.valkey.io/concepts/client-features/client-side-caching/)
 
 **Migration Guides**
@@ -107,11 +107,7 @@ Valkey GLIDE has a growing ecosystem of integrations and extensions that enhance
 - **[aws-lambda-powertools-python](https://github.com/aws-powertools/powertools-lambda-python)** - AWS Lambda Powertools for Python with Valkey GLIDE support in the idempotency feature (more integrations planned)
 - **[redlock-universal](https://www.npmjs.com/package/redlock-universal)** - Distributed lock library for Node.js with native GLIDE adapter, featuring auto-extension and atomic batch acquisition
 
-## Experimental Features
-
-### Compression (EXPERIMENTAL)
-
-**⚠️ WARNING: This feature is experimental**
+## Compression
 
 Valkey GLIDE supports automatic compression and decompression of string values to reduce memory usage and network bandwidth. Currently supports SET, GET, MGET, MSET, MSETNX, GETEX, GETDEL, GETSET, SETEX, PSETEX, and SETNX commands.
 
@@ -122,7 +118,7 @@ Valkey GLIDE supports automatic compression and decompression of string values t
 - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
 - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
 
-Using these commands with compressed values will result in incorrect behavior or errors.
+When compression is enabled, the client rejects these commands with an error before sending them. This only covers requests from that client: other clients, GLIDE clients without compression, and Lua scripts or functions can still run them on compressed keys. See [Data Compression](https://glide.valkey.io/concepts/client-features/compression/).
 
 ## Getting Help
 

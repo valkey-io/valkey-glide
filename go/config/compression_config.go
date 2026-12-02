@@ -36,6 +36,13 @@ const (
 // When enabled, values sent to the server will be compressed using the specified backend
 // if they meet the minimum size threshold. Compressed values are automatically decompressed
 // on retrieval.
+//
+// For supported commands, see [compression_behavior].
+//
+// For incompatible commands, see [compression_incompatibility_reason].
+//
+// [compression_behavior]: https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs
+// [compression_incompatibility_reason]: https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs
 type CompressionConfiguration struct {
 	// Whether compression is enabled.
 	enabled bool
