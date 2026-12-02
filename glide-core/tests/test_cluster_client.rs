@@ -1051,23 +1051,26 @@ mod cluster_client_tests {
             (capture, tracing::subscriber::set_default(subscriber))
         }
 
-        /// The watchdog's line for a timed out `command`, if one was logged.
-        fn watchdog_line(&self, command: &str) -> Option<String> {
+        /// The watchdog's first line for a timed out `command` that `accept`
+        /// takes, if one was logged.
+        fn watchdog_line(&self, command: &str, accept: impl Fn(&str) -> bool) -> Option<String> {
             let needle = format!("Timeout: cmd={command} ");
             String::from_utf8_lossy(&self.0.lock().unwrap())
                 .lines()
-                .find(|line| line.contains(&needle))
+                .find(|line| line.contains(&needle) && accept(line))
                 .map(str::to_owned)
         }
     }
 
-    /// Sends `cmd` after `stall` until the watchdog logs one of its timeouts; the
-    /// log keeps one line per 2 s, so an earlier line can hide a timeout. A send
-    /// can also fail another way first, as when a killed node drops the request.
+    /// Sends `cmd` after `stall` until the watchdog logs one of its timeouts that
+    /// `accept` takes; the log keeps one line per 2 s, so an earlier line can hide
+    /// a timeout. A send can also fail another way first, as when a killed node
+    /// drops the request.
     async fn timeout_diagnosis<F: std::future::Future<Output = ()>>(
         client: &mut Client,
         capture: &LogCapture,
         name: &str,
+        accept: impl Fn(&str) -> bool,
         cmd: impl Fn() -> redis::Cmd,
         mut stall: impl FnMut() -> F,
     ) -> String {
@@ -1075,7 +1078,7 @@ mod cluster_client_tests {
         loop {
             stall().await;
             let result = client.send_command(&mut cmd(), None).await;
-            if let Some(line) = capture.watchdog_line(name) {
+            if let Some(line) = capture.watchdog_line(name, &accept) {
                 return line;
             }
             assert!(
@@ -1108,23 +1111,31 @@ mod cluster_client_tests {
                 }
                 cmd
             };
-            let line = timeout_diagnosis(&mut test_basics.client, &capture, "MSET", cmd, || {
-                let mut pauser = pauser.clone();
-                async move {
-                    let mut pause = redis::cmd("CLIENT");
-                    pause.arg("PAUSE").arg(1000).arg("WRITE");
-                    pauser
-                        .send_command(
-                            &mut pause,
-                            Some(RoutingInfo::MultiNode((
-                                MultipleNodeRoutingInfo::AllMasters,
-                                None,
-                            ))),
-                        )
-                        .await
-                        .unwrap();
-                }
-            })
+            let any_line = |_: &str| true;
+            let line = timeout_diagnosis(
+                &mut test_basics.client,
+                &capture,
+                "MSET",
+                any_line,
+                cmd,
+                || {
+                    let mut pauser = pauser.clone();
+                    async move {
+                        let mut pause = redis::cmd("CLIENT");
+                        pause.arg("PAUSE").arg(1000).arg("WRITE");
+                        pauser
+                            .send_command(
+                                &mut pause,
+                                Some(RoutingInfo::MultiNode((
+                                    MultipleNodeRoutingInfo::AllMasters,
+                                    None,
+                                ))),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                },
+            )
             .await;
             assert!(
                 line.contains("cause=ServerUnresponsive") && line.contains("phase=Sent"),
@@ -1180,7 +1191,9 @@ mod cluster_client_tests {
                 cmd.arg(&keys);
                 cmd
             };
-            let line = timeout_diagnosis(&mut client, &capture, "MGET", mget, || async {}).await;
+            let retried = |line: &str| line.contains(" retries=");
+            let line =
+                timeout_diagnosis(&mut client, &capture, "MGET", retried, mget, || async {}).await;
             assert!(
                 line.contains("cause=WaitingToRetry") && line.contains("phase=Queued"),
                 "{line}"
