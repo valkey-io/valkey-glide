@@ -151,6 +151,14 @@ fn no_fan_out_connections_error() -> RedisError {
     ))
 }
 
+/// `now + timeout`, or about 30 years from now when that overflows, as it does for the
+/// `Duration::MAX` that an unset `connection_timeout` becomes. `tokio::time::timeout` has the same
+/// fallback.
+fn refresh_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(86400 * 365 * 30))
+}
+
 /// Whether a node's `error` means the client could not reach it: an I/O error
 /// other than a timeout, a dropped connection, or no connection to it.
 fn is_node_unreachable(error: &RedisError) -> bool {
@@ -3417,7 +3425,7 @@ where
         // TODO: Expose separate `dns_timeout` configuration in advanced settings
         // to allow users to control DNS resolution timeout independently from connection timeout.
         // Issue: https://github.com/valkey-io/valkey-glide/issues/5298
-        let deadline = tokio::time::Instant::now() + connection_timeout;
+        let deadline = refresh_deadline(tokio::time::Instant::now(), connection_timeout);
         let prepared_addr = crate::cluster::ClusterAddress::ReadyToDial(addr.clone())
             .prepare(cluster_params.address_resolver.as_deref());
         let result = tokio::time::timeout_at(deadline, async {
@@ -6820,6 +6828,16 @@ pub(super) mod refresh_task_resolution_tests {
     use std::sync::{Condvar, Mutex};
     use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore};
 
+    #[test]
+    fn refresh_deadline_does_not_overflow_without_a_connection_timeout() {
+        let now = tokio::time::Instant::now();
+        assert!(refresh_deadline(now, Duration::MAX) > now + Duration::from_secs(86400 * 365));
+        assert_eq!(
+            refresh_deadline(now, Duration::from_secs(1)),
+            now + Duration::from_secs(1)
+        );
+    }
+
     /// `RecordingConnection::connect` to this port never finishes
     const HANGING_CONNECT_PORT: u16 = 7999;
     /// A `RecordingConnection` to this port fails every command
@@ -7228,11 +7246,18 @@ pub(super) mod refresh_task_resolution_tests {
     async fn refresh_node_at_hanging_address(
         node: ClusterNode<ConnectionFuture<RecordingConnection>>,
     ) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+        refresh_node_at_hanging_address_within(node, Duration::from_millis(250)).await
+    }
+
+    async fn refresh_node_at_hanging_address_within(
+        node: ClusterNode<ConnectionFuture<RecordingConnection>>,
+        connection_timeout: Duration,
+    ) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
         let addr = format!("127.0.0.1:{HANGING_CONNECT_PORT}");
         let (pending_requests_tx, pending_requests_rx) =
             mpsc::unbounded_channel::<PendingRequest<RecordingConnection>>();
         let mut cluster_params = ClusterParams::default_for_test(None);
-        cluster_params.connection_timeout = Duration::from_millis(250);
+        cluster_params.connection_timeout = connection_timeout;
         let connection_map = ConnectionsMap(DashMap::new());
         connection_map.0.insert(addr.clone(), node);
         let core = Arc::new(InnerCore {
@@ -7269,7 +7294,7 @@ pub(super) mod refresh_task_resolution_tests {
             )
             .await;
         assert_eq!(refreshed_addr, addr);
-        assert!(start.elapsed() <= Duration::from_millis(250));
+        assert!(start.elapsed() <= connection_timeout);
         result.expect("the healthy user connection should be kept")
     }
 
@@ -7282,6 +7307,19 @@ pub(super) mod refresh_task_resolution_tests {
             az: None,
         };
         ClusterNode::new(connection(6379), Some(connection(management_port)))
+    }
+
+    #[tokio::test]
+    async fn refresh_without_a_connection_timeout_keeps_a_healthy_node() {
+        // An unset `connection_timeout` is `Duration::MAX`
+        let node = tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh_node_at_hanging_address_within(node_with_management_port(6379), Duration::MAX),
+        )
+        .await
+        .expect("a healthy node needs no new connection");
+        assert_eq!(node.management_connection.unwrap().conn.await.port, 6379);
+        assert_eq!(node.user_connection.conn.await.port, 6379);
     }
 
     #[tokio::test(start_paused = true)]
