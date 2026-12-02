@@ -38,10 +38,21 @@ def pipe_client(monkeypatch):
 
 @pytest.fixture
 def pipe_read(monkeypatch):
+    read = Mock()
+    owner = threading.get_ident()
+
+    def read_from_test_thread(*args):
+        # A pipe reader left behind by an earlier test (asyncio loop, trio task or
+        # Windows reader thread) can call pipe.os.read from another thread and
+        # consume the queued frames. Answer it like an empty non-blocking pipe.
+        if threading.get_ident() != owner:
+            raise BlockingIOError
+        return read(*args)
+
     reader_os = SimpleNamespace(**vars(os))
-    reader_os.read = Mock()
+    reader_os.read = read_from_test_thread
     monkeypatch.setattr(pipe, "os", reader_os)
-    return reader_os.read
+    return read
 
 
 def test_pipe_read_mock_leaves_other_reads_alone(pipe_read, tmp_path):
