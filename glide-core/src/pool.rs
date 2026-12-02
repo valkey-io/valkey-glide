@@ -2966,9 +2966,9 @@ pub(crate) mod scope_pool_tests {
         crate::scope::execute_scope_command(scope_id, "PING", &[], None)
             .await
             .expect_err("PING on a killed connection must fail");
-        // The PING's error can reach the caller before the driver reads the EOF
-        // that sets `is_closed`; a borrower releasing in that window is the
-        // acquire-side eviction's job, so this test waits for the flag.
+        // A reset read before the EOF reaches the caller before `is_closed` is set;
+        // a borrower releasing in that window is the acquire-side eviction's job,
+        // so this test waits for the flag.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !registry
             .get(&scope_id)

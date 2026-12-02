@@ -698,7 +698,10 @@ where
 
         let self_ = self.as_mut().project();
 
+        // Every `Err(())` below ends the driver. The flag is stored before the
+        // request is failed, so the caller it wakes cannot read `false`.
         if let Some(err) = self_.error.take() {
+            self_.is_stream_closed.store(true, Ordering::Relaxed);
             let _ = output.send(Err(err));
             return Err(());
         }
@@ -708,6 +711,7 @@ where
                 crate::ErrorKind::ProtocolDesync,
                 "Response synchronization lost - connection must be reestablished",
             ));
+            self_.is_stream_closed.store(true, Ordering::Relaxed);
             let _ = output.send(Err(err));
             return Err(());
         }
@@ -731,6 +735,7 @@ where
                 Ok(())
             }
             Err(err) => {
+                self_.is_stream_closed.store(true, Ordering::Relaxed);
                 let _ = output.send(Err(err));
                 Err(())
             }
@@ -747,6 +752,7 @@ where
             .sink_stream
             .poll_flush(cx)
             .map_err(|err| {
+                self.is_stream_closed.store(true, Ordering::Relaxed);
                 self.as_mut().send_result(Err(err));
             })?;
         if flush_result.is_ready() {
@@ -787,6 +793,7 @@ where
         }
         let this = self.as_mut().project();
         this.sink_stream.poll_close(cx).map_err(|err| {
+            self.is_stream_closed.store(true, Ordering::Relaxed);
             self.send_result(Err(err));
         })
     }
@@ -1050,9 +1057,9 @@ where
     }
 
     /// Whether the pipeline can no longer carry a request: the driver has exited
-    /// or was killed. A request that failed on this connection may be reported to
-    /// its caller before this flag is set, so a caller can see the failure while
-    /// this still reads `false`.
+    /// or was killed. Set before a write failure or the read EOF is reported to
+    /// any caller. A read error that arrives before the EOF (a reset, a parse
+    /// error) is reported first, so a caller woken by one can still read `false`.
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -1797,6 +1804,53 @@ mod tests {
             .expect("driver task must not panic");
 
         assert!(connection.is_closed());
+    }
+
+    /// Drives `PipelineSink::start_send` by hand so the flag is read between the
+    /// request's failure being sent and the `Forward` completing, the window a
+    /// caller woken by that failure runs in.
+    #[tokio::test]
+    async fn write_failure_marks_closed_before_the_request_is_failed() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        drop(command_rx);
+        let is_stream_closed = Arc::new(AtomicBool::new(false));
+        let sink = PipelineSink::new::<crate::cmd::SendBuf>(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
+            None,
+            is_stream_closed.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut sink = Box::pin(sink);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            sink.as_mut().poll_ready(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (output, mut reply) = oneshot::channel();
+        let sent = sink.as_mut().start_send(PipelineMessage {
+            input: crate::cmd("PING").get_packed_command().into(),
+            output,
+            pipeline_response_count: None,
+            is_transaction: false,
+            is_fenced: false,
+            asking: false,
+        });
+
+        assert!(sent.is_err(), "a write into a closed sink must fail");
+        assert!(
+            matches!(reply.try_recv(), Ok(Err(_))),
+            "the request must be failed"
+        );
+        assert!(is_stream_closed.load(Ordering::Relaxed));
     }
 
     fn asking_get(key: &str, fenced: bool) -> Cmd {
