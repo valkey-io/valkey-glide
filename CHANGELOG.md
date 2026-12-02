@@ -73,8 +73,7 @@
 
 ### Breaking Changes
 
-* Python: remove the `no_highlight` (`NOHL`) option from `FtCreateOptions` ([#7942](https://github.com/valkey-io/valkey-glide/pull/7942))
-* Python: remove the `unf` option from `TextField`, `TagField` and `NumericField`, and the `shard_k_ratio` option from `FtHybridVsimArm` and `batch_size` option from `FtHybridVsimFilter` ([#7942](https://github.com/valkey-io/valkey-glide/pull/7942))
+* Python: remove the valkey-search options the server ignores: `no_highlight` (`NOHL`) on `FtCreateOptions`, `unf` on `TextField`, `TagField` and `NumericField`, `shard_k_ratio` on `FtHybridVsimArm` and `batch_size` on `FtHybridVsimFilter` ([#7942](https://github.com/valkey-io/valkey-glide/pull/7942))
 * FFI: `create_client_from_uri` takes `client_id` and `credential_provider` arguments, so URI-based bindings can supply a custom IAM credential provider ([#7847](https://github.com/valkey-io/valkey-glide/pull/7847))
 * Rust: Remove `telemetry::shutdown` ([#7708](https://github.com/valkey-io/valkey-glide/pull/7708)).
 * Core, Go, Java, Node, Python, Rust: return the server's NOSCRIPT text in every client ([#7528](https://github.com/valkey-io/valkey-glide/pull/7528))
