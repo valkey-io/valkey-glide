@@ -39,5 +39,6 @@ pub use helpers::version_below;
 pub use pubsub::wait_for_numpat;
 pub use pubsub::wait_for_numsub;
 pub use server::TestServer;
+pub use server::free_port;
 pub use timeout::test_timeout;
 pub use timeout::with_test_timeout;

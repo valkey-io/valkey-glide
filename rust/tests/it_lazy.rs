@@ -81,3 +81,19 @@ async fn cluster_lazy_connect() {
     let got: Option<String> = c.get(&k).await.unwrap();
     assert_eq!(got.as_deref(), Some("v"));
 }
+
+/// A lazy cluster client against a dead address fails its first command with a
+/// connection error, as eager connect does.
+#[tokio::test]
+async fn cluster_lazy_defers_connection_error() {
+    let cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", common::free_port())
+        .lazy_connect(true);
+    let c = GlideClusterClient::connect(cfg)
+        .await
+        .expect("lazy cluster construction defers the connect");
+    let res: glide::ValkeyResult<Option<String>> = c.get(common::key("k")).await;
+    assert!(
+        matches!(res, Err(glide::GlideError::Connection(_))),
+        "expected first command to fail with GlideError::Connection against a dead server, got {res:?}"
+    );
+}
