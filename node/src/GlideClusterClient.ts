@@ -1186,7 +1186,9 @@ export class GlideClusterClient extends BaseClient {
             );
         }
 
-        const res = await this.createWritePromise<GlideRecord<string>>(
+        const res = await this.createWritePromise<
+            GlideRecord<string | RequestError>
+        >(
             createInfo(options?.sections),
             { decoder: Decoder.String, route: options?.route },
             false,
