@@ -1818,9 +1818,9 @@ pub(crate) mod test_cache {
             // invalidation to every tracking client. Writing first means no invalidation
             // for the key can reach the tracked client. The cluster has no replicas, so
             // no replica replays the write as a late invalidation. The tracked client is
-            // created directly, not through `setup_test_basics`, which would also build and
-            // drop an extra client on the same cache; a dropped tracking connection flushes
-            // the cache.
+            // created directly because in standalone mode `setup_test_basics` also builds
+            // and drops an extra client on the same cache, and a dropped tracking
+            // connection flushes the cache.
             let backing = if use_cluster {
                 BackingServer::Cluster(Some(RedisCluster::new(false, &None, Some(3), Some(0))))
             } else {
