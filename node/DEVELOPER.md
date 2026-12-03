@@ -229,7 +229,7 @@ If the environment variable is not set, DNS tests will be skipped.
 To run the standalone tests over a Unix domain socket (Linux and macOS), set `GLIDE_TEST_UNIX_SOCKET=1`:
 
 ```bash
-GLIDE_TEST_UNIX_SOCKET=1 npm test -- tests/GlideClient.test.ts tests/Pool.test.ts tests/Scope.test.ts tests/GlideMonitorClient.test.ts
+GLIDE_TEST_UNIX_SOCKET=1 npm test -- --testPathPattern='tests/(GlideClient|Pool|Scope|GlideMonitorClient)\.test\.ts'
 ```
 
 The non-TLS standalone test servers then start with `--port 0` and listen only on a socket, so a test that builds a TCP address from them fails instead of passing over TCP. They have no replicas, because replication needs TCP. Cluster and TLS servers still use TCP.
