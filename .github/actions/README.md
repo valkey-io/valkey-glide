@@ -130,7 +130,7 @@ Starts standalone and cluster Valkey servers with modules (Search, JSON, Bloom, 
 
 | Name | Required | Default | Description |
 |------|----------|---------|-------------|
-| `engine-version` | Yes | - | Valkey engine version (e.g., `9.1`) |
+| `engine-version` | Yes | - | Valkey engine version (e.g., `9.2`) |
 | `cluster-port-start` | No | `8001` | Starting port for cluster nodes (uses 6 consecutive ports) |
 
 #### Outputs
@@ -149,7 +149,7 @@ Starts standalone and cluster Valkey servers with modules (Search, JSON, Bloom, 
 
 #### Behavior
 
-- Pulls `valkey/valkey-bundle:9.1.3` Docker image
+- Pulls `valkey/valkey-bundle:9.2.0` Docker image
 - Starts a standalone Valkey server with modules on the configured port
 - Starts a 6-node Valkey cluster (3 primaries, 3 replicas) on consecutive ports
 - Waits for all servers to be ready (PING returns PONG)
@@ -169,7 +169,7 @@ jobs:
       - name: Start Valkey servers
         uses: ./valkey-glide/.github/actions/start-valkey-docker
         with:
-          engine-version: '9.1'
+          engine-version: '9.2'
 
       - name: Run tests
         run: |
@@ -191,7 +191,7 @@ jobs:
       - name: Start Valkey servers on custom ports
         uses: ./valkey-glide/.github/actions/start-valkey-docker
         with:
-          engine-version: '9.1'
+          engine-version: '9.2'
           cluster-port-start: '9001'
 
       - name: Run tests
@@ -506,7 +506,7 @@ jobs:
       - name: Start Valkey servers with modules
         uses: ./valkey-glide/.github/actions/start-valkey-docker
         with:
-          engine-version: '9.1'
+          engine-version: '9.2'
           cluster-port-start: '8001'
 
       - name: Run integration tests
