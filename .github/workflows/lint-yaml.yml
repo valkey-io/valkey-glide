@@ -12,11 +12,23 @@ on:
             - ".github/**/*.yml"
             - ".github/**/*.yaml"
             - "node/pm-and-types-tests/*/.yarnrc.yml"
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/scripts/changed-paths.sh
+            - .github/scripts/validate-go-rc-changes.sh
+            - .github/scripts/validate-python-windows-changes.sh
+            - .github/scripts/worktree_fixture.py
+            - .github/scripts/test_*.py
     pull_request:
         paths:
             - ".github/**/*.yml"
             - ".github/**/*.yaml"
             - "node/pm-and-types-tests/*/.yarnrc.yml"
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/scripts/changed-paths.sh
+            - .github/scripts/validate-go-rc-changes.sh
+            - .github/scripts/validate-python-windows-changes.sh
+            - .github/scripts/worktree_fixture.py
+            - .github/scripts/test_*.py
     workflow_dispatch:
 
 jobs:
@@ -55,6 +67,9 @@ jobs:
                   print(f"OK: all {len(config.get('updates', []))} entries have cooldown.default-days == 7")
                   EOF
 
+            - name: Test the worktree checks
+              run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
             - name: Validate engine runner classes
               run: python3 .github/scripts/validate_engine_runners.py
 
@@ -89,3 +104,8 @@ jobs:
 
             - name: Run actionlint
               run: make action-lint
+
+            - name: Ensure YAML utility checks leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: YAML npm install, formatting, configuration validation, and actionlint
