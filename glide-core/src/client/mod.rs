@@ -1826,8 +1826,8 @@ impl Client {
         cmd.set_is_blocking(is_blocking_cmd);
         // No per-command `Cmd` clone (its `data` and `args` Vecs were two
         // allocations, plus a tracker refcount bump): the request borrows the
-        // caller's `Cmd` for its whole lifetime (a partial-results fan-out makes
-        // one shared copy below). The clone used to reset the watchdog
+        // caller's `Cmd` for its whole lifetime (a cluster command with a request
+        // timeout makes one shared copy below). The clone used to reset the watchdog
         // diagnostics fields; reset them here instead, so a reused `Cmd` starts
         // each send as Queued with zero retries.
         cmd.watchdog_phase

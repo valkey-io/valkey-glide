@@ -419,7 +419,9 @@ pub enum TimeoutCause {
 /// Structured timeout event returned to the caller when a deadline fires.
 #[derive(Debug, Clone)]
 pub struct TimeoutEvent {
-    /// Classified cause of the timeout.
+    /// Classified cause of the timeout. A command still `Queued` after a failed
+    /// attempt (`retry_count > 0`) holds `ClientBackpressure` here, but the log
+    /// line and the circuit breaker's error counts report it as `WaitingToRetry`.
     pub cause: TimeoutCause,
     /// The command that timed out (e.g. "GET", "SET").
     pub command: &'static str,
