@@ -1976,9 +1976,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                     buf.clear();
                     buf.resize(len, 0);
                     // SAFETY: u8 and i8 (jbyte) have the same size and alignment.
-                    let as_jbytes = unsafe {
-                        std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut i8, len)
-                    };
+                    let as_jbytes =
+                        unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut i8, len) };
                     env.get_byte_array_region(&arr, 0, as_jbytes)?;
                     env.delete_local_ref(arr)?;
                     cmd.arg(&buf[..]);

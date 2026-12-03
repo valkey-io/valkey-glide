@@ -923,8 +923,17 @@ where
         is_fenced: bool,
         is_blocking: bool,
     ) -> RedisResult<Value> {
-        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false, false)
-            .await
+        self.send_recv(
+            item,
+            None,
+            timeout,
+            true,
+            is_fenced,
+            is_blocking,
+            false,
+            false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]

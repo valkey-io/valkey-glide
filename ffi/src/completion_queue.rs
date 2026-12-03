@@ -190,7 +190,12 @@ mod tests {
         let ids: Vec<usize> = out.iter().map(|c| c.request_id).collect();
         assert!(ids.ends_with(&[7, 8]));
         let err = out.last().unwrap();
-        assert_eq!(unsafe { CStr::from_ptr(err.error_message) }.to_str().unwrap(), "boom");
+        assert_eq!(
+            unsafe { CStr::from_ptr(err.error_message) }
+                .to_str()
+                .unwrap(),
+            "boom"
+        );
         assert_eq!(err.error_type, RequestErrorType::Timeout);
         unsafe { free_completion_error(err.error_message) };
         assert!(!QUEUE.lock().unwrap().notified);

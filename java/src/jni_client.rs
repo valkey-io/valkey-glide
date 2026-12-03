@@ -2,6 +2,7 @@
 //! This module provides direct JNI calls to glide-core
 
 use anyhow::Result;
+use crossbeam_channel::{Sender, unbounded as channel};
 use dashmap::DashMap;
 use glide_core::client::Client as GlideClient;
 use glide_core::client::ConnectionRequest;
@@ -15,7 +16,6 @@ use parking_lot::Mutex;
 use redis::{RedisError as ServerError, Value as ServerValue};
 use std::ffi::c_void;
 use std::sync::Arc;
-use crossbeam_channel::{Sender, unbounded as channel};
 use std::thread;
 use tokio::runtime::Runtime;
 
@@ -406,7 +406,12 @@ fn name_java_thread_once(env: &mut JNIEnv) {
         .to_string();
     let result = (|| -> jni::errors::Result<()> {
         let thread = env
-            .call_static_method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", &[])?
+            .call_static_method(
+                "java/lang/Thread",
+                "currentThread",
+                "()Ljava/lang/Thread;",
+                &[],
+            )?
             .l()?;
         let jname = env.new_string(name)?;
         env.call_method(
