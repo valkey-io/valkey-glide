@@ -218,6 +218,13 @@ where
     }
 }
 
+/// Whether the pipeline task delays a flush by one scheduler pass while earlier requests on the
+/// connection are in flight (`GLIDE_WRITE_COALESCING`, default on; `0` turns it off).
+fn write_coalescing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GLIDE_WRITE_COALESCING").map_or(true, |v| v != "0"))
+}
+
 // Senders which the result of a single request are sent through
 type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
@@ -336,6 +343,10 @@ pin_project! {
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
+        // Requests handed to the sink since the last completed flush.
+        unflushed: usize,
+        // The current flush was already put back once to coalesce writes (see `poll_flush`).
+        flush_yielded: bool,
     }
 
         impl<T> PinnedDrop for PipelineSink<T> {
@@ -386,6 +397,8 @@ where
             cache,
             tracking_on,
             progress,
+            unflushed: 0,
+            flush_yielded: false,
         }
     }
 
@@ -726,6 +739,7 @@ where
                 // from shifting every later reply, e.g. by closing the connection when a request
                 // times out.
                 self_.in_flight.push_back(entry);
+                *self_.unflushed += 1;
                 Ok(())
             }
             Err(err) => {
@@ -739,6 +753,25 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut task::Context,
     ) -> Poll<Result<(), Self::Error>> {
+        // Write coalescing. `Forward` flushes as soon as the request channel is empty, and the
+        // request that woke this task is usually the only one in it, so under load each request
+        // cost one `writev`. When earlier requests on this connection are still waiting for
+        // replies, the new ones can wait one scheduler pass: the task wakes itself (a self-wake
+        // is queued behind the worker's other runnable tasks, not run next), those tasks queue
+        // their requests, and one `writev` carries them all. A connection with nothing else in
+        // flight writes at once, so a lone request pays no extra latency.
+        {
+            let this = self.as_mut().project();
+            if *this.unflushed > 0
+                && !*this.flush_yielded
+                && this.in_flight.len() > *this.unflushed
+                && write_coalescing_enabled()
+            {
+                *this.flush_yielded = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
         let flush_result = self
             .as_mut()
             .project()
@@ -748,6 +781,9 @@ where
                 self.as_mut().send_result(Err(err));
             })?;
         if flush_result.is_ready() {
+            let this = self.as_mut().project();
+            *this.unflushed = 0;
+            *this.flush_yielded = false;
             self.poll_read(cx)
         } else {
             // Flush is blocked (TCP send buffer full). Drain incoming responses
