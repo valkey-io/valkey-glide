@@ -71,9 +71,9 @@ type clientConfiguration interface {
 }
 
 type baseClient struct {
-	pending        map[uintptr]struct{}
-	coreClient     unsafe.Pointer
-	mu             *sync.Mutex
+	coreClient unsafe.Pointer
+	// mu guards coreClient: commands hold it shared while they use the core client, Close holds it exclusively.
+	mu             *sync.RWMutex
 	messageHandler *MessageHandler
 	// resolverID is the shared callback ID used for both the address-resolver and the
 	// credential-provider callbacks. Both are registered under the same clientID, so a
@@ -171,7 +171,7 @@ func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient
 		return nil, NewClosingError(err.Error())
 	}
 	// Registry readers must see a fully initialized handler on the first push.
-	client := &baseClient{pending: make(map[uintptr]struct{}), mu: &sync.Mutex{}, messageHandler: handler}
+	client := &baseClient{mu: &sync.RWMutex{}, messageHandler: handler}
 
 	// Determine resolver callback, credential provider callback, and shared client ID.
 	// A single clientID is passed to create_client and forwarded to both callbacks.
@@ -264,30 +264,20 @@ func (client *baseClient) Close() {
 
 // failPendingRequests must be called while client.mu is held.
 func (client *baseClient) failPendingRequests(err error) {
-	for requestID := range client.pending {
-		if resultChannel, ok := takeRequest(requestID); ok {
-			resultChannel <- payload{value: nil, error: err}
-		}
+	for _, resultChannel := range takeRequestsOwnedBy(client) {
+		resultChannel <- payload{value: nil, error: err}
 	}
-	client.pending = nil
 }
 
-// beginRequest registers resultChannel and tracks the request for Close. The caller must hold client.mu and verify
-// that client.coreClient is non-nil.
+// beginRequest registers resultChannel as a request of this client, so Close can fail it. The caller must hold
+// client.mu (shared is enough) and verify that client.coreClient is non-nil.
 func (client *baseClient) beginRequest(resultChannel chan payload) uintptr {
-	requestID := registerRequest(resultChannel)
-	client.pending[requestID] = struct{}{}
-	return requestID
+	return registerOwnedRequest(resultChannel, client)
 }
 
-// removePendingRequest removes a completed request from the client's pending set.
-func (client *baseClient) removePendingRequest(requestID uintptr) {
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, requestID)
-	}
-	client.mu.Unlock()
-}
+// resultChannelPool recycles the per-request result channels of the single-command path. A channel goes back only
+// after its one result was received, when no callback or Close can still hold it.
+var resultChannelPool = sync.Pool{New: func() any { return make(chan payload, 1) }}
 
 // discardResponse waits for and releases a response that its original caller no longer needs.
 func discardResponse(resultChannel chan payload) {
@@ -304,13 +294,11 @@ func (client *baseClient) waitForResponse(
 ) (payload, error) {
 	select {
 	case <-ctx.Done():
-		client.removePendingRequest(requestID)
 		if _, claimed := takeRequest(requestID); !claimed {
 			go discardResponse(resultChannel)
 		}
 		return payload{}, ctx.Err()
 	case result := <-resultChannel:
-		client.removePendingRequest(requestID)
 		return result, nil
 	}
 }
@@ -446,11 +434,12 @@ func (client *baseClient) executeCommandWithOptions(
 		routeBytesPtr = (*C.uchar)(routeCBytes)
 	}
 	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
-	resultChannel := make(chan payload, 1)
+	resultChannel := resultChannelPool.Get().(chan payload)
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
+		resultChannelPool.Put(resultChannel)
 		return nil, NewClosingError("executeCommand failed: the client is closed")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -479,11 +468,12 @@ func (client *baseClient) executeCommandWithOptions(
 			C.uint64_t(spanPtr),
 		)
 	}
-	client.mu.Unlock()
+	client.mu.RUnlock()
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
 		return nil, err
 	}
+	resultChannelPool.Put(resultChannel)
 
 	if payload.error != nil {
 		return nil, payload.error

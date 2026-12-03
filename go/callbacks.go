@@ -23,7 +23,14 @@ const (
 
 type requestRegistryShard struct {
 	mu       sync.Mutex
-	requests map[uintptr]chan payload
+	requests map[uintptr]requestEntry
+}
+
+// requestEntry is a registered request's result channel and the client that sent it (nil for requests
+// that no client's Close has to fail, such as isolated-scope requests).
+type requestEntry struct {
+	resultChannel chan payload
+	owner         *baseClient
 }
 
 // requestRegistry maps FFI request IDs to their Go result channels. FFI retains
@@ -43,6 +50,11 @@ func requestRegistryShardFor(requestID uintptr) *requestRegistryShard {
 // channel with capacity one so callbacks and failPendingRequests can deliver while client.mu is held. An unbuffered
 // channel is valid only in tests that claim the request before waiting; production use can block Close indefinitely.
 func registerRequest(resultChannel chan payload) uintptr {
+	return registerOwnedRequest(resultChannel, nil)
+}
+
+// registerOwnedRequest is registerRequest for a request that owner's Close must fail if it is still pending.
+func registerOwnedRequest(resultChannel chan payload, owner *baseClient) uintptr {
 	for {
 		requestID := uintptr(nextRequestID.Add(1))
 		if requestID == 0 {
@@ -52,10 +64,10 @@ func registerRequest(resultChannel chan payload) uintptr {
 		shard := requestRegistryShardFor(requestID)
 		shard.mu.Lock()
 		if shard.requests == nil {
-			shard.requests = make(map[uintptr]chan payload)
+			shard.requests = make(map[uintptr]requestEntry)
 		}
 		if _, exists := shard.requests[requestID]; !exists {
-			shard.requests[requestID] = resultChannel
+			shard.requests[requestID] = requestEntry{resultChannel: resultChannel, owner: owner}
 			shard.mu.Unlock()
 			return requestID
 		}
@@ -70,11 +82,29 @@ func takeRequest(requestID uintptr) (chan payload, bool) {
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	resultChannel, ok := shard.requests[requestID]
+	entry, ok := shard.requests[requestID]
 	if ok {
 		delete(shard.requests, requestID)
 	}
-	return resultChannel, ok
+	return entry.resultChannel, ok
+}
+
+// takeRequestsOwnedBy claims every pending request of owner. Close and pool release use it instead of a
+// per-client pending set, so the command path takes no per-client lock to track a request.
+func takeRequestsOwnedBy(owner *baseClient) []chan payload {
+	var claimed []chan payload
+	for i := range requestRegistry {
+		shard := &requestRegistry[i]
+		shard.mu.Lock()
+		for requestID, entry := range shard.requests {
+			if entry.owner == owner {
+				delete(shard.requests, requestID)
+				claimed = append(claimed, entry.resultChannel)
+			}
+		}
+		shard.mu.Unlock()
+	}
+	return claimed
 }
 
 // Registry to track clients by their pointer address

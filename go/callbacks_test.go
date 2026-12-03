@@ -49,18 +49,12 @@ func TestCreateClientRegistersWithMessageHandler(t *testing.T) {
 // TestBeginRequestRegistersAndTracksRequest verifies that new requests are visible to both the FFI callback and Close.
 func TestBeginRequestRegistersAndTracksRequest(t *testing.T) {
 	resultChannel := make(chan payload, 1)
-	client := &baseClient{
-		pending: make(map[uintptr]struct{}),
-		mu:      &sync.Mutex{},
-	}
+	client := &baseClient{mu: &sync.RWMutex{}}
 
-	client.mu.Lock()
+	client.mu.RLock()
 	requestID := client.beginRequest(resultChannel)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
-	if _, ok := client.pending[requestID]; !ok {
-		t.Fatal("expected request to be tracked as pending")
-	}
 	registeredChannel, ok := takeRequest(requestID)
 	if !ok {
 		t.Fatal("expected request to be registered")
@@ -154,10 +148,7 @@ func BenchmarkRequestRegistryParallel(b *testing.B) {
 func TestLateSuccessCallbackAfterCancellationIsDropped(t *testing.T) {
 	resultChannel := make(chan payload, 1)
 	requestID := registerRequest(resultChannel)
-	client := &baseClient{
-		pending: map[uintptr]struct{}{requestID: {}},
-		mu:      &sync.Mutex{},
-	}
+	client := &baseClient{mu: &sync.RWMutex{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -230,7 +221,7 @@ func TestWaitForResponseDiscardsCallbackWinningCancellation(t *testing.T) {
 		t.Fatal("expected callback to claim the registered request")
 	}
 
-	client := &baseClient{mu: &sync.Mutex{}}
+	client := &baseClient{mu: &sync.RWMutex{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -255,11 +246,8 @@ func TestWaitForResponseDiscardsCallbackWinningCancellation(t *testing.T) {
 // TestLateSuccessCallbackAfterClientCloseIsDropped verifies that Close discards late successes.
 func TestLateSuccessCallbackAfterClientCloseIsDropped(t *testing.T) {
 	resultChannel := make(chan payload, 1)
-	requestID := registerRequest(resultChannel)
-	client := &baseClient{
-		pending: map[uintptr]struct{}{requestID: {}},
-		mu:      &sync.Mutex{},
-	}
+	client := &baseClient{mu: &sync.RWMutex{}}
+	requestID := registerOwnedRequest(resultChannel, client)
 
 	client.failPendingRequests(NewClosingError("client closed"))
 	result := <-resultChannel
@@ -296,8 +284,7 @@ func TestHandlePubSubCallbackCopiesBeforeReturnAndCapturesHandler(t *testing.T) 
 		t.Fatal("test requires distinct callback and provider/resolver IDs")
 	}
 	client := &baseClient{
-		pending:        make(map[uintptr]struct{}),
-		mu:             &sync.Mutex{},
+		mu:             &sync.RWMutex{},
 		messageHandler: NewMessageHandler(nil, nil),
 		resolverID:     providerResolverID,
 	}
