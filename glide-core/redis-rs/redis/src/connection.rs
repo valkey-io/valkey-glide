@@ -859,10 +859,13 @@ pub(crate) fn create_rustls_config(
     // 2. Fall back to custom root certificates only when explicitly provided
     // 3. Support client certificate authentication when needed
     let config = match tls_params {
-        Some(tls_params) if tls_params.root_cert_store.is_some() => {
+        Some(tls_params) if tls_params.root_cert_store.is_some() || insecure => {
             // Custom root certificates explicitly provided - use them instead of platform verifier
-            // This is for cases where specific certificate validation is required
-            let root_cert_store = tls_params.root_cert_store.unwrap();
+            // This is for cases where specific certificate validation is required.
+            // Insecure mode replaces the verifier below, so it needs no platform roots.
+            let root_cert_store = tls_params
+                .root_cert_store
+                .unwrap_or_else(rustls::RootCertStore::empty);
             let config = rustls::ClientConfig::builder().with_root_certificates(root_cert_store);
 
             match tls_params.client_tls_params {
