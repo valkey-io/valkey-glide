@@ -44,9 +44,12 @@ public class InlineCompletionTests {
             assertEquals("OK", client.set(key, "v").get());
 
             AtomicReference<String> continuationThread = new AtomicReference<>();
-            CompletableFuture<String> blocked =
+            // BLPOP on an empty list answers (nil) after 200 ms, so the stage below is attached
+            // before the response arrives and runs on whichever thread completes the request.
+            String emptyList = "{" + key + "}-empty";
+            CompletableFuture<String[]> blocked =
                     client
-                            .get(key)
+                            .blpop(new String[] {emptyList}, 0.2)
                             .thenApply(
                                     v -> {
                                         continuationThread.set(Thread.currentThread().getName());
@@ -60,7 +63,7 @@ public class InlineCompletionTests {
 
             // While the continuation sleeps, 200 more requests on the same client must complete
             // within their 1000 ms timeout.
-            Thread.sleep(50);
+            Thread.sleep(400);
             long t0 = System.nanoTime();
             List<CompletableFuture<String>> others = new ArrayList<>();
             for (int i = 0; i < 200; i++) others.add(client.get(key));
@@ -70,10 +73,11 @@ public class InlineCompletionTests {
             assertFalse(
                     blocked.isDone(), "continuation should still be sleeping, others took " + ms + " ms");
 
-            assertEquals("v", blocked.get(5, TimeUnit.SECONDS));
+            assertEquals(null, blocked.get(5, TimeUnit.SECONDS));
+            String ran = continuationThread.get();
+            assertFalse(ran.startsWith("glide-worker"), "continuation ran on " + ran);
             assertFalse(
-                    continuationThread.get().startsWith("glide-worker"),
-                    "continuation ran on " + continuationThread.get());
+                    ran.equals(Thread.currentThread().getName()), "continuation ran on the test thread");
         } finally {
             client.close();
         }

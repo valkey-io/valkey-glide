@@ -388,6 +388,42 @@ fn inline_callbacks_enabled() -> bool {
     })
 }
 
+thread_local! {
+    /// Whether this native thread's java.lang.Thread already carries its native name.
+    static JAVA_THREAD_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Give the java.lang.Thread of an attached native thread the native thread's name
+/// ("glide-worker" for tokio workers). JNI attaches a thread as "Thread-N"; the Java side
+/// (`InlineCompletion.onRuntimeWorker`) recognizes a runtime worker by this name.
+fn name_java_thread_once(env: &mut JNIEnv) {
+    if JAVA_THREAD_NAMED.with(|named| named.replace(true)) {
+        return;
+    }
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("glide-worker")
+        .to_string();
+    let result = (|| -> jni::errors::Result<()> {
+        let thread = env
+            .call_static_method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", &[])?
+            .l()?;
+        let jname = env.new_string(name)?;
+        env.call_method(
+            &thread,
+            "setName",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&jname)],
+        )?;
+        env.delete_local_ref(jname)?;
+        env.delete_local_ref(thread)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
 pub fn init_callback_workers() -> &'static Sender<CallbackJob> {
     CALLBACK_SENDER.get_or_init(|| {
         // A multi-consumer channel: each worker blocks in recv() on its own, instead of the
@@ -548,6 +584,7 @@ pub fn complete_callback(
     if inline_callbacks_enabled()
         && let Ok(mut env) = jvm.attach_current_thread_as_daemon()
     {
+        name_java_thread_once(&mut env);
         process_callback_job_with_env(&mut env, callback_id, result, binary_mode);
         return;
     }
