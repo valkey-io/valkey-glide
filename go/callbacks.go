@@ -22,8 +22,19 @@ const (
 )
 
 type requestRegistryShard struct {
-	mu       sync.Mutex
-	requests map[uintptr]requestEntry
+	mu sync.Mutex
+	// slots holds the shard's requests; a request ID names its slot (see requestIDFor).
+	slots []requestSlot
+	// free lists the indexes of unused slots, reused last-in first-out.
+	free []uint32
+}
+
+// requestSlot is one entry of a shard. gen counts the slot's uses, so an ID from an earlier use of the
+// slot no longer matches once the slot is reused.
+type requestSlot struct {
+	gen   uint32
+	used  bool
+	entry requestEntry
 }
 
 // requestEntry is a registered request's result channel and the client that sent it (nil for requests
@@ -33,17 +44,27 @@ type requestEntry struct {
 	owner         *baseClient
 }
 
+// Request ID layout (64-bit uintptr): bits 0-5 shard, bits 6-31 slot index, bits 32-63 slot generation.
+// The generation starts at 1, so an ID is never 0.
+const (
+	requestShardBits = 6
+	requestIndexBits = 26
+	requestIndexMask = 1<<requestIndexBits - 1
+)
+
 // requestRegistry maps FFI request IDs to their Go result channels. FFI retains
 // an ID until it invokes a callback, so the ID must be safe to look up even
 // after the initiating Go call has returned. Sharding avoids serializing every
-// command from every client through one process-wide mutex.
+// command from every client through one process-wide mutex. Each shard is a slab
+// indexed by the ID, so registering and claiming a request costs no map insert
+// or delete.
 var (
 	requestRegistry [requestRegistryShardCount]requestRegistryShard
 	nextRequestID   atomic.Uint64
 )
 
-func requestRegistryShardFor(requestID uintptr) *requestRegistryShard {
-	return &requestRegistry[requestID&(requestRegistryShardCount-1)]
+func requestIDFor(shard, index, gen uint32) uintptr {
+	return uintptr(uint64(gen)<<(requestShardBits+requestIndexBits) | uint64(index)<<requestShardBits | uint64(shard))
 }
 
 // registerRequest assigns a unique FFI request ID to resultChannel. Production callers must provide a buffered
@@ -55,38 +76,61 @@ func registerRequest(resultChannel chan payload) uintptr {
 
 // registerOwnedRequest is registerRequest for a request that owner's Close must fail if it is still pending.
 func registerOwnedRequest(resultChannel chan payload, owner *baseClient) uintptr {
-	for {
-		requestID := uintptr(nextRequestID.Add(1))
-		if requestID == 0 {
-			continue
-		}
-
-		shard := requestRegistryShardFor(requestID)
-		shard.mu.Lock()
-		if shard.requests == nil {
-			shard.requests = make(map[uintptr]requestEntry)
-		}
-		if _, exists := shard.requests[requestID]; !exists {
-			shard.requests[requestID] = requestEntry{resultChannel: resultChannel, owner: owner}
+	shardIndex := uint32(nextRequestID.Add(1) & (requestRegistryShardCount - 1))
+	shard := &requestRegistry[shardIndex]
+	shard.mu.Lock()
+	var index uint32
+	if n := len(shard.free); n > 0 {
+		index = shard.free[n-1]
+		shard.free = shard.free[:n-1]
+	} else {
+		if len(shard.slots) > requestIndexMask {
 			shard.mu.Unlock()
-			return requestID
+			panic("glide: too many pending requests")
 		}
-		shard.mu.Unlock()
+		index = uint32(len(shard.slots))
+		shard.slots = append(shard.slots, requestSlot{})
 	}
+	slot := &shard.slots[index]
+	slot.gen++
+	if slot.gen == 0 {
+		slot.gen = 1
+	}
+	slot.used = true
+	slot.entry = requestEntry{resultChannel: resultChannel, owner: owner}
+	requestID := requestIDFor(shardIndex, index, slot.gen)
+	shard.mu.Unlock()
+	return requestID
+}
+
+// releaseSlot clears a claimed slot and returns it to the free list. The caller holds shard.mu.
+func (shard *requestRegistryShard) releaseSlot(index uint32) {
+	slot := &shard.slots[index]
+	slot.used = false
+	slot.entry = requestEntry{}
+	shard.free = append(shard.free, index)
 }
 
 // takeRequest atomically claims a request. Exactly one of a callback,
 // cancellation, or Close can claim a request ID.
 func takeRequest(requestID uintptr) (chan payload, bool) {
-	shard := requestRegistryShardFor(requestID)
+	id := uint64(requestID)
+	shard := &requestRegistry[id&(requestRegistryShardCount-1)]
+	index := uint32(id>>requestShardBits) & requestIndexMask
+	gen := uint32(id >> (requestShardBits + requestIndexBits))
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	entry, ok := shard.requests[requestID]
-	if ok {
-		delete(shard.requests, requestID)
+	if int(index) >= len(shard.slots) {
+		return nil, false
 	}
-	return entry.resultChannel, ok
+	slot := &shard.slots[index]
+	if !slot.used || slot.gen != gen {
+		return nil, false
+	}
+	resultChannel := slot.entry.resultChannel
+	shard.releaseSlot(index)
+	return resultChannel, true
 }
 
 // takeRequestsOwnedBy claims every pending request of owner. Close and pool release use it instead of a
@@ -96,10 +140,11 @@ func takeRequestsOwnedBy(owner *baseClient) []chan payload {
 	for i := range requestRegistry {
 		shard := &requestRegistry[i]
 		shard.mu.Lock()
-		for requestID, entry := range shard.requests {
-			if entry.owner == owner {
-				delete(shard.requests, requestID)
-				claimed = append(claimed, entry.resultChannel)
+		for index := range shard.slots {
+			slot := &shard.slots[index]
+			if slot.used && slot.entry.owner == owner {
+				claimed = append(claimed, slot.entry.resultChannel)
+				shard.releaseSlot(uint32(index))
 			}
 		}
 		shard.mu.Unlock()
