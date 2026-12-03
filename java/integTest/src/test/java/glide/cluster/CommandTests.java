@@ -655,9 +655,7 @@ public class CommandTests {
         // Other clients keep adding to the stats after the reset, such as a replica sending
         // REPLCONF ACK every second. Pin one node and count commands so 100 PINGs outweigh them.
         ClusterValue<String> data = clusterClient.info(new Section[] {STATS}).get();
-        final String firstNodeAddress = getFirstKeyFromMultiValue(data);
-        final String[] hostPort = firstNodeAddress.split(":");
-        final ByAddressRoute route = new ByAddressRoute(hostPort[0], Integer.parseInt(hostPort[1]));
+        final ByAddressRoute route = new ByAddressRoute(getFirstKeyFromMultiValue(data));
 
         for (int i = 0; i < 100; i++) {
             clusterClient.ping(route).get();
