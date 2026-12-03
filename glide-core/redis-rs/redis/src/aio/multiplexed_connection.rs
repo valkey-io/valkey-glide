@@ -3736,21 +3736,36 @@ mod tests {
         assert_eq!(h.wakes(), 0);
     }
 
-    /// A batch of `GATHER_MAX_BATCH` requests flushes at once even while woken callers have not
-    /// all sent yet.
-    #[test]
-    fn test_full_batch_flushes_without_yielding() {
+    /// Sends 17 requests and reads their 17 replies, so 17 callers are woken, then queues
+    /// `queued` new requests and flushes. The literals pin the batch cap of 16: a different
+    /// `GATHER_MAX_BATCH` fails one of the two tests below.
+    fn flush_after_seventeen_replies(queued: usize) -> GatherHarness {
         let mut h = GatherHarness::new();
-        let _requests: Vec<_> = (0..GATHER_MAX_BATCH + 1).map(|_| h.send()).collect();
+        let _requests: Vec<_> = (0..17).map(|_| h.send()).collect();
         h.flush();
-        for _ in 0..GATHER_MAX_BATCH + 1 {
+        for _ in 0..17 {
             h.queue_reply(Value::Okay);
         }
         h.flush();
-
-        let _batch: Vec<_> = (0..GATHER_MAX_BATCH).map(|_| h.send()).collect();
+        let _batch: Vec<_> = (0..queued).map(|_| h.send()).collect();
         h.flush();
-        assert_eq!(h.flushes(), vec![GATHER_MAX_BATCH + 1, GATHER_MAX_BATCH]);
+        h
+    }
+
+    /// Fifteen requests are one short of a full batch, so the writer still yields once for the
+    /// woken callers that have not sent yet.
+    #[test]
+    fn test_batch_below_the_cap_still_yields() {
+        let mut h = flush_after_seventeen_replies(15);
+        assert_eq!(h.flushes(), vec![17]);
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// A batch of 16 requests flushes at once even while woken callers have not all sent yet.
+    #[test]
+    fn test_full_batch_flushes_without_yielding() {
+        let mut h = flush_after_seventeen_replies(16);
+        assert_eq!(h.flushes(), vec![17, 16]);
         assert_eq!(h.wakes(), 0);
     }
 
