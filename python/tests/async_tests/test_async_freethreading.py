@@ -19,7 +19,6 @@ from glide import (
     PoolConfig,
 )
 from glide.glide_client import GlideClient
-from glide_shared.config import ProtocolVersion
 
 from tests.utils.utils import get_standalone_address as _get_standalone_address
 
@@ -30,14 +29,6 @@ def is_free_threaded() -> bool:
     if hasattr(sys, "_is_gil_enabled"):
         return not sys._is_gil_enabled()
     return False
-
-
-def _get_config() -> GlideClientConfiguration:
-    return GlideClientConfiguration(
-        addresses=[_get_standalone_address()],
-        request_timeout=30000,
-        protocol=ProtocolVersion.RESP3,
-    )
 
 
 def get_standalone_config() -> GlideClientConfiguration:
@@ -74,7 +65,7 @@ class TestAsyncFreeThreading:
         Many concurrent commands on the same client — exercises _pending_futures
         dict under high concurrency.
         """
-        config = _get_config()
+        config = get_standalone_config()
         client = await GlideClient.create(config)
         try:
             num_tasks = 20
@@ -108,7 +99,7 @@ class TestAsyncFreeThreading:
         Fire 500 commands without sequential awaiting — tests _pending_futures
         map under high entry count.
         """
-        config = _get_config()
+        config = get_standalone_config()
         client = await GlideClient.create(config)
         try:
             num_ops = 100
@@ -142,7 +133,7 @@ class TestAsyncFreeThreading:
         Multiple async clients operating concurrently — exercises the shared
         pipe reader's _client_registry lookups under concurrent access.
         """
-        config = _get_config()
+        config = get_standalone_config()
         num_clients = 4
         ops_per_client = 50
         errors = []
