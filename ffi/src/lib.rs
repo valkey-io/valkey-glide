@@ -3187,11 +3187,7 @@ fn create_client_internal(
             // since the calling thread is owned by the foreign language's event loop.
             // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads
             // (default 1). More workers can help concurrent large-response workloads.
-            let worker_threads = std::env::var("GLIDE_TOKIO_WORKER_THREADS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
+            let worker_threads = glide_core::worker_pool::tokio_worker_threads();
             worker_runtime("Valkey-GLIDE thread", Some(worker_threads)).map_err(|err| {
                 let redis_error: redis::RedisError = err.into();
                 errors::error_message(&redis_error)

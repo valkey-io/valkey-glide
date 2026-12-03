@@ -2,10 +2,17 @@
 
 //! Sizing of the Tokio worker pools that serve client work.
 //!
-//! Shared by every wrapper that builds a `LocalPoolHandle` for client connections:
-//! the legacy socket listener in glide-core and the Node client's pool in
-//! `node/rust-client`. Kept ungated (not behind the `socket-layer` feature) so both
-//! consumers compile it.
+//! Shared by every wrapper that sizes a Tokio runtime or pool for client work: the
+//! legacy socket listener in glide-core, the Node client's pool in `node/rust-client`,
+//! and the multi-thread runtimes of the Java native layer and the FFI. Kept ungated
+//! (not behind the `socket-layer` feature) so every consumer compiles it.
+
+/// Environment variable that sets the worker thread count of the multi-thread Tokio
+/// runtime used by the Java client and by the FFI's async clients (Go, Python async).
+const TOKIO_WORKER_THREADS_ENV: &str = "GLIDE_TOKIO_WORKER_THREADS";
+
+/// Worker thread count when [`TOKIO_WORKER_THREADS_ENV`] is unset or unparsable.
+const DEFAULT_TOKIO_WORKER_THREADS: usize = 1;
 
 /// Environment variable that overrides the size of the worker pool that runs the client
 /// connections accepted by the socket listener, in the style of `GLIDE_TOKIO_WORKER_THREADS`.
@@ -48,9 +55,50 @@ fn socket_listener_pool_size_from(override_value: Option<&str>, num_cpus: usize)
         .clamp(1, MAX_SOCKET_LISTENER_WORKERS)
 }
 
+/// The worker thread count for a wrapper's multi-thread Tokio runtime, read from
+/// `GLIDE_TOKIO_WORKER_THREADS`.
+pub fn tokio_worker_threads() -> usize {
+    tokio_worker_threads_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
+}
+
+/// `value` is the value of [`TOKIO_WORKER_THREADS_ENV`], if set. An unset or unparsable
+/// value gives [`DEFAULT_TOKIO_WORKER_THREADS`], and `0` is raised to `1`, since Tokio's
+/// multi-thread builder panics on `worker_threads(0)`. Every other value is returned
+/// as is, with no upper bound.
+fn tokio_worker_threads_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_TOKIO_WORKER_THREADS)
+        .max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokio_worker_threads_defaults_to_one_when_unset_or_invalid() {
+        assert_eq!(tokio_worker_threads_from(None), 1);
+        assert_eq!(tokio_worker_threads_from(Some("")), 1);
+        assert_eq!(tokio_worker_threads_from(Some("many")), 1);
+        assert_eq!(tokio_worker_threads_from(Some("-1")), 1);
+    }
+
+    #[test]
+    fn tokio_worker_threads_zero_is_raised_to_one() {
+        assert_eq!(tokio_worker_threads_from(Some("0")), 1);
+    }
+
+    #[test]
+    fn tokio_worker_threads_override_is_honored_without_a_cap() {
+        assert_eq!(tokio_worker_threads_from(Some("1")), 1);
+        assert_eq!(tokio_worker_threads_from(Some("4")), 4);
+        assert_eq!(tokio_worker_threads_from(Some("65")), 65);
+        assert_eq!(
+            tokio_worker_threads_from(Some(&usize::MAX.to_string())),
+            usize::MAX
+        );
+    }
 
     #[test]
     fn pool_size_defaults_to_the_cpu_count_capped() {

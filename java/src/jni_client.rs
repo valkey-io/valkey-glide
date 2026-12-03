@@ -79,10 +79,7 @@ type CallbackResult = Result<ServerValue, ServerError>;
 pub static JVM: std::sync::OnceLock<Arc<JavaVM>> = std::sync::OnceLock::new();
 static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 
-// Defaults for runtime and callback workers
-// NOTE: minimum 2 worker threads required for MultiplexedConnection (scope feature).
-// The connection's internal reader task must run concurrently with command sends.
-const DEFAULT_RUNTIME_WORKER_THREADS: usize = 1;
+// Default for callback workers
 const DEFAULT_CALLBACK_WORKER_THREADS: usize = 2;
 
 // =========================
@@ -128,20 +125,20 @@ fn take_timed_out_callback(callback_id: jlong) -> bool {
     registry.remove(&callback_id).is_some()
 }
 
+/// The blocking pool size for a runtime with `worker_threads` workers: twice the
+/// worker count, saturating so a huge `GLIDE_TOKIO_WORKER_THREADS` cannot overflow.
+fn max_blocking_threads(worker_threads: usize) -> usize {
+    worker_threads.saturating_mul(2)
+}
+
 /// Initialize or return the shared Tokio runtime.
 pub(crate) fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
-        let worker_threads = if let Ok(threads_str) = std::env::var("GLIDE_TOKIO_WORKER_THREADS") {
-            threads_str
-                .parse::<usize>()
-                .unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS)
-        } else {
-            DEFAULT_RUNTIME_WORKER_THREADS
-        };
+        let worker_threads = glide_core::worker_pool::tokio_worker_threads();
 
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
-            .max_blocking_threads(worker_threads * 2)
+            .max_blocking_threads(max_blocking_threads(worker_threads))
             .enable_all()
             .thread_name("glide-worker")
             .thread_stack_size(2 * 1024 * 1024)
@@ -1078,7 +1075,10 @@ pub fn complete_error_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes};
+    use super::{
+        client_error_unless_timeout, generate_safe_handle, max_blocking_threads,
+        serialize_array_to_bytes,
+    };
     use glide_core::errors::{RequestErrorType, error_type};
     use redis::{RedisError, Value, parse_redis_value};
 
@@ -1095,6 +1095,12 @@ mod tests {
         assert_eq!(error_type(&err), RequestErrorType::Disconnect);
         let bridged = client_error_unless_timeout(err, "ctx");
         assert_eq!(error_type(&bridged), RequestErrorType::Unspecified);
+    }
+
+    #[test]
+    fn max_blocking_threads_saturates_instead_of_overflowing() {
+        assert_eq!(max_blocking_threads(4), 8);
+        assert_eq!(max_blocking_threads(usize::MAX), usize::MAX);
     }
 
     #[test]
