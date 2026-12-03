@@ -3507,6 +3507,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
+///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)
@@ -4093,6 +4094,27 @@ mod tests_create_client_from_uri_internal {
     }
 
     #[test]
+    fn search_coordinator_option_defaults_off_and_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        assert!(!request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": true}"#).unwrap();
+        assert!(request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": false}"#).unwrap();
+        assert!(!request.search_coordinator);
+    }
+
+    #[test]
+    fn search_coordinator_option_rejects_non_boolean() {
+        let mut request = connection_request::ConnectionRequest::new();
+        let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
+            .expect_err("expected type error");
+        assert!(
+            err.contains("search_coordinator must be a boolean"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn username_only_uri_keeps_username() {
         let req = parse_uri("redis://iam-user@127.0.0.1:6379");
         let auth = req.authentication_info.as_ref().expect("auth info missing");
@@ -4325,6 +4347,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "lib_name"
             | "tcp_nodelay"
             | "lazy_connect"
+            | "search_coordinator"
             | "read_only"
             | "node_discovery_mode"
             | "pubsub_reconciliation_interval_ms"
@@ -4583,6 +4606,14 @@ fn apply_json_options(
             .as_bool()
             .ok_or_else(|| "lazy_connect must be a boolean".to_string())?;
         request.lazy_connect = enabled;
+    }
+
+    // Handle search_coordinator
+    if let Some(coordinator) = obj.get("search_coordinator") {
+        let enabled = coordinator
+            .as_bool()
+            .ok_or_else(|| "search_coordinator must be a boolean".to_string())?;
+        request.search_coordinator = enabled;
     }
 
     // Handle read_only

@@ -316,6 +316,34 @@ export type GlideClusterClientConfiguration = BaseClientConfiguration & {
     recoveryRequestsQueueSize?: number;
 
     /**
+     * Routes `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot so that queries are
+     * spread across the shards of a cluster, instead of always going to the shard that owns the
+     * index slot.
+     *
+     * - **Default**: `false` – search commands use the default index-slot routing.
+     *
+     * @remarks
+     * Queries sent with `WITHCURSOR` or `LOCALONLY` are not affected and keep their default
+     * routing. Only the slot changes; the configured `readFrom` strategy still picks the node
+     * within that shard.
+     *
+     * Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be
+     * running on **every** shard. Without it, queries fail with an `Index not found` error on
+     * shards that do not hold the index, or, when the index exists on every primary, return only
+     * the documents of the shard they reach.
+     *
+     * @example
+     * ```typescript
+     * const client = await GlideClusterClient.createClient({
+     *   addresses: [{ host: "localhost", port: 6379 }],
+     *   searchCoordinator: true
+     * });
+     * client.close();
+     * ```
+     */
+    searchCoordinator?: boolean;
+
+    /**
      * PubSub subscriptions to be used for the client.
      * Will be applied via SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE commands during connection establishment.
      */
@@ -695,6 +723,7 @@ export class GlideClusterClient extends BaseClient {
     ): connection_request.IConnectionRequest {
         const configuration = super.createClientRequest(options);
         configuration.clusterModeEnabled = true;
+        configuration.searchCoordinator = options.searchCoordinator ?? false;
 
         // "enabledDefaultConfigs" is the default configuration and doesn't need setting
         if (
