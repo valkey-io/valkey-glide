@@ -80,7 +80,7 @@
 
 ### Changes
 
-* Core: After replies reach several callers on one connection, the connection yields to the runtime once before writing, so those callers' next requests share one write instead of going out one per write
+* Core: After replies reach several callers on one connection, the connection yields to the runtime once before writing, so those callers' next requests share one write instead of going out one per write ([#7982](https://github.com/valkey-io/valkey-glide/pull/7982))
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
 
 ## 2.6.1
