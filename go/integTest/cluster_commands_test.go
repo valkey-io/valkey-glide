@@ -193,9 +193,11 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsRepliesWhenAPrimaryI
 	replies, err := client.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
 	assert.Len(t, replies, len(primaries))
-	assert.IsType(t, &glide.TimeoutError{}, replies[primaries[0]])
+	assert.ErrorAs(t, replies[primaries[0]].Err, &timeoutErr)
+	assert.Empty(t, replies[primaries[0]].Reply)
 	for _, address := range primaries[1:] {
-		assert.Contains(t, replies[address], "# Server")
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
 	}
 }
 
@@ -222,7 +224,8 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsQueriesAllNodes() {
 	require.NoError(t, err)
 	assert.Len(t, replies, len(nodes.MultiValue()))
 	for address := range nodes.MultiValue() {
-		assert.Contains(t, replies[address], "# Server")
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
 	}
 }
 
@@ -262,12 +265,14 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeni
 	replies, err := denied.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
 	assert.Len(t, replies, len(primaries))
-	nodeErr, ok := replies[primaries[0]].(error)
-	require.True(t, ok, "%v", replies[primaries[0]])
+	nodeErr := replies[primaries[0]].Err
+	require.Error(t, nodeErr)
 	assert.IsType(t, plainErr, nodeErr)
 	assert.Equal(t, plainErr.Error(), nodeErr.Error())
+	assert.Empty(t, replies[primaries[0]].Reply)
 	for _, address := range primaries[1:] {
-		assert.Contains(t, replies[address], "# Server")
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
 	}
 }
 
@@ -305,7 +310,9 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsReturnsADisconnectErrorFo
 
 	replies, err := cutOff.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
-	assert.IsType(t, &glide.DisconnectError{}, replies[primaries[0]])
+	var disconnectErr *glide.DisconnectError
+	assert.ErrorAs(t, replies[primaries[0]].Err, &disconnectErr)
+	assert.Empty(t, replies[primaries[0]].Reply)
 }
 
 func (suite *GlideTestSuite) TestClusterRegisterCustomClientInfoTag() {

@@ -26,7 +26,7 @@ type ServerManagementClusterCommands interface {
 		ctx context.Context,
 		infoOptions options.InfoOptions,
 		route config.MultiNodeRoute,
-	) (map[string]any, error)
+	) (map[string]models.NodeResult, error)
 
 	TimeWithOptions(ctx context.Context, routeOption options.RouteOption) (models.ClusterValue[[]string], error)
 

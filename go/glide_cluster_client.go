@@ -332,7 +332,7 @@ func (client *ClusterClient) InfoWithOptions(
 }
 
 // Gets information and statistics about the server from all primaries (when `route` is nil) or all nodes, as a map from
-// each node address to its reply string or its error. Each target node maps to its reply, or to its error if it fails
+// each node address to its [models.NodeResult]: its reply string or its error. Each target node maps to its reply, or to its error if it fails
 // or does not answer before the request timeout. If every connected node fails, you still get the map, with an error in
 // every entry. The call itself returns an error when the client has no connection to any target node, or when the
 // client is too busy to return the map within the request timeout plus a small margin. Any route other than
@@ -345,7 +345,7 @@ func (client *ClusterClient) InfoWithPartialResults(
 	ctx context.Context,
 	infoOptions options.InfoOptions,
 	route config.MultiNodeRoute,
-) (map[string]any, error) {
+) (map[string]models.NodeResult, error) {
 	if route != nil && route != config.AllPrimaries && route != config.AllNodes {
 		return nil, errors.New("InfoWithPartialResults needs a multi-node route: AllPrimaries or AllNodes")
 	}
@@ -357,7 +357,7 @@ func (client *ClusterClient) InfoWithPartialResults(
 	if err != nil {
 		return nil, err
 	}
-	return handleStringToAnyMapResponse(response)
+	return handleNodeResultMapResponse(response)
 }
 
 // CustomCommandWithRoute executes a single command, specified by args, without checking inputs. Every part of the command,
