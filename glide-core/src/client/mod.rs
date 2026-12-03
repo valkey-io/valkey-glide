@@ -2955,7 +2955,7 @@ impl Client {
         if let Some(iam_config) = &auth_info.iam_config {
             // TODO #7707: Also reject IAM authentication with `TlsMode::InsecureTls`.
             if tls_mode == TlsMode::NoTls {
-                return Err(ConnectionError::IAMError(
+                return Err(ConnectionError::Configuration(
                     "IAM authentication requires TLS; refusing to send an IAM token over a plaintext connection".to_string(),
                 ));
             }
@@ -2964,12 +2964,12 @@ impl Client {
             // blank region as a server-side auth error, neither of which names
             // the real problem.
             if iam_config.cluster_name.trim().is_empty() {
-                return Err(ConnectionError::IAMError(
+                return Err(ConnectionError::Configuration(
                     "IAM authentication requires a non-empty cluster name".to_string(),
                 ));
             }
             if iam_config.region.trim().is_empty() {
-                return Err(ConnectionError::IAMError(
+                return Err(ConnectionError::Configuration(
                     "IAM authentication requires a non-empty region".to_string(),
                 ));
             }
@@ -2988,10 +2988,13 @@ impl Client {
                         token_manager.start_refresh_task();
                         Ok(Some(std::sync::Arc::new(token_manager)))
                     }
+                    Err(e @ crate::iam::GlideIAMError::InvalidRefreshInterval { .. }) => {
+                        Err(ConnectionError::Configuration(e.to_string()))
+                    }
                     Err(e) => Err(ConnectionError::IAMError(e.to_string())),
                 }
             } else {
-                Err(ConnectionError::IAMError(
+                Err(ConnectionError::Configuration(
                     "IAM authentication requires a username".to_string(),
                 ))
             }
@@ -7960,5 +7963,99 @@ mod tests {
         {
             panic!("IAM with non-empty cluster name and region must be accepted");
         }
+    }
+
+    #[cfg(feature = "proto")]
+    fn iam_request(
+        tls_mode: TlsMode,
+        username: Option<&str>,
+        cluster_name: &str,
+        region: &str,
+        refresh_interval_seconds: Option<u32>,
+        credentials_provider: Option<crate::iam::CredentialsProvider>,
+    ) -> ConnectionRequest {
+        ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            tls_mode: Some(tls_mode),
+            authentication_info: Some(crate::client::types::AuthenticationInfo {
+                username: username.map(str::to_string),
+                password: None,
+                iam_config: Some(crate::client::types::IamAuthenticationConfig {
+                    cluster_name: cluster_name.to_string(),
+                    region: region.to_string(),
+                    service_type: crate::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds,
+                    credentials_provider,
+                }),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// IAM settings that can never work fail creation as configuration errors, so
+    /// every binding reports them with its configuration error class.
+    #[tokio::test]
+    #[cfg(feature = "proto")]
+    async fn test_static_iam_errors_are_configuration_errors() {
+        let (user, cluster, region) = (Some("iam-test-user"), "test-cluster", "us-east-1");
+        let cases = [
+            (
+                "no TLS",
+                iam_request(TlsMode::NoTls, user, cluster, region, None, None),
+            ),
+            (
+                "blank cluster name",
+                iam_request(TlsMode::SecureTls, user, " ", region, None, None),
+            ),
+            (
+                "blank region",
+                iam_request(TlsMode::SecureTls, user, cluster, " ", None, None),
+            ),
+            (
+                "no username",
+                iam_request(TlsMode::SecureTls, None, cluster, region, None, None),
+            ),
+            (
+                "zero refresh interval",
+                iam_request(TlsMode::SecureTls, user, cluster, region, Some(0), None),
+            ),
+        ];
+        for (name, request) in cases {
+            match Client::new(request, None).await {
+                Err(ConnectionError::Configuration(_)) => {}
+                Err(error) => panic!("{name}: expected a configuration error, got {error:?}"),
+                Ok(_) => panic!("{name}: expected a configuration error, got a client"),
+            }
+        }
+    }
+
+    /// A credentials provider that fails at creation is an IAM error, not a
+    /// configuration error: the settings themselves are valid.
+    #[tokio::test]
+    #[cfg(feature = "proto")]
+    async fn test_iam_credentials_failure_is_an_iam_error() {
+        let provider: crate::iam::CredentialsProvider = Arc::new(|| {
+            Err(crate::iam::GlideIAMError::CredentialsError(
+                "provider failure".to_string(),
+            ))
+        });
+        let request = iam_request(
+            TlsMode::SecureTls,
+            Some("iam-test-user"),
+            "test-cluster",
+            "us-east-1",
+            None,
+            Some(provider),
+        );
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("a failing credentials provider should fail client creation"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ConnectionError::IAMError(_)), "{error:?}");
     }
 }
