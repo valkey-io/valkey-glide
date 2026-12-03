@@ -11135,7 +11135,7 @@ class TestClusterRoutes:
     ):
         with pytest.raises(RequestError, match="multi-node route"):
             await glide_client.info_with_partial_results(
-                [InfoSection.SERVER], RandomNode()  # type: ignore[arg-type]
+                [InfoSection.SERVER], RandomNode()
             )
 
     @pytest.mark.parametrize("cluster_mode", [True])
