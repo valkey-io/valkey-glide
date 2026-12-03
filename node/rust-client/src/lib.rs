@@ -292,6 +292,14 @@ fn release_worker_pool() {
     }
 }
 
+/// RAII guard that releases the worker-pool reference when dropped.
+struct ReleaseWorkerPoolOnDrop;
+impl Drop for ReleaseWorkerPoolOnDrop {
+    fn drop(&mut self) {
+        release_worker_pool();
+    }
+}
+
 /// RAII guard that clears the pool blocking flag when dropped.
 /// Ensures the flag is always unset on every exit path from a `spawn_local` task,
 /// including early returns, panics, and task cancellation.
@@ -1003,8 +1011,9 @@ pub(crate) async fn create_handle_for_client(
     // Weak wake handles for the worker / push listener.
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
-    // Acquire a worker-pool slot (released when the handle's message loop exits).
+    // Acquire a worker-pool slot.
     let worker_pool = acquire_worker_pool();
+    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
 
     let response_buffer_push = Arc::clone(&response_buffer);
     let wake_tsfn_push = Arc::downgrade(&wake_tsfn);
@@ -1013,6 +1022,7 @@ pub(crate) async fn create_handle_for_client(
     let (handle_tx, handle_rx) = tokio::sync::oneshot::channel::<GlideClientHandle>();
 
     worker_pool.spawn_pinned(move || async move {
+        let _worker_pool_guard = worker_pool_guard;
         // Clone command_tx for the handle; drop the original so the channel
         // closes when the handle is dropped, letting the message loop exit.
         let command_tx_for_handle = command_tx.clone();
@@ -1090,7 +1100,6 @@ pub(crate) async fn create_handle_for_client(
         }
 
         // Message loop has exited (channel closed by handle.close()).
-        release_worker_pool();
     });
 
     handle_rx
@@ -1576,8 +1585,8 @@ pub fn create_direct_client<'a>(
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
     // Acquire a reference to the worker pool (increments client count).
-    // The pool will be released when the GlideClientHandle is dropped.
     let worker_pool = acquire_worker_pool();
+    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
 
     // Create push notification channel for pub/sub
     let (push_sender, mut push_receiver) = mpsc::unbounded_channel::<PushInfo>();
@@ -1591,6 +1600,8 @@ pub fn create_direct_client<'a>(
     // is running, which would cause them to buffer silently with no wake_callback
     // fired, resulting in PubSub tests timing out.
     worker_pool.spawn_pinned(move || async move {
+        let _worker_pool_guard = worker_pool_guard;
+
         // Create the client on this worker thread
         let client = match Client::new(connection_request, Some(push_sender)).await {
             Ok(c) => c,
@@ -1602,8 +1613,6 @@ pub fn create_direct_client<'a>(
                     client_creation_status(&err),
                     format!("Failed to create client: {err}"),
                 ));
-                // Release pool reference since client creation failed
-                release_worker_pool();
                 return;
             }
         };
@@ -1704,7 +1713,6 @@ pub fn create_direct_client<'a>(
         }
 
         // Message loop has exited (channel closed by handle.close()).
-        release_worker_pool();
     });
 
     Ok(promise)
@@ -4025,6 +4033,78 @@ mod tests {
             redis::PushKind::Invalidate,
         ] {
             assert!(!handle_disconnection_push(&push(kind)));
+        }
+    }
+
+    // Serialises the worker-pool count tests below, which share the global state.
+    static WORKER_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn worker_pool_counts() -> (usize, bool) {
+        let state = get_worker_pool_state().lock();
+        (state.client_count, state.pool.is_some())
+    }
+
+    #[test]
+    fn worker_pool_guard_releases_on_normal_drop() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (baseline, _) = worker_pool_counts();
+        {
+            let _pool = acquire_worker_pool();
+            let _guard = ReleaseWorkerPoolOnDrop;
+            assert_eq!(worker_pool_counts().0, baseline + 1);
+        }
+        assert_eq!(worker_pool_counts().0, baseline);
+    }
+
+    #[test]
+    fn worker_pool_guard_releases_on_panic_unwind() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (baseline, _) = worker_pool_counts();
+        let result = std::panic::catch_unwind(|| {
+            let _pool = acquire_worker_pool();
+            let _guard = ReleaseWorkerPoolOnDrop;
+            panic!("injected panic between acquire and release");
+        });
+        assert!(
+            result.is_err(),
+            "the injected panic must unwind out of the guarded scope"
+        );
+        let (count, pool_present) = worker_pool_counts();
+        assert_eq!(count, baseline, "panic must not leak a pool reference");
+        if baseline == 0 {
+            assert!(!pool_present, "last release must drop the pool");
+        }
+    }
+
+    #[test]
+    fn worker_pool_guard_releases_on_pinned_task_panic() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (baseline, _) = worker_pool_counts();
+        let pool = acquire_worker_pool();
+        let guard = ReleaseWorkerPoolOnDrop;
+        let join = pool.spawn_pinned(move || async move {
+            let _worker_pool_guard = guard;
+            tokio::task::yield_now().await;
+            panic!("boom in pinned task");
+        });
+        drop(pool);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        assert!(rt.block_on(join).is_err(), "the pinned task must panic");
+        let (count, pool_present) = worker_pool_counts();
+        assert_eq!(
+            count, baseline,
+            "pinned-task panic must not leak a pool reference"
+        );
+        if baseline == 0 {
+            assert!(!pool_present, "last release must drop the pool");
         }
     }
 }
