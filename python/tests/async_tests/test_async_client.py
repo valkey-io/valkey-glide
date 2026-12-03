@@ -11124,6 +11124,26 @@ class TestClusterRoutes:
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_cluster_route_slot_id_route_rejects_out_of_range(
+        self, glide_client: GlideClusterClient
+    ):
+        for invalid_slot in [16384, 70000, -1]:
+            route = SlotIdRoute(SlotType.PRIMARY, invalid_slot)
+            with pytest.raises(RequestError, match="Invalid slot ID"):
+                await glide_client.custom_command(["PING"], route)
+
+            for is_atomic in [False, True]:
+                batch = ClusterBatch(is_atomic=is_atomic)
+                batch.ping()
+                with pytest.raises(RequestError, match="Invalid slot ID"):
+                    await glide_client.exec(
+                        batch,
+                        options=ClusterBatchOptions(route=route),
+                        raise_on_error=True,
+                    )
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_info_random_route(self, glide_client: GlideClusterClient):
         info = await glide_client.info([InfoSection.SERVER], RandomNode())
         assert b"# Server" in info

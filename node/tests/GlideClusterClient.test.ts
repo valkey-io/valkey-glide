@@ -3464,7 +3464,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Set test data and perform GET operations
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
                     await client_for_testing_az.set(key, "testvalue");
 
                     for (let i = 0; i < get_calls; i++) {
@@ -3655,7 +3655,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Perform GET operations against slot 12182.
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
 
                     for (let i = 0; i < get_calls; i++) {
                         await client_for_testing_az.get(key);
@@ -4427,6 +4427,53 @@ describe("GlideClusterClient", () => {
             const info =
                 (await client.clientTrackingInfo()) as ClientTrackingInfo;
             assertClientTrackingInfo(info, true);
+        },
+        TIMEOUT,
+    );
+
+    it.each([16384, 70000, -1, 2 ** 32, 1.5])(
+        "rejects invalid slot ID %p for command and batch",
+        async (invalidSlot) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+
+            await expect(
+                client.customCommand(["PING"], {
+                    route: { type: "primarySlotId", id: invalidSlot },
+                }),
+            ).rejects.toThrow(RequestError);
+
+            for (const isAtomic of [false, true]) {
+                const batch = new ClusterBatch(isAtomic).ping();
+                await expect(
+                    client.exec(batch, true, {
+                        route: { type: "primarySlotId", id: invalidSlot },
+                    }),
+                ).rejects.toThrow(RequestError);
+            }
+        },
+        TIMEOUT,
+    );
+
+    it.each([0, 16383])(
+        "accepts slot ID %p at the edge of the slot range",
+        async (slot) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+
+            expect(
+                await client.customCommand(["PING"], {
+                    route: { type: "primarySlotId", id: slot },
+                }),
+            ).toEqual("PONG");
         },
         TIMEOUT,
     );

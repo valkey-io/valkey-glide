@@ -149,6 +149,26 @@ fn no_fan_out_connections_error() -> RedisError {
     ))
 }
 
+/// Rejects a route to a slot outside `0..SLOT_SIZE` before anything is sent: no node
+/// owns such a slot, so the request would otherwise go to an arbitrary node.
+fn reject_out_of_range_slot(route: &SingleNodeRoutingInfo) -> RedisResult<()> {
+    match route {
+        SingleNodeRoutingInfo::SpecificNode(route)
+            if route.slot() >= crate::cluster_topology::SLOT_SIZE =>
+        {
+            Err(RedisError::from((
+                ErrorKind::ClientError,
+                "Invalid slot ID",
+                format!(
+                    "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                    route.slot()
+                ),
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether a node's `error` means the client could not reach it: an I/O error
 /// other than a timeout, a dropped connection, or no connection to it.
 fn is_node_unreachable(error: &RedisError) -> bool {
@@ -358,12 +378,15 @@ where
             })
     }
 
-    /// Send a command to the given `routing`. If `routing` is [None], it will be computed from `cmd`.
+    /// Send a command to the given `routing`.
     pub async fn route_command(
         &mut self,
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
+        if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
+            reject_out_of_range_slot(route)?;
+        }
         log_trace_lazy!("cluster", "route_command");
         // The fast path sends the caller's command as it is: only the event loop needs an `Arc`
         // of it.
@@ -387,6 +410,9 @@ where
         routing: cluster_routing::RoutingInfo,
         fan_out_deadline: Option<std::time::Instant>,
     ) -> RedisResult<Value> {
+        if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
+            reject_out_of_range_slot(route)?;
+        }
         log_trace_lazy!("cluster", "route_command");
         let first_attempt_error = match self.route_on_fast_path(&cmd, &routing).await {
             Ok(value) => return Ok(value),
@@ -521,6 +547,9 @@ where
         route: Option<SingleNodeRoutingInfo>,
         pipeline_retry_strategy: Option<PipelineRetryStrategy>,
     ) -> RedisResult<Vec<Value>> {
+        if let Some(route) = &route {
+            reject_out_of_range_slot(route)?;
+        }
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
@@ -8082,6 +8111,103 @@ pub(super) mod refresh_task_resolution_tests {
         let (found_address, connection) = lookup.await.expect("connection found after refresh");
         assert_eq!(found_address, address);
         assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn route_command_and_pipeline_reject_out_of_range_slot() {
+        use crate::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
+
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let (tx, mut rx) = mpsc::channel::<Message<_>>(1);
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg.cmd {
+                    CmdArg::Cmd { .. } => {
+                        let _ = msg
+                            .sender
+                            .send(Ok(Response::Single(Value::SimpleString("PONG".into()))));
+                    }
+                    CmdArg::Pipeline { .. } => {
+                        let _ = msg.sender.send(Ok(Response::Multiple(vec![])));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut conn = ClusterConnection {
+            sender: tx,
+            inner_core: core,
+        };
+        let cmd = crate::cmd("PING");
+        let pipeline = crate::Pipeline::new();
+
+        // Valid edge slot 16383 must be accepted and routed
+        let valid_route = Route::new(16383, SlotAddr::Master);
+        let valid_routing =
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(valid_route));
+        let valid_res = conn.route_command(&cmd, valid_routing.clone()).await;
+        assert!(
+            valid_res.is_ok(),
+            "valid edge slot 16383 should be accepted by route_command"
+        );
+        let valid_fan_out_res = conn
+            .route_command_with_fan_out_deadline(Arc::new(cmd.clone()), valid_routing, None)
+            .await;
+        assert!(
+            valid_fan_out_res.is_ok(),
+            "valid edge slot 16383 should be accepted by route_command_with_fan_out_deadline"
+        );
+
+        let valid_pipeline_res = conn
+            .route_pipeline(
+                &pipeline,
+                0,
+                0,
+                Some(SingleNodeRoutingInfo::SpecificNode(valid_route)),
+                None,
+            )
+            .await;
+        assert!(
+            valid_pipeline_res.is_ok(),
+            "valid edge slot 16383 should be accepted by route_pipeline"
+        );
+
+        #[track_caller]
+        fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, slot: u16, entry: &str) {
+            let err = res.expect_err(&format!("slot {slot} should be rejected by {entry}"));
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(err
+                .to_string()
+                .contains(&format!("Invalid slot ID: {slot}.")));
+        }
+        for invalid_slot in [16384, 20000, 65535] {
+            let route = Route::new(invalid_slot, SlotAddr::Master);
+            let routing = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route));
+            assert_rejected(
+                conn.route_command(&cmd, routing.clone()).await,
+                invalid_slot,
+                "route_command",
+            );
+            assert_rejected(
+                conn.route_command_with_fan_out_deadline(Arc::new(cmd.clone()), routing, None)
+                    .await,
+                invalid_slot,
+                "route_command_with_fan_out_deadline",
+            );
+            assert_rejected(
+                conn.route_pipeline(
+                    &pipeline,
+                    0,
+                    0,
+                    Some(SingleNodeRoutingInfo::SpecificNode(route)),
+                    None,
+                )
+                .await,
+                invalid_slot,
+                "route_pipeline",
+            );
+        }
     }
 
     #[tokio::test]

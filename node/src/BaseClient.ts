@@ -511,6 +511,22 @@ function validateReloadInterval(value: number | undefined): void {
 }
 
 /**
+ * Rejects a slot ID outside 0 to 16383. protobufjs encodes the `int32` `slotId`
+ * modulo 2^32, so 2^32 would reach the core as slot 0 and 1.5 as slot 1, both
+ * valid. The core cannot reject what it never receives, so this check has to
+ * stay client-side.
+ *
+ * @internal
+ */
+function validateSlotId(id: number): void {
+    if (!Number.isInteger(id) || id < 0 || id > 16383) {
+        throw new RequestError(
+            `Invalid slot ID: ${id}. Slot ID must be between 0 and 16383`,
+        );
+    }
+}
+
+/**
  * Rejects a reconnect strategy value outside the range the core accepts, instead of letting
  * protobuf wrap a negative or oversized value into a different unsigned one.
  *
@@ -1690,15 +1706,17 @@ export class BaseClient {
                 }),
             });
         } else if (route.type === "primarySlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Primary,
                     slotId: route.id,
                 }),
             });
         } else if (route.type === "replicaSlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Replica,
                     slotId: route.id,
                 }),
