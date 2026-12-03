@@ -2993,13 +2993,18 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// A pipeline sent on a connection that is still reconnecting returns `Ok` with the
-    /// connection errors inside the array, so a retry has to look at each entry.
+    /// A cluster pipeline sent on a connection that is still reconnecting returns `Ok` with
+    /// the connection errors inside the array, so a retry has to look at each entry. The
+    /// rejected reply is printed, so a retry that times out still shows what came back.
     fn has_server_error(value: &Value) -> bool {
         let Value::Array(values) = value else {
             return false;
         };
-        values.iter().any(|v| matches!(v, Value::ServerError(_)))
+        let rejected = values.iter().any(|v| matches!(v, Value::ServerError(_)));
+        if rejected {
+            println!("Retrying the pipeline after: {value:?}");
+        }
+        rejected
     }
 
     #[rstest]
