@@ -2,8 +2,8 @@
 
 import { closeMonitorClient, createMonitorClient } from "../build-ts/native";
 import { connection_request } from "../build-ts/ProtobufMessage";
-import { BaseClientConfiguration } from "./BaseClient.js";
 import { resolveClientLibraryName } from "./ClientLibraryNameResolver.js";
+import type { GlideClientConfiguration } from "./GlideClient.js";
 
 export interface MonitorLine {
     timestamp: number;
@@ -32,7 +32,7 @@ export class GlideMonitorClient {
      *   If omitted, use {@link getNextMessage} or {@link tryGetNextMessage} to poll.
      */
     static async create(
-        options: BaseClientConfiguration,
+        options: GlideClientConfiguration,
         callback?: (line: MonitorLine) => void,
     ): Promise<GlideMonitorClient> {
         if (options.credentials != null && "iamConfig" in options.credentials) {
@@ -117,13 +117,14 @@ export class GlideMonitorClient {
     }
 
     private static buildConnectionRequest(
-        options: BaseClientConfiguration,
+        options: GlideClientConfiguration,
     ): connection_request.IConnectionRequest {
         return connection_request.ConnectionRequest.create({
             addresses: options.addresses?.map((a) => ({
                 host: a.host,
                 port: a.port,
             })),
+            connectionTimeout: options.advancedConfiguration?.connectionTimeout,
             tlsMode: options.useTLS
                 ? connection_request.TlsMode.SecureTls
                 : connection_request.TlsMode.NoTls,

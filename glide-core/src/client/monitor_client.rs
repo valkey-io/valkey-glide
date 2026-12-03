@@ -4,6 +4,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use super::{
     NodeAddress, TlsMode, validate_effective_lib_name, validate_effective_lib_ver,
@@ -142,6 +143,7 @@ impl MonitorClient {
         address: &NodeAddress,
         redis_connection_info: RedisConnectionInfo,
         tls_mode: TlsMode,
+        connection_timeout: Duration,
         on_line: MonitorLineCallback,
     ) -> RedisResult<Self> {
         Self::validate(address, &redis_connection_info, tls_mode)?;
@@ -166,12 +168,27 @@ impl MonitorClient {
             },
         };
         let client = redis::Client::open(conn_info)?;
-        // `get_async_monitor` is the only available API for a dedicated non-pooled
-        // monitor connection. The deprecation warning originates from its internal
-        // use of `get_async_connection`, not from the method itself being removed.
-        #[allow(deprecated)]
-        let mut monitor = client.get_async_monitor().await?;
-        monitor.monitor().await?;
+        // Bound the handshake: a server that accepts the TCP connection but never
+        // replies must not keep `new` (and its caller) blocked past `connection_timeout`.
+        let monitor = tokio::time::timeout(connection_timeout, async {
+            // `get_async_monitor` is the only available API for a dedicated non-pooled
+            // monitor connection. The deprecation warning originates from its internal
+            // use of `get_async_connection`, not from the method itself being removed.
+            #[allow(deprecated)]
+            let mut monitor = client.get_async_monitor().await?;
+            monitor.monitor().await?;
+            Ok::<_, RedisError>(monitor)
+        })
+        .await
+        .map_err(|_| {
+            RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "Monitor connection timed out: the monitor handshake did not complete within {} ms",
+                    connection_timeout.as_millis()
+                ),
+            ))
+        })??;
 
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
@@ -270,6 +287,7 @@ mod tests {
             &address,
             redis_connection_info,
             TlsMode::NoTls,
+            Duration::from_secs(2),
             Arc::new(|_| {}),
         )
         .await
@@ -298,6 +316,7 @@ mod tests {
             &address,
             redis_connection_info,
             TlsMode::NoTls,
+            Duration::from_secs(2),
             Arc::new(|_| {}),
         )
         .await
@@ -332,6 +351,57 @@ mod tests {
             .expect_err("TLS over a Unix domain socket should fail validation");
         assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
         assert!(error.to_string().contains("Unix domain socket"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_new_times_out_against_a_silent_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+        let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // Accept the TCP connection but never read or reply, so only the timeout ends new().
+        let server = std::thread::spawn(move || {
+            let (_stream, _addr) = listener.accept().expect("stub server accept");
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+
+        let started = std::time::Instant::now();
+        let error = match MonitorClient::new(
+            &address,
+            RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            Duration::from_millis(200),
+            Arc::new(|_| {}),
+        )
+        .await
+        {
+            Ok(_) => panic!("a silent server must time out"),
+            Err(error) => error,
+        };
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "new() returned after {:?}, well past its 200 ms timeout",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "new() returned after {:?}, before its 200 ms timeout could fire",
+            started.elapsed()
+        );
+        assert!(error.is_timeout(), "expected a timeout, got: {error}");
+        assert_eq!(error.kind(), ErrorKind::IoError);
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error}"
+        );
+
+        drop(release_tx);
+        server.join().unwrap();
     }
 
     #[test]

@@ -223,6 +223,7 @@ mod unix_socket_tests {
                 &address,
                 RedisConnectionInfo::default(),
                 TlsMode::NoTls,
+                Duration::from_secs(30),
                 on_line,
             )
             .await
@@ -267,6 +268,7 @@ mod unix_socket_tests {
             &address,
             RedisConnectionInfo::default(),
             TlsMode::SecureTls,
+            Duration::from_secs(30),
             on_line,
         )
         .await;

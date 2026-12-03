@@ -8502,6 +8502,12 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
             glide_core::client::TlsMode::InsecureTls
         }
     };
+    // `0` is the protobuf "unset" value; fall back to the shared default.
+    let connection_timeout = if connection_request.connection_timeout == 0 {
+        glide_core::client::DEFAULT_CONNECTION_TIMEOUT
+    } else {
+        std::time::Duration::from_millis(connection_request.connection_timeout as u64)
+    };
     let redis_conn_info = redis::RedisConnectionInfo {
         db: connection_request.database_id as i64,
         username: connection_request
@@ -8598,7 +8604,14 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
     });
 
     let monitor_client = match block_on_worker(&runtime, None, async move {
-        MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await
+        MonitorClient::new(
+            &address,
+            redis_conn_info,
+            tls_mode,
+            connection_timeout,
+            on_line,
+        )
+        .await
     })
     .and_then(|client| client.map_err(|err| err.to_string()))
     {

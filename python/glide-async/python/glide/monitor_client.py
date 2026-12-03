@@ -5,12 +5,107 @@ import json
 import threading
 from typing import Any, Callable, List, Optional
 
+import anyio
 import sniffio
 from glide_shared._glide_ffi import GlideFFI
 from glide_shared.commands.core_options import MonitorMsg
 from glide_shared.config import GlideClientConfiguration
 from glide_shared.connection_request import _create_async_connection_request
 from glide_shared.exceptions import ConfigurationError, get_connection_error_class
+
+
+class _MonitorNativeCreate:
+    """Own the native monitor create result until the async caller adopts it.
+
+    ``create_monitor_client`` blocks for the whole connection attempt, so it runs
+    on a worker thread. If that worker finishes after its caller was cancelled,
+    it closes the monitor client it produced itself instead of leaking it.
+    """
+
+    def __init__(self, ffi, lib, monitor_callback) -> None:
+        self.ffi = ffi
+        self.lib = lib
+        # Held for as long as this state object (or a cleanup thread using it) lives,
+        # so the native layer cannot call a callback Python has collected.
+        self._monitor_callback = monitor_callback
+        self.lock = threading.Lock()
+        self.abandoned = False
+        self.core_client = None
+        self.error: Optional[Exception] = None
+
+    def _run(self, conn_req_bytes) -> None:
+        try:
+            response = self.lib.create_monitor_client(
+                conn_req_bytes, len(conn_req_bytes), self._monitor_callback
+            )
+        except Exception as cffi_error:  # pragma: no cover - cffi boundary failure
+            self._store(None, cffi_error)
+            return
+        if response == self.ffi.NULL:
+            self._store(
+                None, RuntimeError("Failed to create monitor client: null response")
+            )
+            return
+        if response.connection_error_message != self.ffi.NULL:
+            message = self.ffi.string(response.connection_error_message).decode()
+            error_class = get_connection_error_class(
+                response.connection_error_type, default=RuntimeError
+            )
+            core_client = None
+            error: Optional[Exception] = error_class(
+                f"Failed to create monitor client: {message}"
+            )
+        else:
+            core_client = response.conn_ptr
+            error = None
+        self.lib.free_connection_response(response)
+        self._store(core_client, error)
+
+    def _store(self, core_client, error: Optional[Exception]) -> None:
+        with self.lock:
+            if self.abandoned:
+                close_client = core_client
+            else:
+                self.core_client = core_client
+                self.error = error
+                close_client = None
+        if close_client is not None:
+            self.lib.close_monitor_client(close_client)
+
+    def _adopt(self):
+        with self.lock:
+            if self.error is not None:
+                raise self.error
+            core_client, self.core_client = self.core_client, None
+        if core_client is None or core_client == self.ffi.NULL:
+            raise RuntimeError("Failed to create monitor client: no client")
+        return core_client
+
+    def _abandon(self) -> None:
+        """Give up ownership after cancellation.
+
+        The native close blocks until the monitor task exits, so it runs on a
+        background thread: doing it here would stall the cancelled event loop.
+        """
+        with self.lock:
+            self.abandoned = True
+            core_client, self.core_client = self.core_client, None
+        if core_client is not None and core_client != self.ffi.NULL:
+            try:
+                threading.Thread(
+                    target=self._close_native,
+                    args=(core_client,),
+                    name="glide-monitor-create-cleanup",
+                    daemon=True,
+                ).start()
+            except Exception:  # pragma: no cover - thread creation failed
+                # Never mask the caller's cancellation with a thread error; leaking
+                # is worse than a one-off blocking close.
+                self._close_native(core_client)
+
+    def _close_native(self, core_client) -> None:
+        # Bound method keeps this state (and the callback) alive until close returns.
+        self.lib.close_monitor_client(core_client)
 
 
 class MonitorClient:
@@ -165,22 +260,23 @@ class MonitorClient:
                 pass  # Suppress to avoid crashing the FFI layer
 
         instance._callback_ref = _monitor_callback
-        client_response = instance._lib.create_monitor_client(
-            conn_req_bytes, len(conn_req_bytes), _monitor_callback
-        )
-        if client_response == instance._ffi.NULL:
-            raise RuntimeError("Failed to create monitor client: null response")
-        if client_response.connection_error_message != instance._ffi.NULL:
-            error = instance._ffi.string(
-                client_response.connection_error_message
-            ).decode()
-            error_class = get_connection_error_class(
-                client_response.connection_error_type, default=RuntimeError
+        # The FFI call blocks for the whole monitor handshake, so keep it off the
+        # event-loop thread. The callback/queue are already installed above because
+        # it can fire as soon as the core connection starts.
+        state = _MonitorNativeCreate(instance._ffi, instance._lib, _monitor_callback)
+        try:
+            await anyio.to_thread.run_sync(
+                state._run, conn_req_bytes, abandon_on_cancel=True
             )
-            instance._lib.free_connection_response(client_response)
-            raise error_class(f"Failed to create monitor client: {error}")
-        instance._core_client = client_response.conn_ptr
-        instance._lib.free_connection_response(client_response)
+            instance._core_client = state._adopt()
+        except BaseException:
+            # The instance is never returned; close its native client and stop the
+            # callback from queueing into a queue nobody will read. The state object
+            # keeps the callback itself alive until the native close finishes.
+            instance._is_closed = True
+            instance._callback_ref = None
+            state._abandon()
+            raise
         return instance
 
     async def get_monitor_message(self) -> MonitorMsg:

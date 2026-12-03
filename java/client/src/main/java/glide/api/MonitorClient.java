@@ -8,6 +8,7 @@ import connection_request.ConnectionRequestOuterClass.NodeAddress;
 import connection_request.ConnectionRequestOuterClass.ProtocolVersion;
 import connection_request.ConnectionRequestOuterClass.TlsMode;
 import glide.api.models.commands.MonitorMsg;
+import glide.api.models.configuration.AdvancedBaseClientConfiguration;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ConnectionException;
@@ -210,6 +211,11 @@ public class MonitorClient implements AutoCloseable {
             } else if ("RESP3".equals(config.getProtocol().name())) {
                 builder.setProtocol(ProtocolVersion.RESP3);
             }
+        }
+
+        AdvancedBaseClientConfiguration advanced = config.getAdvancedConfiguration();
+        if (advanced != null && advanced.getConnectionTimeout() != null) {
+            builder.setConnectionTimeout(advanced.getConnectionTimeout());
         }
 
         return builder.build().toByteArray();

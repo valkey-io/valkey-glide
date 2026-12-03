@@ -59,9 +59,15 @@ mod test_monitor {
         let node_addr = node_addr(&server_addr);
 
         let (on_line, lines) = make_collector();
-        let monitor = MonitorClient::new(&node_addr, monitor_conn_info(), TlsMode::NoTls, on_line)
-            .await
-            .expect("MonitorClient::new failed");
+        let monitor = MonitorClient::new(
+            &node_addr,
+            monitor_conn_info(),
+            TlsMode::NoTls,
+            std::time::Duration::from_secs(30),
+            on_line,
+        )
+        .await
+        .expect("MonitorClient::new failed");
 
         let client = redis::Client::open(ConnectionInfo {
             addr: server_addr.clone(),
@@ -126,9 +132,15 @@ mod test_monitor {
         let node_addr = node_addr(&server_addr);
 
         let (on_line, lines) = make_collector();
-        let monitor = MonitorClient::new(&node_addr, monitor_conn_info(), TlsMode::NoTls, on_line)
-            .await
-            .expect("MonitorClient::new failed");
+        let monitor = MonitorClient::new(
+            &node_addr,
+            monitor_conn_info(),
+            TlsMode::NoTls,
+            std::time::Duration::from_secs(30),
+            on_line,
+        )
+        .await
+        .expect("MonitorClient::new failed");
 
         monitor.stop_async().await;
         let count_after_stop = lines.lock().unwrap().len();
@@ -163,10 +175,15 @@ mod test_monitor {
         let node_addr = node_addr(&server_addr);
 
         let (on_line, _lines) = make_collector();
-        let mut monitor =
-            MonitorClient::new(&node_addr, monitor_conn_info(), TlsMode::NoTls, on_line)
-                .await
-                .expect("MonitorClient::new failed");
+        let mut monitor = MonitorClient::new(
+            &node_addr,
+            monitor_conn_info(),
+            TlsMode::NoTls,
+            std::time::Duration::from_secs(30),
+            on_line,
+        )
+        .await
+        .expect("MonitorClient::new failed");
 
         monitor.stop();
         monitor.stop(); // must not panic

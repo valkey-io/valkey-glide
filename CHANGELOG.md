@@ -32,6 +32,7 @@
 
 ### Fixes
 
+* Core/FFI, Node, Java, Python: bound the monitor handshake by `connection_timeout` and create the Python async monitor client off the event loop ([#7813](https://github.com/valkey-io/valkey-glide/issues/7813))
 * Go: initialize pubsub handlers before client registration ([#7822](https://github.com/valkey-io/valkey-glide/pull/7822))
 * Core: reject empty commands, including inside batches, so they no longer shift later replies to the wrong request ([#7666](https://github.com/valkey-io/valkey-glide/issues/7666))
 * Core: handle groups named consumers in XINFO STREAM FULL ([#7781](https://github.com/valkey-io/valkey-glide/pull/7781))

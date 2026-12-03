@@ -2906,6 +2906,12 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                 }
                 _ => glide_core::client::TlsMode::NoTls,
             };
+            // `0` is the protobuf "unset" value; fall back to the shared default.
+            let connection_timeout = if proto_request.connection_timeout == 0 {
+                glide_core::client::DEFAULT_CONNECTION_TIMEOUT
+            } else {
+                std::time::Duration::from_millis(proto_request.connection_timeout as u64)
+            };
 
             // Cache JVM if not already cached
             if let Ok(jvm) = env.get_java_vm() {
@@ -2958,6 +2964,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                     &address,
                     redis_connection_info,
                     tls_mode,
+                    connection_timeout,
                     on_line,
                 ))
                 .map_err(|e| FFIError::Logger(format!("Failed to create MonitorClient: {e}")))?;
