@@ -3470,12 +3470,16 @@ mod tests {
     async fn borrowed_silent_scope() -> (Arc<ScopeMutex>, u64, Sender<()>, JoinHandle<()>) {
         let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(0);
         let request_bytes = request_bytes("", port);
-        // A unique parent: `reserved_pool`'s fixed id 1 is a live client id other
-        // tests destroy, which purges its scopes mid-test.
+        // A unique parent outside the range `allocate_client_id` hands out:
+        // `reserved_pool`'s fixed id 1 is a live client id other tests destroy,
+        // which purges its scopes mid-test, and the first allocated id is 1 too.
+        const FIRST_SILENT_PARENT_ID: u64 = 70_580_000;
+        static NEXT_SILENT_PARENT_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(FIRST_SILENT_PARENT_ID);
         let pool = ScopePool::new(
             ScopePoolConfig::default(),
             request_bytes.clone(),
-            crate::pool::allocate_client_id(),
+            NEXT_SILENT_PARENT_ID.fetch_add(1, Ordering::Relaxed),
         );
         pool.total_count.store(1, Ordering::Release);
         let pool = Arc::new(ScopeMutex::new(pool));
