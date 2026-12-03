@@ -543,6 +543,20 @@ function validateConnectionBackoff(
 }
 
 /**
+ * Converts `addresses` for the connection request. A Unix domain socket address sends only its
+ * path, so its `host` and `port` are ignored.
+ *
+ * @internal
+ */
+export function toRequestAddresses(
+    addresses: BaseClientConfiguration["addresses"] | undefined,
+): connection_request.INodeAddress[] | undefined {
+    return addresses?.map(({ host, port, unixSocketPath }) =>
+        unixSocketPath != null ? { unixSocketPath } : { host, port },
+    );
+}
+
+/**
  * Writes a {@link MutualTls} value into the connection request. The byte
  * variant sets `client_cert` / `client_key` (proto fields 22/23); the path
  * variant sets `client_cert_path` / `client_key_path` / `cert_reload`
@@ -1048,7 +1062,7 @@ export enum NodeDiscoveryMode {
  */
 export interface BaseClientConfiguration {
     /**
-     * DNS Addresses and ports of known nodes in the cluster.
+     * DNS Addresses and ports of known nodes in the cluster, or the Unix domain socket of a standalone server.
      * If the server is in cluster mode the list can be partial, as the client will attempt to map out the cluster and find all nodes.
      * If the server is in standalone mode, only nodes whose addresses were provided will be used by the client.
      *
@@ -1068,6 +1082,12 @@ export interface BaseClientConfiguration {
          * If port isn't supplied, 6379 will be used
          */
         port?: number;
+        /**
+         * Absolute path of the server's Unix domain socket. When set, `host` and `port` are
+         * ignored. Standalone clients only; not supported on Windows, with TLS, with
+         * `NodeDiscoveryMode.DiscoverAll`, or mixed with TCP addresses.
+         */
+        unixSocketPath?: string;
     }[];
     /**
      * Index of the logical database to connect to.
@@ -10193,7 +10213,7 @@ export class BaseClient {
                 options.libName,
                 options.clientInfoTag,
             ),
-            addresses: options.addresses,
+            addresses: toRequestAddresses(options.addresses),
             tlsMode: options.useTLS
                 ? connection_request.TlsMode.SecureTls
                 : connection_request.TlsMode.NoTls,

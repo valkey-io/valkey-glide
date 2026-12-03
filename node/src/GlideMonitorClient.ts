@@ -2,8 +2,9 @@
 
 import { closeMonitorClient, createMonitorClient } from "../build-ts/native";
 import { connection_request } from "../build-ts/ProtobufMessage";
-import { BaseClientConfiguration } from "./BaseClient.js";
+import { BaseClientConfiguration, toRequestAddresses } from "./BaseClient.js";
 import { resolveClientLibraryName } from "./ClientLibraryNameResolver.js";
+import { ConfigurationError, toClientCreationError } from "./Errors.js";
 
 export interface MonitorLine {
     timestamp: number;
@@ -41,34 +42,55 @@ export class GlideMonitorClient {
             );
         }
 
+        const addresses = options.addresses ?? [];
+        const sockets = addresses.filter(
+            (address) => address.unixSocketPath != null,
+        ).length;
+
+        // The native monitor connects to the first address only, so it cannot reject this.
+        if (sockets > 0 && sockets < addresses.length) {
+            throw new ConfigurationError(
+                "Unix domain socket addresses cannot be combined with TCP addresses",
+            );
+        }
+
         const client = new GlideMonitorClient();
         const request = GlideMonitorClient.buildConnectionRequest(options);
         const bytes =
             connection_request.ConnectionRequest.encode(request).finish();
-        client.handleId = await createMonitorClient(
-            Buffer.from(bytes),
-            (timestamp, db, clientAddr, command, args) => {
-                const line: MonitorLine = {
-                    timestamp,
-                    db,
-                    clientAddr,
-                    command,
-                    args,
-                };
 
-                if (callback) {
-                    callback(line);
-                } else {
-                    const waiter = client.waiters.shift();
+        try {
+            client.handleId = await createMonitorClient(
+                Buffer.from(bytes),
+                (timestamp, db, clientAddr, command, args) => {
+                    const line: MonitorLine = {
+                        timestamp,
+                        db,
+                        clientAddr,
+                        command,
+                        args,
+                    };
 
-                    if (waiter) {
-                        waiter.resolve(line);
+                    if (callback) {
+                        callback(line);
                     } else {
-                        client.queue.push(line);
+                        const waiter = client.waiters.shift();
+
+                        if (waiter) {
+                            waiter.resolve(line);
+                        } else {
+                            client.queue.push(line);
+                        }
                     }
-                }
-            },
-        );
+                },
+            );
+        } catch (error) {
+            // The native layer rejects an invalid request (napi `InvalidArg`) before connecting.
+            // Connection failures keep their original error.
+            const mapped = toClientCreationError(error);
+            throw mapped instanceof ConfigurationError ? mapped : error;
+        }
+
         return client;
     }
 
@@ -120,10 +142,7 @@ export class GlideMonitorClient {
         options: BaseClientConfiguration,
     ): connection_request.IConnectionRequest {
         return connection_request.ConnectionRequest.create({
-            addresses: options.addresses?.map((a) => ({
-                host: a.host,
-                port: a.port,
-            })),
+            addresses: toRequestAddresses(options.addresses),
             tlsMode: options.useTLS
                 ? connection_request.TlsMode.SecureTls
                 : connection_request.TlsMode.NoTls,

@@ -50,10 +50,13 @@ import {
     flushClient,
     generateLuaLibCode,
     getClientConfigurationOption,
+    getClientInfoField,
     getRandomKey,
     getServerVersion,
+    itRequiresTcp,
     parseEndpoints,
     socketDrainDelay,
+    UNIX_SOCKET_MODE,
     validateBatchResponse,
     waitFor,
     waitForNotBusy,
@@ -1076,7 +1079,7 @@ describe("GlideClient", () => {
         TIMEOUT,
     );
 
-    it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
+    itRequiresTcp.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
         "migrate multi-key success test_%p",
         async (protocol) => {
             const destCluster = await ValkeyCluster.createCluster(
@@ -2506,7 +2509,7 @@ describe("GlideClient", () => {
         TIMEOUT,
     );
 
-    it(
+    itRequiresTcp(
         "should connect with IPv4 address",
         async () => {
             const address = {
@@ -2523,7 +2526,7 @@ describe("GlideClient", () => {
         TIMEOUT,
     );
 
-    it(
+    itRequiresTcp(
         "should connect with IPv6 address",
         async () => {
             // Skip if no IPv6 endpoint is available in this environment
@@ -2549,9 +2552,57 @@ describe("GlideClient", () => {
         TIMEOUT,
     );
 
+    /** Asserts that the server flags the client's connection as a Unix socket client (`U`). */
+    async function expectUnixSocketClient(addresses: [string, number][]) {
+        const socketClient = await GlideClient.createClient(
+            getClientConfigurationOption(addresses, ProtocolVersion.RESP3),
+        );
+
+        try {
+            const info = String(
+                await socketClient.customCommand(["CLIENT", "INFO"]),
+            );
+            expect(getClientInfoField(info, "flags")).toContain("U");
+        } finally {
+            socketClient.close();
+        }
+    }
+
+    (process.platform === "win32" ? it.skip : it)(
+        "should connect over a Unix domain socket",
+        async () => {
+            const socketCluster = await ValkeyCluster.createCluster(
+                false,
+                1,
+                0,
+                getServerVersion,
+                false,
+                undefined,
+                undefined,
+                false,
+                true,
+            );
+
+            try {
+                await expectUnixSocketClient(socketCluster.getAddresses());
+            } finally {
+                await socketCluster.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    (UNIX_SOCKET_MODE ? it : it.skip)(
+        "runs the suite over a Unix domain socket",
+        async () => {
+            await expectUnixSocketClient(cluster.getAddresses());
+        },
+        TIMEOUT,
+    );
+
     // Spin up a dedicated standalone with 1 replica so the failover
     // doesn't destabilize the shared test server.
-    it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
+    itRequiresTcp.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
         "failover_to_replica_%p",
         async (protocol) => {
             const testCluster = await ValkeyCluster.createCluster(

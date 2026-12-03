@@ -12,21 +12,10 @@ import {
 } from "../build-ts";
 import {
     getClientConfigurationOption,
+    getClientInfoField,
     getServerVersion,
     parseEndpoints,
 } from "./TestUtilities";
-
-function getClientInfoField(
-    clientInfo: string,
-    fieldName: string,
-): string | undefined {
-    const prefix = `${fieldName}=`;
-    return clientInfo
-        .trim()
-        .split(/\s+/u)
-        .find((field) => field.startsWith(prefix))
-        ?.slice(prefix.length);
-}
 
 function isMonitorClient(clientInfo: string): boolean {
     const command = getClientInfoField(clientInfo, "cmd");
@@ -258,6 +247,37 @@ describe("GlideMonitorClient", () => {
             }
         },
         10000,
+    );
+
+    (process.platform === "win32" ? it.skip : it)(
+        "monitor connects over a Unix domain socket",
+        async () => {
+            const socketCluster = await ValkeyCluster.createCluster(
+                false,
+                1,
+                0,
+                getServerVersion,
+                false,
+                undefined,
+                undefined,
+                false,
+                true,
+            );
+
+            try {
+                // The server listens only on its socket (`--port 0`), so connecting proves the monitor used it.
+                const monitor = await GlideMonitorClient.create(
+                    getClientConfigurationOption(
+                        socketCluster.getAddresses(),
+                        ProtocolVersion.RESP2,
+                    ),
+                );
+                await monitor.close();
+            } finally {
+                await socketCluster.close();
+            }
+        },
+        40000,
     );
 
     it("monitor close is idempotent", async () => {

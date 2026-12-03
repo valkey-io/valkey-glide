@@ -73,12 +73,8 @@ describe("IsolatedScope", () => {
         client = await GlideClient.createClient(config);
 
         // Build connReqBytes from the actual addresses
-        const addresses = cluster.getAddresses().map(([host, port]) => ({
-            host,
-            port,
-        }));
         const req = connection_request.ConnectionRequest.create({
-            addresses,
+            addresses: config.addresses,
             requestTimeout: 5000,
         });
         connReqBytes =
@@ -280,10 +276,6 @@ describe("IsolatedScope", () => {
     it(
         "scope inherits compression - reads decompress correctly",
         async () => {
-            const addresses = cluster.getAddresses().map(([host, port]) => ({
-                host,
-                port,
-            }));
             const compressedConfig: GlideClientConfiguration = {
                 ...config,
                 compression: { enabled: true },
@@ -292,7 +284,7 @@ describe("IsolatedScope", () => {
                 await GlideClient.createClient(compressedConfig);
 
             const req = connection_request.ConnectionRequest.create({
-                addresses,
+                addresses: config.addresses,
                 requestTimeout: 5000,
                 compressionConfig: {
                     enabled: true,
@@ -335,10 +327,6 @@ describe("IsolatedScope", () => {
     it(
         "scope respects request timeout",
         async () => {
-            const addresses = cluster.getAddresses().map(([host, port]) => ({
-                host,
-                port,
-            }));
             const timeoutConfig: GlideClientConfiguration = {
                 ...config,
                 requestTimeout: 100,
@@ -346,7 +334,7 @@ describe("IsolatedScope", () => {
             const timeoutClient = await GlideClient.createClient(timeoutConfig);
 
             const req = connection_request.ConnectionRequest.create({
-                addresses,
+                addresses: config.addresses,
                 requestTimeout: 100,
             });
             const timeoutBytes =
@@ -370,10 +358,6 @@ describe("IsolatedScope", () => {
     it(
         "scope inherits configured database",
         async () => {
-            const addresses = cluster.getAddresses().map(([host, port]) => ({
-                host,
-                port,
-            }));
             const db2Config: GlideClientConfiguration = {
                 ...config,
                 databaseId: 2,
@@ -381,7 +365,7 @@ describe("IsolatedScope", () => {
             const db2Client = await GlideClient.createClient(db2Config);
 
             const req = connection_request.ConnectionRequest.create({
-                addresses,
+                addresses: config.addresses,
                 requestTimeout: 5000,
                 databaseId: 2,
             });

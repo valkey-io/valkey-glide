@@ -2,12 +2,15 @@
  * Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
  */
 
-import { expect } from "@jest/globals";
+import { expect, it } from "@jest/globals";
 import { exec } from "child_process";
 import * as fs from "fs";
 import { Socket } from "net";
 import { promisify } from "util";
-import ValkeyCluster, { TestTLSConfig } from "../../utils/TestUtils";
+import ValkeyCluster, {
+    TestTLSConfig,
+    UNIX_SOCKET_MODE,
+} from "../../utils/TestUtils";
 import {
     BaseClient,
     BaseClientConfiguration,
@@ -485,6 +488,27 @@ export async function waitForNotBusy(client: GlideClusterClient | GlideClient) {
     } while (isBusy);
 }
 
+// Re-exported so a suite reads the same flag as `itRequiresTcp`, not a stale compiled copy.
+export { UNIX_SOCKET_MODE };
+
+/**
+ * `it` for a test that needs TCP: an IP address or hostname, replication, or cluster mode.
+ * Skipped with `GLIDE_TEST_UNIX_SOCKET=1`.
+ */
+export const itRequiresTcp = UNIX_SOCKET_MODE ? it.skip : it;
+
+export function getClientInfoField(
+    clientInfo: string,
+    fieldName: string,
+): string | undefined {
+    const prefix = `${fieldName}=`;
+    return clientInfo
+        .trim()
+        .split(/\s+/u)
+        .find((field) => field.startsWith(prefix))
+        ?.slice(prefix.length);
+}
+
 /**
  * Waits until a condition is met.
  *
@@ -689,10 +713,12 @@ export const getClientConfigurationOption = (
     configOverrides?: Partial<BaseClientConfiguration>,
 ): BaseClientConfiguration => {
     return {
-        addresses: addresses.map(([host, port]) => ({
-            host,
-            port,
-        })),
+        // In Unix socket mode the cluster reports each node's socket path as its host.
+        addresses: addresses.map(([host, port]) =>
+            host.startsWith("/")
+                ? { host: "", unixSocketPath: host }
+                : { host, port },
+        ),
         protocol,
         useTLS: global.TLS ?? false,
         requestTimeout: 1000,
