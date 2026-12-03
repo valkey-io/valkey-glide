@@ -68,6 +68,8 @@ pub struct Cmd {
     /// response_timeout for this specific command. Used to propagate the
     /// caller's request_timeout into the multiplexed connection layer.
     response_timeout: Option<std::time::Duration>,
+    /// See [`Cmd::set_deadline_enforced_by_caller`].
+    deadline_enforced_by_caller: bool,
     /// See [`Cmd::set_allow_partial_results`].
     allow_partial_results: bool,
     /// Inflight slot tracker. When set, the slot is released when the last
@@ -97,6 +99,7 @@ impl Clone for Cmd {
             asking: self.asking,
             is_blocking: self.is_blocking,
             response_timeout: self.response_timeout,
+            deadline_enforced_by_caller: self.deadline_enforced_by_caller,
             allow_partial_results: self.allow_partial_results,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: self.inflight_tracker.clone(),
@@ -563,6 +566,7 @@ impl Cmd {
             asking: false,
             is_blocking: false,
             response_timeout: None,
+            deadline_enforced_by_caller: false,
             allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
@@ -583,6 +587,7 @@ impl Cmd {
             asking: false,
             is_blocking: false,
             response_timeout: None,
+            deadline_enforced_by_caller: false,
             allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
@@ -1016,6 +1021,21 @@ impl Cmd {
     /// response times; the pipeline layer suppresses its response-wait warning
     /// for these commands to avoid spurious noise.
     #[inline]
+    /// Marks the command as bounded by its caller: the caller fails it once its own
+    /// deadline passes and drops the request. A multiplexed connection then waits for the
+    /// reply without arming a timer of its own (one timer-wheel insert and cancel per
+    /// request saved). The flag travels with clones of the command.
+    pub fn set_deadline_enforced_by_caller(&mut self, enforced: bool) -> &mut Cmd {
+        self.deadline_enforced_by_caller = enforced;
+        self
+    }
+
+    /// Whether the caller bounds this command with its own deadline.
+    /// See [`Cmd::set_deadline_enforced_by_caller`].
+    pub fn is_deadline_enforced_by_caller(&self) -> bool {
+        self.deadline_enforced_by_caller
+    }
+
     pub fn set_is_blocking(&mut self, blocking: bool) -> &mut Cmd {
         self.is_blocking = blocking;
         self

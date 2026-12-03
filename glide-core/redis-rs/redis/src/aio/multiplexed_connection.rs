@@ -923,7 +923,7 @@ where
         is_fenced: bool,
         is_blocking: bool,
     ) -> RedisResult<Value> {
-        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false)
+        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false, false)
             .await
     }
 
@@ -939,6 +939,8 @@ where
         is_blocking: bool,
         // The input starts with `ASKING`, whose reply is discarded.
         asking: bool,
+        // The caller fails the request at its own deadline, so the reply wait needs no timer.
+        deadline_enforced_by_caller: bool,
     ) -> Result<Value, RedisError> {
         let (sender, receiver) = oneshot::channel();
 
@@ -1038,7 +1040,11 @@ where
             );
         }
         let recv_start = std::time::Instant::now();
-        let recv_result = Runtime::locate().timeout(timeout, receiver).await;
+        let recv_result = if deadline_enforced_by_caller {
+            Ok(receiver.await)
+        } else {
+            Runtime::locate().timeout(timeout, receiver).await
+        };
         let recv_elapsed = recv_start.elapsed();
         // For blocking commands (e.g. XREAD BLOCK, BLPOP) the client intentionally
         // waits for a server-side event, so a long receive time is expected and not
@@ -1308,6 +1314,7 @@ impl MultiplexedConnection {
                 cmd.is_fenced(),
                 cmd.is_blocking(),
                 cmd.is_asking(),
+                cmd.is_deadline_enforced_by_caller(),
             )
             .await;
         if self.protocol != ProtocolVersion::RESP2 {
@@ -1348,6 +1355,7 @@ impl MultiplexedConnection {
                 false,
                 false,
                 cmd.is_asking(),
+                false,
             )
             .await;
 

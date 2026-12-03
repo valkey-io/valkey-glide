@@ -882,6 +882,13 @@ fn is_blocking_upper_name(upper_name: &[u8]) -> bool {
 /// before the watchdog fails the request (if the runtime is too busy, it still
 /// times out as a plain call would). At least 2 ms (at most a quarter of the
 /// timeout), since a smaller gap is within timer jitter.
+/// Whether commands with a request timeout skip the connection's receive timer
+/// (`GLIDE_UPSTREAM_DEADLINE`, default on; `0` keeps the timer).
+fn upstream_deadline_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GLIDE_UPSTREAM_DEADLINE").map_or(true, |v| v != "0"))
+}
+
 fn partial_results_margin(request_timeout: Duration) -> Duration {
     (request_timeout / 10)
         .max(Duration::from_millis(2).min(request_timeout / 4))
@@ -1794,6 +1801,11 @@ impl Client {
             None => None,
         };
         cmd.set_response_timeout(request_timeout);
+        // With a request timeout the timeout watchdog bounds the command below (and a tokio
+        // timer if the watchdog is gone), so the connection needs no receive timer of its own.
+        cmd.set_deadline_enforced_by_caller(
+            request_timeout.is_some() && upstream_deadline_enabled(),
+        );
 
         // Clone compression_manager reference only if compression is enabled
         let compression_manager = if self.is_compression_enabled() {
@@ -1901,7 +1913,13 @@ impl Client {
                             Err(_) => {
                                 // Watchdog thread died — fall through to let the
                                 // command complete via Tokio's timer as fallback.
-                                execute.await
+                                // The connection may wait without a timer (see
+                                // `set_deadline_enforced_by_caller`), so bound it here.
+                                let deadline = cmd_start + watchdog_duration;
+                                match tokio::time::timeout_at(deadline.into(), &mut execute).await {
+                                    Ok(result) => result,
+                                    Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                                }
                             }
                             Ok(()) => {
                                 // Build diagnostic event on the consumer side (rare timeout path)
