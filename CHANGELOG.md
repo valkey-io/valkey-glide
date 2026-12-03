@@ -4,6 +4,7 @@
 
 ### Features
 
+* FFI, Go: optional `mimalloc` cargo feature that makes mimalloc the FFI library's allocator, off by default (`GLIDE_FFI_FEATURES=mimalloc make build` for Go) ([#7999](https://github.com/valkey-io/valkey-glide/pull/7999))
 * FFI, Go, Java, Node, Python: expose the `search_coordinator` connection option to spread `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` across cluster shards ([#7907](https://github.com/valkey-io/valkey-glide/pull/7907))
 * Core: opt-in per-node results for multi-node commands ([#7751](https://github.com/valkey-io/valkey-glide/pull/7751))
 * Core: per-node partial results in the redis-rs cluster fan-out ([#7819](https://github.com/valkey-io/valkey-glide/pull/7819))

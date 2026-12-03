@@ -21,6 +21,9 @@ endif
 # For local builds, you can manually specify the version using `GLIDE_VERSION=<version> make build`
 GLIDE_NAME = GlideGo
 GLIDE_VERSION ?= unknown
+# Cargo features of the FFI library, e.g. `GLIDE_FFI_FEATURES=mimalloc make build`.
+GLIDE_FFI_FEATURES ?=
+FFI_FEATURE_FLAGS := $(if $(GLIDE_FFI_FEATURES),--features $(GLIDE_FFI_FEATURES))
 
 ifndef TARGET_TRIPLET
 ifeq ($(UNAME), Darwin)
@@ -101,7 +104,7 @@ libglide_ffi:
 ifeq ($(UNAME), Darwin)
 # https://github.com/rust-lang/rust/issues/51009#issuecomment-2274649980
 	cd $(GLIDE_FFI_PATH) && \
-	GLIDE_NAME=$(GLIDE_NAME) GLIDE_VERSION=$(GLIDE_VERSION) cargo rustc --crate-type staticlib --locked $(BUILD_FLAGS)
+	GLIDE_NAME=$(GLIDE_NAME) GLIDE_VERSION=$(GLIDE_VERSION) cargo rustc --crate-type staticlib --locked $(BUILD_FLAGS) $(FFI_FEATURE_FLAGS)
 # Apple strip cannot reliably drop sections (it depends on the Xcode version), so use rust-objcopy for the bitcode.
 	strip -x $(TARGET_DIR)/libglide_ffi.a
 	"$$(rustc --print sysroot)/lib/rustlib/$$(rustc -vV | sed -n 's/^host: //p')/bin/rust-objcopy" \
@@ -111,7 +114,7 @@ else
 # the sed is a workaround for https://github.com/rust-cross/cargo-zigbuild/issues/337
 	cd $(GLIDE_FFI_PATH) && \
 	sed -i 's/crate-type.*/crate-type = ["staticlib"]/g' Cargo.toml && rustup target add $(TARGET_TRIPLET) && \
-	GLIDE_NAME=$(GLIDE_NAME) GLIDE_VERSION=$(GLIDE_VERSION) cargo zigbuild --target $(TARGET_TRIPLET) --locked $(BUILD_FLAGS) && \
+	GLIDE_NAME=$(GLIDE_NAME) GLIDE_VERSION=$(GLIDE_VERSION) cargo zigbuild --target $(TARGET_TRIPLET) --locked $(BUILD_FLAGS) $(FFI_FEATURE_FLAGS) && \
 	git restore Cargo.toml
 # -R removes the bitcode sections.
 	strip --strip-unneeded -R .llvmbc -R .llvmcmd $(TARGET_DIR)/libglide_ffi.a

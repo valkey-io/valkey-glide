@@ -143,6 +143,8 @@ Before starting this step, make sure you've installed all software requirements.
     make build
     ```
 
+    To build the FFI library with mimalloc as its allocator (off by default), run `GLIDE_FFI_FEATURES=mimalloc make build`.
+
 4. Install Go development tools with:
 
     ```bash
