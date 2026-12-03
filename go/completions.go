@@ -2,6 +2,7 @@
 
 package glide
 
+// #include <stdlib.h>
 // #include "lib.h"
 import "C"
 
@@ -50,7 +51,13 @@ func useBatchedCompletions() bool {
 }
 
 func drainCompletions(f *os.File) {
-	buf := make([]C.Completion, completionBatchSize)
+	// The buffer lives in C memory: C.Completion holds pointers, so a Go-allocated slice passed
+	// to completion_queue_take would make the cgo pointer check walk all of its entries on every
+	// call. It is allocated once and lives as long as the drainer (the process).
+	buf := unsafe.Slice(
+		(*C.Completion)(C.malloc(C.size_t(completionBatchSize)*C.size_t(unsafe.Sizeof(C.Completion{})))),
+		completionBatchSize,
+	)
 	var counter [8]byte
 	for {
 		// Blocks in the netpoller until the core signals a non-empty queue.
