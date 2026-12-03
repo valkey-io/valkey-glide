@@ -2,6 +2,7 @@
 package glide.api.commands;
 
 import glide.api.models.ClusterValue;
+import glide.api.models.NodeResult;
 import glide.api.models.commands.FlushMode;
 import glide.api.models.commands.InfoOptions;
 import glide.api.models.commands.InfoOptions.Section;
@@ -105,62 +106,59 @@ public interface ServerManagementClusterCommands {
 
     /**
      * Gets information and statistics about the server from all primary nodes, as each node's reply
-     * or error. A failed node maps to a GlideException: TimeoutException, ConnectionException or
-     * RequestException. Each target node maps to its reply, or to its error if it fails or does not
-     * answer before the request timeout. If every connected node fails, you still get the map, with
-     * an error in every entry. The call itself fails when the client has no connection to any target
-     * node, or when the client is too busy to return the map within the request timeout plus a small
-     * margin.
+     * or error. Each target node maps to its reply, or to its error if it fails or does not answer
+     * before the request timeout. If every connected node fails, you still get the map, with an error
+     * in every entry. The call itself fails when the client has no connection to any target node, or
+     * when the client is too busy to return the map within the request timeout plus a small margin.
+     * An error entry holds a GlideException subclass.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
-     * @return A map from each node address to its reply <code>String</code>, or to its error.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
      */
-    CompletableFuture<Map<String, Object>> infoWithPartialResults();
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults();
 
     /**
      * Gets information and statistics about the server from all primaries or all nodes, as each
-     * node's reply or error. A failed node maps to a GlideException: TimeoutException,
-     * ConnectionException or RequestException. Each target node maps to its reply, or to its error if
-     * it fails or does not answer before the request timeout. If every connected node fails, you
-     * still get the map, with an error in every entry. The call itself fails when the client has no
-     * connection to any target node, or when the client is too busy to return the map within the
-     * request timeout plus a small margin.
+     * node's reply or error. Each target node maps to its reply, or to its error if it fails or does
+     * not answer before the request timeout. If every connected node fails, you still get the map,
+     * with an error in every entry. The call itself fails when the client has no connection to any
+     * target node, or when the client is too busy to return the map within the request timeout plus a
+     * small margin. An error entry holds a GlideException subclass.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
-     * @return A map from each node address to its reply <code>String</code>, or to its error.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
      */
-    CompletableFuture<Map<String, Object>> infoWithPartialResults(MultiNodeRoute route);
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(MultiNodeRoute route);
 
     /**
-     * Gets the requested sections from all primary nodes, as each node's reply or error. A failed
-     * node maps to a GlideException: TimeoutException, ConnectionException or RequestException. Each
-     * target node maps to its reply, or to its error if it fails or does not answer before the
+     * Gets the requested sections from all primary nodes, as each node's reply or error. Each target
+     * node maps to its reply, or to its error if it fails or does not answer before the request
+     * timeout. If every connected node fails, you still get the map, with an error in every entry.
+     * The call itself fails when the client has no connection to any target node, or when the client
+     * is too busy to return the map within the request timeout plus a small margin. An error entry
+     * holds a GlideException subclass.
+     *
+     * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
+     * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
+     */
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(Section[] sections);
+
+    /**
+     * Gets the requested sections from all primaries or all nodes, as each node's reply or error.
+     * Each target node maps to its reply, or to its error if it fails or does not answer before the
      * request timeout. If every connected node fails, you still get the map, with an error in every
      * entry. The call itself fails when the client has no connection to any target node, or when the
-     * client is too busy to return the map within the request timeout plus a small margin.
-     *
-     * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
-     * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
-     * @return A map from each node address to its reply <code>String</code>, or to its error.
-     */
-    CompletableFuture<Map<String, Object>> infoWithPartialResults(Section[] sections);
-
-    /**
-     * Gets the requested sections from all primaries or all nodes, as each node's reply or error. A
-     * failed node maps to a GlideException: TimeoutException, ConnectionException or
-     * RequestException. Each target node maps to its reply, or to its error if it fails or does not
-     * answer before the request timeout. If every connected node fails, you still get the map, with
-     * an error in every entry. The call itself fails when the client has no connection to any target
-     * node, or when the client is too busy to return the map within the request timeout plus a small
-     * margin.
+     * client is too busy to return the map within the request timeout plus a small margin. An error
+     * entry holds a GlideException subclass.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
      * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
-     * @return A map from each node address to its reply <code>String</code>, or to its error.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
      */
-    CompletableFuture<Map<String, Object>> infoWithPartialResults(
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
             Section[] sections, MultiNodeRoute route);
 
     /**

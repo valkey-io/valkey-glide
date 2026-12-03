@@ -114,6 +114,7 @@ import glide.api.models.ClusterBatch;
 import glide.api.models.ClusterTransaction;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
+import glide.api.models.NodeResult;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.FlushMode;
@@ -529,34 +530,34 @@ public class GlideClusterClient extends BaseClient
     }
 
     @Override
-    public CompletableFuture<Map<String, Object>> infoWithPartialResults() {
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults() {
         return infoWithPartialResults(new Section[0]);
     }
 
     @Override
-    public CompletableFuture<Map<String, Object>> infoWithPartialResults(
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
             @NonNull MultiNodeRoute route) {
         return infoWithPartialResults(new Section[0], route);
     }
 
     @Override
-    public CompletableFuture<Map<String, Object>> infoWithPartialResults(
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
             @NonNull Section[] sections) {
         return commandManager.submitNewCommandWithPartialResults(
                 Info,
                 Stream.of(sections).map(Enum::toString).toArray(String[]::new),
                 null,
-                this::handleMapResponse);
+                response -> NodeResult.ofMultiValue(handleMapResponse(response)));
     }
 
     @Override
-    public CompletableFuture<Map<String, Object>> infoWithPartialResults(
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
             @NonNull Section[] sections, @NonNull MultiNodeRoute route) {
         return commandManager.submitNewCommandWithPartialResults(
                 Info,
                 Stream.of(sections).map(Enum::toString).toArray(String[]::new),
                 route,
-                this::handleMapResponse);
+                response -> NodeResult.ofMultiValue(handleMapResponse(response)));
     }
 
     @Override
