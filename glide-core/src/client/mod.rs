@@ -6811,10 +6811,9 @@ mod tests {
         tokio::runtime::Runtime,
         Client,
     ) {
-        use crate::pool::scope_pool_tests::{TestServer, wait_for_server_ready};
-        let server = TestServer::start();
+        use crate::pool::scope_pool_tests::TestServer;
         let rt = borrow_test_runtime();
-        rt.block_on(wait_for_server_ready(server.port));
+        let server = rt.block_on(TestServer::start());
         let request = ConnectionRequest {
             read_only: true,
             addresses: vec![NodeAddress {
