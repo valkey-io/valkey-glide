@@ -13655,8 +13655,9 @@ class TestSyncScripts:
             # Wait for the max inflight error to occur
             assert max_reached.wait(timeout=10), "Expected inflight request limit error"
         finally:
-            # Push one element per blocked request so they all return.
-            glide_sync_client.lpush(key1, ["v"] * inflight_requests_limit)
+            # Push one element per request so every blocked thread returns, including
+            # when the limit was never hit and all of them are blocked.
+            glide_sync_client.lpush(key1, ["v"] * (inflight_requests_limit + 1))
             for thread in threads:
                 thread.join(timeout=10)
             test_client.close()
