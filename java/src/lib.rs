@@ -27,6 +27,12 @@ use std::str::FromStr;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, OnceLock};
 
+/// Rust-side allocations of the JNI library (commands, responses, tokio tasks, channel
+/// nodes) use mimalloc. Responses are allocated on the tokio worker and freed on the callback
+/// workers; glibc malloc serializes such cross-thread frees on its arena locks.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod address_resolver;
 mod errors;
 mod iam_token_callback;
