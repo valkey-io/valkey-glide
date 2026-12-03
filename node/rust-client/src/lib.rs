@@ -280,6 +280,9 @@ fn acquire_worker_pool() -> LocalPoolHandle {
 
 /// Release a reference to the worker pool, decrementing the client count.
 /// When the count reaches zero, the pool is dropped, allowing worker threads to exit.
+///
+/// Only [`ReleaseWorkerPoolOnDrop`] calls this; acquire a [`ReleaseWorkerPoolOnDrop`]
+/// next to every [`acquire_worker_pool`] so no exit path can skip the decrement.
 fn release_worker_pool() {
     let mut state = get_worker_pool_state().lock();
     if state.client_count > 0 {
@@ -289,6 +292,19 @@ fn release_worker_pool() {
             // which closes the channels to worker threads, causing them to exit.
             state.pool = None;
         }
+    }
+}
+
+/// RAII guard that releases the worker-pool reference when dropped.
+/// Ensures the `client_count` decrement runs on every exit path of a pinned worker
+/// task: normal message-loop exit, early return, panic unwind, task cancellation,
+/// and a job that never starts because the pool was dropped before the closure ran.
+/// Move it into the `spawn_pinned` closure so the closure (or the future it returns)
+/// owns the release.
+struct ReleaseWorkerPoolOnDrop;
+impl Drop for ReleaseWorkerPoolOnDrop {
+    fn drop(&mut self) {
+        release_worker_pool();
     }
 }
 
@@ -1003,8 +1019,10 @@ pub(crate) async fn create_handle_for_client(
     // Weak wake handles for the worker / push listener.
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
-    // Acquire a worker-pool slot (released when the handle's message loop exits).
+    // Acquire a worker-pool slot. The guard moved into the pinned task below
+    // releases it on every exit path, including panic unwind and cancellation.
     let worker_pool = acquire_worker_pool();
+    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
 
     let response_buffer_push = Arc::clone(&response_buffer);
     let wake_tsfn_push = Arc::downgrade(&wake_tsfn);
@@ -1013,6 +1031,9 @@ pub(crate) async fn create_handle_for_client(
     let (handle_tx, handle_rx) = tokio::sync::oneshot::channel::<GlideClientHandle>();
 
     worker_pool.spawn_pinned(move || async move {
+        // Owns the pool reference for this task; dropped on normal exit, early
+        // return, panic unwind, or when this future is dropped without running.
+        let _worker_pool_guard = worker_pool_guard;
         // Clone command_tx for the handle; drop the original so the channel
         // closes when the handle is dropped, letting the message loop exit.
         let command_tx_for_handle = command_tx.clone();
@@ -1089,8 +1110,8 @@ pub(crate) async fn create_handle_for_client(
             );
         }
 
-        // Message loop has exited (channel closed by handle.close()).
-        release_worker_pool();
+        // Message loop has exited (channel closed by handle.close()); the guard
+        // releases the pool reference when this future completes.
     });
 
     handle_rx
@@ -1576,8 +1597,9 @@ pub fn create_direct_client<'a>(
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
     // Acquire a reference to the worker pool (increments client count).
-    // The pool will be released when the GlideClientHandle is dropped.
+    // The guard moved into the pinned task below decrements it on every exit path.
     let worker_pool = acquire_worker_pool();
+    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
 
     // Create push notification channel for pub/sub
     let (push_sender, mut push_receiver) = mpsc::unbounded_channel::<PushInfo>();
@@ -1591,6 +1613,10 @@ pub fn create_direct_client<'a>(
     // is running, which would cause them to buffer silently with no wake_callback
     // fired, resulting in PubSub tests timing out.
     worker_pool.spawn_pinned(move || async move {
+        // Owns the pool reference for this task; dropped on normal exit, early
+        // return, panic unwind, or when this future is dropped without running.
+        let _worker_pool_guard = worker_pool_guard;
+
         // Create the client on this worker thread
         let client = match Client::new(connection_request, Some(push_sender)).await {
             Ok(c) => c,
@@ -1602,8 +1628,7 @@ pub fn create_direct_client<'a>(
                     client_creation_status(&err),
                     format!("Failed to create client: {err}"),
                 ));
-                // Release pool reference since client creation failed
-                release_worker_pool();
+                // The guard releases the pool reference on this early return.
                 return;
             }
         };
@@ -1703,8 +1728,8 @@ pub fn create_direct_client<'a>(
             );
         }
 
-        // Message loop has exited (channel closed by handle.close()).
-        release_worker_pool();
+        // Message loop has exited (channel closed by handle.close()); the guard
+        // releases the pool reference when this future completes.
     });
 
     Ok(promise)
@@ -4025,6 +4050,74 @@ mod tests {
             redis::PushKind::Invalidate,
         ] {
             assert!(!handle_disconnection_push(&push(kind)));
+        }
+    }
+
+    // Serialises the worker-pool count tests below, which share the global state.
+    static WORKER_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn worker_pool_counts() -> (usize, bool) {
+        let state = get_worker_pool_state().lock();
+        (state.client_count, state.pool.is_some())
+    }
+
+    #[test]
+    fn worker_pool_guard_releases_on_normal_drop() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (baseline, _) = worker_pool_counts();
+        {
+            let _pool = acquire_worker_pool();
+            let _guard = ReleaseWorkerPoolOnDrop;
+            assert_eq!(worker_pool_counts().0, baseline + 1);
+        }
+        assert_eq!(worker_pool_counts().0, baseline);
+    }
+
+    #[test]
+    fn worker_pool_guard_releases_on_panic_unwind() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (baseline, _) = worker_pool_counts();
+        let result = std::panic::catch_unwind(|| {
+            let _pool = acquire_worker_pool();
+            let _guard = ReleaseWorkerPoolOnDrop;
+            panic!("injected panic between acquire and release");
+        });
+        assert!(
+            result.is_err(),
+            "the injected panic must unwind out of the guarded scope"
+        );
+        let (count, pool_present) = worker_pool_counts();
+        assert_eq!(count, baseline, "panic must not leak a pool reference");
+        if baseline == 0 {
+            assert!(!pool_present, "last release must drop the pool");
+        }
+    }
+
+    #[test]
+    fn worker_pool_guard_releases_when_job_never_runs() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (baseline, _) = worker_pool_counts();
+        let never_started = {
+            let _pool = acquire_worker_pool();
+            let guard = ReleaseWorkerPoolOnDrop;
+            // Same shape as the `spawn_pinned` closure: the guard is captured by
+            // the closure and only released when the closure itself is dropped.
+            move || {
+                let _worker_pool_guard = guard;
+            }
+        };
+        // Dropping the never-invoked job must release the captured guard.
+        drop(never_started);
+        let (count, pool_present) = worker_pool_counts();
+        assert_eq!(count, baseline, "unstarted job must release its reference");
+        if baseline == 0 {
+            assert!(!pool_present, "last release must drop the pool");
         }
     }
 }
