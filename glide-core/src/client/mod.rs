@@ -1462,13 +1462,23 @@ impl Client {
                     Some(self.pubsub_synchronizer.clone()),
                 )
                 .await
-                // TODO #7653: Return a connection error, not a request error.
                 .map_err(|e| {
-                    RedisError::from((
-                        ErrorKind::IoError,
-                        "Standalone connect failed",
-                        format!("{e:?}"),
-                    ))
+                    // A config error is not a failed connection, so it keeps its kind.
+                    let kind = match &e {
+                        standalone_client::StandaloneClientConnectionError::NoAddressesProvided => {
+                            ErrorKind::InvalidClientConfig
+                        }
+                        standalone_client::StandaloneClientConnectionError::FailedConnection(
+                            errs,
+                        ) if errs
+                            .iter()
+                            .any(|(_, err)| err.kind() == ErrorKind::InvalidClientConfig) =>
+                        {
+                            ErrorKind::InvalidClientConfig
+                        }
+                        _ => ErrorKind::AllConnectionsUnavailable,
+                    };
+                    RedisError::from((kind, "Standalone connect failed", format!("{e:?}")))
                 })?;
                 let _ = self.cert_material.set(client.cert_material().clone());
                 ClientWrapper::Standalone(client)

@@ -2323,7 +2323,7 @@ where
                 .await;
         if connections.0 .0.is_empty() {
             return Err(RedisError::from((
-                ErrorKind::IoError,
+                ErrorKind::AllConnectionsUnavailable,
                 "Failed to create initial connections",
                 connections.1.unwrap_or("".to_string()),
             )));
