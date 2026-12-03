@@ -84,6 +84,8 @@
 
 ### Changes
 
+* Core, FFI, Go: Lower per-command CPU and higher single-client throughput on the cluster path: mimalloc as the FFI allocator, a tick-driven timeout watchdog, single-slot commands sent from the caller's task, coalesced socket writes while requests are in flight, no per-request receive timer when the watchdog owns the deadline, batched completion delivery for Go and a lock-free Go request registry. Each change has an environment switch that restores the previous behaviour ([#7984](https://github.com/valkey-io/valkey-glide/pull/7984))
+* Java: Lower per-request CPU: a multi-consumer callback channel, the command built once, one registry entry per request with a timeout sweeper, one result stage, mimalloc for the JNI library, and opt-in completion on the runtime worker (`GLIDE_JNI_INLINE_CALLBACKS=1`) ([#7984](https://github.com/valkey-io/valkey-glide/pull/7984))
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
 
 ## 2.6.1
