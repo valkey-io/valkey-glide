@@ -324,13 +324,13 @@ import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ConfigurationError;
 import glide.api.models.exceptions.GlideException;
 import glide.connectors.handlers.MessageHandler;
-import glide.ffi.resolvers.GlideValueResolver;
 import glide.ffi.resolvers.NativeUtils;
 import glide.ffi.resolvers.StatisticsResolver;
 import glide.internal.GlideCoreClient;
 import glide.managers.BaseResponseResolver;
 import glide.managers.CommandManager;
 import glide.managers.ConnectionManager;
+import glide.managers.JniResponseRegistry;
 import glide.utils.ArgsBuilder;
 import glide.utils.BufferUtils;
 import java.util.Arrays;
@@ -483,7 +483,7 @@ public abstract class BaseClient
                         }
                         // The pointer is an ID to retrieve the object from the registry
                         // The object was already converted from Redis Value to Java in the native layer
-                        return GlideValueResolver.valueFromPointer(pointer);
+                        return JniResponseRegistry.retrieveAndRemove(pointer);
                     });
 
     /** Helper which extracts data with binary strings from received {@link Response}s from GLIDE. */
@@ -495,7 +495,7 @@ public abstract class BaseClient
                         }
                         // The pointer is an ID to retrieve the object from the registry
                         // The object was already converted with binary encoding in the native layer
-                        return GlideValueResolver.valueFromPointerBinary(pointer);
+                        return JniResponseRegistry.retrieveAndRemove(pointer);
                     });
 
     /** Constructor for client initialization */

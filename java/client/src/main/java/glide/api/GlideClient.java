@@ -149,7 +149,7 @@ public class GlideClient extends BaseClient
                         new glide.managers.BaseResponseResolver(
                                 pointer -> {
                                     if (pointer == null || pointer == 0) return null;
-                                    return glide.ffi.resolvers.GlideValueResolver.valueFromPointer(pointer);
+                                    return glide.managers.JniResponseRegistry.retrieveAndRemove(pointer);
                                 }));
 
         GlideClient client =
