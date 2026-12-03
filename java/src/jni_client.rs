@@ -1114,19 +1114,28 @@ mod tests {
     }
 
     #[test]
-    fn worker_threads_env_parsing_never_yields_zero_or_overflows() {
-        // Absent / unparsable fall back to the default.
+    fn worker_threads_default_when_unset_or_invalid() {
         let default = super::DEFAULT_RUNTIME_WORKER_THREADS;
-        let max = super::MAX_RUNTIME_WORKER_THREADS;
         assert_eq!(resolve_worker_threads(None), default);
         assert_eq!(resolve_worker_threads(Some("")), default);
         assert_eq!(resolve_worker_threads(Some("many")), default);
         assert_eq!(resolve_worker_threads(Some("-1")), default);
-        // 0 is raised to 1: tokio fails the build on worker_threads(0), and that
-        // panic would abort release builds (`panic = "abort"`).
+    }
+
+    #[test]
+    fn worker_threads_zero_is_raised_to_one() {
+        // tokio panics on worker_threads(0), which aborts the JVM.
         assert_eq!(resolve_worker_threads(Some("0")), 1);
-        // An explicit value under the cap is honored; anything above it is clamped.
+    }
+
+    #[test]
+    fn worker_threads_override_under_the_cap_is_honored() {
         assert_eq!(resolve_worker_threads(Some("4")), 4);
+    }
+
+    #[test]
+    fn worker_threads_override_is_capped() {
+        let max = super::MAX_RUNTIME_WORKER_THREADS;
         assert_eq!(resolve_worker_threads(Some(&max.to_string())), max);
         assert_eq!(resolve_worker_threads(Some(&(max + 1).to_string())), max);
         assert_eq!(resolve_worker_threads(Some(&usize::MAX.to_string())), max);
