@@ -11207,7 +11207,8 @@ class TestClusterRoutes:
         result = glide_sync_client.info_with_partial_results(route=AllNodes())
         assert sorted(result.keys()) == sorted(nodes.keys())
         for reply in result.values():
-            assert b"# Server" in cast(bytes, reply)
+            assert isinstance(reply, bytes)
+            assert b"# Server" in reply
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -11249,7 +11250,9 @@ class TestClusterRoutes:
                 assert sorted(result.keys()) == primaries
                 assert isinstance(result[primaries[0]], GlideTimeoutError)
                 for address in primaries[1:]:
-                    assert b"# Server" in cast(bytes, result[address])
+                    reply = result[address]
+                    assert isinstance(reply, bytes)
+                    assert b"# Server" in reply
             finally:
                 # CLIENT UNPAUSE would wait for the pause too; wait for it to end.
                 sync_wait_for(primary_answers, "paused primary did not recover")
@@ -11296,7 +11299,9 @@ class TestClusterRoutes:
             assert type(error) is RequestError
             assert str(error) == str(plain.value)
             for address in primaries[1:]:
-                assert b"# Server" in cast(bytes, result[address])
+                reply = result[address]
+                assert isinstance(reply, bytes)
+                assert b"# Server" in reply
         finally:
             if denied is not None:
                 denied.close()
