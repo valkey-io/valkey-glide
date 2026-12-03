@@ -69,6 +69,7 @@ runs:
                 echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
               } > "$STANDALONE_CONF"
 
+              docker rm -f valkey-modules-standalone >/dev/null 2>&1 || true
               docker run -d --name valkey-modules-standalone --network host \
                 -v "${STANDALONE_CONF}:/tmp/valkey.conf" \
                 "$IMAGE" valkey-server /tmp/valkey.conf
@@ -125,6 +126,7 @@ runs:
                   echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
                 } > "$NODE_CONF"
 
+                docker rm -f "valkey-modules-cluster-${port}" >/dev/null 2>&1 || true
                 docker run -d --name "valkey-modules-cluster-${port}" --network host \
                   -v "${NODE_CONF}:/tmp/valkey.conf" \
                   "$IMAGE" valkey-server /tmp/valkey.conf
