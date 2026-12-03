@@ -69,6 +69,8 @@ impl Cmd {
         self
     }
 
+    pub fn reserve_args(&mut self, _arg_lens: impl ExactSizeIterator<Item = usize>) {}
+
     pub fn command(&self) -> Option<Vec<u8>> {
         Some(self.command_bytes.clone())
     }

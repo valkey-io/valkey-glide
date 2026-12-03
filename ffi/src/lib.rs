@@ -51,6 +51,7 @@ use uuid::Uuid;
 
 /// PoC: mimalloc instead of glibc malloc for every Rust allocation in the FFI library
 /// (thread-local free lists; a free from another thread does not take an arena lock).
+#[cfg(not(miri))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

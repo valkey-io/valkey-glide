@@ -196,7 +196,7 @@ mod tests {
                 .unwrap(),
             "boom"
         );
-        assert_eq!(err.error_type, RequestErrorType::Timeout);
+        assert!(matches!(err.error_type, RequestErrorType::Timeout));
         unsafe { free_completion_error(err.error_message) };
         assert!(!QUEUE.lock().unwrap().notified);
     }
