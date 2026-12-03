@@ -227,9 +227,15 @@ mod test_monitor_handshake_buffering {
             unix_socket_path: None,
         };
         let (on_line, lines) = make_collector();
-        let monitor = MonitorClient::new(&node_addr, monitor_conn_info(), TlsMode::NoTls, on_line)
-            .await
-            .expect("MonitorClient::new failed");
+        let monitor = MonitorClient::new(
+            &node_addr,
+            monitor_conn_info(),
+            TlsMode::NoTls,
+            std::time::Duration::from_secs(30),
+            on_line,
+        )
+        .await
+        .expect("MonitorClient::new failed");
 
         // The constructor has returned, so the handshake read is done and the stream
         // exists. Releasing the rest only now keeps each scenario's packing exact.
@@ -328,9 +334,15 @@ mod test_monitor_handshake_buffering {
             unix_socket_path: None,
         };
         let (on_line, lines) = make_collector();
-        let monitor = MonitorClient::new(&node_addr, monitor_conn_info(), TlsMode::NoTls, on_line)
-            .await
-            .expect("MonitorClient::new failed");
+        let monitor = MonitorClient::new(
+            &node_addr,
+            monitor_conn_info(),
+            TlsMode::NoTls,
+            std::time::Duration::from_secs(30),
+            on_line,
+        )
+        .await
+        .expect("MonitorClient::new failed");
         let _ = server.answered.await;
         let _ = server.release.send(());
 

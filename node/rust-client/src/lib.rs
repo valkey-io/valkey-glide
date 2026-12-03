@@ -3305,6 +3305,12 @@ pub fn create_monitor_client<'a>(
         connection_request::TlsMode::SecureTls => TlsMode::SecureTls,
         connection_request::TlsMode::InsecureTls => TlsMode::InsecureTls,
     };
+    // `0` is the protobuf "unset" value; fall back to the shared default.
+    let connection_timeout = if conn_req.connection_timeout == 0 {
+        glide_core::client::DEFAULT_CONNECTION_TIMEOUT
+    } else {
+        std::time::Duration::from_millis(conn_req.connection_timeout as u64)
+    };
     let redis_conn_info = redis::RedisConnectionInfo {
         db: conn_req.database_id as i64,
         username: conn_req.authentication_info.as_ref().and_then(|a| {
@@ -3350,7 +3356,15 @@ pub fn create_monitor_client<'a>(
     });
     let glide_rt = get_or_init_runtime().map_err(|e| napi::Error::new(Status::Unknown, e))?;
     glide_rt.runtime.spawn(async move {
-        match MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await {
+        match MonitorClient::new(
+            &address,
+            redis_conn_info,
+            tls_mode,
+            connection_timeout,
+            on_line,
+        )
+        .await
+        {
             Ok(client) => {
                 let handle_id = NEXT_MONITOR_HANDLE.fetch_add(1, Ordering::Relaxed);
                 monitor_store().lock().unwrap().insert(handle_id, client);
