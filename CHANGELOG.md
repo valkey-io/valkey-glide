@@ -73,7 +73,7 @@
 * Core: With `maxDecompressedSize` set and `raiseOnError` false, batches return a size-limit error for each oversized reply and preserve the other replies ([#7601](https://github.com/valkey-io/valkey-glide/issues/7601))
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
 * Python: offload `GlideClient.create()` off the event-loop thread ([#7814](https://github.com/valkey-io/valkey-glide/pull/7814))
-* Java: guard `GLIDE_TOKIO_WORKER_THREADS` parsing — `0` is raised to `1`, explicit values are capped at 64, and a wrong value no longer overflows the Tokio runtime build ([#7774](https://github.com/valkey-io/valkey-glide/pull/7774))
+* Java: guard `GLIDE_TOKIO_WORKER_THREADS` parsing against zero and overflow ([#7774](https://github.com/valkey-io/valkey-glide/pull/7774))
 
 ### Breaking Changes
 
