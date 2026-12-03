@@ -228,6 +228,12 @@ pub struct ClusterConnection<C = MultiplexedConnection> {
     inner_core: Arc<InnerCore<C>>,
 }
 
+/// Whether single-slot commands bypass the cluster driver task (`GLIDE_DIRECT_DISPATCH`, default on).
+fn direct_dispatch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GLIDE_DIRECT_DISPATCH").map_or(true, |v| v != "0"))
+}
+
 impl<C> ClusterConnection<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + Unpin + 'static,
@@ -363,6 +369,30 @@ where
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
+        // PoC direct dispatch: a command for one slot whose connection is already in the
+        // connection map is sent from the caller's task, skipping the cluster driver task
+        // (Arc<Cmd> copy, two channel hops, a boxed request future polled by that single
+        // task). Anything that needs the driver's handling (no connection for the route,
+        // MOVED/ASK, TRYAGAIN, connection errors) is sent again through the driver, which
+        // retries and refreshes slots exactly as before. GLIDE_DIRECT_DISPATCH=0 disables it.
+        if direct_dispatch_enabled() {
+            if let cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                route,
+            )) = &routing
+            {
+                let found = self.inner_core.conn_lock.read().connection_for_route(route);
+                if let Some((_address, connection)) = found {
+                    let mut conn = connection.await;
+                    match conn.req_packed_command(cmd).await {
+                        Ok(value) => return Ok(value),
+                        Err(err) if matches!(err.retry_method(), RetryMethod::NoRetry) => {
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
         self.route_command_with_fan_out_deadline(Arc::new(cmd.clone()), routing, None)
             .await
     }
