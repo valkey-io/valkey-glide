@@ -230,3 +230,18 @@ impl TlsConnParams {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_cert_without_a_certificate_is_rejected() {
+        let error = retrieve_tls_certificates(TlsCertificates {
+            client_tls: None,
+            root_cert: Some(b"not a certificate".to_vec()),
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig, "{error}");
+    }
+}
