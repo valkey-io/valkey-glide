@@ -5973,7 +5973,8 @@ unsafe fn execute_command(
             append_cmd_arg_owned(&mut cmd, command_arg);
         }
     } else {
-        // Use the original arguments
+        // Use the original arguments, with the buffers sized once for all of them.
+        cmd.reserve_args(arg_vec.iter().map(|arg| arg.len()));
         for command_arg in &arg_vec {
             append_cmd_arg(&mut cmd, command_arg);
         }
@@ -7207,7 +7208,8 @@ pub(crate) unsafe fn create_cmd(
             append_cmd_arg_owned(&mut cmd, command_arg);
         }
     } else {
-        // Use the original arguments
+        // Use the original arguments, with the buffers sized once for all of them.
+        cmd.reserve_args(arg_vec.iter().map(|arg| arg.len()));
         for command_arg in &arg_vec {
             append_cmd_arg(&mut cmd, command_arg);
         }

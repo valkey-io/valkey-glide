@@ -591,6 +591,15 @@ impl Cmd {
         }
     }
 
+    /// Reserves room for arguments of the given lengths, so appending them with
+    /// [`Cmd::arg`] does not regrow the buffers. Arguments longer than the inline
+    /// limit are stored out of line and reserve only an argument slot.
+    pub fn reserve_args(&mut self, arg_lens: impl ExactSizeIterator<Item = usize>) {
+        self.args.reserve(arg_lens.len());
+        let inline: usize = arg_lens.filter(|len| *len <= SHARED_ARG_INLINE_MAX).sum();
+        self.data.reserve(inline);
+    }
+
     /// Get the capacities for the internal buffers.
     #[cfg(test)]
     #[allow(dead_code)]
