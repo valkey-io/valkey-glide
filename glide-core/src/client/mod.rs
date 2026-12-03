@@ -3281,6 +3281,7 @@ async fn create_cluster_client(
             root_cert: root_cert_bytes,
         };
         let params = retrieve_tls_certificates(tls_certs.clone())?;
+        redis::validate_client_tls_params(&params)?;
         (Some(params), Some(tls_certs))
     } else {
         (None, None)
@@ -5601,6 +5602,31 @@ mod tests {
                 assert!(!message.contains("InvalidClientConfig"), "{message}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_new_rejects_mismatched_client_identity_in_cluster_mode() {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: true,
+            tls_mode: Some(TlsMode::SecureTls),
+            client_cert: include_bytes!("../tls_reload/test_data/cert_a.pem").to_vec(),
+            client_key: include_bytes!("../tls_reload/test_data/key_b.pem").to_vec(),
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("a mismatched client certificate and key should fail client creation"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, ConnectionError::Cluster(e) if e.kind() == redis::ErrorKind::InvalidClientConfig),
+            "{error:?}"
+        );
     }
 
     #[test]
