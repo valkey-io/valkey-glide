@@ -1845,6 +1845,35 @@ mod standalone_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_insecure_tls_connects_with_a_ca_that_holds_no_certificate() {
+        block_on_all(async move {
+            let server = RedisServer::new_with_tls(true, None);
+            let server_addr = server.get_client_addr();
+            wait_for_server_to_become_ready(&server_addr).await;
+
+            // `use_tls` selects insecure TLS, which ignores the CA.
+            let mut connection_request = create_connection_request(
+                &[server_addr],
+                &TestConfiguration {
+                    use_tls: true,
+                    shared_server: false,
+                    ..Default::default()
+                },
+            );
+            connection_request.root_certs = vec![b"not a certificate".to_vec().into()];
+
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .expect("insecure TLS should ignore the CA");
+
+            assert_connected(&mut client).await;
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_tls_connection_with_client_tls_auth() {
         block_on_all(async move {
             // Create a dedicated TLS server with custom certificates

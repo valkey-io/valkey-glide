@@ -372,6 +372,8 @@ impl StandaloneClient {
         // cert-reload manager, built next, never sees unvalidated root material.
         let root_cert_bytes = super::combine_root_certs(&connection_request.root_certs)
             .map_err(|err| StandaloneClientConnectionError::FailedConnection(vec![(None, err)]))?;
+        // Insecure TLS does not verify the server, so it never parses the root certificates.
+        let root_cert_bytes = root_cert_bytes.filter(|_| tls_mode != Some(TlsMode::InsecureTls));
 
         // Build the certificate reload manager when path-based mTLS is configured.
         // It performs the initial parse + validation and, if reload is enabled,
