@@ -72,7 +72,41 @@ public class JniResponseRegistry {
         if (id == 0L) {
             return null;
         }
+        if (id == THREAD_LOCAL_ID) {
+            Object[] slot = LOCAL_SLOT.get();
+            Object o = slot[0];
+            slot[0] = null;
+            return o;
+        }
         return responseObjects.remove(id);
+    }
+
+    /** ID that refers to the calling thread's hand-off slot instead of the shared map. */
+    static final long THREAD_LOCAL_ID = -1L;
+
+    private static final ThreadLocal<Object[]> LOCAL_SLOT =
+            ThreadLocal.withInitial(() -> new Object[1]);
+
+    /**
+     * Hand an object to a response handler that runs synchronously on the calling thread, without the
+     * shared map: the object waits in a per-thread slot and {@link #retrieveAndRemove(long)} with the
+     * returned id takes it from there. The caller must call {@link #clearLocal()} after the handler
+     * returns or throws.
+     *
+     * @param object the object to hand off
+     * @return {@link #THREAD_LOCAL_ID}, or 0L if object is null
+     */
+    static long storeLocal(Object object) {
+        if (object == null) {
+            return 0L;
+        }
+        LOCAL_SLOT.get()[0] = object;
+        return THREAD_LOCAL_ID;
+    }
+
+    /** Drop whatever the calling thread's hand-off slot still holds. */
+    static void clearLocal() {
+        LOCAL_SLOT.get()[0] = null;
     }
 
     /**

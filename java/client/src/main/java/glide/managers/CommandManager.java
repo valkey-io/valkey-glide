@@ -797,31 +797,6 @@ public class CommandManager {
         }
     }
 
-    /**
-     * Build a Response from JNI result, storing the result in JniResponseRegistry if needed.
-     *
-     * @param result the raw result from JNI
-     * @param expectUtf8Response whether to expect UTF-8 encoded response
-     * @return the built Response
-     */
-    private Response buildResponseFromJniResult(Object result, boolean expectUtf8Response) {
-        Response.Builder builder = Response.newBuilder();
-        Object toStore = result;
-        if (result == null) {
-            builder.setRespPointer(0L);
-        } else if ("OK".equals(result)) {
-            builder.setConstantResponse(ConstantResponse.OK);
-        } else {
-            if (result instanceof ByteBuffer) {
-                toStore =
-                        DirectBufferResolver.normalizeDirectBuffer((ByteBuffer) result, expectUtf8Response);
-            }
-            long objectId = JniResponseRegistry.storeObject(toStore);
-            builder.setRespPointer(objectId);
-        }
-        return builder.build();
-    }
-
     // Removed blocking command detection - Rust handles all timeout logic
 
     /** Submit a batch of commands asynchronously via JNI. */
@@ -913,20 +888,59 @@ public class CommandManager {
             CompletableFuture<Object> jniFuture,
             boolean expectUtf8Response,
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
-        return jniFuture.handle(
+        CompletableFuture<T> userFuture = new CompletableFuture<>();
+        jniFuture.whenComplete(
                 (result, error) -> {
                     Throwable failure = error;
+                    T value = null;
                     if (failure == null) {
                         try {
-                            return applyHandlerWithCleanup(
-                                    buildResponseFromJniResult(result, expectUtf8Response), responseHandler);
+                            value =
+                                    applyHandlerWithCleanup(
+                                            buildLocalResponse(result, expectUtf8Response), responseHandler);
                         } catch (Throwable t) {
                             failure = t;
+                        } finally {
+                            JniResponseRegistry.clearLocal();
                         }
                     }
-                    return exceptionHandler(
-                            failure instanceof CompletionException ? failure : new CompletionException(failure));
+                    if (failure == null) {
+                        InlineCompletion.complete(userFuture, value);
+                        return;
+                    }
+                    try {
+                        exceptionHandler(
+                                failure instanceof CompletionException
+                                        ? failure
+                                        : new CompletionException(failure));
+                    } catch (Throwable t) {
+                        InlineCompletion.completeExceptionally(userFuture, t);
+                    }
                 });
+        return userFuture;
+    }
+
+    /**
+     * Build a Response from a JNI result for a handler that runs synchronously on this thread: the
+     * object is handed over through the calling thread's slot in {@link JniResponseRegistry} instead
+     * of the shared map. The caller runs the handler right after and then {@link
+     * JniResponseRegistry#clearLocal()}.
+     */
+    private Response buildLocalResponse(Object result, boolean expectUtf8Response) {
+        Response.Builder builder = Response.newBuilder();
+        if (result == null) {
+            builder.setRespPointer(0L);
+        } else if ("OK".equals(result)) {
+            builder.setConstantResponse(ConstantResponse.OK);
+        } else {
+            Object toStore = result;
+            if (result instanceof ByteBuffer) {
+                toStore =
+                        DirectBufferResolver.normalizeDirectBuffer((ByteBuffer) result, expectUtf8Response);
+            }
+            builder.setRespPointer(JniResponseRegistry.storeLocal(toStore));
+        }
+        return builder.build();
     }
 
     /** Exception handler for future pipeline. */
