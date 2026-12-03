@@ -219,10 +219,12 @@ pub(crate) mod shared_client_tests {
     /// `send_command` borrows the caller's `Cmd` instead of cloning it, and the
     /// clone was what reset the watchdog fields the timeout diagnostics read. A
     /// reused `Cmd` must still start every send as Queued with zero retries.
-    /// The cluster client sends from its own copy of the command, so after the
-    /// reply the caller's `Cmd` shows exactly what `send_command` reset it to.
-    /// The standalone client marks the caller's `Cmd` as Sent while sending, so
-    /// only the retry count shows the reset there.
+    /// Both clients mark the caller's `Cmd` as Sent while sending (the cluster
+    /// client on its caller-task fast path, which a single-key command takes on
+    /// a healthy cluster), so for the SET only the retry count shows the reset.
+    /// A cluster command routed to a random node goes through the event loop,
+    /// which sends its own copy, so after the reply the caller's `Cmd` shows
+    /// exactly what `send_command` reset it to.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -241,11 +243,7 @@ pub(crate) mod shared_client_tests {
             .await;
             let mut cmd = redis::cmd("SET");
             cmd.arg(generate_random_string(6)).arg("value");
-            let phase_after_send = if use_cluster {
-                redis::PHASE_QUEUED
-            } else {
-                redis::PHASE_SENT
-            };
+            let mut ping = redis::cmd("PING");
             for _ in 0..3 {
                 // Leftovers from an earlier send of the same `Cmd`.
                 cmd.watchdog_phase
@@ -254,7 +252,26 @@ pub(crate) mod shared_client_tests {
                 let reply = test_basics.client.send_command(&mut cmd, None).await;
                 assert_eq!(reply, Ok(Value::Okay));
                 assert_eq!(cmd.watchdog_retry_count.load(Ordering::Relaxed), 0);
-                assert_eq!(cmd.watchdog_phase.load(Ordering::Acquire), phase_after_send);
+                assert_eq!(
+                    cmd.watchdog_phase.load(Ordering::Acquire),
+                    redis::PHASE_SENT
+                );
+                if use_cluster {
+                    ping.watchdog_phase
+                        .store(redis::PHASE_SENT, Ordering::Release);
+                    ping.watchdog_retry_count.store(7, Ordering::Relaxed);
+                    let random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+                    let reply = test_basics
+                        .client
+                        .send_command(&mut ping, Some(random))
+                        .await;
+                    assert!(reply.is_ok(), "{reply:?}");
+                    assert_eq!(ping.watchdog_retry_count.load(Ordering::Relaxed), 0);
+                    assert_eq!(
+                        ping.watchdog_phase.load(Ordering::Acquire),
+                        redis::PHASE_QUEUED
+                    );
+                }
             }
         });
     }
