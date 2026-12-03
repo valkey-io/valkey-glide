@@ -8173,45 +8173,40 @@ pub(super) mod refresh_task_resolution_tests {
             "valid edge slot 16383 should be accepted by route_pipeline"
         );
 
+        #[track_caller]
+        fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, slot: u16, entry: &str) {
+            let err = res.expect_err(&format!("slot {slot} should be rejected by {entry}"));
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(err
+                .to_string()
+                .contains(&format!("Invalid slot ID: {slot}.")));
+        }
         for invalid_slot in [16384, 20000, 65535] {
             let route = Route::new(invalid_slot, SlotAddr::Master);
             let routing = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route));
-            let res = conn.route_command(&cmd, routing.clone()).await;
-            assert!(
-                res.is_err(),
-                "slot {invalid_slot} should be rejected by route_command"
+            assert_rejected(
+                conn.route_command(&cmd, routing.clone()).await,
+                invalid_slot,
+                "route_command",
             );
-            let err = res.err().unwrap();
-            assert_eq!(err.kind(), ErrorKind::ClientError);
-            assert!(err.to_string().contains("Invalid slot ID"));
-
-            let res_fan_out = conn
-                .route_command_with_fan_out_deadline(Arc::new(cmd.clone()), routing, None)
-                .await;
-            assert!(
-                res_fan_out.is_err(),
-                "slot {invalid_slot} should be rejected by route_command_with_fan_out_deadline"
+            assert_rejected(
+                conn.route_command_with_fan_out_deadline(Arc::new(cmd.clone()), routing, None)
+                    .await,
+                invalid_slot,
+                "route_command_with_fan_out_deadline",
             );
-            let err_fan_out = res_fan_out.err().unwrap();
-            assert_eq!(err_fan_out.kind(), ErrorKind::ClientError);
-            assert!(err_fan_out.to_string().contains("Invalid slot ID"));
-
-            let res_pipeline = conn
-                .route_pipeline(
+            assert_rejected(
+                conn.route_pipeline(
                     &pipeline,
                     0,
                     0,
                     Some(SingleNodeRoutingInfo::SpecificNode(route)),
                     None,
                 )
-                .await;
-            assert!(
-                res_pipeline.is_err(),
-                "slot {invalid_slot} should be rejected by route_pipeline"
+                .await,
+                invalid_slot,
+                "route_pipeline",
             );
-            let err_pipeline = res_pipeline.err().unwrap();
-            assert_eq!(err_pipeline.kind(), ErrorKind::ClientError);
-            assert!(err_pipeline.to_string().contains("Invalid slot ID"));
         }
     }
 
