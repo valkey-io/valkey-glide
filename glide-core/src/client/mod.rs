@@ -2988,8 +2988,10 @@ impl Client {
                         token_manager.start_refresh_task();
                         Ok(Some(std::sync::Arc::new(token_manager)))
                     }
-                    Err(e @ crate::iam::GlideIAMError::InvalidRefreshInterval { .. }) => {
-                        Err(ConnectionError::Configuration(e.to_string()))
+                    Err(crate::iam::GlideIAMError::InvalidRefreshInterval { max, actual }) => {
+                        Err(ConnectionError::Configuration(format!(
+                            "IAM authentication requires a refresh interval between 1 and {max} seconds, got {actual}"
+                        )))
                     }
                     Err(e) => Err(ConnectionError::IAMError(e.to_string())),
                 }
