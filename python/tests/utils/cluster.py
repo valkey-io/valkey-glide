@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,13 @@ from glide_shared.config import NodeAddress
 SCRIPT_FILE = (
     Path(__file__).parent.parent.parent.parent / "utils" / "cluster_manager.py"
 )
+
+# `cluster_manager.py start` runs several steps that each have their own bound
+# (node startup checks, `--cluster create`, topology waits). On a loaded CI runner
+# they can add up to more than the former 80s limit, so allow 240s.
+CLUSTER_START_TIMEOUT_SECONDS = 240
+# Time given to cluster_manager.py to stop the nodes it started after SIGINT.
+CLUSTER_START_CLEANUP_TIMEOUT_SECONDS = 60
 
 
 class ValkeyCluster:
@@ -53,7 +61,26 @@ class ValkeyCluster:
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            output, err = p.communicate(timeout=80)
+            try:
+                output, err = p.communicate(timeout=CLUSTER_START_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired as timeout_error:
+                # SIGINT makes cluster_manager.py run its failure cleanup
+                # (stop_cluster), which stops the daemonized servers and removes
+                # the cluster folder. SIGKILL would skip it and leave them behind.
+                p.send_signal(signal.SIGINT)
+                try:
+                    output, err = p.communicate(
+                        timeout=CLUSTER_START_CLEANUP_TIMEOUT_SECONDS
+                    )
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    output, err = p.communicate()
+                # TimeoutExpired's message omits the output, so include it here
+                # (the script prints LOG_FILE=<path>).
+                raise Exception(
+                    f"Timed out after {CLUSTER_START_TIMEOUT_SECONDS}s creating a "
+                    f"cluster. Executed: {p}:\nstdout:\n{output}\nstderr:\n{err}"
+                ) from timeout_error
             if p.returncode != 0:
                 raise Exception(
                     f"Failed to create a cluster. Executed: {p}" + ":" + f"\n{err}"
