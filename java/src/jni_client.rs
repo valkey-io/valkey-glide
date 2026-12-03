@@ -146,12 +146,6 @@ fn resolve_worker_threads(env_value: Option<&str>) -> usize {
         .clamp(1, MAX_RUNTIME_WORKER_THREADS)
 }
 
-/// Blocking-pool bound for a given worker count. Saturates so an explicit
-/// `usize::MAX` worker count cannot overflow the multiply.
-fn max_blocking_threads(worker_threads: usize) -> usize {
-    worker_threads.saturating_mul(2)
-}
-
 /// Initialize or return the shared Tokio runtime.
 pub(crate) fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -160,7 +154,7 @@ pub(crate) fn get_runtime() -> &'static Runtime {
 
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
-            .max_blocking_threads(max_blocking_threads(worker_threads))
+            .max_blocking_threads(worker_threads * 2)
             .enable_all()
             .thread_name("glide-worker")
             .thread_stack_size(2 * 1024 * 1024)
@@ -1098,8 +1092,8 @@ pub fn complete_error_sync(
 #[cfg(test)]
 mod tests {
     use super::{
-        client_error_unless_timeout, generate_safe_handle, max_blocking_threads,
-        resolve_worker_threads, serialize_array_to_bytes,
+        client_error_unless_timeout, generate_safe_handle, resolve_worker_threads,
+        serialize_array_to_bytes,
     };
     use glide_core::errors::{RequestErrorType, error_type};
     use redis::{RedisError, Value, parse_redis_value};
@@ -1136,11 +1130,6 @@ mod tests {
         assert_eq!(resolve_worker_threads(Some(&max.to_string())), max);
         assert_eq!(resolve_worker_threads(Some(&(max + 1).to_string())), max);
         assert_eq!(resolve_worker_threads(Some(&usize::MAX.to_string())), max);
-        // The largest count the resolver can return keeps tokio's builder arithmetic
-        // (`max_blocking_threads + worker_threads`) in range.
-        let blocking = max_blocking_threads(max);
-        assert_eq!(blocking, max * 2);
-        assert!(blocking.checked_add(max).is_some());
     }
 
     #[test]
