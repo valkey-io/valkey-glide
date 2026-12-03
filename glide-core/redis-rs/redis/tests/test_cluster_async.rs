@@ -2017,6 +2017,163 @@ mod cluster_async {
         .unwrap()
     }
 
+    /// Counts the client connections on every node of `env` (all normal connections except the
+    /// ones this helper opens), or only those named `name` if given. Waits up to two seconds for
+    /// the count to reach `expected`, since connections open and close asynchronously.
+    async fn wait_for_connections(
+        env: &TestClusterContext,
+        name: Option<&str>,
+        expected: usize,
+    ) -> usize {
+        let mut counters = Vec::new();
+        for server in env.cluster.iter_servers() {
+            let client =
+                build_single_client(server.connection_info(), &server.tls_paths, false).unwrap();
+            counters.push(
+                client
+                    .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let name = name.map(|name| format!("name={name}"));
+        let mut count = 0;
+        for _ in 0..20 {
+            count = 0;
+            for conn in counters.iter_mut() {
+                let list: String = cmd("CLIENT").arg("LIST").query_async(conn).await.unwrap();
+                count += list
+                    .lines()
+                    .filter(|line| {
+                        // `flags=N`: a normal client, not a replication link; `cmd=client|list`:
+                        // the counter's own connection.
+                        let counted =
+                            line.contains(" flags=N ") && !line.contains(" cmd=client|list");
+                        match &name {
+                            Some(name) => counted && line.split(' ').any(|field| field == name),
+                            None => counted,
+                        }
+                    })
+                    .count();
+            }
+            if count == expected {
+                break;
+            }
+            sleep(Duration::from_millis(100).into()).await;
+        }
+        count
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_keeps_one_connection_per_node() {
+        let cluster = TestClusterContext::new_with_cluster_client_builder(
+            6,
+            1,
+            |builder| builder.disable_management_connections(true),
+            false,
+        );
+        block_on_all(async move {
+            let mut connection = cluster.async_connection(None).await;
+            let _: () = connection.set("disable-management", "1").await?;
+            assert_eq!(wait_for_connections(&cluster, None, 6).await, 6);
+            assert_eq!(
+                wait_for_connections(&cluster, Some(MANAGEMENT_CONN_NAME), 0).await,
+                0
+            );
+            Ok::<_, RedisError>(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_checks_topology_during_blocking_command() {
+        let cluster = TestClusterContext::new_with_cluster_client_builder(
+            3,
+            0,
+            |builder| {
+                builder
+                    .disable_management_connections(true)
+                    .periodic_topology_checks(Duration::from_millis(100))
+                    .connection_timeout(Duration::from_millis(200))
+                    .response_timeout(Duration::from_secs(30))
+            },
+            false,
+        );
+        block_on_all(async move {
+            let connection = cluster.async_connection(None).await;
+            async fn topology_queries(env: &TestClusterContext) -> u64 {
+                let mut calls = 0;
+                for server in env.cluster.iter_servers() {
+                    let client =
+                        build_single_client(server.connection_info(), &server.tls_paths, false)
+                            .unwrap();
+                    let mut conn = client
+                        .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                        .await
+                        .unwrap();
+                    let stats: String = cmd("INFO")
+                        .arg("commandstats")
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap();
+                    calls += stats
+                        .lines()
+                        .filter(|line| line.starts_with("cmdstat_cluster|slots:calls="))
+                        .filter_map(|line| {
+                            line["cmdstat_cluster|slots:calls=".len()..]
+                                .split(',')
+                                .next()
+                        })
+                        .filter_map(|calls| calls.parse::<u64>().ok())
+                        .sum::<u64>();
+                }
+                calls
+            }
+            // The blocked node gets one query per check that picks it; it must time out instead of
+            // stalling the periodic checks behind the BLPOP.
+            let mut blocked = connection.clone();
+            let blpop = async move { blocked.blpop::<_, Vec<String>>("blocking-key", 0.0).await };
+            let checks = async {
+                sleep(Duration::from_millis(300).into()).await;
+                let before = topology_queries(&cluster).await;
+                sleep(Duration::from_secs(4).into()).await;
+                let after = topology_queries(&cluster).await;
+                let mut pusher = cluster.async_connection(None).await;
+                let _: () = pusher.lpush("blocking-key", "unblocked").await.unwrap();
+                after - before
+            };
+            let (popped, answered_queries) = futures::join!(blpop, checks);
+            assert_eq!(
+                popped?,
+                vec!["blocking-key".to_string(), "unblocked".to_string()]
+            );
+            assert!(
+                answered_queries >= 10,
+                "periodic topology checks stalled: {answered_queries} queries answered in 4 s"
+            );
+            Ok::<_, RedisError>(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_failover() {
+        block_on_all(async move {
+            let env = TestClusterContext::new_with_cluster_client_builder(
+                6,
+                1,
+                |builder| builder.disable_management_connections(true),
+                false,
+            );
+            test_failover(&env, 10, 123, false).await;
+            Ok::<_, RedisError>(())
+        })
+        .unwrap()
+    }
+
     async fn do_failover(
         redis: &mut redis::aio::MultiplexedConnection,
     ) -> Result<(), anyhow::Error> {

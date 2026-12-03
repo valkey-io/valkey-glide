@@ -5472,10 +5472,30 @@ where
         };
     };
 
+    // A user connection can hold a blocking command (BLPOP key 0) for as long as it likes, and a
+    // topology query sent on it waits behind that command. Bound the query so the check finishes
+    // with the nodes that answer; a timed-out query does not count as a failed connection.
+    let query_timeout = inner.get_cluster_param(|p| {
+        p.disable_management_connections
+            .then_some(p.connection_timeout)
+    });
     let topology_join_results =
         futures::future::join_all(requested_nodes.into_iter().map(|(addr, conn)| async move {
             let mut conn: C = conn.await;
-            let res = conn.req_packed_command(&slot_cmd()).await;
+            let slots_cmd = slot_cmd();
+            let query = conn.req_packed_command(&slots_cmd);
+            let res = match query_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, query)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "topology query timed out",
+                        )
+                        .into())
+                    }),
+                None => query.await,
+            };
             (addr, res)
         }))
         .await;
