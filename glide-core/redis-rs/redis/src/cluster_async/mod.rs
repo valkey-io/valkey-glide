@@ -378,7 +378,7 @@ where
             })
     }
 
-    /// Send a command to the given `routing`. If `routing` is [None], it will be computed from `cmd`.
+    /// Send a command to the given `routing`.
     pub async fn route_command(
         &mut self,
         cmd: &Cmd,
