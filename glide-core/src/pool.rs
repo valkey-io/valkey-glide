@@ -2459,11 +2459,11 @@ pub(crate) mod scope_pool_tests {
             for attempt in 1..=ATTEMPTS {
                 let mut server = spawn();
                 let addr = SocketAddr::new(host, server.port);
-                match server.wait_for_owner(addr).await {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                match server.wait_for_owner(addr, deadline).await {
                     Ok(()) => return Ok(server),
                     Err(problem) => {
-                        let log = std::fs::read_to_string(server.log.path())
-                            .expect("read Redis startup log");
+                        let log = server.failure_log(&problem, deadline).await;
                         let collision = matches!(problem, StartupFailure::WrongOwner(_))
                             || log.contains("Address already in use");
                         if !collision || attempt == ATTEMPTS {
@@ -2480,9 +2480,34 @@ pub(crate) mod scope_pool_tests {
             unreachable!("the last failed startup attempt returns an error")
         }
 
-        async fn wait_for_owner(&mut self, addr: SocketAddr) -> Result<(), StartupFailure> {
+        async fn failure_log(
+            &mut self,
+            problem: &StartupFailure,
+            deadline: tokio::time::Instant,
+        ) -> String {
+            use tokio::time::{Duration, Instant, sleep_until};
+
+            // A foreign server can reject the probe before our child reports its bind failure.
+            if matches!(problem, StartupFailure::Probe(_)) {
+                while Instant::now() < deadline
+                    && self
+                        .child
+                        .try_wait()
+                        .expect("check Redis child status")
+                        .is_none()
+                {
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+                }
+            }
+            std::fs::read_to_string(self.log.path()).expect("read Redis startup log")
+        }
+
+        async fn wait_for_owner(
+            &mut self,
+            addr: SocketAddr,
+            deadline: tokio::time::Instant,
+        ) -> Result<(), StartupFailure> {
             use tokio::time::{Duration, Instant, sleep, timeout_at};
-            let deadline = Instant::now() + Duration::from_secs(5);
             let client = redis::Client::open(format!("redis://{addr}")).unwrap();
             loop {
                 if let Some(status) = self.child.try_wait().expect("check Redis child status") {
@@ -2593,6 +2618,47 @@ pub(crate) mod scope_pool_tests {
             .unwrap();
             assert_eq!(attempts, 2);
             assert_ne!(server.port, owner.port);
+        }
+
+        #[tokio::test]
+        async fn noauth_before_child_bind_preserves_collision_diagnostic() {
+            use tokio::time::{Duration, Instant};
+
+            let owner = TestServer::start().await;
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, owner.port));
+            let mut connection = redis::Client::open(format!("redis://{addr}"))
+                .unwrap()
+                .get_multiplexed_async_connection(Default::default())
+                .await
+                .unwrap();
+            redis::cmd("CONFIG")
+                .arg("SET")
+                .arg("requirepass")
+                .arg("fixture-password")
+                .query_async::<_, ()>(&mut connection)
+                .await
+                .unwrap();
+
+            // Redis reads its configuration from stdin before attempting to bind.
+            // Holding the pipe open forces the foreign server to answer the probe first.
+            let mut child = TestServer::spawn(
+                addr,
+                Command::new("redis-server").arg("-").stdin(Stdio::piped()),
+            );
+            let config = child.child.stdin.take().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let failure = child.wait_for_owner(addr, deadline).await.unwrap_err();
+            assert!(
+                matches!(&failure, StartupFailure::Probe(err) if err.code() == Some("NOAUTH")),
+                "{failure}"
+            );
+            assert!(child.child.try_wait().unwrap().is_none());
+
+            let (log, ()) = tokio::join!(biased;
+                child.failure_log(&failure, deadline),
+                async { drop(config) },
+            );
+            assert!(log.contains("Address already in use"), "{failure}\n{log}");
         }
 
         #[tokio::test]
