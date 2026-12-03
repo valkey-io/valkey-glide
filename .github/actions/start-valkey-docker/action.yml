@@ -57,13 +57,21 @@ runs:
           run: |
               echo "=== Starting standalone Valkey server with modules on port 6389 ==="
 
+              CONF_DIR="${RUNNER_TEMP:-/tmp}/valkey-modules-conf"
+              mkdir -p "$CONF_DIR"
+              STANDALONE_CONF="${CONF_DIR}/standalone.conf"
+              {
+                echo "port 6389"
+                echo "bind 127.0.0.1 -::1"
+                echo "protected-mode no"
+                echo "save \"\""
+                echo "enable-debug-command yes"
+                echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
+              } > "$STANDALONE_CONF"
+
               docker run -d --name valkey-modules-standalone --network host \
-                "$IMAGE" valkey-server \
-                --port 6389 \
-                --bind 127.0.0.1 -::1 \
-                --enable-debug-command yes \
-                --protected-mode no \
-                --save ""
+                -v "${STANDALONE_CONF}:/tmp/valkey.conf" \
+                "$IMAGE" valkey-server /tmp/valkey.conf
 
               # Wait for ready
               READY=false
@@ -96,24 +104,30 @@ runs:
               echo "=== Starting Valkey cluster with modules on ports ${PORT_START}-${PORT_END} ==="
 
               MAJOR=$(echo "$ENGINE_VERSION" | cut -d. -f1)
-              EXTRA_ARGS=""
-              if [ "$MAJOR" -ge 9 ]; then
-                EXTRA_ARGS="--cluster-databases 16"
-              fi
+              CONF_DIR="${RUNNER_TEMP:-/tmp}/valkey-modules-conf"
+              mkdir -p "$CONF_DIR"
 
               for port in $(seq $PORT_START $PORT_END); do
+                NODE_CONF="${CONF_DIR}/cluster-${port}.conf"
+                {
+                  echo "port ${port}"
+                  echo "bind 127.0.0.1 -::1"
+                  echo "protected-mode no"
+                  echo "save \"\""
+                  echo "enable-debug-command yes"
+                  echo "cluster-enabled yes"
+                  echo "cluster-config-file nodes-${port}.conf"
+                  echo "cluster-node-timeout 5000"
+                  echo "appendonly no"
+                  if [ "$MAJOR" -ge 9 ]; then
+                    echo "cluster-databases 16"
+                  fi
+                  echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
+                } > "$NODE_CONF"
+
                 docker run -d --name "valkey-modules-cluster-${port}" --network host \
-                  "$IMAGE" valkey-server \
-                  --port "$port" \
-                  --bind 127.0.0.1 -::1 \
-                  --cluster-enabled yes \
-                  --cluster-config-file "nodes-${port}.conf" \
-                  --cluster-node-timeout 5000 \
-                  --appendonly no \
-                  --protected-mode no \
-                  --enable-debug-command yes \
-                  --save "" \
-                  $EXTRA_ARGS
+                  -v "${NODE_CONF}:/tmp/valkey.conf" \
+                  "$IMAGE" valkey-server /tmp/valkey.conf
               done
 
               # Wait for all nodes
