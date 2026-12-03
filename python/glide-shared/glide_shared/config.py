@@ -718,17 +718,17 @@ class SlotsRefreshRateLimit:
 
     Throttled refreshes are the periodic topology checks and the refreshes that request errors
     trigger, for example after a node leaves the cluster. A throttled refresh that comes within
-    `interval_ms`, plus a random jitter of up to `max_jitter_ms`, of the previous refresh is skipped.
-    Until the next refresh runs, the client keeps routing to the slot owners it knows, including a
-    removed node.
+    `interval_ms`, plus a random jitter of up to `max_jitter_ms`, of the end of the previous
+    refresh is skipped. Until the next refresh runs, the client keeps routing to the slot owners it
+    knows, including a removed node.
 
     A shorter interval notices a removed node sooner, but every client queries the cluster topology
     more often while nodes fail or move. Keep a non-zero jitter when many clients connect to the
     same cluster. If not set, the client uses 15 seconds plus up to 15 seconds of jitter.
 
     Attributes:
-        interval_ms (int): The minimum time in milliseconds between two throttled slot refreshes.
-            Must be at least 1000.
+        interval_ms (int): The minimum time in milliseconds from the end of one slot refresh to
+            the start of the next throttled one. Must be at least 1000.
         max_jitter_ms (int): The upper bound in milliseconds of the random jitter added to
             `interval_ms`. Defaults to 0.
     """

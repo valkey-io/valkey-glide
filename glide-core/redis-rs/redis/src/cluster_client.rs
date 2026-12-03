@@ -104,7 +104,8 @@ impl RetryParams {
 ///
 /// # Fields
 ///
-/// * `interval_duration`: The minimum duration to wait between consecutive slot refresh operations.
+/// * `interval_duration`: The minimum duration from the end of a slot refresh attempt to the start
+///   of the next throttled slot refresh.
 /// * `max_jitter_milli`: The maximum jitter in milliseconds to add to the interval duration.
 #[cfg(feature = "cluster-async")]
 #[derive(Clone, Copy)]
@@ -553,7 +554,8 @@ impl ClusterClientBuilder {
     ///
     /// # Parameters
     ///
-    /// * `interval_duration`: The minimum duration to wait between consecutive slot refresh operations.
+    /// * `interval_duration`: The minimum duration from the end of a slot refresh attempt to the
+    ///   start of the next throttled slot refresh.
     /// * `max_jitter_milli`: The maximum jitter in milliseconds to add to the interval duration.
     ///
     /// # Defaults

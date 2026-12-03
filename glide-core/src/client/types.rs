@@ -221,8 +221,9 @@ impl std::fmt::Debug for IamAuthenticationConfig {
 }
 
 /// The smallest accepted [`SlotsRefreshRateLimit::interval_ms`]. While slot refreshes keep
-/// failing, the cluster connection starts a new throttled refresh as soon as one fails, so the
-/// limit is what spaces those attempts out.
+/// failing, the cluster connection starts a new throttled refresh as soon as one fails. The
+/// interval counts from the end of the failed attempt, so the limit is what spaces those
+/// refreshes out, however long each attempt takes.
 pub const MIN_SLOTS_REFRESH_INTERVAL_MS: u64 = 1000;
 
 /// How often a cluster client may run a throttled slot refresh: the periodic topology checks and
@@ -230,7 +231,8 @@ pub const MIN_SLOTS_REFRESH_INTERVAL_MS: u64 = 1000;
 /// default (`DEFAULT_SLOTS_REFRESH_WAIT_DURATION` plus up to `DEFAULT_SLOTS_REFRESH_MAX_JITTER_MILLI`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotsRefreshRateLimit {
-    /// A throttled refresh within this many milliseconds of the previous refresh is skipped.
+    /// A throttled refresh within this many milliseconds of the end of the previous refresh
+    /// attempt is skipped.
     pub interval_ms: u64,
     /// Upper bound of the random jitter, in milliseconds, added to `interval_ms` on each check.
     pub max_jitter_ms: u64,

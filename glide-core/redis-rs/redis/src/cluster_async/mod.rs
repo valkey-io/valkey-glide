@@ -3187,12 +3187,19 @@ where
         curr_retry: usize,
         trigger: SlotRefreshTrigger,
     ) -> RedisResult<()> {
-        // Update the slot refresh last run timestamp
-        let now = SystemTime::now();
-        let mut last_run_wlock = inner.slot_refresh_state.last_run.write().await;
-        *last_run_wlock = Some(now);
-        drop(last_run_wlock);
-        Self::refresh_slots_inner(inner, curr_retry, trigger).await
+        // Stamp the start too, so an attempt that is cancelled before it ends still counts.
+        Self::update_slot_refresh_last_run(&inner).await;
+        let result = Self::refresh_slots_inner(inner.clone(), curr_retry, trigger).await;
+        // The throttle measures its interval from this stamp. When a refresh fails,
+        // `poll_recover` starts a throttled one at once; measured from the start of a slow
+        // failed attempt, the interval could already be over, and the client would keep
+        // refreshing back to back for as long as refreshes fail.
+        Self::update_slot_refresh_last_run(&inner).await;
+        result
+    }
+
+    async fn update_slot_refresh_last_run(inner: &InnerCore<C>) {
+        *inner.slot_refresh_state.last_run.write().await = Some(SystemTime::now());
     }
 
     // Query a node to discover slot-> master mappings

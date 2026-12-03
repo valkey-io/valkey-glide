@@ -4633,6 +4633,98 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_refresh_slots_rate_limiter_waits_after_slow_failed_refresh() {
+        // A MOVED reply starts a throttled slot refresh whose CLUSTER SLOTS calls answer slower
+        // than the rate limit interval and then fail. When the refresh call fails, `poll_recover`
+        // starts a new throttled refresh at once. The interval counts from the end of the last
+        // failed attempt, so the throttle skips that refresh and no further attempt starts. If it
+        // counted from the start of the attempt, the client would refresh back to back for as
+        // long as the replies keep failing.
+        let name = "test_async_cluster_refresh_slots_rate_limiter_waits_after_slow_failed_refresh";
+        let interval = Duration::from_millis(100);
+        let slow_reply = Duration::from_millis(150);
+        let started = atomic::AtomicBool::new(false);
+        let moved_sent = atomic::AtomicBool::new(false);
+        let refresh_attempts = Arc::new(atomic::AtomicUsize::new(0));
+        let refresh_attempts_cloned = refresh_attempts.clone();
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .slots_refresh_rate_limit(interval, 0),
+            name,
+            move |cmd: &[u8], port| {
+                if !started.load(atomic::Ordering::SeqCst) {
+                    respond_startup_two_nodes(name, cmd)?;
+                }
+                started.store(true, atomic::Ordering::SeqCst);
+
+                if contains_slice(cmd, b"PING") || contains_slice(cmd, b"SETNAME") {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    // Every attempt queries both nodes, so the calls to one node count the attempts.
+                    if port == 6379 {
+                        refresh_attempts_cloned.fetch_add(1, atomic::Ordering::SeqCst);
+                    }
+                    std::thread::sleep(slow_reply);
+                    return Err(Err(RedisError::from((
+                        ErrorKind::ResponseError,
+                        "slow CLUSTER SLOTS failure",
+                    ))));
+                }
+                if !moved_sent.swap(true, atomic::Ordering::SeqCst) {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 123 {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::BulkString(b"123".to_vec().into())))
+            },
+        );
+
+        runtime.block_on(async move {
+            // Give the throttle time to allow a refresh after the one made while connecting.
+            tokio::time::sleep(interval * 2).await;
+            let mut get_connection = connection.clone();
+            let get = tokio::spawn(async move {
+                cmd("GET")
+                    .arg("test")
+                    .query_async::<_, Option<i32>>(&mut get_connection)
+                    .await
+            });
+
+            let attempts_per_call = DEFAULT_NUMBER_OF_REFRESH_SLOTS_RETRIES + 1;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while refresh_attempts.load(atomic::Ordering::SeqCst) < attempts_per_call {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the refresh call made {} attempts, expected {attempts_per_call}",
+                    refresh_attempts.load(atomic::Ordering::SeqCst)
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // The last attempt takes two slow replies. A back-to-back refresh call would start
+            // right after it fails.
+            tokio::time::sleep(slow_reply * 2 + Duration::from_secs(1)).await;
+            assert_eq!(
+                refresh_attempts.load(atomic::Ordering::SeqCst),
+                attempts_per_call,
+                "a new refresh call started right after the failed one"
+            );
+
+            let res = tokio::time::timeout(Duration::from_secs(5), get)
+                .await
+                .expect("GET did not finish after the failed refresh")
+                .unwrap();
+            assert_eq!(res, Ok(Some(123)));
+        });
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_ask_redirect() {
         let name = "test_async_cluster_ask_redirect";
         let completed = Arc::new(AtomicI32::new(0));
