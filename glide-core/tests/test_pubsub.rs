@@ -460,7 +460,7 @@ fn test_all_subscription_types_survive_different_slot_migrations() {
             tokio::time::sleep(MIGRATION_DELAY).await;
         }
 
-        wait_for_subscriptions_to_move(
+        let moved = wait_for_subscriptions_to_move(
             &setup,
             &subs_before,
             &[
@@ -471,6 +471,10 @@ fn test_all_subscription_types_survive_different_slot_migrations() {
             MOVE_TIMEOUT,
         )
         .await;
+        assert!(
+            moved,
+            "All subscriptions should be re-established on their new nodes"
+        );
 
         let subs_after = setup.get_subscriptions_by_address();
 
@@ -599,31 +603,6 @@ fn test_all_subscription_types_survive_failover() {
         )
         .await;
         assert!(moved, "Subscriptions should move to the new primary");
-
-        wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Exact,
-            &HashSet::from([exact_channel.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
-        )
-        .await;
-        wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Pattern,
-            &HashSet::from([pattern.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
-        )
-        .await;
-        wait_for_pubsub_state(
-            &setup.synchronizer,
-            PubSubSubscriptionKind::Sharded,
-            &HashSet::from([sharded_channel.clone()]),
-            true,
-            RESUBSCRIPTION_TIMEOUT,
-        )
-        .await;
 
         let subs_after = setup.get_subscriptions_by_address();
 
