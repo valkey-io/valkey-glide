@@ -4,6 +4,7 @@
 
 ### Features
 
+* Java: `disableManagementConnections` cluster option to open one connection per node ([#7997](https://github.com/valkey-io/valkey-glide/pull/7997))
 * Core: `disable_management_connections` connection option: one connection per cluster node, with bounded topology queries over it ([#7995](https://github.com/valkey-io/valkey-glide/pull/7995))
 * FFI, Go, Java, Node, Python: expose the `search_coordinator` connection option to spread `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` across cluster shards ([#7907](https://github.com/valkey-io/valkey-glide/pull/7907))
 * Core: opt-in per-node results for multi-node commands ([#7751](https://github.com/valkey-io/valkey-glide/pull/7751))
