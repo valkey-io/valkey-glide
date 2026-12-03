@@ -106,10 +106,11 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets information and statistics about the server from all primary nodes, as each node's reply
      * or error. A failed node maps to a GlideException: TimeoutException, ConnectionException or
-     * RequestException. A node that fails or does not answer in time maps to its error instead of
-     * failing the call, even when every node fails. The call itself fails if the client has no
-     * connection to any target node, or if the map is not ready within the request timeout plus a
-     * small margin.
+     * RequestException. Each target node maps to its reply, or to its error if it fails or does not
+     * answer before the request timeout. If every connected node fails, you still get the map, with
+     * an error in every entry. The call itself fails when the client has no connection to any target
+     * node, or when the client is too busy to return the map within the request timeout plus a small
+     * margin.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @return A map from each node address to its reply <code>String</code>, or to its error.
@@ -119,10 +120,11 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets information and statistics about the server from all primaries or all nodes, as each
      * node's reply or error. A failed node maps to a GlideException: TimeoutException,
-     * ConnectionException or RequestException. A node that fails or does not answer in time maps to
-     * its error instead of failing the call, even when every node fails. The call itself fails if the
-     * client has no connection to any target node, or if the map is not ready within the request
-     * timeout plus a small margin.
+     * ConnectionException or RequestException. Each target node maps to its reply, or to its error if
+     * it fails or does not answer before the request timeout. If every connected node fails, you
+     * still get the map, with an error in every entry. The call itself fails when the client has no
+     * connection to any target node, or when the client is too busy to return the map within the
+     * request timeout plus a small margin.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
@@ -132,10 +134,11 @@ public interface ServerManagementClusterCommands {
 
     /**
      * Gets the requested sections from all primary nodes, as each node's reply or error. A failed
-     * node maps to a GlideException: TimeoutException, ConnectionException or RequestException. A
-     * node that fails or does not answer in time maps to its error instead of failing the call, even
-     * when every node fails. The call itself fails if the client has no connection to any target
-     * node, or if the map is not ready within the request timeout plus a small margin.
+     * node maps to a GlideException: TimeoutException, ConnectionException or RequestException. Each
+     * target node maps to its reply, or to its error if it fails or does not answer before the
+     * request timeout. If every connected node fails, you still get the map, with an error in every
+     * entry. The call itself fails when the client has no connection to any target node, or when the
+     * client is too busy to return the map within the request timeout plus a small margin.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
@@ -146,10 +149,11 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets the requested sections from all primaries or all nodes, as each node's reply or error. A
      * failed node maps to a GlideException: TimeoutException, ConnectionException or
-     * RequestException. A node that fails or does not answer in time maps to its error instead of
-     * failing the call, even when every node fails. The call itself fails if the client has no
-     * connection to any target node, or if the map is not ready within the request timeout plus a
-     * small margin.
+     * RequestException. Each target node maps to its reply, or to its error if it fails or does not
+     * answer before the request timeout. If every connected node fails, you still get the map, with
+     * an error in every entry. The call itself fails when the client has no connection to any target
+     * node, or when the client is too busy to return the map within the request timeout plus a small
+     * margin.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
