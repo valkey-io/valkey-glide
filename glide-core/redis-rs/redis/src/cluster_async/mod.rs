@@ -388,8 +388,9 @@ where
                     if let Some(span) = cmd.span() {
                         set_routed_node_on_span(&span, &address);
                     }
-                    cmd.watchdog_phase
-                        .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
+                    // The caller's `Cmd` is not marked as sent: on the driver path the phase is
+                    // recorded on the driver's own copy, and callers rely on their `Cmd` keeping
+                    // the phase and retry count that `send_command` reset it to.
                     match conn.req_packed_command(cmd).await {
                         Ok(value) => return Ok(value),
                         Err(err) => {
