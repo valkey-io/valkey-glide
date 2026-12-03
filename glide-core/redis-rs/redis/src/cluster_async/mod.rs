@@ -1758,7 +1758,20 @@ where
         let mut this = self.as_mut().project();
         // If the sender is closed, the caller is no longer waiting for the reply, and it is ambiguous
         // whether they expect the side-effect of the request to happen or not.
-        if this.request.is_none() || this.request.as_ref().unwrap().sender.is_closed() {
+        let Some(request) = this.request.as_mut() else {
+            return Poll::Ready(Next::Done);
+        };
+        // Only its sub-requests wake a multi-node request, so it also asks to be woken when the
+        // caller gives up. Then it drops their receivers, so that they stop and a sub-request is
+        // not retried after the caller saw the command time out.
+        let caller_gone = match request.info.cmd {
+            CmdArg::Cmd {
+                routing: InternalRoutingInfo::MultiNode(_),
+                ..
+            } => request.sender.poll_closed(cx).is_ready(),
+            _ => request.sender.is_closed(),
+        };
+        if caller_gone {
             return Poll::Ready(Next::Done);
         }
         let future = match this.future.as_mut().project() {
@@ -3647,14 +3660,21 @@ where
     ) -> OperationResult {
         log_trace_lazy!("cluster", "execute_on_multiple_nodes");
 
-        // An `Err` item is a target with no connection, keyed by its address when known.
+        fn by_connection<C>(
+            (address, conn): ConnectionAndAddress<ConnectionFuture<C>>,
+        ) -> (String, InternalSingleNodeRouting<C>) {
+            (
+                address.clone(),
+                InternalSingleNodeRouting::Connection { address, conn },
+            )
+        }
+
+        // An `Ok` item is a target and the address its reply is keyed by. An `Err` item is a
+        // target with no connection, keyed by its address when known.
         #[allow(clippy::type_complexity)]
         fn into_channels<C>(
             iterator: impl Iterator<
-                Item = Result<
-                    (Arc<Cmd>, ConnectionAndAddress<ConnectionFuture<C>>),
-                    Option<String>,
-                >,
+                Item = Result<(Arc<Cmd>, (String, InternalSingleNodeRouting<C>)), Option<String>>,
             >,
         ) -> (
             Vec<(Option<String>, Receiver<Result<Response, RedisError>>)>,
@@ -3664,19 +3684,15 @@ where
                 .map(|item| {
                     let (sender, receiver) = oneshot::channel();
                     match item {
-                        Ok((cmd, (address, conn))) => (
-                            (Some(address.clone()), receiver),
+                        Ok((cmd, (address, routing))) => (
+                            (Some(address), receiver),
                             Some(PendingRequest {
                                 retry: 0,
                                 sender,
                                 info: RequestInfo {
                                     cmd: CmdArg::Cmd {
                                         cmd,
-                                        routing: InternalSingleNodeRouting::Connection {
-                                            address,
-                                            conn,
-                                        }
-                                        .into(),
+                                        routing: routing.into(),
                                         fan_out_deadline: None,
                                     },
                                 },
@@ -3730,19 +3746,19 @@ where
                     into_channels(
                         connections
                             .into_iter()
-                            .map(|tuple| Ok((cmd.clone(), tuple)))
+                            .map(|tuple| Ok((cmd.clone(), by_connection(tuple))))
                             .chain(unconnected.into_iter().map(|address| Err(Some(address)))),
                     )
                 }
                 MultipleNodeRoutingInfo::AllNodes => into_channels(
                     connections_container
                         .all_node_connections()
-                        .map(|tuple| Ok((cmd.clone(), tuple))),
+                        .map(|tuple| Ok((cmd.clone(), by_connection(tuple)))),
                 ),
                 MultipleNodeRoutingInfo::AllMasters => into_channels(
                     connections_container
                         .all_primary_connections()
-                        .map(|tuple| Ok((cmd.clone(), tuple))),
+                        .map(|tuple| Ok((cmd.clone(), by_connection(tuple)))),
                 ),
                 MultipleNodeRoutingInfo::MultiSlot((slots, _)) => {
                     // multi_shard never emits an empty slots vec, so an empty
@@ -3759,22 +3775,42 @@ where
                                 .into(),
                         ));
                     }
+                    // Each sub-command is routed by its slot, as a single-key command is. When
+                    // the slot has no connected owner, it waits for a reconnect to the owner
+                    // that is in progress, then goes to a random node, whose MOVED reply updates
+                    // the slot map without a throttled slot refresh (#7950).
+                    // `aggregate_resolved_results` keys replies by node only with no response
+                    // policy or a special one; such a reply is keyed by the slot's primary, or
+                    // by an empty address when no node owns the slot.
+                    let keyed_by_node =
+                        matches!(response_policy, None | Some(ResponsePolicy::Special));
                     into_channels(slots.iter().map(|(route, indices)| {
-                        connections_container
-                            .connection_for_route(route)
-                            .map(|tuple| {
-                                let new_cmd =
-                                    crate::cluster_routing::command_for_multi_slot_indices(
-                                        cmd.as_ref(),
-                                        indices.iter(),
-                                    );
-                                (Arc::new(new_cmd), tuple)
-                            })
-                            .ok_or(None)
+                        let address = if keyed_by_node {
+                            connections_container
+                                .address_for_route(route)
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let new_cmd = crate::cluster_routing::command_for_multi_slot_indices(
+                            cmd.as_ref(),
+                            indices.iter(),
+                        );
+                        Ok((
+                            Arc::new(new_cmd),
+                            (address, InternalSingleNodeRouting::SpecificNode(*route)),
+                        ))
                     }))
                 }
             };
         }
+        // The sub-commands of a multi-slot command have already retried on their own, so the
+        // command is not retried again, as a scan is not.
+        let target = if matches!(routing, MultipleNodeRoutingInfo::MultiSlot(_)) {
+            OperationTarget::FatalError
+        } else {
+            OperationTarget::FanOut
+        };
         for request in requests.into_iter().flatten() {
             let _ = core.pending_requests_tx.send(request);
         }
@@ -3801,9 +3837,7 @@ where
         } else {
             Self::aggregate_results(receivers, routing, response_policy).await
         };
-        result
-            .map(Response::Single)
-            .map_err(|err| (OperationTarget::FanOut, err))
+        result.map(Response::Single).map_err(|err| (target, err))
     }
 
     pub(crate) async fn try_cmd_request(
