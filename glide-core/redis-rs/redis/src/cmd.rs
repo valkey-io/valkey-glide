@@ -1016,11 +1016,6 @@ impl Cmd {
         self.asking
     }
 
-    /// Mark this command as blocking (e.g. XREAD BLOCK, BLPOP). Blocking
-    /// commands intentionally wait for a server event and thus have long
-    /// response times; the pipeline layer suppresses its response-wait warning
-    /// for these commands to avoid spurious noise.
-    #[inline]
     /// Marks the command as bounded by its caller: the caller fails it once its own
     /// deadline passes and drops the request. A multiplexed connection then waits for the
     /// reply without arming a timer of its own (one timer-wheel insert and cancel per
@@ -1036,6 +1031,11 @@ impl Cmd {
         self.deadline_enforced_by_caller
     }
 
+    /// Mark this command as blocking (e.g. XREAD BLOCK, BLPOP). Blocking
+    /// commands intentionally wait for a server event and thus have long
+    /// response times; the pipeline layer suppresses its response-wait warning
+    /// for these commands to avoid spurious noise.
+    #[inline]
     pub fn set_is_blocking(&mut self, blocking: bool) -> &mut Cmd {
         self.is_blocking = blocking;
         self
