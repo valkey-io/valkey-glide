@@ -7,15 +7,14 @@ import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.ExecAbortException;
 import glide.api.models.exceptions.RequestException;
 import glide.api.models.exceptions.TimeoutException;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Async registry for correlating native callbacks with Java {@link CompletableFuture}s.
@@ -25,13 +24,15 @@ import java.util.concurrent.atomic.AtomicLong;
  * <ul>
  *   <li>Maintain a thread-safe mapping from correlation id to the original future
  *   <li>Enforce per-client max inflight requests in Java (0 = defer to core default)
- *   <li>Schedule optional Java-side timeouts with cancellable tasks
+ *   <li>Enforce optional Java-side timeouts
  *   <li>Perform atomic cleanup on completion to avoid races and leaks
  * </ul>
  *
- * <p>Timeouts can be enforced at the Java layer (for immediate user feedback) or deferred to the
- * Rust core (when timeoutMillis = 0). Backpressure defaults and concurrency tuning are handled by
- * the Rust core.
+ * <p>Each request is one {@link Entry} in one map. Completion removes the entry and then completes
+ * the future, so no cleanup stage is attached to the future. Java-side timeouts are enforced by one
+ * daemon sweeper thread that scans the in-flight entries (bounded by the inflight limit) every 1-10
+ * ms, instead of one scheduled task per request. The Rust core enforces the same request timeout,
+ * so the Java check is a backstop that fires at most one sweep interval after the deadline.
  */
 public final class AsyncRegistry {
 
@@ -50,17 +51,49 @@ public final class AsyncRegistry {
     /** Suppressed disconnect log count since last emitted log */
     private static final AtomicLong suppressedDisconnectLogs = new AtomicLong(0);
 
-    /** Thread-safe storage for active futures. Using ConcurrentHashMap for lock-free operations. */
-    private static final ConcurrentHashMap<Long, CompletableFuture<Object>> activeFutures =
+    /**
+     * One record per in-flight request: the future, its registration time, its Java-side deadline and
+     * the inflight counter it holds.
+     */
+    private static final class Entry {
+        final CompletableFuture<Object> future;
+        final long registeredAtNanos;
+
+        /** {@link System#nanoTime()} deadline; meaningful only when {@link #hasDeadline}. */
+        final long deadlineNanos;
+
+        final boolean hasDeadline;
+
+        /** Inflight counter held by this request, or null when no Java-side limit applies. */
+        final AtomicInteger counter;
+
+        Entry(
+                CompletableFuture<Object> future,
+                long registeredAtNanos,
+                long timeoutMillis,
+                AtomicInteger counter) {
+            this.future = future;
+            this.registeredAtNanos = registeredAtNanos;
+            this.hasDeadline = timeoutMillis > 0;
+            this.deadlineNanos =
+                    hasDeadline ? registeredAtNanos + TimeUnit.MILLISECONDS.toNanos(timeoutMillis) : 0L;
+            this.counter = counter;
+        }
+
+        void release() {
+            if (counter != null) {
+                counter.decrementAndGet();
+            }
+        }
+    }
+
+    /** In-flight requests by correlation id. */
+    private static final ConcurrentHashMap<Long, Entry> activeFutures =
             new ConcurrentHashMap<>(estimateInitialCapacity());
 
-    /** Scheduled timeout tasks mapped by correlation ID for cancellation on completion. */
-    private static final ConcurrentHashMap<Long, ScheduledFuture<?>> timeoutTasks =
-            new ConcurrentHashMap<>();
-
     /**
-     * Per-client inflight request counters. Maps client handle to the number of active requests for
-     * that client.
+     * Per-client inflight request counters, keyed by the counter key. Read lock-free on the hot path;
+     * an entry is removed when its client closes ({@link #cleanupClient(long)}).
      */
     private static final ConcurrentHashMap<Long, AtomicInteger> clientInflightCounts =
             new ConcurrentHashMap<>();
@@ -68,27 +101,27 @@ public final class AsyncRegistry {
     /** Thread-safe ID generator for correlation IDs. */
     private static final AtomicLong nextId = new AtomicLong(1);
 
-    /** Registration timestamps for measuring elapsed time on errors. */
-    private static final ConcurrentHashMap<Long, Long> registrationTimestamps =
-            new ConcurrentHashMap<>();
-
     /**
      * Shutdown flag to prevent race conditions between register() and shutdown()/failAllWithError().
      * Once set to true, register() will return pre-failed futures instead of adding to the registry.
      */
     private static final AtomicBoolean isShutdown = new AtomicBoolean(false);
 
+    /** Longest and shortest sleep of the timeout sweeper between scans. */
+    private static final long MAX_SWEEP_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
+
+    private static final long MIN_SWEEP_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
+
     /**
-     * Single-threaded scheduler for timeout tasks. Uses a daemon thread so it won't prevent JVM
-     * shutdown. Tasks are cancellable via {@link ScheduledFuture#cancel(boolean)}.
+     * Sweep interval: a twentieth of the shortest Java-side timeout registered so far, clamped to [1
+     * ms, 10 ms].
      */
-    private static final ScheduledExecutorService timeoutScheduler =
-            Executors.newSingleThreadScheduledExecutor(
-                    r -> {
-                        Thread t = new Thread(r, "GlideTimeoutScheduler");
-                        t.setDaemon(true);
-                        return t;
-                    });
+    private static volatile long sweepIntervalNanos = MAX_SWEEP_INTERVAL_NANOS;
+
+    /** Daemon sweeper thread; started on the first registration that carries a timeout. */
+    private static volatile Thread timeoutSweeper;
+
+    private static final Object sweeperLock = new Object();
 
     private static final Thread shutdownHook =
             new Thread(AsyncRegistry::handleJvmShutdown, "AsyncRegistry-Shutdown");
@@ -110,10 +143,9 @@ public final class AsyncRegistry {
      * href="https://github.com/valkey-io/valkey-glide/issues/4809">#4809</a>).
      *
      * <p>Eager cleanup is unnecessary at JVM exit: all internal GLIDE threads (callback workers,
-     * tokio runtime, timeout scheduler, cleaner) are daemon threads, and native resources are
-     * reclaimed by the OS once the process terminates. Deterministic teardown remains available
-     * through the explicit {@link #shutdown()} method and {@link
-     * glide.internal.GlideCoreClient#close()}.
+     * tokio runtime, timeout sweeper, cleaner) are daemon threads, and native resources are reclaimed
+     * by the OS once the process terminates. Deterministic teardown remains available through the
+     * explicit {@link #shutdown()} method and {@link glide.internal.GlideCoreClient#close()}.
      */
     static void handleJvmShutdown() {
         // Intentionally a no-op: keep the client usable for concurrent user shutdown hooks.
@@ -189,126 +221,103 @@ public final class AsyncRegistry {
         }
 
         // Check shutdown flag before registering to prevent race conditions
-        // This ensures no futures are added after shutdown() starts clearing
         if (isShutdown.get()) {
             future.completeExceptionally(
                     new ClosingException("Client is shutting down, cannot register new requests"));
             return 0L; // Special ID indicating registration failed
         }
 
-        // Client-specific inflight limit check
-        // 0 means "use native/core defaults" - no limit enforcement in Java layer
-        if (maxInflightRequests > 0) {
-            enforceInflightLimit(counterKey, maxInflightRequests);
-        }
+        // Client-specific inflight limit check (0 = defer to native/core defaults)
+        AtomicInteger counter =
+                maxInflightRequests > 0 ? acquireInflight(counterKey, maxInflightRequests) : null;
 
         long correlationId = nextId.getAndIncrement();
 
-        // Store the original future
         @SuppressWarnings("unchecked")
         CompletableFuture<Object> originalFuture = (CompletableFuture<Object>) future;
-
-        // Store original future for completion by native code
-        activeFutures.put(correlationId, originalFuture);
-        registrationTimestamps.put(correlationId, System.nanoTime());
+        Entry entry = new Entry(originalFuture, System.nanoTime(), timeoutMillis, counter);
+        activeFutures.put(correlationId, entry);
 
         // Double-check shutdown flag after insertion to handle race with shutdown()
-        // If shutdown started between our first check and the put(), clean up and fail
         if (isShutdown.get()) {
-            activeFutures.remove(correlationId);
-            registrationTimestamps.remove(correlationId);
-            if (maxInflightRequests > 0) {
-                decrementInflightCount(counterKey);
+            if (activeFutures.remove(correlationId, entry)) {
+                entry.release();
             }
             future.completeExceptionally(
                     new ClosingException("Client is shutting down, cannot register new requests"));
             return 0L;
         }
 
-        // Schedule Java-side timeout if configured (0 = defer to Rust core timeout)
         if (timeoutMillis > 0) {
-            scheduleTimeout(correlationId, originalFuture, timeoutMillis);
+            ensureSweeper(timeoutMillis);
         }
-
-        // Set up cleanup on the original future
-        // This ensures proper resource cleanup when completed
-        setupCleanup(correlationId, originalFuture, maxInflightRequests, counterKey);
 
         return correlationId;
     }
 
-    /** Enforce per-client inflight limit, throwing RequestException if exceeded. */
-    private static void enforceInflightLimit(long clientHandle, int maxInflightRequests) {
-        clientInflightCounts.compute(
-                clientHandle,
-                (key, counter) -> {
-                    AtomicInteger value = counter != null ? counter : new AtomicInteger(0);
-                    if (value.incrementAndGet() > maxInflightRequests) {
-                        value.decrementAndGet();
-                        throw new RequestException("Client reached maximum inflight requests");
-                    }
-                    return value;
-                });
+    /** Take one inflight slot of the client's counter, throwing RequestException if none is left. */
+    private static AtomicInteger acquireInflight(long counterKey, int maxInflightRequests) {
+        AtomicInteger counter = clientInflightCounts.get(counterKey);
+        if (counter == null) {
+            counter = clientInflightCounts.computeIfAbsent(counterKey, k -> new AtomicInteger(0));
+        }
+        if (counter.incrementAndGet() > maxInflightRequests) {
+            counter.decrementAndGet();
+            throw new RequestException("Client reached maximum inflight requests");
+        }
+        return counter;
+    }
+
+    /** Start the timeout sweeper if needed and shorten its interval for short timeouts. */
+    private static void ensureSweeper(long timeoutMillis) {
+        long wanted =
+                Math.max(
+                        MIN_SWEEP_INTERVAL_NANOS,
+                        Math.min(MAX_SWEEP_INTERVAL_NANOS, TimeUnit.MILLISECONDS.toNanos(timeoutMillis) / 20));
+        if (wanted < sweepIntervalNanos) {
+            sweepIntervalNanos = wanted;
+        }
+        if (timeoutSweeper != null) {
+            return;
+        }
+        synchronized (sweeperLock) {
+            if (timeoutSweeper == null) {
+                Thread t = new Thread(AsyncRegistry::sweepLoop, "GlideTimeoutSweeper");
+                t.setDaemon(true);
+                t.start();
+                timeoutSweeper = t;
+            }
+        }
+    }
+
+    private static void sweepLoop() {
+        while (timeoutSweeper == Thread.currentThread()) {
+            LockSupport.parkNanos(sweepIntervalNanos);
+            sweepOnce(System.nanoTime());
+        }
     }
 
     /**
-     * Schedule a cancellable timeout task. If the request doesn't complete within timeoutMillis, the
-     * future is completed exceptionally with TimeoutException and the native layer is notified.
+     * Fail every entry past its deadline with a TimeoutException, and drop entries whose future was
+     * already completed by someone else (for example cancelled by the caller).
      */
-    private static void scheduleTimeout(
-            long correlationId, CompletableFuture<Object> future, long timeoutMillis) {
-        ScheduledFuture<?> task =
-                timeoutScheduler.schedule(
-                        () -> {
-                            timeoutTasks.remove(correlationId);
-                            if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
-                                GlideNativeBridge.markTimedOut(correlationId);
-                            }
-                        },
-                        timeoutMillis,
-                        TimeUnit.MILLISECONDS);
-        timeoutTasks.put(correlationId, task);
-    }
-
-    /**
-     * Set up cleanup handler for when the future completes (success, error, or timeout). Performs
-     * atomic cleanup to avoid races and leaks.
-     */
-    private static void setupCleanup(
-            long correlationId,
-            CompletableFuture<Object> future,
-            int maxInflightRequests,
-            long clientHandle) {
-        future.whenComplete(
-                (result, error) -> {
-                    // Atomic cleanup - no race conditions
-                    activeFutures.remove(correlationId);
-                    registrationTimestamps.remove(correlationId);
-
-                    // Cancel the timeout task if it hasn't fired yet
-                    // Using cancel(false) to avoid interrupting the scheduler thread
-                    ScheduledFuture<?> timeoutTask = timeoutTasks.remove(correlationId);
-                    if (timeoutTask != null) {
-                        timeoutTask.cancel(false);
+    static void sweepOnce(long nowNanos) {
+        for (Map.Entry<Long, Entry> me : activeFutures.entrySet()) {
+            Entry e = me.getValue();
+            if (e.future.isDone()) {
+                if (activeFutures.remove(me.getKey(), e)) {
+                    e.release();
+                }
+            } else if (e.hasDeadline && nowNanos - e.deadlineNanos >= 0) {
+                long id = me.getKey();
+                if (activeFutures.remove(id, e)) {
+                    e.release();
+                    if (e.future.completeExceptionally(new TimeoutException("Request timed out"))) {
+                        GlideNativeBridge.markTimedOut(id);
                     }
-
-                    // Decrement per-client counter if applicable
-                    if (maxInflightRequests > 0) {
-                        decrementInflightCount(clientHandle);
-                    }
-                });
-    }
-
-    /** Decrement inflight count for client, removing the entry when it reaches zero. */
-    private static void decrementInflightCount(long clientHandle) {
-        clientInflightCounts.computeIfPresent(
-                clientHandle,
-                (key, counter) -> {
-                    int remaining = counter.decrementAndGet();
-                    // Clean up the entry when no more inflight requests
-                    // to avoid leaking counters for inactive clients
-                    return remaining <= 0 ? null : counter;
-                });
+                }
+            }
+        }
     }
 
     /**
@@ -320,11 +329,12 @@ public final class AsyncRegistry {
      * @return true if completed, false if already done
      */
     public static boolean completeCallback(long correlationId, Object result) {
-        CompletableFuture<Object> future = activeFutures.get(correlationId);
-        // complete() returns false if already completed
-        // This prevents IllegalStateException from completing twice
-        // Note: cleanup happens automatically in whenComplete()
-        return future != null && future.complete(result);
+        Entry e = activeFutures.remove(correlationId);
+        if (e == null) {
+            return false;
+        }
+        e.release();
+        return e.future.complete(result);
     }
 
     /**
@@ -338,10 +348,11 @@ public final class AsyncRegistry {
      */
     public static boolean completeCallbackWithErrorCode(
             long correlationId, int errorTypeCode, String errorMessage) {
-        CompletableFuture<Object> future = activeFutures.get(correlationId);
-        if (future == null) {
+        Entry e = activeFutures.remove(correlationId);
+        if (e == null) {
             return false;
         }
+        e.release();
 
         String msg =
                 (errorMessage == null || errorMessage.trim().isEmpty())
@@ -350,26 +361,23 @@ public final class AsyncRegistry {
 
         // Log elapsed time for timeout and disconnect errors (rate-limited)
         if (errorTypeCode == 2 || errorTypeCode == 3) {
-            Long registeredAt = registrationTimestamps.get(correlationId);
-            if (registeredAt != null) {
-                long elapsedMs = (System.nanoTime() - registeredAt) / 1_000_000;
-                boolean isTimeout = errorTypeCode == 2;
-                AtomicLong lastLogRef = isTimeout ? lastTimeoutLogNs : lastDisconnectLogNs;
-                AtomicLong suppressedRef = isTimeout ? suppressedTimeoutLogs : suppressedDisconnectLogs;
-                String errorTypeName = isTimeout ? "Timeout" : "Disconnect";
+            long elapsedMs = (System.nanoTime() - e.registeredAtNanos) / 1_000_000;
+            boolean isTimeout = errorTypeCode == 2;
+            AtomicLong lastLogRef = isTimeout ? lastTimeoutLogNs : lastDisconnectLogNs;
+            AtomicLong suppressedRef = isTimeout ? suppressedTimeoutLogs : suppressedDisconnectLogs;
+            String errorTypeName = isTimeout ? "Timeout" : "Disconnect";
 
-                long now = System.nanoTime();
-                long lastLog = lastLogRef.get();
-                if (now - lastLog >= LOG_RATE_LIMIT_NS && lastLogRef.compareAndSet(lastLog, now)) {
-                    long suppressed = suppressedRef.getAndSet(0);
-                    String suffix = suppressed > 0 ? " (suppressed " + suppressed + " similar)" : "";
-                    Logger.log(
-                            Logger.Level.WARN,
-                            "AsyncRegistry",
-                            errorTypeName + " after " + elapsedMs + "ms: " + msg + suffix);
-                } else {
-                    suppressedRef.incrementAndGet();
-                }
+            long now = System.nanoTime();
+            long lastLog = lastLogRef.get();
+            if (now - lastLog >= LOG_RATE_LIMIT_NS && lastLogRef.compareAndSet(lastLog, now)) {
+                long suppressed = suppressedRef.getAndSet(0);
+                String suffix = suppressed > 0 ? " (suppressed " + suppressed + " similar)" : "";
+                Logger.log(
+                        Logger.Level.WARN,
+                        "AsyncRegistry",
+                        errorTypeName + " after " + elapsedMs + "ms: " + msg + suffix);
+            } else {
+                suppressedRef.incrementAndGet();
             }
         }
 
@@ -395,7 +403,7 @@ public final class AsyncRegistry {
                 break;
         }
 
-        return future.completeExceptionally(ex);
+        return e.future.completeExceptionally(ex);
     }
 
     /** Get current pending operation count. */
@@ -405,29 +413,31 @@ public final class AsyncRegistry {
 
     /**
      * Explicit, destructive shutdown cleanup - cancel all pending operations and stop the timeout
-     * scheduler. Sets the {@link #isShutdown} gate so no new requests are accepted afterward.
+     * sweeper. Sets the {@link #isShutdown} gate so no new requests are accepted afterward.
      *
      * <p>This is <em>not</em> wired to the automatic JVM shutdown hook (that path is intentionally
      * non-destructive; see {@link #handleJvmShutdown()}). Call this only when you want deterministic
      * teardown of the registry.
      */
     public static void shutdown() {
-        // Set shutdown flag first to prevent new registrations
-        // This must happen before any clearing to avoid race conditions
         isShutdown.set(true);
 
-        // Cancel timeout tasks without interrupting (they're just scheduled, not running)
-        timeoutTasks.values().forEach(task -> task.cancel(false));
-        timeoutTasks.clear();
-
         // Cancel user futures with interrupt (may be blocked waiting)
-        activeFutures.values().forEach(future -> future.cancel(true));
+        activeFutures.values().forEach(e -> e.future.cancel(true));
         activeFutures.clear();
-        registrationTimestamps.clear();
         clientInflightCounts.clear();
 
-        // Shutdown the timeout scheduler
-        timeoutScheduler.shutdownNow();
+        stopSweeper();
+    }
+
+    private static void stopSweeper() {
+        synchronized (sweeperLock) {
+            Thread t = timeoutSweeper;
+            timeoutSweeper = null;
+            if (t != null) {
+                LockSupport.unpark(t);
+            }
+        }
     }
 
     /**
@@ -438,20 +448,14 @@ public final class AsyncRegistry {
      * @param errorMessage description of the failure cause
      */
     public static void failAllWithError(String errorMessage) {
-        // Set shutdown flag first to prevent new registrations
-        // This must happen before any clearing to avoid race conditions
         isShutdown.set(true);
 
         String msg =
                 (errorMessage == null || errorMessage.isEmpty())
                         ? "Native callback infrastructure failed"
                         : errorMessage;
-        activeFutures.forEach((id, future) -> future.completeExceptionally(new ClosingException(msg)));
+        activeFutures.forEach((id, e) -> e.future.completeExceptionally(new ClosingException(msg)));
         activeFutures.clear();
-        registrationTimestamps.clear();
-
-        timeoutTasks.values().forEach(task -> task.cancel(false));
-        timeoutTasks.clear();
         clientInflightCounts.clear();
     }
 
@@ -462,26 +466,24 @@ public final class AsyncRegistry {
 
     /** Reset all internal state. Intended for test isolation and client shutdown cleanup. */
     public static void reset() {
-        // Reset shutdown flag first to allow new registrations
         isShutdown.set(false);
-
-        // Cancel timeout tasks without interrupting
-        timeoutTasks.values().forEach(task -> task.cancel(false));
-        timeoutTasks.clear();
         activeFutures.clear();
-        registrationTimestamps.clear();
         clientInflightCounts.clear();
         nextId.set(1);
     }
 
     /**
-     * Returns the count of pending timeout tasks. Intended for testing to verify timeout tasks are
-     * cancelled properly and don't accumulate.
+     * Returns the count of pending requests that carry a Java-side timeout. Intended for testing to
+     * verify timeouts are cleaned up properly and don't accumulate.
      *
-     * @return number of active timeout tasks
+     * @return number of active requests with a Java-side deadline
      */
     public static int getPendingTimeoutCount() {
-        return timeoutTasks.size();
+        int n = 0;
+        for (Entry e : activeFutures.values()) {
+            if (e.hasDeadline) n++;
+        }
+        return n;
     }
 
     /**
