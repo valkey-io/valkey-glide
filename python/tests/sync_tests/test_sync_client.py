@@ -8833,7 +8833,6 @@ class TestCommands:
         refcount = glide_sync_client.object_refcount(string_key)
         assert refcount is not None and refcount >= 0
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -8880,7 +8879,6 @@ class TestCommands:
 
         assert glide_sync_client.function_flush(FlushMode.SYNC) is OK
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -8994,7 +8992,6 @@ class TestCommands:
             for functions in function_list.values():
                 assert functions == []
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9054,7 +9051,6 @@ class TestCommands:
             None,
         )
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9140,7 +9136,6 @@ class TestCommands:
                     code,
                 )
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9185,7 +9180,6 @@ class TestCommands:
             None,
         )
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9216,7 +9210,6 @@ class TestCommands:
         # Clean up by flushing functions again
         glide_sync_client.function_flush()
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9269,7 +9262,6 @@ class TestCommands:
         # Clean up by flushing functions again
         assert glide_sync_client.function_flush(route=route) == OK
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9295,7 +9287,6 @@ class TestCommands:
             glide_sync_client.function_delete(lib_name)
         assert "Library not found" in str(e)
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9337,7 +9328,6 @@ class TestCommands:
             glide_sync_client.function_delete(lib_name)
         assert "Library not found" in str(e)
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9377,7 +9367,6 @@ class TestCommands:
                 cast(TFunctionStatsSingleNodeResponse, node_response), [], 0, 0
             )
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [False, True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9440,7 +9429,6 @@ class TestCommands:
         test_client.close()
         test_client2.close()
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9506,7 +9494,6 @@ class TestCommands:
                     cast(TFunctionStatsSingleNodeResponse, node_response), [], 0, 0
                 )
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9558,7 +9545,6 @@ class TestCommands:
         assert "NotBusy" in str(e)
         test_client.close()
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [False, True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9604,7 +9590,6 @@ class TestCommands:
 
         test_client.close()
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9650,7 +9635,6 @@ class TestCommands:
 
         assert glide_sync_client.function_flush(FlushMode.SYNC, route) is OK
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9698,7 +9682,6 @@ class TestCommands:
             == 42
         )
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9770,7 +9753,6 @@ class TestCommands:
         )
         assert glide_sync_client.fcall(name2, arguments=["meow", "woem"]) == 2
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

@@ -307,7 +307,6 @@ class TestBatch:
             e
         )  # TODO #7654: Expect ExecAbortError instead of RequestError.
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("is_atomic", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -398,7 +397,6 @@ class TestBatch:
         assert result[0] == OK
         assert result[1] == value.encode()
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("is_atomic", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -714,7 +712,6 @@ class TestBatch:
             e
         )
 
-    @pytest.mark.xdist_group("functions")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_transaction_function_dump_restore(
