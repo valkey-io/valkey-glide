@@ -122,6 +122,12 @@ pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<T
                 )));
             }
         }
+        if root_cert_store.is_empty() {
+            return Err(RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "Failed to parse root certificate: no certificates found",
+            )));
+        }
 
         Some(root_cert_store)
     } else {

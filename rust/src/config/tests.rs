@@ -583,7 +583,7 @@ async fn invalid_tls_config_rejected_at_connect() {
         Option<(&'static [u8], &'static [u8])>,
         &'static str,
     );
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         (
             "empty CA",
             TlsConfig::SecureTls,
@@ -604,6 +604,13 @@ async fn invalid_tls_config_rejected_at_connect() {
             Some(BAD_PEM_CERT),
             None,
             "Failed to parse root certificate -",
+        ),
+        (
+            "CA without a PEM block",
+            TlsConfig::SecureTls,
+            Some(b"not a certificate"),
+            None,
+            "Failed to parse root certificate: no certificates found",
         ),
         (
             "CA that is not a certificate",
