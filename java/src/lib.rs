@@ -241,6 +241,54 @@ pub struct OpenTelemetryMetricsConfig {
 }
 struct Level(i32);
 
+/// `java.lang.String(byte[], Charset)` and `StandardCharsets.UTF_8`, resolved once.
+struct StringFromUtf8Cache {
+    string_class: GlobalRef,
+    ctor: JMethodID,
+    utf8_charset: GlobalRef,
+}
+
+static STRING_FROM_UTF8: OnceLock<StringFromUtf8Cache> = OnceLock::new();
+
+fn string_from_utf8_cache(env: &mut JNIEnv) -> Result<&'static StringFromUtf8Cache, FFIError> {
+    if let Some(cache) = STRING_FROM_UTF8.get() {
+        return Ok(cache);
+    }
+    let string_class = env.find_class("java/lang/String")?;
+    let ctor = env.get_method_id(&string_class, "<init>", "([BLjava/nio/charset/Charset;)V")?;
+    let charsets = env.find_class("java/nio/charset/StandardCharsets")?;
+    let utf8 = env
+        .get_static_field(&charsets, "UTF_8", "Ljava/nio/charset/Charset;")?
+        .l()?;
+    let cache = StringFromUtf8Cache {
+        string_class: env.new_global_ref(&string_class)?,
+        ctor,
+        utf8_charset: env.new_global_ref(&utf8)?,
+    };
+    let _ = STRING_FROM_UTF8.set(cache);
+    Ok(STRING_FROM_UTF8.get().expect("cache just set"))
+}
+
+/// Build a Java String from bytes already validated as UTF-8.
+fn utf8_bytes_to_jstring<'local>(
+    env: &mut JNIEnv<'local>,
+    data: &[u8],
+) -> Result<JObject<'local>, FFIError> {
+    let cache = string_from_utf8_cache(env)?;
+    let bytes = env.byte_array_from_slice(data)?;
+    let cls = to_local_jclass(env, &cache.string_class)?;
+    let args = [
+        jni::sys::jvalue { l: bytes.as_raw() },
+        jni::sys::jvalue {
+            l: cache.utf8_charset.as_obj().as_raw(),
+        },
+    ];
+    let s = unsafe { env.new_object_unchecked(&cls, cache.ctor, &args)? };
+    env.delete_local_ref(bytes)?;
+    env.delete_local_ref(cls)?;
+    Ok(s)
+}
+
 fn resp_value_to_java<'local>(
     env: &mut JNIEnv<'local>,
     val: Value,
@@ -276,12 +324,14 @@ fn resp_value_to_java<'local>(
         }
         Value::BulkString(data) => {
             if encoding_utf8 {
-                match String::from_utf8(data.to_vec()) {
-                    Ok(utf8_str) => Ok(JObject::from(env.new_string(utf8_str)?)),
-                    Err(err) => {
-                        let bytes = err.into_bytes();
-                        Ok(JObject::from(env.byte_array_from_slice(&bytes)?))
-                    }
+                // Validate in place, then let java.lang.String decode the bytes: one copy into a
+                // byte[] plus the JDK's vectorized UTF-8 (ASCII) decode, instead of copying the
+                // value into a Rust String and a NUL-terminated modified-UTF-8 buffer and having
+                // NewStringUTF scan it twice.
+                if std::str::from_utf8(&data).is_ok() {
+                    utf8_bytes_to_jstring(env, &data)
+                } else {
+                    Ok(JObject::from(env.byte_array_from_slice(&data)?))
                 }
             } else {
                 Ok(JObject::from(env.byte_array_from_slice(&data)?))
