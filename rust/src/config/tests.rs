@@ -564,75 +564,141 @@ async fn inflight_requests_limit_zero_rejected_at_connect() {
     assert!(matches!(c_res, Err(GlideError::Configuration(_))));
 }
 
+/// Every case fails before any network I/O, so no server is needed.
 #[tokio::test]
-async fn tls_ca_cert_empty_rejected_at_connect() {
-    use crate::{GlideClient, GlideClusterClient, GlideError};
-
-    let cfg = GlideClientConfiguration::with_address("127.0.0.1", 6379).tls_ca_cert(vec![]);
-    let res = GlideClient::connect(cfg).await;
-    assert!(matches!(res, Err(GlideError::Configuration(_))));
-
-    let c_cfg =
-        GlideClusterClientConfiguration::with_address("127.0.0.1", 7000).tls_ca_cert(vec![]);
-    let c_res = GlideClusterClient::connect(c_cfg).await;
-    assert!(matches!(c_res, Err(GlideError::Configuration(_))));
-}
-
-#[tokio::test]
-async fn tls_ca_cert_with_no_tls_rejected_at_connect() {
+async fn invalid_tls_config_rejected_at_connect() {
     use crate::{GlideClient, GlideClusterClient, GlideError, TlsConfig};
 
-    let cfg = GlideClientConfiguration::with_address("127.0.0.1", 6379)
-        .tls(TlsConfig::NoTls)
-        .tls_ca_cert(b"cert");
-    let res = GlideClient::connect(cfg).await;
-    assert!(matches!(res, Err(GlideError::Configuration(_))));
+    // PEM blocks whose bodies decode but are not a valid certificate or key.
+    const PEM_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+    const PEM_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n";
+    // A PEM block whose body is not valid base64.
+    const BAD_PEM_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n";
 
-    let c_cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", 7000)
-        .tls(TlsConfig::NoTls)
-        .tls_ca_cert(b"cert");
-    let c_res = GlideClusterClient::connect(c_cfg).await;
-    assert!(matches!(c_res, Err(GlideError::Configuration(_))));
+    // (case, TLS mode, CA certificate, client identity, expected error text)
+    type Case = (
+        &'static str,
+        TlsConfig,
+        Option<&'static [u8]>,
+        Option<(&'static [u8], &'static [u8])>,
+        &'static str,
+    );
+    let cases: [Case; 7] = [
+        (
+            "empty CA",
+            TlsConfig::SecureTls,
+            Some(b""),
+            None,
+            "Root certificate cannot be empty byte string",
+        ),
+        (
+            "CA with NoTls",
+            TlsConfig::NoTls,
+            Some(PEM_CERT),
+            None,
+            "TLS certificates provided but TLS is disabled",
+        ),
+        (
+            "CA with an invalid PEM body",
+            TlsConfig::SecureTls,
+            Some(BAD_PEM_CERT),
+            None,
+            "Failed to parse root certificate -",
+        ),
+        (
+            "CA that is not a certificate",
+            TlsConfig::SecureTls,
+            Some(PEM_CERT),
+            None,
+            "Unable to parse TLS trust anchors",
+        ),
+        (
+            "client certificate with an invalid PEM body",
+            TlsConfig::SecureTls,
+            None,
+            Some((BAD_PEM_CERT, PEM_KEY)),
+            "Failed to parse certificate -",
+        ),
+        (
+            "client certificate without a PEM block",
+            TlsConfig::SecureTls,
+            None,
+            Some((b"invalid-cert", PEM_KEY)),
+            "Failed to parse certificate: no certificates found",
+        ),
+        (
+            "client key without a PEM block",
+            TlsConfig::SecureTls,
+            None,
+            Some((PEM_CERT, b"invalid-key")),
+            "Failed to parse private key",
+        ),
+    ];
+
+    for (name, tls, ca, identity, expected) in cases {
+        let mut cfg = GlideClientConfiguration::with_address("127.0.0.1", 6379).tls(tls);
+        let mut c_cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", 7000).tls(tls);
+        if let Some(ca) = ca {
+            cfg = cfg.tls_ca_cert(ca);
+            c_cfg = c_cfg.tls_ca_cert(ca);
+        }
+        if let Some((cert, key)) = identity {
+            cfg = cfg.client_identity(cert, key);
+            c_cfg = c_cfg.client_identity(cert, key);
+        }
+        let results = [
+            ("standalone", GlideClient::connect(cfg).await.map(drop)),
+            (
+                "cluster",
+                GlideClusterClient::connect(c_cfg).await.map(drop),
+            ),
+        ];
+        for (mode, res) in results {
+            match res {
+                Err(GlideError::Configuration(msg)) => {
+                    assert!(msg.contains(expected), "{name} ({mode}): {msg}")
+                }
+                other => panic!("{name} ({mode}): expected Configuration, got {other:?}"),
+            }
+        }
+    }
 }
 
 #[tokio::test]
-async fn unparseable_identity_rejected_at_connect() {
-    use crate::{GlideClient, GlideClusterClient, GlideError, TlsConfig};
-
-    let cfg = GlideClientConfiguration::with_address("127.0.0.1", 6379)
-        .tls(TlsConfig::SecureTls)
-        .client_identity(b"invalid-cert", b"invalid-key");
-    let res = GlideClient::connect(cfg).await;
-    assert!(matches!(res, Err(GlideError::Configuration(_))));
-
-    let c_cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", 7000)
-        .tls(TlsConfig::SecureTls)
-        .client_identity(b"invalid-cert", b"invalid-key");
-    let c_res = GlideClusterClient::connect(c_cfg).await;
-    assert!(matches!(c_res, Err(GlideError::Configuration(_))));
-}
-
-#[tokio::test]
-async fn lazy_empty_tls_ca_cert_rejected_on_first_command() {
+async fn lazy_invalid_config_rejected_on_first_command() {
     use crate::{AsyncTypedCommands, GlideClient, GlideClusterClient, GlideError};
 
-    let cfg = GlideClientConfiguration::with_address("127.0.0.1", 6379)
-        .lazy_connect(true)
-        .tls_ca_cert(vec![]);
-    let client = GlideClient::connect(cfg)
-        .await
-        .expect("lazy connect succeeds");
-    let res: crate::ValkeyResult<Option<String>> = client.get("k").await;
-    assert!(matches!(res, Err(GlideError::Configuration(_))));
+    let cases = [
+        (
+            "empty CA",
+            GlideClientConfiguration::with_address("127.0.0.1", 6379).tls_ca_cert(vec![]),
+            GlideClusterClientConfiguration::with_address("127.0.0.1", 7000).tls_ca_cert(vec![]),
+        ),
+        (
+            "no addresses",
+            GlideClientConfiguration::new(vec![]),
+            GlideClusterClientConfiguration::new(vec![]),
+        ),
+    ];
 
-    let c_cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", 7000)
-        .lazy_connect(true)
-        .tls_ca_cert(vec![]);
-    let c_client = GlideClusterClient::connect(c_cfg)
-        .await
-        .expect("lazy connect succeeds");
-    let c_res: crate::ValkeyResult<Option<String>> = c_client.get("k").await;
-    assert!(matches!(c_res, Err(GlideError::Configuration(_))));
+    for (name, cfg, c_cfg) in cases {
+        let client = GlideClient::connect(cfg.lazy_connect(true))
+            .await
+            .expect("lazy connect succeeds");
+        let c_client = GlideClusterClient::connect(c_cfg.lazy_connect(true))
+            .await
+            .expect("lazy connect succeeds");
+        let results: [(&str, crate::ValkeyResult<Option<String>>); 2] = [
+            ("standalone", client.get("k").await),
+            ("cluster", c_client.get("k").await),
+        ];
+        for (mode, res) in results {
+            assert!(
+                matches!(res, Err(GlideError::Configuration(_))),
+                "{name} ({mode}): {res:?}"
+            );
+        }
+    }
 }
 
 // ---- cluster_mode_enabled -------------------------------------------
