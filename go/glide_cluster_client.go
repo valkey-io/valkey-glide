@@ -333,8 +333,9 @@ func (client *ClusterClient) InfoWithOptions(
 
 // Gets information and statistics about the server from all primaries (when `route` is nil) or all nodes, as a map from
 // each node address to its reply string or its error. A node that fails or does not answer in time maps to its error
-// instead of failing the call; the call returns an error if no target node can be reached. Any route other than
-// [config.AllPrimaries] or [config.AllNodes] returns an error.
+// instead of failing the call, even when every node fails. The call itself returns an error if the client has no
+// connection to any target node, or if the map is not ready within the request timeout plus a small margin. Any route
+// other than [config.AllPrimaries] or [config.AllNodes] returns an error.
 //
 // See [valkey.io] for details.
 //

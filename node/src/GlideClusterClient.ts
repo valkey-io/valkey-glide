@@ -1168,7 +1168,9 @@ export class GlideClusterClient extends BaseClient {
      *
      * @param options - (Optional) `sections` to retrieve and `route`: `"allPrimaries"` or `"allNodes"`.
      * @returns A map from each node address to its reply, or to its error. A node that fails or does not answer in time
-     *     maps to its error instead of failing the call; the call fails if no target node can be reached.
+     *     maps to its error instead of failing the call, even when every node fails. The call itself fails if the
+     *     client has no connection to any target node, or if the map is not ready within the request timeout plus a
+     *     small margin.
      */
     public async infoWithPartialResults(options?: {
         sections?: InfoOptions[];
