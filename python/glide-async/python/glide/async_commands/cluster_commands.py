@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Literal, Mapping, Optional, Set, Union, cast, overload
+from typing import Dict, List, Mapping, Optional, Set, Union, cast
 
 from glide._ffi_wrappers import ClusterScanCursor, Script
 from glide.async_commands.core import RequestType
@@ -35,7 +35,7 @@ from glide_shared.constants import (
     TResult,
 )
 from glide_shared.exceptions import RequestError
-from glide_shared.routes import Route
+from glide_shared.routes import AllNodes, AllPrimaries, Route
 
 from .core import CoreCommands
 
@@ -72,31 +72,11 @@ class ClusterCommands(CoreCommands):
             await self._execute_command(RequestType.CustomCommand, command_args, route),
         )
 
-    @overload
     async def info(
         self,
         sections: Optional[List[InfoSection]] = None,
         route: Optional[Route] = None,
-        *,
-        allow_partial_results: Literal[False] = False,
-    ) -> TClusterResponse[bytes]: ...
-
-    @overload
-    async def info(
-        self,
-        sections: Optional[List[InfoSection]] = None,
-        route: Optional[Route] = None,
-        *,
-        allow_partial_results: bool,
-    ) -> Union[bytes, Dict[bytes, Union[bytes, RequestError]]]: ...
-
-    async def info(
-        self,
-        sections: Optional[List[InfoSection]] = None,
-        route: Optional[Route] = None,
-        *,
-        allow_partial_results: bool = False,
-    ) -> Union[TClusterResponse[bytes], Dict[bytes, Union[bytes, RequestError]]]:
+    ) -> TClusterResponse[bytes]:
         """
         Get information and statistics about the server.
 
@@ -109,34 +89,53 @@ class ClusterCommands(CoreCommands):
                 information to retrieve. When no parameter is provided, the default option is assumed.
             route (Optional[Route]): The command will be routed to all primaries, unless `route` is provided, in
                 which case the client will route the command to the nodes defined by `route`. Defaults to None.
-            allow_partial_results (bool): When True, a command sent to several nodes returns an entry for every
-                target node, holding that node's reply or the error for that node, instead of raising the first
-                node error. A node that has not answered by `request_timeout` minus a margin of a tenth of it,
-                kept between 2 ms and 100 ms (a quarter of it under 8 ms), gets a GLIDE `TimeoutError`, and a
-                node the client lost its connection to or cannot connect to gets a GLIDE `ConnectionError`,
-                the error a request gets when it loses its connection to a node (both `RequestError`
-                subclasses); other failures get a `RequestError`. The call itself raises a
-                `TimeoutError` if it has not finished by `request_timeout` plus the same margin. Node failures
-                fail the call only when the client has no connection to any target node; otherwise every target
-                node gets an entry, even when all of them fail. Has no effect when the command goes to a single
-                node. Keyword-only. Defaults to False.
 
         Returns:
             TClusterResponse[bytes]: If a single node route is requested, returns a bytes string containing the information for
             the required sections. Otherwise, returns a dict of bytes strings, with each key containing the address of
             the queried node and value containing the information regarding the requested sections.
-            With `allow_partial_results=True`, a node that failed has its error as the value.
+            See `info_with_partial_results` for each node's reply or error.
         """
         args: List[TEncodable] = (
             [section.value for section in sections] if sections else []
         )
         return cast(
-            Union[TClusterResponse[bytes], Dict[bytes, Union[bytes, RequestError]]],
+            TClusterResponse[bytes],
+            await self._execute_command(RequestType.Info, args, route),
+        )
+
+    async def info_with_partial_results(
+        self,
+        sections: Optional[List[InfoSection]] = None,
+        route: Optional[Union[AllPrimaries, AllNodes]] = None,
+    ) -> Dict[bytes, Union[bytes, RequestError]]:
+        """
+        Get information and statistics from all primaries (the default) or all nodes.
+
+        See [valkey.io](https://valkey.io/commands/info/) for details.
+
+        Args:
+            sections (Optional[List[InfoSection]]): The sections of information to retrieve.
+            route (Optional[Union[AllPrimaries, AllNodes]]): The nodes to query. Any other route raises `RequestError`.
+
+        Returns:
+            Dict[bytes, Union[bytes, RequestError]]: Each node address mapped to its reply, or to its error.
+            Each target node maps to its reply, or to its error if it fails or does not answer before the request
+            timeout. If every connected node fails, you still get the map, with an error in every entry. The call itself
+            fails when the client has no connection to any target node, or when the client is too busy to return the map
+            within the request timeout plus a small margin.
+        """
+        if route is not None and not isinstance(route, (AllPrimaries, AllNodes)):
+            raise RequestError(
+                "info_with_partial_results needs a multi-node route: AllPrimaries or AllNodes"
+            )
+        args: List[TEncodable] = (
+            [section.value for section in sections] if sections else []
+        )
+        return cast(
+            Dict[bytes, Union[bytes, RequestError]],
             await self._execute_command(
-                RequestType.Info,
-                args,
-                route,
-                allow_partial_results=allow_partial_results,
+                RequestType.Info, args, route, allow_partial_results=True
             ),
         )
 

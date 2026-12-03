@@ -331,60 +331,33 @@ func (client *ClusterClient) InfoWithOptions(
 	return models.CreateClusterSingleValue[string](data), nil
 }
 
-// Gets information and statistics about the server, keeping the replies of the nodes that answered when other nodes fail.
-// The command will be routed to all primary nodes, unless `route` in [options.ClusterInfoOptions] is provided.
-//
-// Unlike [ClusterClient.InfoWithOptions], a node that fails does not fail the call: its entry holds the error for that
-// node instead of its reply. A node that has not answered by the request timeout minus a margin of a tenth of it, kept
-// between 2 ms and 100 ms (a quarter of it under 8 ms), gets a [TimeoutError], and the call itself fails with a
-// [TimeoutError] if it has not finished by the request timeout plus the same margin. A node the client lost its
-// connection to or cannot connect to gets a [DisconnectError], the error a request gets when it loses its connection to
-// a node. Node failures fail the call only when the client has no connection to any target node; otherwise every target
-// node gets an entry, even when all of them fail. A single-node route works as with [ClusterClient.InfoWithOptions]: the
-// node's failure fails the call.
+// Gets information and statistics about the server from all primaries (when `route` is nil) or all nodes, as a map from
+// each node address to its [models.NodeResult]: its reply string or its error. Each target node maps to its reply, or
+// to its error if it fails or does not answer before the request timeout. If every connected node fails, you still get
+// the map, with an error in every entry. The call itself returns an error when the client has no connection to any
+// target node, or when the client is too busy to return the map within the request timeout plus a small margin. Any
+// route other than [config.AllPrimaries] or [config.AllNodes] returns an error.
 //
 // See [valkey.io] for details.
-//
-// Parameters:
-//
-//	ctx - The context for controlling the command execution.
-//	options - Additional command parameters, see [ClusterInfoOptions] for more details.
-//
-// Return value:
-//
-//	When specifying a route other than a single node or when route is not given,
-//	it returns a map where each address is the key and the value is the node's reply as a string, or an error.
-//	When a single node route is given, command returns a string containing the information for the sections requested.
 //
 // [valkey.io]: https://valkey.io/commands/info/
 func (client *ClusterClient) InfoWithPartialResults(
 	ctx context.Context,
-	options options.ClusterInfoOptions,
-) (models.ClusterValue[any], error) {
-	optionArgs, err := options.ToArgs()
-	if err != nil {
-		return models.CreateEmptyClusterValue[any](), err
+	infoOptions options.InfoOptions,
+	route config.MultiNodeRoute,
+) (map[string]models.NodeResult, error) {
+	if route != nil && route != config.AllPrimaries && route != config.AllNodes {
+		return nil, errors.New("InfoWithPartialResults needs a multi-node route: AllPrimaries or AllNodes")
 	}
-	var route config.Route
-	if options.RouteOption != nil {
-		route = options.Route
+	optionArgs, err := infoOptions.ToArgs()
+	if err != nil {
+		return nil, err
 	}
 	response, err := client.executeCommandWithOptions(ctx, C.Info, optionArgs, route, true)
 	if err != nil {
-		return models.CreateEmptyClusterValue[any](), err
+		return nil, err
 	}
-	if route != nil && !route.IsMultiNode() {
-		data, err := handleStringResponse(response)
-		if err != nil {
-			return models.CreateEmptyClusterValue[any](), err
-		}
-		return models.CreateClusterSingleValue[any](data), nil
-	}
-	data, err := handleStringToAnyMapResponse(response)
-	if err != nil {
-		return models.CreateEmptyClusterValue[any](), err
-	}
-	return models.CreateClusterMultiValue[any](data), nil
+	return handleNodeResultMapResponse(response)
 }
 
 // CustomCommandWithRoute executes a single command, specified by args, without checking inputs. Every part of the command,

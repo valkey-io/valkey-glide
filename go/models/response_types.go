@@ -37,6 +37,13 @@ type MemberAndScore struct {
 	Score  float64
 }
 
+// NodeResult is one node's entry in a cluster command sent with partial results, such as
+// ClusterClient.InfoWithPartialResults. Exactly one field is set: Reply when the node answered, or Err when it failed.
+type NodeResult struct {
+	Reply string
+	Err   error
+}
+
 // Response type of [XAutoClaim] command.
 type XAutoClaimResponse struct {
 	NextEntry       string
