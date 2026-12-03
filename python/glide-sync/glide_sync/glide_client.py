@@ -2713,10 +2713,10 @@ class BaseClient(CoreCommands):
 
         Raises:
             TimeoutError: If no scope is available within the timeout.
-            ConnectionError: If the client is closed while waiting.
             RequestError: If the client's configuration cannot produce a
                 scoped connection.
-            ClosingError: If the client is already closed.
+            ClosingError: If the client is already closed or is closed while
+                waiting.
         """
         from .isolated_scope import IsolatedScope
 

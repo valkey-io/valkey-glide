@@ -60,7 +60,6 @@ from glide_shared.constants import (
 from glide_shared.exceptions import (
     ClosingError,
     ConfigurationError,
-    ConnectionError,
     RequestError,
     get_connection_error_class,
     get_request_error_class,
@@ -1582,10 +1581,10 @@ class BaseClient(CoreCommands):
 
         Raises:
             TimeoutError: If no scope is available within the timeout.
-            ConnectionError: If the client is closed while waiting.
             RequestError: If the client's configuration cannot produce a
                 scoped connection.
-            ClosingError: If the client is already closed.
+            ClosingError: If the client is already closed or is closed while
+                waiting.
         """
         from .isolated_scope import AsyncIsolatedScope
 
@@ -1630,9 +1629,9 @@ class BaseClient(CoreCommands):
         try:
             scope_id = await fut
         except ClosingError as e:
-            # close() fails every pending future before core's Disconnect
-            # frame can arrive; keep the documented class.
-            raise ConnectionError(str(e) or "Client closed while waiting") from e
+            response._abandon()
+            # close() fails every pending future, usually with an empty message.
+            raise ClosingError(str(e) or "Client closed while waiting") from e
         except BaseException:
             response._abandon()
             raise

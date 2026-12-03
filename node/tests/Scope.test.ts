@@ -10,7 +10,6 @@ import * as fs from "fs";
 import {
     ClientPool,
     ClosingError,
-    ConnectionError,
     GlideClient,
     GlideClusterClient,
     IsolatedScope,
@@ -755,7 +754,7 @@ describe("IsolatedScope", () => {
                 const started = Date.now();
                 await expect(
                     IsolatedScope.acquire(c, connReqBytes, undefined, 5000),
-                ).rejects.toThrow(ConnectionError);
+                ).rejects.toThrow(ClosingError);
                 expect(Date.now() - started).toBeLessThan(2000);
             },
             TIMEOUT,

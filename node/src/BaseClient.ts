@@ -1513,7 +1513,13 @@ export enum ObjectType {
     STREAM = "Stream",
 }
 
-function getRequestErrorClass(
+/**
+ * Maps the core's `RequestErrorType` code to the error class every path
+ * raises for it: command responses and the scope acquire.
+ *
+ * @internal
+ */
+export function getRequestErrorClass(
     type: response.RequestErrorType | null | undefined,
 ): typeof RequestError {
     if (type === response.RequestErrorType.Disconnect) {
@@ -10468,7 +10474,7 @@ export class BaseClient {
      *     Default: 5000.
      * @returns A new {@link IsolatedScope}.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ConnectionError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     public async scopedConnection(
