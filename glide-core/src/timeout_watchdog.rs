@@ -863,9 +863,11 @@ impl TimeoutWatchdog {
 
             // Drain new registrations (bounded to prevent starvation of deadline firing)
             const MAX_DRAIN_BATCH: usize = 256;
+            let mut drained = 0;
             for _ in 0..MAX_DRAIN_BATCH {
                 match rx.try_recv() {
                     Ok(entry) => {
+                        drained += 1;
                         if entry.sender.is_closed() {
                             // Already cancelled, don't count it
                         } else {
@@ -873,7 +875,8 @@ impl TimeoutWatchdog {
                             deadlines.entry(entry.deadline).or_default().push(entry);
                         }
                     }
-                    Err(_) => break,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
                 }
                 // If a deadline is now due, stop draining and go fire it
                 if deadlines.keys().next().is_some_and(|d| *d <= now) {
@@ -884,28 +887,35 @@ impl TimeoutWatchdog {
             // Only this worker can publish to this instance's snapshot.
             pending.publish(local_count);
 
-            // Wait for next event
-            let wait_result = if let Some(next_deadline) = deadlines.keys().next() {
-                let sleep_duration = next_deadline.saturating_duration_since(Instant::now());
-                rx.recv_timeout(sleep_duration)
-            } else {
-                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-            };
-
-            match wait_result {
-                Ok(entry) => {
-                    if entry.sender.is_closed() {
-                        // Already cancelled, don't count it
-                    } else {
-                        local_count += 1;
-                        deadlines.entry(entry.deadline).or_default().push(entry);
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            // Wait for the next deadline or tick without blocking in `recv`: a receiver
+            // parked in `recv`/`recv_timeout` makes every `register` that finds it parked
+            // pay a futex wake on the command path. Sleeping instead means registrations
+            // are picked up on the next tick, so a deadline fires at most one tick late.
+            let tick = watchdog_tick();
+            let sleep_for = deadlines.keys().next().map_or(tick, |next_deadline| {
+                next_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(tick)
+            });
+            // A full batch means more registrations are queued: drain again first.
+            if drained < MAX_DRAIN_BATCH && !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
             }
         }
     }
+}
+
+/// How long the watchdog sleeps between drains of new registrations
+/// (`GLIDE_WATCHDOG_TICK_US`, default 1000 us, at least 50 us).
+fn watchdog_tick() -> Duration {
+    static TICK_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_micros(*TICK_US.get_or_init(|| {
+        std::env::var("GLIDE_WATCHDOG_TICK_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000)
+            .max(50)
+    }))
 }
 
 // ─── Unit Tests ──────────────────────────────────────────────────────────────
