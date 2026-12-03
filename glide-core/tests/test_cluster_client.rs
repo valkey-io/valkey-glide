@@ -1091,13 +1091,6 @@ mod cluster_client_tests {
     /// A cluster command the server holds is diagnosed as sent and the server as
     /// unresponsive. A multi-slot command is sent as one part per slot.
     #[rstest]
-    // The watchdog only logs if it fires before the connection's response timer,
-    // which has the same duration. On macOS the watchdog thread wakes a few ms
-    // late, so a single-node command always ends on the connection's timer first.
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "macOS: the watchdog thread wakes late, so no watchdog line is logged"
-    )]
     #[case::single_slot(&["{k}1"])]
     #[case::multi_slot(&["a", "b", "c", "d", "e", "f"])]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
