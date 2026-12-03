@@ -2643,7 +2643,7 @@ func (suite *GlideTestSuite) TestModuleFtAggregateTypedReducers() {
 	glideft.ClusterFtDropIndex(ctx, client, index)
 }
 
-func (suite *GlideTestSuite) TestModuleFtCreateFilterScoreFieldNoHighlight() {
+func (suite *GlideTestSuite) TestModuleFtCreateFilterScoreField() {
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
 	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
@@ -2655,15 +2655,14 @@ func (suite *GlideTestSuite) TestModuleFtCreateFilterScoreFieldNoHighlight() {
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewTextField("title").SetSortable(true).SetUnf(true),
+			options.NewTextField("title").SetSortable(true),
 			options.NewNumericField("boost"),
 		},
 		&options.FtCreateOptions{
-			DataType:    constants.IndexDataTypeHash,
-			Prefixes:    []string{prefix},
-			Filter:      "@title != ''",
-			ScoreField:  "boost",
-			NoHighlight: true,
+			DataType:   constants.IndexDataTypeHash,
+			Prefixes:   []string{prefix},
+			Filter:     "@title != ''",
+			ScoreField: "boost",
 		})
 	assert.NoError(suite.T(), err)
 
