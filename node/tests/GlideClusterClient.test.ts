@@ -4458,4 +4458,23 @@ describe("GlideClusterClient", () => {
         },
         TIMEOUT,
     );
+
+    it.each([0, 16383])(
+        "accepts slot ID %p at the edge of the slot range",
+        async (slot) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+
+            expect(
+                await client.customCommand(["PING"], {
+                    route: { type: "primarySlotId", id: slot },
+                }),
+            ).toEqual("PONG");
+        },
+        TIMEOUT,
+    );
 });
