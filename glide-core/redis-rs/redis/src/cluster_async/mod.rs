@@ -339,6 +339,7 @@ where
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
+                first_attempt: None,
                 cmd: CmdArg::ClusterScan { cluster_scan_args },
                 sender,
             })
@@ -369,26 +370,38 @@ where
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
-        // PoC direct dispatch: a command for one slot whose connection is already in the
+        // Direct dispatch: a command for one slot whose connection is already in the
         // connection map is sent from the caller's task, skipping the cluster driver task
         // (Arc<Cmd> copy, two channel hops, a boxed request future polled by that single
-        // task). Anything that needs the driver's handling (no connection for the route,
-        // MOVED/ASK, TRYAGAIN, connection errors) is sent again through the driver, which
-        // retries and refreshes slots exactly as before. GLIDE_DIRECT_DISPATCH=0 disables it.
+        // task). Only a reply returns from here. An error goes to the driver as the result
+        // of the request's first attempt, so the driver handles it (MOVED, ASK, TRYAGAIN,
+        // connection errors, retries, slot refresh, reconnect) exactly as if it had sent the
+        // command itself. GLIDE_DIRECT_DISPATCH=0 sends every command through the driver.
         if direct_dispatch_enabled() {
             if let cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
                 route,
             )) = &routing
             {
                 let found = self.inner_core.conn_lock.read().connection_for_route(route);
-                if let Some((_address, connection)) = found {
+                if let Some((address, connection)) = found {
                     let mut conn = connection.await;
+                    if let Some(span) = cmd.span() {
+                        set_routed_node_on_span(&span, &address);
+                    }
+                    cmd.watchdog_phase
+                        .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
                     match conn.req_packed_command(cmd).await {
                         Ok(value) => return Ok(value),
-                        Err(err) if matches!(err.retry_method(), RetryMethod::NoRetry) => {
-                            return Err(err);
+                        Err(err) => {
+                            return self
+                                .send_cmd_to_driver(
+                                    Arc::new(cmd.clone()),
+                                    routing,
+                                    None,
+                                    Some((address, err)),
+                                )
+                                .await;
                         }
-                        Err(_) => {}
                     }
                 }
             }
@@ -409,10 +422,25 @@ where
         routing: cluster_routing::RoutingInfo,
         fan_out_deadline: Option<std::time::Instant>,
     ) -> RedisResult<Value> {
+        self.send_cmd_to_driver(cmd, routing, fan_out_deadline, None)
+            .await
+    }
+
+    /// Sends `cmd` through the cluster driver. `first_attempt` is the node and error of an
+    /// attempt already made from the caller's task (direct dispatch): the driver then starts
+    /// by handling that error, as it would the error of its own first attempt.
+    async fn send_cmd_to_driver(
+        &mut self,
+        cmd: Arc<Cmd>,
+        routing: cluster_routing::RoutingInfo,
+        fan_out_deadline: Option<std::time::Instant>,
+        first_attempt: Option<(String, RedisError)>,
+    ) -> RedisResult<Value> {
         log_trace_lazy!("cluster", "route_command");
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
+                first_attempt,
                 cmd: CmdArg::Cmd {
                     cmd,
                     routing: routing.into(),
@@ -459,6 +487,7 @@ where
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
+                first_attempt: None,
                 cmd: CmdArg::Pipeline {
                     pipeline: Arc::new(pipeline.clone()),
                     offset,
@@ -576,6 +605,7 @@ where
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
+                first_attempt: None,
                 cmd: CmdArg::OperationRequest(operation_request),
                 sender,
             })
@@ -1093,6 +1123,8 @@ impl RedirectNode {
 struct Message<C: Sized> {
     cmd: CmdArg<C>,
     sender: oneshot::Sender<RedisResult<Response>>,
+    /// See [`PendingRequest::first_attempt`].
+    first_attempt: Option<(String, RedisError)>,
 }
 
 enum RecoverFuture {
@@ -1515,6 +1547,9 @@ struct PendingRequest<C> {
     retry: u32,
     sender: oneshot::Sender<RedisResult<Response>>,
     info: RequestInfo<C>,
+    /// The node and error of an attempt already made outside the driver (direct dispatch).
+    /// The driver's first future yields it instead of sending the request again.
+    first_attempt: Option<(String, RedisError)>,
 }
 
 pin_project! {
@@ -3502,6 +3537,7 @@ where
                             (Some(address.clone()), receiver),
                             Some(PendingRequest {
                                 retry: 0,
+                                first_attempt: None,
                                 sender,
                                 info: RequestInfo {
                                     cmd: CmdArg::Cmd {
@@ -3717,6 +3753,20 @@ where
             .await
             .map(Response::Multiple)
             .map_err(|err| (OperationTarget::Node { address }, err))
+    }
+
+    /// The future of a request's first attempt in the driver: the error of an attempt already
+    /// made outside the driver (see [`PendingRequest::first_attempt`]), else a real attempt.
+    fn first_request_future(
+        request: &mut PendingRequest<C>,
+        core: Core<C>,
+    ) -> BoxFuture<'static, OperationResult> {
+        match request.first_attempt.take() {
+            Some((address, err)) => {
+                futures::future::ready(Err((OperationTarget::Node { address }, err))).boxed()
+            }
+            None => Self::try_request(request.info.clone(), core).boxed(),
+        }
     }
 
     async fn try_request(info: RequestInfo<C>, core: Core<C>) -> OperationResult {
@@ -4264,11 +4314,11 @@ where
                 count
             )
         );
-        while let Some(request) = self.recovery_queue.pop_front() {
+        while let Some(mut request) = self.recovery_queue.pop_front() {
             if request.sender.is_closed() {
                 continue; // caller gave up
             }
-            let future = Self::try_request(request.info.clone(), self.inner.clone()).boxed();
+            let future = Self::first_request_future(&mut request, self.inner.clone());
             self.in_flight_requests.push(Request {
                 retry_params: retry_params.clone(),
                 request: Some(request),
@@ -4523,7 +4573,7 @@ where
         }
         drop(rx_guard);
 
-        for request in pending_requests.drain(..) {
+        for mut request in pending_requests.drain(..) {
             // Drop the request if none is waiting for a response to free up resources for
             // requests callers care about (load shedding). It will be ambiguous whether the
             // request actually goes through regardless.
@@ -4531,7 +4581,7 @@ where
                 continue;
             }
 
-            let future = Self::try_request(request.info.clone(), self.inner.clone()).boxed();
+            let future = Self::first_request_future(&mut request, self.inner.clone());
             self.in_flight_requests.push(Request {
                 retry_params: retry_params.clone(),
                 request: Some(request),
@@ -4743,7 +4793,11 @@ where
     }
 
     fn start_send(self: Pin<&mut Self>, msg: Message<C>) -> Result<(), Self::Error> {
-        let Message { cmd, sender } = msg;
+        let Message {
+            cmd,
+            sender,
+            first_attempt,
+        } = msg;
 
         let info = RequestInfo { cmd };
 
@@ -4751,6 +4805,7 @@ where
             retry: 0,
             sender,
             info,
+            first_attempt,
         });
         Ok(())
     }
@@ -6088,6 +6143,7 @@ mod recovery_queue_tests {
         let (sender, receiver) = oneshot::channel();
         let request = PendingRequest {
             retry: 0,
+            first_attempt: None,
             sender,
             info: RequestInfo {
                 cmd: CmdArg::OperationRequest(Operation::GetUsername),

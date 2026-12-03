@@ -488,6 +488,7 @@ where
         receivers.push(receiver);
         pending_requests.push(PendingRequest {
             retry,
+            first_attempt: None,
             sender,
             info: RequestInfo {
                 cmd: CmdArg::Pipeline {
