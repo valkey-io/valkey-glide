@@ -4081,21 +4081,28 @@ mod tests {
     }
 
     #[test]
-    fn worker_pool_guard_releases_when_job_never_runs() {
+    fn worker_pool_guard_releases_on_pinned_task_panic() {
         let _serial = WORKER_POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (baseline, _) = worker_pool_counts();
-        let never_started = {
-            let _pool = acquire_worker_pool();
-            let guard = ReleaseWorkerPoolOnDrop;
-            move || {
-                let _worker_pool_guard = guard;
-            }
-        };
-        drop(never_started);
+        let pool = acquire_worker_pool();
+        let guard = ReleaseWorkerPoolOnDrop;
+        let join = pool.spawn_pinned(move || async move {
+            let _worker_pool_guard = guard;
+            tokio::task::yield_now().await;
+            panic!("boom in pinned task");
+        });
+        drop(pool);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        assert!(rt.block_on(join).is_err(), "the pinned task must panic");
         let (count, pool_present) = worker_pool_counts();
-        assert_eq!(count, baseline, "unstarted job must release its reference");
+        assert_eq!(
+            count, baseline,
+            "pinned-task panic must not leak a pool reference"
+        );
         if baseline == 0 {
             assert!(!pool_present, "last release must drop the pool");
         }
