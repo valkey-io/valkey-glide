@@ -2,6 +2,7 @@ use crate::aio::ConnectionLike;
 use crate::cluster::ReadyToDialAddress;
 use crate::cluster_async::ClusterConnInner;
 use crate::cluster_async::Connect;
+use crate::cluster_routing::Routable;
 use crate::cluster_routing::RoutingInfo;
 use crate::cluster_routing::SlotAddr;
 use crate::cluster_routing::{
@@ -202,6 +203,8 @@ where
 {
     let mut pipelines_per_node = NodePipelineMap::new();
     let mut response_policies = HashMap::new();
+    // The node each slot with no connected owner was sent to in this batch.
+    let mut fallback_by_slot = HashMap::new();
 
     if let Some(route) = route {
         // If we have a route, we will use it to route the commands to the given route, instead of finding the route for each command
@@ -239,6 +242,7 @@ where
                         route.into(),
                         core.clone(),
                         index,
+                        &mut fallback_by_slot,
                     )
                     .await?;
                 }
@@ -297,6 +301,7 @@ where
                                 cmd.clone(),
                                 index,
                                 slots,
+                                &mut fallback_by_slot,
                             )
                             .await?;
                         }
@@ -319,16 +324,45 @@ where
 /// - `routing`: The single-node routing information, which determines how the command is routed.
 /// - `core`: The core object responsible for managing connections and routing logic.
 /// - `index`: The position of the command in the overall pipeline.
+/// - `fallback_by_slot`: The node each slot with no connected owner was sent to in this batch.
 async fn handle_pipeline_single_node_routing<C>(
     pipeline_map: &mut NodePipelineMap<C>,
     cmd: Arc<Cmd>,
     routing: InternalSingleNodeRouting<C>,
     core: Core<C>,
     index: usize,
+    fallback_by_slot: &mut HashMap<u16, String>,
 ) -> Result<(), (OperationTarget, RedisError)>
 where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
+    if let InternalSingleNodeRouting::SpecificNode(route) = routing {
+        let conn = core.conn_lock.read().connection_for_route(&route);
+        let (address, conn) = if let Some((address, conn)) = conn {
+            (address, conn.await)
+        } else {
+            connection_for_slot_without_owner(
+                pipeline_map,
+                fallback_by_slot,
+                route,
+                core,
+                cmd.clone(),
+            )
+            .await?
+        };
+        add_command_to_node_pipeline_map(
+            pipeline_map,
+            address,
+            conn,
+            cmd,
+            index,
+            None,
+            false,
+            false,
+        );
+        return Ok(());
+    }
+
     if matches!(routing, InternalSingleNodeRouting::Random) && !pipeline_map.is_empty() {
         // Adds the command to a random existing node pipeline in the pipeline map
         let mut rng = rand::rng();
@@ -360,12 +394,14 @@ where
 /// - `slots`: A vector containing routing information. Each entry includes:
 ///   - `Route`: The specific route for the slot.
 ///   - `Vec<usize>`: Indices of the keys within the command that map to this slot.
+/// - `fallback_by_slot`: The node each slot with no connected owner was sent to in this batch.
 async fn handle_pipeline_multi_slot_routing<C>(
     pipelines_by_connection: &mut NodePipelineMap<C>,
     core: Core<C>,
     cmd: Arc<Cmd>,
     index: usize,
     slots: Vec<(Route, Vec<usize>)>,
+    fallback_by_slot: &mut HashMap<u16, String>,
 ) -> Result<(), (OperationTarget, RedisError)>
 where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
@@ -381,16 +417,14 @@ where
         let (address, conn) = if let Some((address, conn)) = conn {
             (address, conn.await)
         } else {
-            // As for a single-key command, a sub-command whose slot has no connected owner waits
-            // for a reconnect to the owner that is in progress, then goes to a random node, whose
-            // MOVED reply updates the slot map (#7950).
-            ClusterConnInner::get_connection(
-                InternalSingleNodeRouting::SpecificNode(*route),
+            connection_for_slot_without_owner(
+                pipelines_by_connection,
+                fallback_by_slot,
+                *route,
                 core.clone(),
-                Some(new_cmd.clone()),
+                new_cmd.clone(),
             )
-            .await
-            .map_err(|err| (OperationTarget::NotFound, err))?
+            .await?
         };
         add_command_to_node_pipeline_map(
             pipelines_by_connection,
@@ -404,6 +438,43 @@ where
         );
     }
     Ok(())
+}
+
+/// Returns the node for a batch command whose slot has no connected owner.
+///
+/// As for a single command, the first such command for a slot waits for a reconnect to the owner
+/// that is in progress, then goes to a random node, whose MOVED reply updates the slot map. The
+/// batch's later commands for that slot go to the same node, so they run there in order, or all
+/// bounce with MOVED and are retried in order, and a read never misses an earlier write (#7950).
+async fn connection_for_slot_without_owner<C>(
+    pipeline_map: &NodePipelineMap<C>,
+    fallback_by_slot: &mut HashMap<u16, String>,
+    route: Route,
+    core: Core<C>,
+    cmd: Arc<Cmd>,
+) -> Result<(String, C), (OperationTarget, RedisError)>
+where
+    C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
+{
+    // `get_connection` keeps a command that is not routed by key on the slot's owner.
+    let by_key = Routable::command(cmd.as_ref())
+        .map_or(true, |name| RoutingInfo::is_key_routing_command(&name));
+    if let Some((address, context)) = fallback_by_slot
+        .get(&route.slot())
+        .filter(|_| by_key)
+        .and_then(|address| pipeline_map.get_key_value(address))
+    {
+        return Ok((address.clone(), context.connection.clone()));
+    }
+    let (address, conn) = ClusterConnInner::get_connection(
+        InternalSingleNodeRouting::SpecificNode(route),
+        core,
+        Some(cmd),
+    )
+    .await
+    .map_err(|err| (OperationTarget::NotFound, err))?;
+    fallback_by_slot.insert(route.slot(), address.clone());
+    Ok((address, conn))
 }
 
 /// Collects and sends pending requests for the given pipeline map, and waits for their responses.
