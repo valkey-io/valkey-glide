@@ -8999,7 +8999,9 @@ class TestCommands:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_function_list(self, glide_sync_client: TGlideClient):
-        original_functions_count = len(glide_sync_client.function_list())
+        # Other tests can leave libraries on only some primaries, and an unrouted
+        # FUNCTION LIST reads one random primary, so start from no libraries.
+        assert glide_sync_client.function_flush() == OK
 
         lib_name = f"mylib1C{get_random_string(5)}"
         func_name = f"myfunc1c{get_random_string(5)}"
@@ -9035,8 +9037,8 @@ class TestCommands:
 
         no_args_response = glide_sync_client.function_list()
         wildcard_pattern_response = glide_sync_client.function_list("*".encode(), False)
-        assert len(no_args_response) == original_functions_count + 1
-        assert len(wildcard_pattern_response) == original_functions_count + 1
+        assert len(no_args_response) == 1
+        assert len(wildcard_pattern_response) == 1
         check_function_list_response(
             no_args_response,
             lib_name,
