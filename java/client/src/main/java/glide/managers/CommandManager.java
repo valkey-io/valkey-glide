@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import lombok.NonNull;
 import response.ResponseOuterClass.ConstantResponse;
 import response.ResponseOuterClass.Response;
@@ -373,10 +374,7 @@ public class CommandManager {
                             null,
                             expectUtf8Response);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return completeFromJni(jniFuture, expectUtf8Response, responseHandler);
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -416,10 +414,7 @@ public class CommandManager {
                             routeArgs.routeParam,
                             expectUtf8Response);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return completeFromJni(jniFuture, expectUtf8Response, responseHandler);
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -751,10 +746,7 @@ public class CommandManager {
                             allowPartialResults ? 0 : coreClient.getRequestTimeoutMillis(),
                             spanPtr);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return completeFromJni(jniFuture, expectUtf8Response, responseHandler);
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -797,10 +789,7 @@ public class CommandManager {
                             0,
                             spanPtr);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return completeFromJni(jniFuture, expectUtf8Response, responseHandler);
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -874,8 +863,8 @@ public class CommandManager {
                 spanPtr = OpenTelemetryResolver.createLeakedOtelSpan("Batch");
             }
 
-            return coreClient
-                    .executeBatchAsync(
+            return completeFromJni(
+                    coreClient.executeBatchAsync(
                             requestTypes,
                             allArgs,
                             isAtomic,
@@ -888,10 +877,9 @@ public class CommandManager {
                             routeArgs.routeParam,
                             expectUtf8Response,
                             timeoutMs,
-                            spanPtr)
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+                            spanPtr),
+                    expectUtf8Response,
+                    responseHandler);
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -912,6 +900,33 @@ public class CommandManager {
 
         // This shouldn't happen if isFinished() is true
         return null;
+    }
+
+    /**
+     * Convert a native result into the caller's type in one dependent stage: build the Response,
+     * apply the handler, and route any failure through {@link #exceptionHandler}. Equivalent to
+     * {@code thenApply(build).thenApply(handler).exceptionally(exceptionHandler)}, which allocated
+     * and completed three stages per request; the failure passed to the handler is wrapped in a
+     * {@link CompletionException} exactly as the chained form delivered it.
+     */
+    private <T> CompletableFuture<T> completeFromJni(
+            CompletableFuture<Object> jniFuture,
+            boolean expectUtf8Response,
+            GlideExceptionCheckedFunction<Response, T> responseHandler) {
+        return jniFuture.handle(
+                (result, error) -> {
+                    Throwable failure = error;
+                    if (failure == null) {
+                        try {
+                            return applyHandlerWithCleanup(
+                                    buildResponseFromJniResult(result, expectUtf8Response), responseHandler);
+                        } catch (Throwable t) {
+                            failure = t;
+                        }
+                    }
+                    return exceptionHandler(
+                            failure instanceof CompletionException ? failure : new CompletionException(failure));
+                });
     }
 
     /** Exception handler for future pipeline. */
