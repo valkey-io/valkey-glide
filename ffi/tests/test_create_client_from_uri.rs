@@ -46,7 +46,7 @@ impl Server {
             cmd.spawn()
         };
 
-        let child = match run_server("valkey-server") {
+        let mut child = match run_server("valkey-server") {
             Ok(child) => child,
             Err(e) => {
                 eprintln!("Failed to start valkey-server: {e}. Trying redis-server...");
@@ -57,14 +57,9 @@ impl Server {
 
         // The server is ready once it answers PING. A server started with requirepass
         // answers with a NOAUTH error, which also counts.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !Self::answers_ping(port) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "server did not answer PING on port {port}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_until_ready(&mut child, &format!("answer PING on port {port}"), || {
+            Self::answers_ping(port)
+        });
         child
     }
 
@@ -86,6 +81,23 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.process.kill().ok();
         self.process.wait().ok();
+    }
+}
+
+/// Polls `ready` every 20 ms and panics if the server exits first or is not ready within 10 s.
+/// Nothing owns `child` yet, so a server that is still running is killed before the panic.
+fn wait_until_ready(child: &mut Child, what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("server exited before it could {what}: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("server did not {what} within 10 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -118,18 +130,13 @@ impl UnixSocketServer {
                 .args(["--requirepass", password])
                 .spawn()
         };
-        let process = run_server("valkey-server")
+        let mut process = run_server("valkey-server")
             .or_else(|_| run_server("redis-server"))
             .expect("Failed to start both valkey-server and redis-server");
         // The server creates the socket file once it listens.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !socket_path.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "server did not listen on {socket_path:?}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_until_ready(&mut process, &format!("listen on {socket_path:?}"), || {
+            socket_path.exists()
+        });
         Self {
             process,
             dir,
