@@ -2987,7 +2987,7 @@ impl Client {
                     "IAM authentication requires a non-empty region".to_string(),
                 ));
             }
-            if let Some(username) = &auth_info.username {
+            if let Some(username) = auth_info.username.as_ref().filter(|u| !u.is_empty()) {
                 match crate::iam::IAMTokenManager::new(
                     iam_config.cluster_name.clone(),
                     username.clone(),
@@ -8089,6 +8089,10 @@ mod tests {
             (
                 "no username",
                 iam_request(TlsMode::SecureTls, None, cluster, region, None, None),
+            ),
+            (
+                "empty username",
+                iam_request(TlsMode::SecureTls, Some(""), cluster, region, None, None),
             ),
             (
                 "zero refresh interval",
