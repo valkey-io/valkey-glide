@@ -652,14 +652,13 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void config_reset_stat(GlideClusterClient clusterClient) {
-        // total_net_input_bytes also counts cluster-bus gossip, which CONFIG RESETSTAT cannot stop.
-        // total_commands_processed counts client commands only, so use it on one pinned node.
+        // Other clients keep adding to the stats after the reset, such as a replica sending
+        // REPLCONF ACK every second. Pin one node and count commands so 100 PINGs outweigh them.
         ClusterValue<String> data = clusterClient.info(new Section[] {STATS}).get();
         final String firstNodeAddress = getFirstKeyFromMultiValue(data);
         final String[] hostPort = firstNodeAddress.split(":");
         final ByAddressRoute route = new ByAddressRoute(hostPort[0], Integer.parseInt(hostPort[1]));
 
-        // Raise the counter well above what the reset and the next INFO add.
         for (int i = 0; i < 100; i++) {
             clusterClient.ping(route).get();
         }
