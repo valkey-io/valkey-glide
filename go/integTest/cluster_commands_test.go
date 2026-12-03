@@ -2468,7 +2468,7 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	} else {
 		_, err = client.FunctionKill(context.Background())
 	}
-	assert.Error(suite.T(), err)
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
 
 	// Load the lib
@@ -2485,16 +2485,22 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	require.NoError(suite.T(), err)
 	defer testClient.Close()
 
-	// Channel to signal when function is killed
-	killed := make(chan bool)
+	// Valkey holds the FUNCTION KILL reply until busy-reply-threshold (5 s by default),
+	// so the kill client needs a request timeout above it too.
+	killClient, err := suite.clusterClient(testConfig)
+	require.NoError(suite.T(), err)
+	defer killClient.Close()
 
-	// Start a goroutine to kill the function
+	// Start a goroutine to kill the function; read its last kill result only after killDone closes.
 	checkInterval := 100 * time.Millisecond
 	if withRoute {
 		checkInterval = 500 * time.Millisecond
 	}
+	var killResult string
+	var killErr error
+	killDone := make(chan struct{})
 	go func() {
-		defer close(killed)
+		defer close(killDone)
 		timeout := time.After(4 * time.Second)
 		killTicker := time.NewTicker(checkInterval)
 		defer killTicker.Stop()
@@ -2502,15 +2508,14 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 		for {
 			select {
 			case <-timeout:
-				killed <- false
 				return
 			case <-killTicker.C:
 				if withRoute {
-					result, err = client.FunctionKillWithRoute(context.Background(), route)
+					killResult, killErr = killClient.FunctionKillWithRoute(context.Background(), route)
 				} else {
-					result, err = client.FunctionKill(context.Background())
+					killResult, killErr = killClient.FunctionKill(context.Background())
 				}
-				if err == nil {
+				if killErr == nil {
 					// successful kill
 					return
 				}
@@ -2524,8 +2529,11 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	} else {
 		_, err = testClient.FCall(context.Background(), funcName)
 	}
-	assert.Error(suite.T(), err)
+	<-killDone
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "script killed"))
+	assert.NoError(suite.T(), killErr)
+	assert.Equal(suite.T(), "OK", killResult)
 
 	// Wait for function kill to return not busy
 	notBusyTimeout := time.After(2 * time.Second)
