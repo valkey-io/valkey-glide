@@ -368,7 +368,7 @@ async fn handle_pipeline_multi_slot_routing<C>(
     slots: Vec<(Route, Vec<usize>)>,
 ) -> Result<(), (OperationTarget, RedisError)>
 where
-    C: Clone,
+    C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
     // inner_index is used to keep track of the index of the sub-commands in the multi slot routing info vector.
     for (inner_index, (route, indices)) in slots.iter().enumerate() {
@@ -376,29 +376,32 @@ where
             let lock = core.conn_lock.read();
             lock.connection_for_route(route)
         };
-        if let Some((address, conn)) = conn {
-            // create the sub-command for the slot
-            let new_cmd = Arc::new(command_for_multi_slot_indices(cmd.as_ref(), indices.iter()));
-            add_command_to_node_pipeline_map(
-                pipelines_by_connection,
-                address,
-                conn.await,
-                new_cmd,
-                index,
-                Some(inner_index),
-                false,
-                false,
-            );
+        // create the sub-command for the slot
+        let new_cmd = Arc::new(command_for_multi_slot_indices(cmd.as_ref(), indices.iter()));
+        let (address, conn) = if let Some((address, conn)) = conn {
+            (address, conn.await)
         } else {
-            return Err((
-                OperationTarget::NotFound,
-                RedisError::from((
-                    ErrorKind::ConnectionNotFoundForRoute,
-                    "No available connections for route: ",
-                    format!("Slot: {} Slot Address: {}", route.slot(), route.slot_addr()),
-                )),
-            ));
-        }
+            // As for a single-key command, a sub-command whose slot has no connected owner waits
+            // for a reconnect to the owner that is in progress, then goes to a random node, whose
+            // MOVED reply updates the slot map (#7950).
+            ClusterConnInner::get_connection(
+                InternalSingleNodeRouting::SpecificNode(*route),
+                core.clone(),
+                Some(new_cmd.clone()),
+            )
+            .await
+            .map_err(|err| (OperationTarget::NotFound, err))?
+        };
+        add_command_to_node_pipeline_map(
+            pipelines_by_connection,
+            address,
+            conn,
+            new_cmd,
+            index,
+            Some(inner_index),
+            false,
+            false,
+        );
     }
     Ok(())
 }
