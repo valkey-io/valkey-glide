@@ -158,6 +158,124 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_empty_command_is_rejected_and_later_replies_are_correct(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut empty = redis::Cmd::new();
+            let err = test_basics
+                .client
+                .send_command(&mut empty, None)
+                .await
+                .expect_err("empty command must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+
+            for atomic in [false, true] {
+                let mut pipeline = redis::Pipeline::new();
+                if atomic {
+                    pipeline.atomic();
+                }
+                pipeline.add_command(redis::cmd("PING"));
+                pipeline.add_command(redis::Cmd::new());
+                let result = if atomic {
+                    test_basics
+                        .client
+                        .send_transaction(&pipeline, None, None, true)
+                        .await
+                } else {
+                    test_basics
+                        .client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            true,
+                            None,
+                            redis::PipelineRetryStrategy::default(),
+                        )
+                        .await
+                };
+                let err = result.expect_err("batch with an empty command must fail");
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            }
+
+            let prefix = generate_random_string(6);
+            for i in 0..30 {
+                send_set_and_get(test_basics.client.clone(), format!("{prefix}{i}")).await;
+            }
+        });
+    }
+
+    /// `send_command` borrows the caller's `Cmd` instead of cloning it, and the
+    /// clone was what reset the watchdog fields the timeout diagnostics read. A
+    /// reused `Cmd` must still start every send as Queued with zero retries.
+    /// Both clients mark the caller's `Cmd` as Sent while sending (the cluster
+    /// client on its caller-task fast path, which a single-key command takes on
+    /// a healthy cluster), so for the SET only the retry count shows the reset.
+    /// A cluster command routed to a random node goes through the event loop,
+    /// which sends its own copy, so after the reply the caller's `Cmd` shows
+    /// exactly what `send_command` reset it to.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_reused_cmd_starts_each_send_with_reset_watchdog_fields(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut cmd = redis::cmd("SET");
+            cmd.arg(generate_random_string(6)).arg("value");
+            let mut ping = redis::cmd("PING");
+            for _ in 0..3 {
+                // Leftovers from an earlier send of the same `Cmd`.
+                cmd.watchdog_phase
+                    .store(redis::PHASE_SENT, Ordering::Release);
+                cmd.watchdog_retry_count.store(7, Ordering::Relaxed);
+                let reply = test_basics.client.send_command(&mut cmd, None).await;
+                assert_eq!(reply, Ok(Value::Okay));
+                assert_eq!(cmd.watchdog_retry_count.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    cmd.watchdog_phase.load(Ordering::Acquire),
+                    redis::PHASE_SENT
+                );
+                if use_cluster {
+                    ping.watchdog_phase
+                        .store(redis::PHASE_SENT, Ordering::Release);
+                    ping.watchdog_retry_count.store(7, Ordering::Relaxed);
+                    let random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+                    let reply = test_basics
+                        .client
+                        .send_command(&mut ping, Some(random))
+                        .await;
+                    assert!(reply.is_ok(), "{reply:?}");
+                    assert_eq!(ping.watchdog_retry_count.load(Ordering::Relaxed), 0);
+                    assert_eq!(
+                        ping.watchdog_phase.load(Ordering::Acquire),
+                        redis::PHASE_QUEUED
+                    );
+                }
+            }
+        });
+    }
+
     // TODO #7673: Add a test that a batch with a multi-node route returns an error.
     #[rstest]
     #[serial_test::serial]
@@ -318,6 +436,135 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    async fn send_response_option_command(client: &mut Client, args: &[&str]) -> Value {
+        let mut command = redis::cmd(args[0]);
+        command.arg(&args[1..]);
+        client
+            .send_command(&mut command, None)
+            .await
+            .unwrap_or_else(|error| panic!("{args:?}: {error}"))
+    }
+
+    fn response_option_string(value: &str) -> Value {
+        Value::BulkString(value.as_bytes().to_vec().into())
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_response_option_keywords_as_data(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: false,
+                    protocol,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            for args in [
+                &["SET", "IDX", "abc"][..],
+                &["SET", "other", "abc"],
+                &["HSET", "WITHVALUES", "field", "value"],
+                &["ZADD", "WITHSCORES", "1", "WITHSCORE"],
+                &["GEOADD", "geo", "0", "0", "WITHDIST"],
+                &["XADD", "FULL", "1-0", "field", "value"],
+                &["XGROUP", "CREATE", "FULL", "group", "0"],
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "group",
+                    "source",
+                    "STREAMS",
+                    "FULL",
+                    ">",
+                ],
+            ] {
+                send_response_option_command(client, args).await;
+            }
+            let fields = Value::Array(vec![Value::Array(vec![
+                response_option_string("field"),
+                response_option_string("value"),
+            ])]);
+            let is_7_0_or_newer = version_greater_or_equal(client, "7.0.0").await;
+            let mut autoclaim = vec![
+                response_option_string("0-0"),
+                Value::Map(vec![(response_option_string("1-0"), fields.clone())]),
+            ];
+            if is_7_0_or_newer {
+                autoclaim.push(Value::Array(vec![]));
+            }
+            // One regression per command in #7631; option order, case and NUL
+            // aliases are covered by the converter unit table.
+            let mut cases: Vec<(&[&str], Value)> = vec![
+                (
+                    &["XCLAIM", "FULL", "group", "JUSTID", "0", "1-0"],
+                    Value::Map(vec![(Value::SimpleString("1-0".into()), fields)]),
+                ),
+                (
+                    &["XAUTOCLAIM", "FULL", "group", "JUSTID", "0", "0-0"],
+                    Value::Array(autoclaim),
+                ),
+                (
+                    &[
+                        "GEOSEARCH",
+                        "geo",
+                        "FROMMEMBER",
+                        "WITHDIST",
+                        "BYRADIUS",
+                        "1",
+                        "km",
+                    ],
+                    Value::Array(vec![response_option_string("WITHDIST")]),
+                ),
+                (
+                    &["ZRANGE", "WITHSCORES", "0", "-1"],
+                    Value::Array(vec![response_option_string("WITHSCORE")]),
+                ),
+                (
+                    &["ZRANDMEMBER", "WITHSCORES", "1"],
+                    Value::Array(vec![response_option_string("WITHSCORE")]),
+                ),
+                (
+                    &["HRANDFIELD", "WITHVALUES", "1"],
+                    Value::Array(vec![response_option_string("field")]),
+                ),
+                (&["ZRANK", "WITHSCORES", "WITHSCORE"], Value::Int(0)),
+                (&["ZADD", "members", "1", "INCR"], Value::Int(1)),
+            ];
+            if is_7_0_or_newer {
+                cases.push((&["LCS", "IDX", "other"], response_option_string("abc")));
+            }
+            for (args, expected) in cases {
+                assert_eq!(
+                    send_response_option_command(client, args).await,
+                    expected,
+                    "{args:?}"
+                );
+            }
+            let value = send_response_option_command(client, &["XINFO", "STREAM", "FULL"]).await;
+            let Value::Map(entries) = value else {
+                panic!("Expected XINFO STREAM map, got {value:?}")
+            };
+            assert!(entries.contains(&(response_option_string("length"), Value::Int(1))));
+            assert!(entries.contains(&(response_option_string("groups"), Value::Int(1))));
+            assert!(entries.contains(&(
+                response_option_string("first-entry"),
+                Value::Array(vec![
+                    response_option_string("1-0"),
+                    Value::Array(vec![
+                        response_option_string("field"),
+                        response_option_string("value")
+                    ])
+                ])
+            )));
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -376,6 +623,38 @@ pub(crate) mod shared_client_tests {
 
     // TODO #7698: Add a test that a password updated during a reconnect is used by the next
     // reconnect attempt, for standalone and cluster.
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_update_connection_password_timeout_is_a_timeout_error() {
+        block_on_all(async {
+            // Accepts connections but never answers, so the lazy connect inside the
+            // password update outlasts the request timeout.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+                &TestConfiguration {
+                    lazy_connect: true,
+                    request_timeout: Some(300),
+                    ..Default::default()
+                },
+            );
+            let mut client = Client::new(connection_request.into(), None).await.unwrap();
+
+            let err = client
+                .update_connection_password(Some("password".to_string()), false)
+                .await
+                .expect_err("the password update should time out");
+            assert!(err.is_timeout(), "expected a timeout error, got: {err}");
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -3290,6 +3569,45 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// The standalone client is cloned out of the client wrapper on every command.
+    /// The "client dropped" telemetry decrement must fire once per client, not once
+    /// per per-command clone (it used to drive `total_clients` to 0 after the first
+    /// command).
+    #[test]
+    #[serial_test::serial]
+    fn test_client_telemetry_standalone_survives_commands() {
+        Telemetry::reset();
+        block_on_all(async move {
+            let server_config = TestConfiguration {
+                use_tls: false,
+                ..Default::default()
+            };
+            let test_basics = utilities::setup_test_basics_internal(&server_config).await;
+            let server = BackingServer::Standalone(test_basics.server);
+            // The `Client` wrapper is what clones the standalone client per command.
+            let mut client = create_client(&server, server_config).await;
+            assert_eq!(Telemetry::total_clients(), 2);
+            for i in 0..50 {
+                client
+                    .send_command(redis::cmd("SET").arg(format!("k{i}")).arg("v"), None)
+                    .await
+                    .expect("SET");
+                client
+                    .send_command(redis::cmd("GET").arg(format!("k{i}")), None)
+                    .await
+                    .expect("GET");
+            }
+            assert_eq!(
+                Telemetry::total_clients(),
+                2,
+                "per-command clones must not decrement total_clients"
+            );
+            assert_eq!(Telemetry::total_connections(), 2);
+            drop(client);
+            assert_eq!(Telemetry::total_clients(), 1);
+        });
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_client_telemetry_cluster() {
@@ -5087,7 +5405,7 @@ pub(crate) mod shared_client_tests {
             redis: RedisConnectionInfo::default(),
         })
         .unwrap();
-        let mut setup_conn = retry(|| async {
+        let setup_conn = retry(|| async {
             setup_client
                 .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                 .await
@@ -5174,16 +5492,13 @@ pub(crate) mod shared_client_tests {
     ) {
         use ::protobuf::MessageField;
         use glide_core::connection_request as protobuf;
+        use protobuf::AuthenticationInfo as ProtoAuthInfo;
         use protobuf::ConnectionRequest as ProtoConnectionRequest;
         use protobuf::TlsMode;
-        use protobuf::{AuthenticationInfo as ProtoAuthInfo, NodeAddress};
 
-        let server = RedisServer::new(ServerType::Tcp { tls: false });
+        let server = RedisServer::new(standalone_server_type(false));
         let addr = server.get_client_addr();
-        let (host, port) = match &addr {
-            redis::ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
-            other => panic!("Expected a plain TCP test server address, got: {other:?}"),
-        };
+        let node_address = get_address_info(&addr);
 
         let admin_client = redis::Client::open(redis::ConnectionInfo {
             addr,
@@ -5200,11 +5515,7 @@ pub(crate) mod shared_client_tests {
         set_requirepass(&mut admin_conn, password).await;
 
         let mut proto_request = ProtoConnectionRequest::new();
-        proto_request.addresses.push(NodeAddress {
-            host: host.into(),
-            port: port.into(),
-            ..Default::default()
-        });
+        proto_request.addresses.push(node_address);
         proto_request.tls_mode = TlsMode::NoTls.into();
         let mut auth_info = ProtoAuthInfo::new();
         auth_info.password = password.into();
@@ -5301,7 +5612,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5365,7 +5676,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5438,7 +5749,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5825,7 +6136,7 @@ pub(crate) mod shared_client_tests {
                 redis: RedisConnectionInfo::default(),
             })
             .unwrap();
-            let mut admin_conn = retry(|| async {
+            let admin_conn = retry(|| async {
                 admin_client
                     .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                     .await
@@ -6202,7 +6513,7 @@ pub(crate) mod shared_client_tests {
                 redis: RedisConnectionInfo::default(),
             })
             .unwrap();
-            let mut admin_conn = retry(|| async {
+            let admin_conn = retry(|| async {
                 admin_client
                     .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                     .await
@@ -6289,7 +6600,7 @@ pub(crate) mod shared_client_tests {
                     redis: RedisConnectionInfo::default(),
                 })
                 .unwrap();
-                let mut conn = retry(|| async {
+                let conn = retry(|| async {
                     admin
                         .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                         .await

@@ -465,9 +465,7 @@ mod socket_listener {
     ) -> ServerTestBasics {
         let server = match shared_server {
             TestServer::Shared => None,
-            TestServer::Unique => Some(RedisServer::new(ServerType::Tcp {
-                tls: use_tls.to_bool(),
-            })),
+            TestServer::Unique => Some(RedisServer::new(standalone_server_type(use_tls.to_bool()))),
         };
         setup_server_test_basics_with_server_and_socket_path(use_tls, socket_path, server)
     }
@@ -567,7 +565,7 @@ mod socket_listener {
             std::process::id()
         ));
         close_socket(&socket_path);
-        let server = Arc::new(RedisServer::new(ServerType::Tcp { tls: false }));
+        let server = Arc::new(RedisServer::new(standalone_server_type(false)));
 
         thread::scope(|scope| {
             for i in 0..20 {
@@ -1421,11 +1419,18 @@ mod socket_listener {
             false,
         );
 
-        assert_error_response(
+        let response = assert_error_response(
             &mut buffer,
             &mut test_basics.socket,
             CALLBACK_INDEX,
             ResponseType::RequestError,
         );
+        // A timeout is also a `RequestError`, so check the type and message too.
+        let err = response.request_error();
+        assert_eq!(
+            err.type_.enum_value_or_default(),
+            glide_core::response::RequestErrorType::Unspecified
+        );
+        assert!(err.message.contains("without a command name"));
     }
 }

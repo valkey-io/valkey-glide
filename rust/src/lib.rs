@@ -64,6 +64,7 @@ pub use write::ValkeyWrite;
 
 // Core types
 pub use error::GlideError;
+pub use routes::MultiNodeRoute;
 pub use routes::Route;
 pub use routes::SlotType;
 

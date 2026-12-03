@@ -77,6 +77,7 @@ import glide.api.GlideClusterClient;
 import glide.api.models.ClusterBatch;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
+import glide.api.models.NodeResult;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.FlushMode;
@@ -105,14 +106,18 @@ import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
+import glide.api.models.configuration.ServerCredentials;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.GlideException;
 import glide.api.models.exceptions.RequestException;
+import glide.api.models.exceptions.TimeoutException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -134,6 +139,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 @Timeout(30) // seconds
@@ -528,6 +534,157 @@ public class CommandTests {
                 assertTrue(
                         info.toLowerCase().contains("# " + section.toString().toLowerCase()),
                         "Section " + section + " is missing");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProtocolVersion.class)
+    @SneakyThrows
+    public void infoWithPartialResults_keeps_replies_when_a_primary_is_slow(
+            ProtocolVersion protocol) {
+        try (GlideClusterClient client =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(1000).protocol(protocol).build())
+                                .get();
+                // A second client pauses the primary, so the pause is not queued behind the
+                // client under test.
+                GlideClusterClient pauser =
+                        GlideClusterClient.createClient(commonClusterClientConfig().protocol(protocol).build())
+                                .get()) {
+            List<String> primaries = new ArrayList<>(client.info().get().getMultiValue().keySet());
+            Collections.sort(primaries);
+            String paused = primaries.get(0);
+            int portIndex = paused.lastIndexOf(':');
+            ByAddressRoute route =
+                    new ByAddressRoute(
+                            paused.substring(0, portIndex), Integer.parseInt(paused.substring(portIndex + 1)));
+
+            // Long enough for both calls below to see the node as slow.
+            pauser.customCommand(new String[] {"CLIENT", "PAUSE", "4500", "ALL"}, route).get();
+            try {
+                // Without partial results, one slow primary fails the whole call.
+                ExecutionException error =
+                        assertThrows(ExecutionException.class, () -> client.info().get());
+                assertInstanceOf(TimeoutException.class, error.getCause());
+
+                Map<String, NodeResult> results = client.infoWithPartialResults(new Section[0]).get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                assertTrue(results.get(paused).isError());
+                assertInstanceOf(TimeoutException.class, results.get(paused).getError());
+                for (String address : primaries.subList(1, primaries.size())) {
+                    assertTrue(results.get(address).getReply().contains("# Server"));
+                }
+            } finally {
+                // CLIENT UNPAUSE would wait for the pause too; wait for it to end.
+                waitFor(
+                        () -> {
+                            try {
+                                pauser.customCommand(new String[] {"PING"}, route).get();
+                                return true;
+                            } catch (ExecutionException e) {
+                                return false;
+                            }
+                        },
+                        "paused primary did not recover");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProtocolVersion.class)
+    @SneakyThrows
+    public void infoWithPartialResults_keeps_the_error_reply_of_a_denied_primary(
+            ProtocolVersion protocol) {
+        String username = "partial-" + UUID.randomUUID();
+        String password = "password";
+        try (GlideClusterClient admin =
+                GlideClusterClient.createClient(commonClusterClientConfig().protocol(protocol).build())
+                        .get()) {
+            admin
+                    .customCommand(
+                            new String[] {"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+                            ALL_NODES)
+                    .get();
+            try (GlideClusterClient denied =
+                    GlideClusterClient.createClient(
+                                    commonClusterClientConfig()
+                                            .protocol(protocol)
+                                            .credentials(
+                                                    ServerCredentials.builder().username(username).password(password).build())
+                                            .build())
+                            .get()) {
+                List<String> primaries = new ArrayList<>(denied.info().get().getMultiValue().keySet());
+                Collections.sort(primaries);
+                String deniedPrimary = primaries.get(0);
+                int portIndex = deniedPrimary.lastIndexOf(':');
+                admin
+                        .customCommand(
+                                new String[] {"ACL", "SETUSER", username, "-info"},
+                                new ByAddressRoute(
+                                        deniedPrimary.substring(0, portIndex),
+                                        Integer.parseInt(deniedPrimary.substring(portIndex + 1))))
+                        .get();
+
+                // Without partial results, the denied primary fails the whole call.
+                ExecutionException plain =
+                        assertThrows(ExecutionException.class, () -> denied.info().get());
+                assertInstanceOf(RequestException.class, plain.getCause());
+
+                Map<String, NodeResult> results = denied.infoWithPartialResults().get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                NodeResult error = results.get(deniedPrimary);
+                assertTrue(error.isError());
+                assertInstanceOf(RequestException.class, error.getError());
+                assertEquals(plain.getCause().getMessage(), error.getError().getMessage());
+                for (String address : primaries.subList(1, primaries.size())) {
+                    assertTrue(results.get(address).getReply().contains("# Server"));
+                }
+            } finally {
+                admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
+            }
+        }
+    }
+
+    @Test
+    @SneakyThrows
+    public void infoWithPartialResults_returns_a_connection_exception_for_a_lost_primary() {
+        String username = "partial-" + UUID.randomUUID();
+        String password = "password";
+        try (GlideClusterClient admin =
+                GlideClusterClient.createClient(commonClusterClientConfig().build()).get()) {
+            admin
+                    .customCommand(
+                            new String[] {"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+                            ALL_NODES)
+                    .get();
+            // A request already sent on the killed connection takes about 2.5 s to fail with a
+            // connection error, so a short timeout would report the node as timed out.
+            try (GlideClusterClient cutOff =
+                    GlideClusterClient.createClient(
+                                    commonClusterClientConfig()
+                                            .requestTimeout(5000)
+                                            .credentials(
+                                                    ServerCredentials.builder().username(username).password(password).build())
+                                            .build())
+                            .get()) {
+                List<String> primaries = new ArrayList<>(cutOff.info().get().getMultiValue().keySet());
+                Collections.sort(primaries);
+                String lost = primaries.get(0);
+                int portIndex = lost.lastIndexOf(':');
+                ByAddressRoute route =
+                        new ByAddressRoute(
+                                lost.substring(0, portIndex), Integer.parseInt(lost.substring(portIndex + 1)));
+
+                // Drop the client's connection to one primary and keep it from reconnecting.
+                admin.customCommand(new String[] {"ACL", "SETUSER", username, "off"}, route).get();
+                admin.customCommand(new String[] {"CLIENT", "KILL", "USER", username}, route).get();
+
+                NodeResult result = cutOff.infoWithPartialResults().get().get(lost);
+                assertTrue(result.isError());
+                assertInstanceOf(ConnectionException.class, result.getError());
+            } finally {
+                admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
             }
         }
     }
