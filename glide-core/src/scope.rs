@@ -5,7 +5,8 @@
 //! This module contains the language-agnostic core logic for scoped connections:
 //! - Command deserialization (wire format)
 //! - Slot validation and key extraction
-//! - Command execution on a scoped connection (with timeout, decompression, IAM)
+//! - Command execution on a scoped connection (timeout, reply decompression,
+//!   credential re-authentication, reply type conversion)
 //! - Background connection creation
 //!
 //! Each client has a per-client `ScopePool` (stored in `CLIENT_SCOPE_POOLS`).
@@ -27,7 +28,7 @@
 //! subscription connections.
 //!
 //! While a raw MULTI is open the local cross-slot check is skipped (see
-//! [`execute_scope_command`]) so every queued command reaches the server and its
+//! `execute_scope_command`) so every queued command reaches the server and its
 //! own EXECABORT governs the transaction, as on the non-scoped path.
 
 use crate::client::{AuthGeneration, Client};
@@ -227,14 +228,15 @@ fn slot_of_unanimous_keys(keys: &[&[u8]]) -> ScopeSlot {
 
 /// Execute a command on a scoped connection.
 ///
-/// Command execution against a scope's connection.
-///
-/// Bindings should call [`send_scope_command`] instead: it adds the circuit
-/// breaker, inflight limit, compression and latency recording, and requires a
-/// parent client. This function handles:
+/// Crate-internal: this skips write-side compression and the compression
+/// incompatibility guard. Production code outside this module must go through
+/// [`send_scope_command`], which adds the circuit breaker, inflight limit,
+/// compression and latency recording, and requires a parent client. This
+/// function handles:
 /// - State tracking (WATCH, MULTI, SELECT, subscriptions, etc.)
 /// - Cluster slot validation (cross-slot errors)
-/// - Command execution via Client::send_command_on_connection (timeout, decompression, IAM)
+/// - Command execution via `Client::send_command_on_connection` (timeout, reply
+///   decompression, credential re-authentication, reply type conversion)
 ///
 /// # Arguments
 /// - `scope_id`: The scope identifier (must be currently in-use)
@@ -246,7 +248,7 @@ fn slot_of_unanimous_keys(keys: &[&[u8]]) -> ScopeSlot {
 ///
 /// # Returns
 /// `Ok(Value)` on success, `Err(RedisError)` on failure (including cross-slot errors).
-pub async fn execute_scope_command(
+pub(crate) async fn execute_scope_command(
     scope_id: u64,
     cmd_name: &str,
     args: &[Vec<u8>],
@@ -349,7 +351,8 @@ pub async fn execute_scope_command(
         conn.state.blocking_in_flight = true;
     }
 
-    // Execute via Client (gets timeout, decompression, IAM refresh) or raw fallback
+    // Execute via Client (timeout, reply decompression, credential re-authentication,
+    // reply type conversion) or raw fallback
     let result = match client {
         Some(c) => {
             let ScopedConnection {
@@ -402,7 +405,8 @@ pub(crate) fn is_poisoning_error(e: &RedisError) -> bool {
 /// It applies (in order):
 /// 1. Circuit breaker check (reject if open)
 /// 2. Inflight request reservation (reject if exhausted)
-/// 3. Compression on write (if parent has compression enabled)
+/// 3. Compression on write, rejecting compression-incompatible commands (if the parent
+///    has compression enabled)
 /// 4. Command execution via `execute_scope_command`
 /// 5. Latency recording on the parent's tracker
 ///
@@ -417,6 +421,8 @@ pub(crate) fn is_poisoning_error(e: &RedisError) -> bool {
 /// # Errors
 /// - `CircuitBreakerOpen` if parent's circuit breaker is open
 /// - `ClientError("Reached maximum inflight requests")` if inflight is exhausted
+/// - `ClientError("Command is incompatible with compression")` if compression is enabled
+///   and the command would operate on compressed bytes (e.g. `INCR`, `APPEND`)
 /// - Any error from `execute_scope_command` (timeout, IO, cross-slot, etc.)
 pub async fn send_scope_command(
     scope_id: u64,
@@ -479,6 +485,24 @@ pub async fn send_scope_command(
     client.latency_tracker().record(cmd_start.elapsed());
 
     result
+}
+
+/// Test-only public wrapper around the crate-internal `execute_scope_command`.
+///
+/// Bypasses write-side compression and the compression incompatibility guard
+/// (and the circuit breaker, inflight limit and latency recording), so it exists
+/// only for integration tests; production callers must use [`send_scope_command`].
+///
+/// With `client: None` the command is sent raw: no timeout, decompression,
+/// re-authentication, read-only rejection or cross-slot check.
+#[cfg(feature = "test-util")]
+pub async fn execute_scope_command_for_test(
+    scope_id: u64,
+    cmd_name: &str,
+    args: &[Vec<u8>],
+    client: Option<&Client>,
+) -> RedisResult<Value> {
+    execute_scope_command(scope_id, cmd_name, args, client).await
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -2187,6 +2211,78 @@ mod tests {
         Client::new(request, None)
             .await
             .expect("lazy client construction does not touch the network")
+    }
+
+    /// Lazy standalone parent, optionally with zstd write compression enabled.
+    async fn lazy_compression_parent(compressed: bool) -> Client {
+        use crate::compression::{CompressionBackendType, CompressionConfig};
+        let request = ClientRequest {
+            addresses: vec![ClientAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            compression_config: compressed
+                .then(|| CompressionConfig::new(CompressionBackendType::Zstd)),
+            ..Default::default()
+        };
+        Client::new(request, None)
+            .await
+            .expect("lazy client construction does not touch the network")
+    }
+
+    /// Compression and the incompatibility guard run in `send_scope_command` before
+    /// the registry lookup, so an unregistered scope id observes both without a server.
+    #[tokio::test]
+    async fn send_scope_command_compresses_and_guards_before_dispatch() {
+        use super::send_scope_command;
+        let unregistered = u64::MAX;
+        let compressed_parent = lazy_compression_parent(true).await;
+        let plain_parent = lazy_compression_parent(false).await;
+
+        for name in ["INCR", "incr", "APPEND"] {
+            let mut args = vec![b"k".to_vec(), b"1".to_vec()];
+            let err = send_scope_command(unregistered, name, &mut args, &compressed_parent)
+                .await
+                .expect_err("incompatible command must be rejected");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{name}: {err}");
+            assert!(
+                err.to_string().contains("incompatible with compression"),
+                "{name}: {err}"
+            );
+
+            // Without compression the guard is absent and dispatch reaches the registry.
+            let mut args = vec![b"k".to_vec(), b"1".to_vec()];
+            let err = send_scope_command(unregistered, name, &mut args, &plain_parent)
+                .await
+                .expect_err("unregistered scope id");
+            assert!(
+                err.to_string().contains("Invalid scope_id"),
+                "{name}: {err}"
+            );
+        }
+
+        let value = b"CompressibleData_".repeat(30);
+        let mut args = vec![b"k".to_vec(), value.clone()];
+        let err = send_scope_command(unregistered, "SET", &mut args, &compressed_parent)
+            .await
+            .expect_err("unregistered scope id");
+        assert!(err.to_string().contains("Invalid scope_id"), "{err}");
+        assert!(
+            crate::compression::has_magic_header(&args[1]),
+            "the value is compressed in place before dispatch"
+        );
+        assert_ne!(args[1], value);
+
+        let mut args = vec![b"k".to_vec(), value.clone()];
+        send_scope_command(unregistered, "SET", &mut args, &plain_parent)
+            .await
+            .expect_err("unregistered scope id");
+        assert_eq!(
+            args[1], value,
+            "no compression without a compression config"
+        );
     }
 
     /// The reservation guard `try_acquire` would hand the creation task, bound to

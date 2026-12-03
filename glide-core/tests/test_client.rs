@@ -2075,6 +2075,85 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A scope of a compression-enabled parent compresses writes, decompresses
+    /// reads and rejects commands that would operate on compressed bytes.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_scope_compresses_writes_decompresses_reads_and_rejects_incompatible(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        use protobuf::Message as _;
+        block_on_all(async move {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut checker = setup_test_basics(use_cluster, config.clone()).await;
+            let bytes = scope_request_bytes(&checker.server, &config);
+            let mut request =
+                glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes)
+                    .expect("parse scope connection request");
+            request.compression_config =
+                protobuf::MessageField::some(glide_core::connection_request::CompressionConfig {
+                    enabled: true,
+                    min_compression_size: 64,
+                    ..Default::default()
+                });
+            let parent = Client::new(request.into(), None).await.unwrap();
+
+            let key = generate_random_string(10);
+            let value = b"CompressibleData_".repeat(30);
+            let routing_slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let scope = ScopeHandle::setup(parent, bytes, routing_slot).await;
+
+            assert_eq!(
+                scope
+                    .send("SET", &mut [key.clone().into_bytes(), value.clone()])
+                    .await,
+                Ok(Value::Okay)
+            );
+
+            let raw = match checker
+                .client
+                .send_command(cmd("GET").arg(&key), None)
+                .await
+                .expect("raw GET from a plain client")
+            {
+                Value::BulkString(raw) => raw,
+                other => panic!("unexpected raw GET reply: {other:?}"),
+            };
+            assert_ne!(raw, value, "the stored bytes must differ from the value");
+            assert!(glide_core::compression::has_magic_header(&raw));
+
+            assert_eq!(
+                scope.send("GET", &mut [key.clone().into_bytes()]).await,
+                Ok(Value::BulkString(value.clone().into())),
+                "a scoped GET returns the original value"
+            );
+
+            let err = scope
+                .send("INCR", &mut [key.clone().into_bytes()])
+                .await
+                .expect_err("INCR on a compressed key is rejected");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "got: {err}");
+            assert!(
+                err.to_string().contains("incompatible with compression"),
+                "got: {err}"
+            );
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("GET").arg(&key), None)
+                    .await,
+                Ok(Value::BulkString(raw)),
+                "the rejected INCR must leave the stored bytes unchanged"
+            );
+
+            scope.release();
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -5539,7 +5618,7 @@ pub(crate) mod shared_client_tests {
     #[cfg(feature = "proto")]
     async fn scope_whoami(scope_id: u64) -> String {
         let args: Vec<Vec<u8>> = vec![b"WHOAMI".to_vec()];
-        let value = glide_core::scope::execute_scope_command(scope_id, "ACL", &args, None)
+        let value = glide_core::scope::execute_scope_command_for_test(scope_id, "ACL", &args, None)
             .await
             .expect("ACL WHOAMI through the scope should succeed");
         match value {
@@ -5591,7 +5670,7 @@ pub(crate) mod shared_client_tests {
             .expect("a scope created after the rotation must authenticate with the new password");
 
             let args: Vec<Vec<u8>> = vec![];
-            let pong = scope::execute_scope_command(scope_id, "PING", &args, None)
+            let pong = scope::execute_scope_command_for_test(scope_id, "PING", &args, None)
                 .await
                 .expect("the scope connection must be authenticated");
             assert_eq!(pong, Value::SimpleString("PONG".to_string()));
@@ -5811,7 +5890,7 @@ pub(crate) mod shared_client_tests {
     /// (`create_scope_connection`), isolated from the command-time rotation
     /// re-authentication that otherwise masks it.
     ///
-    /// The command is sent through `execute_scope_command` with `client: None`,
+    /// The command is sent through `execute_scope_command_for_test` with `client: None`,
     /// the raw path that cannot re-authenticate, so the identity observed here is
     /// whatever `create_scope_connection`'s init pipeline established and nothing
     /// else. (`send_scope_command` requires a parent and would re-auth.)
@@ -5851,7 +5930,8 @@ pub(crate) mod shared_client_tests {
             .expect("scope acquire with IAM credentials");
 
             let args: Vec<Vec<u8>> = vec![b"WHOAMI".to_vec()];
-            let response = scope::execute_scope_command(scope_id, "ACL", &args, None).await;
+            let response =
+                scope::execute_scope_command_for_test(scope_id, "ACL", &args, None).await;
 
             let value = response.expect("ACL WHOAMI through the scope should succeed");
             let whoami = match value {
@@ -6001,9 +6081,14 @@ pub(crate) mod shared_client_tests {
             let acquire =
                 || acquire_scope_within(client_id, &bytes, std::time::Duration::from_secs(5));
             let whoami = |scope_id: u64| async move {
-                match scope::execute_scope_command(scope_id, "ACL", &[b"WHOAMI".to_vec()], None)
-                    .await
-                    .expect("raw ACL WHOAMI through the scope")
+                match scope::execute_scope_command_for_test(
+                    scope_id,
+                    "ACL",
+                    &[b"WHOAMI".to_vec()],
+                    None,
+                )
+                .await
+                .expect("raw ACL WHOAMI through the scope")
                 {
                     Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).to_string(),
                     Value::SimpleString(s) => s,
@@ -6052,7 +6137,7 @@ pub(crate) mod shared_client_tests {
                 .expect("the idle scope connection is reusable");
             let info_args: Vec<Vec<u8>> = vec![b"commandstats".to_vec()];
             let auth_calls_before = auth_calls_from_info(
-                scope::execute_scope_command(reused_a, "INFO", &info_args, None)
+                scope::execute_scope_command_for_test(reused_a, "INFO", &info_args, None)
                     .await
                     .expect("raw INFO through the reused scope"),
             );
@@ -6060,7 +6145,7 @@ pub(crate) mod shared_client_tests {
                 .await
                 .expect("the reused scope connection works after the password update");
             let auth_calls_after = auth_calls_from_info(
-                scope::execute_scope_command(reused_a, "INFO", &info_args, None)
+                scope::execute_scope_command_for_test(reused_a, "INFO", &info_args, None)
                     .await
                     .expect("raw INFO through the reused scope"),
             );
@@ -6251,11 +6336,21 @@ pub(crate) mod shared_client_tests {
             // malformed single-argument `AUTH` bug: a one-arg AUTH is rejected by
             // the server, so an identity assertion here fails without the username.
             let a_initial = client
-                .send_command_on_connection(&whoami_cmd, &mut conn_a, &mut bookmark_a, false)
+                .send_command_on_connection_for_test(
+                    &whoami_cmd,
+                    &mut conn_a,
+                    &mut bookmark_a,
+                    false,
+                )
                 .await;
             assert_eq!(whoami(a_initial), iam_username);
             let b_initial = client
-                .send_command_on_connection(&whoami_cmd, &mut conn_b, &mut bookmark_b, false)
+                .send_command_on_connection_for_test(
+                    &whoami_cmd,
+                    &mut conn_b,
+                    &mut bookmark_b,
+                    false,
+                )
                 .await;
             assert_eq!(whoami(b_initial), iam_username);
 
@@ -6269,7 +6364,12 @@ pub(crate) mod shared_client_tests {
 
             // Connection A observes the rotation first and updates its bookmark.
             let a_after = client
-                .send_command_on_connection(&whoami_cmd, &mut conn_a, &mut bookmark_a, false)
+                .send_command_on_connection_for_test(
+                    &whoami_cmd,
+                    &mut conn_a,
+                    &mut bookmark_a,
+                    false,
+                )
                 .await;
             assert_eq!(whoami(a_after), iam_username);
 
@@ -6277,7 +6377,12 @@ pub(crate) mod shared_client_tests {
             // `token_changed` flag, A's re-auth above cleared it and this connection
             // sends no AUTH at all.
             let b_after = client
-                .send_command_on_connection(&whoami_cmd, &mut conn_b, &mut bookmark_b, false)
+                .send_command_on_connection_for_test(
+                    &whoami_cmd,
+                    &mut conn_b,
+                    &mut bookmark_b,
+                    false,
+                )
                 .await;
             assert_eq!(whoami(b_after), iam_username);
 
@@ -6291,7 +6396,12 @@ pub(crate) mod shared_client_tests {
 
             // And no further AUTH once both bookmarks are current again.
             let a_settled = client
-                .send_command_on_connection(&whoami_cmd, &mut conn_a, &mut bookmark_a, false)
+                .send_command_on_connection_for_test(
+                    &whoami_cmd,
+                    &mut conn_a,
+                    &mut bookmark_a,
+                    false,
+                )
                 .await;
             assert_eq!(whoami(a_settled), iam_username);
             assert_eq!(

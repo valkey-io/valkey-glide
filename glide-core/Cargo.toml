@@ -80,6 +80,8 @@ socket-layer = [
 standalone_heartbeat = []
 iam_tests = []
 mock-pubsub = []
+# Test-only: exposes internal helpers for glide-core's own integration tests.
+# Never enable it from another crate or in release builds.
 test-util = []
 
 [dev-dependencies]

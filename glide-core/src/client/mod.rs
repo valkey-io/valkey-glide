@@ -2063,17 +2063,26 @@ impl Client {
 
     /// Execute a command on a provided dedicated connection (for isolated execution).
     ///
-    /// Applies the same timeout, decompression, compression, and IAM token refresh
-    /// logic as `send_command`, but routes the command to the given
-    /// `MultiplexedConnection` instead of the client's internal managed connection.
+    /// Routes the command to the given `MultiplexedConnection` instead of the client's
+    /// internal managed connection, and applies:
+    /// - the request timeout (a blocking command's own timeout for blocking commands),
+    /// - re-authentication when the IAM token or password rotated since this connection
+    ///   last authenticated (skipped while `defer_reauth` is set),
+    /// - decompression of replies, and
+    /// - conversion of the reply to the command's expected type.
+    ///
+    /// Write-side compression and the compression incompatibility guard are NOT applied here.
+    /// [`crate::scope::send_scope_command`] applies them before it calls `execute_scope_command`,
+    /// which calls this method. The circuit breaker and inflight limit are likewise applied by
+    /// `send_scope_command`.
     ///
     /// Rotation detection here uses `last_auth_generation` (owned by the caller)
     /// instead of the shared `token_changed` flag — see `IAMTokenManager::token_generation`.
     ///
-    /// Note: OTel spans and inflight tracking are not applied here because scoped
-    /// connections operate outside the multiplexer's pipeline. OTel support for
-    /// scopes is tracked as a follow-up enhancement.
-    pub async fn send_command_on_connection(
+    /// Note: OTel spans are not applied here because scoped connections operate outside
+    /// the multiplexer's pipeline. OTel support for scopes is tracked as a follow-up
+    /// enhancement.
+    pub(crate) async fn send_command_on_connection(
         &self,
         cmd: &Cmd,
         connection: &mut redis::aio::MultiplexedConnection,
@@ -2121,20 +2130,7 @@ impl Client {
             }
         }
 
-        // Compression on write: compress command args if compression is enabled
-        let mut cmd_to_send = if let Some(ref compression_manager) = self.compression_manager {
-            if compression_manager.is_enabled() {
-                // Clone the command and apply compression to its args
-                // Note: for scope commands, args are already serialized — this handles
-                // cases where values passed to SET/LPUSH/etc. should be compressed.
-                // The scope wire format passes raw args, so compression applies here.
-                cmd.clone() // TODO: apply arg compression when scope command args support it
-            } else {
-                cmd.clone()
-            }
-        } else {
-            cmd.clone()
-        };
+        let mut cmd_to_send = cmd.clone();
 
         // Blocking commands must honor their own timeout, not the flat request timeout.
         let request_timeout = get_request_timeout(cmd, self.request_timeout)?;
@@ -2174,6 +2170,23 @@ impl Client {
         // Type conversion
         let expected_type = expected_type_for_cmd(cmd);
         convert_to_expected_type(processed_value, expected_type)
+    }
+
+    /// Test-only public wrapper around the crate-internal `send_command_on_connection`.
+    ///
+    /// Bypasses write-side compression and the compression incompatibility guard
+    /// (and the circuit breaker and inflight limit), so it exists only for tests;
+    /// production callers must go through `crate::scope::send_scope_command`.
+    #[cfg(feature = "test-util")]
+    pub async fn send_command_on_connection_for_test(
+        &self,
+        cmd: &Cmd,
+        connection: &mut redis::aio::MultiplexedConnection,
+        last_auth_generation: &mut AuthGeneration,
+        defer_reauth: bool,
+    ) -> RedisResult<Value> {
+        self.send_command_on_connection(cmd, connection, last_auth_generation, defer_reauth)
+            .await
     }
 
     /// Send a rotation re-AUTH on a scope connection. Both failure modes come back
