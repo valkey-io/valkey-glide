@@ -3332,7 +3332,6 @@ pub fn create_monitor_client<'a>(
             format!("Failed to create monitor client: {e}"),
         )
     })?;
-    let (deferred, promise) = env.create_deferred()?;
     let _client_name = conn_req.client_name.to_string(); // TODO: pass to MonitorClient::new once its signature supports it
     // Weak mode calls napi_unref_threadsafe_function, so monitor callbacks do not keep
     // the Node.js event loop alive while the monitor client is open.
@@ -3357,6 +3356,9 @@ pub fn create_monitor_client<'a>(
         );
     });
     let glide_rt = get_or_init_runtime().map_err(|e| napi::Error::new(Status::Unknown, e))?;
+    // Created after every early return: a deferred dropped unsettled keeps its threadsafe
+    // function, and with it the Node.js process, alive.
+    let (deferred, promise) = env.create_deferred()?;
     glide_rt.runtime.spawn(async move {
         match MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await {
             Ok(client) => {
