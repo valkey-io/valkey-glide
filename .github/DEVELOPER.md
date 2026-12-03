@@ -165,4 +165,4 @@ To publish a release:
 2. Push the release tag as usual.
 3. Add a short overview at the top of the draft, then publish it on the existing tag. Untick **Set as latest release** for a patch to an older line.
 
-Hand edits to the draft are lost when it is rebuilt, so add the overview last. In valkey-glide-php, pushing the final tag publishes the draft, so add the overview before tagging and mark it as latest afterwards.
+Hand edits to the draft are lost when it is rebuilt, so add the overview last. In valkey-glide-php, pushing the final tag publishes the draft, so add the overview before tagging and mark it as latest afterwards, unless it is a patch to an older line.

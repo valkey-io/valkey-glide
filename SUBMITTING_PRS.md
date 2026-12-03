@@ -100,7 +100,7 @@ feat(java): add cluster scan support
 fix(python): resolve connection timeout on reconnect
 docs(node): update README with new API examples
 test(go): add integration tests for standalone client
-chore(ci): update Node.js version in workflow
+ci: update Node.js version in workflow
 ```
 
 ## Opening a Pull Request
