@@ -9,6 +9,7 @@ import "C"
 import (
 	"log"
 	"os"
+	"runtime"
 	"sync"
 	"unsafe"
 )
@@ -37,7 +38,10 @@ func useBatchedCompletions() bool {
 		}
 		fd := int(C.completion_queue_init())
 		if fd < 0 {
-			log.Print("glide: completion queue unavailable, using per-response callbacks")
+			// No eventfd on this platform (or it failed): keep the per-response callbacks.
+			if runtime.GOOS == "linux" {
+				log.Print("glide: completion queue unavailable, using per-response callbacks")
+			}
 			return
 		}
 		f := os.NewFile(uintptr(fd), "glide-completions")

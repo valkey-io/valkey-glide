@@ -52,17 +52,34 @@ fn push(completion: Completion) {
         !std::mem::replace(&mut queue.notified, true)
     };
     if notify {
-        let fd = EVENT_FD.load(Ordering::Acquire);
-        if fd >= 0 {
-            let one: u64 = 1;
-            // A full counter (EAGAIN) still leaves the fd readable, so the result is ignored.
-            unsafe { libc::write(fd, &one as *const u64 as *const libc::c_void, 8) };
-        }
+        signal(EVENT_FD.load(Ordering::Acquire));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn signal(fd: i32) {
+    if fd >= 0 {
+        let one: u64 = 1;
+        // A full counter (EAGAIN) still leaves the fd readable, so the result is ignored.
+        unsafe { libc::write(fd, &one as *const u64 as *const libc::c_void, 8) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal(_fd: i32) {}
+
+/// Creates the process-wide queue's eventfd (non-blocking, close-on-exec) on the first
+/// call and returns it; later calls return the same fd. Returns -1 if eventfd fails, and
+/// always on targets without eventfd: the binding then keeps the per-response callbacks.
+#[cfg(not(target_os = "linux"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn completion_queue_init() -> i32 {
+    -1
 }
 
 /// Creates the process-wide queue's eventfd (non-blocking, close-on-exec) on the first
 /// call and returns it; later calls return the same fd. Returns -1 if eventfd fails.
+#[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]
 pub extern "C" fn completion_queue_init() -> i32 {
     let current = EVENT_FD.load(Ordering::Acquire);
@@ -158,6 +175,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn queues_and_drains_in_order() {
         let fd = completion_queue_init();
         assert!(fd >= 0);
