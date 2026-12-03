@@ -438,7 +438,7 @@ impl ScanState {
         // meaning that we could safely update the scanned slots map with the slots owned by the node.
         // Epoch change means that some slots are new, and we can't determine which slots been there from the beginning and which are new.
         let mut scanned_slots_map = new_scanned_slots_map.unwrap_or(self.scanned_slots_map);
-        let next_slot = next_slot(&scanned_slots_map).unwrap_or(0);
+        let next_slot = next_slot(&scanned_slots_map, 0);
         match next_address_to_scan(
             &core,
             next_slot,
@@ -566,7 +566,9 @@ where
         } else if allow_non_covered_slots {
             // Mark the current slot as scanned
             mark_slot_as_scanned(scanned_slots_map, slot);
-            slot = next_slot(scanned_slots_map).unwrap();
+            // Every slot before this one is already scanned, so search from here. Starting
+            // from slot 0 for each skipped slot would make skipping n slots cost O(n²).
+            slot = next_slot(scanned_slots_map, slot);
         } else {
             // Error if slots are not covered and scanning is not allowed
             return Err(RedisError::from((
@@ -579,23 +581,20 @@ where
     }
 }
 
-/// Get the next slot to be scanned based on the scanned slots map.
-/// If all slots have been scanned, the method returns [`END_OF_SCAN`].
-fn next_slot(scanned_slots_map: &SlotsBitsArray) -> Option<u16> {
-    let all_slots_scanned = scanned_slots_map.iter().all(|&word| word == u64::MAX);
-    if all_slots_scanned {
-        return Some(END_OF_SCAN);
-    }
-    for (i, slot) in scanned_slots_map.iter().enumerate() {
-        let mut mask = 1;
-        for j in 0..BITS_PER_U64 {
-            if (slot & mask) == 0 {
-                return Some(i as u16 * BITS_PER_U64 + j);
-            }
-            mask <<= 1;
+/// Get the first slot at or after `from` that has not been scanned yet.
+/// If all of them have been scanned, the method returns [`END_OF_SCAN`].
+fn next_slot(scanned_slots_map: &SlotsBitsArray, from: u16) -> u16 {
+    let first_word = usize::from(from / BITS_PER_U64);
+    for (i, &word) in scanned_slots_map.iter().enumerate().skip(first_word) {
+        let mut unscanned = !word;
+        if i == first_word {
+            unscanned &= u64::MAX << (from % BITS_PER_U64);
+        }
+        if unscanned != 0 {
+            return i as u16 * BITS_PER_U64 + unscanned.trailing_zeros() as u16;
         }
     }
-    None
+    END_OF_SCAN
 }
 
 /// Performs a cluster-wide `SCAN` operation.
@@ -744,7 +743,7 @@ async fn next_scan_state<C>(
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
-    let next_slot = next_slot(&scan_state.scanned_slots_map).unwrap_or(0);
+    let next_slot = next_slot(&scan_state.scanned_slots_map, 0);
     let mut scanned_slots_map = scan_state.scanned_slots_map;
     match next_address_to_scan(
         core,
@@ -919,8 +918,28 @@ mod tests {
             1,
             ScanStateStage::InProgress,
         );
-        let next_slot = next_slot(&scan_state.scanned_slots_map);
+        let next_slot = next_slot(&scan_state.scanned_slots_map, 0);
 
-        assert_eq!(next_slot, Some(0));
+        assert_eq!(next_slot, 0);
+    }
+
+    #[test]
+    fn skipping_non_covered_slots_only_searches_forward() {
+        use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
+
+        // The core's slot map is empty, so every slot is non-covered. Slot 3 is left
+        // unscanned: a skip that searches from slot 0 again would mark it.
+        let core = core_with_non_idempotent_resolver();
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in 0..3 {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+
+        let result = next_address_to_scan(&core, 4, &mut scanned_slots_map, true).unwrap();
+
+        assert_eq!(result, NextNodeResult::AllSlotsCompleted);
+        let mut expected = [u64::MAX; BITS_ARRAY_SIZE as usize];
+        expected[0] &= !(1 << 3);
+        assert_eq!(scanned_slots_map, expected);
     }
 }
