@@ -111,7 +111,7 @@ impl Server {
                 .spawn()
         };
 
-        let child = match run_server("valkey-server") {
+        let mut child = match run_server("valkey-server") {
             Ok(child) => child,
             Err(e) => {
                 eprintln!("Failed to start valkey-server: {e}. Trying redis-server...");
@@ -120,9 +120,34 @@ impl Server {
             }
         };
 
-        // Give the server some time to start
-        std::thread::sleep(Duration::from_secs(1));
+        // The server is ready once it answers PING. Nothing owns `child` yet, so a server
+        // that is still running is killed before the timeout panic.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !Self::answers_ping(port) {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("server exited before it could answer PING on port {port}: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().ok();
+                child.wait().ok();
+                panic!("server did not answer PING on port {port} within 10 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         child
+    }
+
+    fn answers_ping(port: u16) -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        let mut reply = [0u8; 1];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .is_ok()
+            && stream.write_all(b"PING\r\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
     }
 }
 
