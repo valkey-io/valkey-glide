@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use redis::{RedisError as ServerError, Value as ServerValue};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use crossbeam_channel::{Sender, unbounded as channel};
 use std::thread;
 use tokio::runtime::Runtime;
 
@@ -379,12 +379,13 @@ fn get_callback_worker_threads() -> usize {
 
 pub fn init_callback_workers() -> &'static Sender<CallbackJob> {
     CALLBACK_SENDER.get_or_init(|| {
+        // A multi-consumer channel: each worker blocks in recv() on its own, instead of the
+        // workers taking turns on one Mutex<Receiver> held across the blocking recv().
         let (tx, rx) = channel::<CallbackJob>();
-        let rx = Arc::new(std::sync::Mutex::new(rx));
         let worker_threads = get_callback_worker_threads();
 
         for i in 0..worker_threads {
-            let rx_clone = Arc::clone(&rx);
+            let rx_clone = rx.clone();
             thread::Builder::new()
                 .name(format!("glide-jni-callback-{i}"))
                 .spawn(move || {
@@ -401,10 +402,7 @@ pub fn init_callback_workers() -> &'static Sender<CallbackJob> {
                     };
 
                     loop {
-                        let job_opt = {
-                            let guard = rx_clone.lock().unwrap();
-                            guard.recv().ok()
-                        };
+                        let job_opt = rx_clone.recv().ok();
                         let Some((_, callback_id, result, binary_mode)) = job_opt else {
                             break;
                         };

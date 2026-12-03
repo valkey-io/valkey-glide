@@ -20,6 +20,7 @@ glide-core = { path = "../glide-core", features = [ "proto"] }
 # External dependencies
 anyhow = "1.0"
 bytes = { version = "1.6.0" }
+crossbeam-channel = "0.5"
 dashmap = "~6.2.1"
 jni = "0.21.1"
 log = { version = "0.4.30", features = ["release_max_level_warn"] }
