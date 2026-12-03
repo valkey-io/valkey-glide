@@ -1172,6 +1172,17 @@ impl<C> CmdArg<C> {
             _ => false,
         }
     }
+
+    /// Mark the command as queued for watchdog diagnostics while it waits for
+    /// its retry to send it.
+    fn mark_waiting_to_retry(&self) {
+        if let CmdArg::Cmd { cmd, .. } = self {
+            cmd.watchdog_phase.store(
+                crate::cmd::PHASE_QUEUED,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
 }
 
 // Operation requests which are connected to the internal state of the connection and not send as a command to the server.
@@ -1748,6 +1759,19 @@ enum Next<C> {
     Done,
 }
 
+impl<C> Next<C> {
+    /// The request this outcome keeps to send again, if any.
+    fn retried_request(&self) -> Option<&PendingRequest<C>> {
+        match self {
+            Next::Retry { request } | Next::RetryBusyLoadingError { request, .. } => Some(request),
+            Next::Reconnect { request, .. }
+            | Next::RefreshSlots { request, .. }
+            | Next::ReconnectToInitialNodes { request } => request.as_ref(),
+            Next::Done => None,
+        }
+    }
+}
+
 impl<C> Future for Request<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
@@ -1992,6 +2016,7 @@ where
                     }
                     RetryMethod::WaitAndRetry => {
                         let sleep_duration = this.retry_params.wait_time_for_retry(request.retry);
+                        request.info.cmd.mark_waiting_to_retry();
                         // Sleep and retry.
                         this.future.set(RequestState::Sleep {
                             sleep: boxed_sleep(sleep_duration),
@@ -3775,8 +3800,16 @@ where
                 }
             };
         }
+        let mut sent = false;
         for request in requests.into_iter().flatten() {
+            sent = true;
             let _ = core.pending_requests_tx.send(request);
+        }
+        if sent {
+            // Mark the command as sent for watchdog diagnostics. A multi-slot
+            // command's parts are commands of their own, so only this marks it.
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
         }
 
         let result = if partial_results {
@@ -4714,6 +4747,9 @@ where
                 Poll::Ready(Some(result)) => result,
                 Poll::Ready(None) | Poll::Pending => break,
             };
+            if let Some(request) = result.retried_request() {
+                request.info.cmd.mark_waiting_to_retry();
+            }
             match result {
                 Next::Done => {}
                 Next::Retry { request } => {

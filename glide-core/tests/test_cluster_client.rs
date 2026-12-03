@@ -1022,6 +1022,185 @@ mod cluster_client_tests {
         }
     }
 
+    /// Log lines written on this thread, to read the timeout watchdog's diagnosis.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogCapture {
+        /// Captures this thread's warnings until the guard drops. The client's
+        /// tasks run on this thread too, under `block_on_all`.
+        fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+            let capture = Self::default();
+            let writer = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            (capture, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The watchdog's first line for a timed out `command` that `accept`
+        /// takes, if one was logged.
+        fn watchdog_line(&self, command: &str, accept: impl Fn(&str) -> bool) -> Option<String> {
+            let needle = format!("Timeout: cmd={command} ");
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .find(|line| line.contains(&needle) && accept(line))
+                .map(str::to_owned)
+        }
+    }
+
+    /// Sends `cmd` after `stall` until the watchdog logs one of its timeouts that
+    /// `accept` takes; the log keeps one line per 2 s, so an earlier line can hide
+    /// a timeout. A send can also fail another way first, as when a killed node
+    /// drops the request.
+    async fn timeout_diagnosis<F: std::future::Future<Output = ()>>(
+        client: &mut Client,
+        capture: &LogCapture,
+        name: &str,
+        accept: impl Fn(&str) -> bool,
+        cmd: impl Fn() -> redis::Cmd,
+        mut stall: impl FnMut() -> F,
+    ) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            stall().await;
+            let result = client.send_command(&mut cmd(), None).await;
+            if let Some(line) = capture.watchdog_line(name, &accept) {
+                return line;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no watchdog line for {name}, last result {result:?}"
+            );
+        }
+    }
+
+    /// A cluster command the server holds is diagnosed as sent and the server as
+    /// unresponsive. A multi-slot command is sent as one part per slot.
+    #[rstest]
+    #[case::single_slot(&["{k}1"])]
+    #[case::multi_slot(&["a", "b", "c", "d", "e", "f"])]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_timeout_diagnosis_of_a_held_command(#[case] keys: &[&str]) {
+        block_on_all(async {
+            let (capture, _guard) = LogCapture::start();
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                shared_server: false,
+                request_timeout: Some(300),
+                ..Default::default()
+            })
+            .await;
+            let pauser = second_client(test_basics.cluster.as_ref()).await;
+            let cmd = || {
+                let mut cmd = redis::cmd("MSET");
+                for key in keys {
+                    cmd.arg(*key).arg("value");
+                }
+                cmd
+            };
+            let any_line = |_: &str| true;
+            let line = timeout_diagnosis(
+                &mut test_basics.client,
+                &capture,
+                "MSET",
+                any_line,
+                cmd,
+                || {
+                    let mut pauser = pauser.clone();
+                    async move {
+                        let mut pause = redis::cmd("CLIENT");
+                        pause.arg("PAUSE").arg(1000).arg("WRITE");
+                        pauser
+                            .send_command(
+                                &mut pause,
+                                Some(RoutingInfo::MultiNode((
+                                    MultipleNodeRoutingInfo::AllMasters,
+                                    None,
+                                ))),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                },
+            )
+            .await;
+            assert!(
+                line.contains("cause=ServerUnresponsive") && line.contains("phase=Sent"),
+                "{line}"
+            );
+        });
+    }
+
+    /// A multi-slot command whose part has no connection sleeps before its retry
+    /// (at least 1.28 s, past the request timeout): it is diagnosed as waiting to
+    /// retry, not as queued behind client backpressure.
+    #[rstest]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_timeout_diagnosis_of_a_command_waiting_to_retry() {
+        block_on_all(async {
+            let (capture, _guard) = LogCapture::start();
+            let cluster = RedisCluster::new(false, &None, Some(3), Some(0));
+            let mut client = create_cluster_client(
+                Some(&cluster),
+                TestConfiguration {
+                    request_timeout: Some(500),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let keys: Vec<String> = (0..30).map(|i| format!("key{i}")).collect();
+            // Kill the primary of the first key's slot; it has no replica.
+            let mut info = redis::cmd("INFO");
+            info.arg("SERVER");
+            let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(keys[0].as_bytes()),
+                SlotAddr::Master,
+            )));
+            let info: String = redis::from_owned_redis_value(
+                client.send_command(&mut info, Some(route)).await.unwrap(),
+            )
+            .unwrap();
+            let pid = info
+                .lines()
+                .find_map(|line| line.strip_prefix("process_id:"))
+                .unwrap()
+                .trim()
+                .to_owned();
+            assert!(
+                std::process::Command::new("kill")
+                    .args(["-9", &pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mget = || {
+                let mut cmd = redis::cmd("MGET");
+                cmd.arg(&keys);
+                cmd
+            };
+            let retried = |line: &str| line.contains(" retries=");
+            let line =
+                timeout_diagnosis(&mut client, &capture, "MGET", retried, mget, || async {}).await;
+            assert!(
+                line.contains("cause=WaitingToRetry") && line.contains("phase=Queued"),
+                "{line}"
+            );
+        });
+    }
+
     #[rstest]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
     fn test_partial_results_keep_replies_when_a_primary_is_slow() {
