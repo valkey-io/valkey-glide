@@ -697,11 +697,11 @@ describe("GlideClusterClient", () => {
                 ),
             );
             // Plain JavaScript has no type check on the route.
-            await expect(
-                client.infoWithPartialResults({
-                    route: "randomNode" as unknown as "allNodes",
-                }),
-            ).rejects.toThrow(RequestError);
+            const rejected = client.infoWithPartialResults({
+                route: "randomNode" as unknown as "allNodes",
+            });
+            await expect(rejected).rejects.toBeInstanceOf(RequestError);
+            await expect(rejected).rejects.toThrow("multi-node route");
         },
         TIMEOUT,
     );
