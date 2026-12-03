@@ -13646,12 +13646,12 @@ class TestSyncScripts:
                     max_reached.set()
 
         threads = []
-        for _ in range(inflight_requests_limit + 1):
-            thread = threading.Thread(target=_blpop, daemon=True)
-            thread.start()
-            threads.append(thread)
-
         try:
+            for _ in range(inflight_requests_limit + 1):
+                thread = threading.Thread(target=_blpop, daemon=True)
+                thread.start()
+                threads.append(thread)
+
             # Wait for the max inflight error to occur
             assert max_reached.wait(timeout=10), "Expected inflight request limit error"
         finally:
