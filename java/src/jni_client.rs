@@ -377,6 +377,17 @@ fn get_callback_worker_threads() -> usize {
     }
 }
 
+/// Whether responses complete their Java future directly on the tokio worker
+/// (`GLIDE_JNI_INLINE_CALLBACKS=1`) instead of through the callback worker pool.
+fn inline_callbacks_enabled() -> bool {
+    static INLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INLINE.get_or_init(|| {
+        std::env::var("GLIDE_JNI_INLINE_CALLBACKS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
 pub fn init_callback_workers() -> &'static Sender<CallbackJob> {
     CALLBACK_SENDER.get_or_init(|| {
         // A multi-consumer channel: each worker blocks in recv() on its own, instead of the
@@ -530,6 +541,16 @@ pub fn complete_callback(
     result: CallbackResult,
     binary_mode: bool,
 ) {
+    // Inline mode: complete the Java future on the current (tokio worker) thread, attached to
+    // the JVM once as a daemon, instead of handing the job to a callback worker. This removes
+    // one cross-thread hand-off and its wake-up per response; the caller's synchronous
+    // continuations then run on the tokio worker, as Lettuce runs them on its event loop.
+    if inline_callbacks_enabled()
+        && let Ok(mut env) = jvm.attach_current_thread_as_daemon()
+    {
+        process_callback_job_with_env(&mut env, callback_id, result, binary_mode);
+        return;
+    }
     let sender = init_callback_workers();
     if let Err(e) = sender.send((jvm.clone(), callback_id, result, binary_mode)) {
         log::error!("Callback channel dead, sweeping all pending futures: {e}");
