@@ -39,6 +39,7 @@ tokio = { version = "^1", features = ["rt", "macros", "rt-multi-thread", "time"]
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4", "fast-rng"] }
+mimalloc = "0.1"
 
 [dev-dependencies]
 rstest = "^0.27"

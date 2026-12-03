@@ -49,6 +49,11 @@ use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
+/// PoC: mimalloc instead of glibc malloc for every Rust allocation in the FFI library
+/// (thread-local free lists; a free from another thread does not take an arena lock).
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// RAII guard that decrements the `is_blocking` counter when dropped.
 /// Ensures the counter is always decremented on every exit path from a blocking
 /// command dispatch (normal completion, early return, cancellation).
