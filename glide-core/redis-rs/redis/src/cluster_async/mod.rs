@@ -1575,7 +1575,20 @@ where
         let mut this = self.as_mut().project();
         // If the sender is closed, the caller is no longer waiting for the reply, and it is ambiguous
         // whether they expect the side-effect of the request to happen or not.
-        if this.request.is_none() || this.request.as_ref().unwrap().sender.is_closed() {
+        let Some(request) = this.request.as_mut() else {
+            return Poll::Ready(Next::Done);
+        };
+        // Only its sub-requests wake a multi-node request, so it also asks to be woken when the
+        // caller gives up. Then it drops their receivers, so that they stop and a sub-request is
+        // not retried after the caller saw the command time out.
+        let caller_gone = match request.info.cmd {
+            CmdArg::Cmd {
+                routing: InternalRoutingInfo::MultiNode(_),
+                ..
+            } => request.sender.poll_closed(cx).is_ready(),
+            _ => request.sender.is_closed(),
+        };
+        if caller_gone {
             return Poll::Ready(Next::Done);
         }
         let future = match this.future.as_mut().project() {
