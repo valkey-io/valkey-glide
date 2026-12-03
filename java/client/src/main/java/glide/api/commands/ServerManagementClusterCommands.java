@@ -106,7 +106,8 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets information and statistics about the server from all primary nodes, as each node's reply
      * or error. A failed node maps to a GlideException: TimeoutException, ConnectionException or
-     * RequestException.
+     * RequestException. A node that fails or does not answer in time maps to its error instead of
+     * failing the call; the call fails if no target node can be reached.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @return A map from each node address to its reply <code>String</code>, or to its error.
@@ -116,7 +117,8 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets information and statistics about the server from all primaries or all nodes, as each
      * node's reply or error. A failed node maps to a GlideException: TimeoutException,
-     * ConnectionException or RequestException.
+     * ConnectionException or RequestException. A node that fails or does not answer in time maps to
+     * its error instead of failing the call; the call fails if no target node can be reached.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
@@ -126,7 +128,9 @@ public interface ServerManagementClusterCommands {
 
     /**
      * Gets the requested sections from all primary nodes, as each node's reply or error. A failed
-     * node maps to a GlideException: TimeoutException, ConnectionException or RequestException.
+     * node maps to a GlideException: TimeoutException, ConnectionException or RequestException. A
+     * node that fails or does not answer in time maps to its error instead of failing the call; the
+     * call fails if no target node can be reached.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
@@ -137,7 +141,8 @@ public interface ServerManagementClusterCommands {
     /**
      * Gets the requested sections from all primaries or all nodes, as each node's reply or error. A
      * failed node maps to a GlideException: TimeoutException, ConnectionException or
-     * RequestException.
+     * RequestException. A node that fails or does not answer in time maps to its error instead of
+     * failing the call; the call fails if no target node can be reached.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
      * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.

@@ -1167,7 +1167,8 @@ export class GlideClusterClient extends BaseClient {
      * @see {@link https://valkey.io/commands/info/|valkey.io} for details.
      *
      * @param options - (Optional) `sections` to retrieve and `route`: `"allPrimaries"` or `"allNodes"`.
-     * @returns A map from each node address to its reply, or to its error.
+     * @returns A map from each node address to its reply, or to its error. A node that fails or does not answer in time
+     *     maps to its error instead of failing the call; the call fails if no target node can be reached.
      */
     public async infoWithPartialResults(options?: {
         sections?: InfoOptions[];

@@ -120,6 +120,8 @@ class ClusterCommands(CoreCommands):
 
         Returns:
             Dict[bytes, Union[bytes, RequestError]]: Each node address mapped to its reply, or to its error.
+            A node that fails or does not answer in time maps to its error instead of failing the call; the call fails
+            if no target node can be reached.
         """
         if route is not None and not isinstance(route, (AllPrimaries, AllNodes)):
             raise RequestError(
