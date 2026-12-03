@@ -33,7 +33,10 @@ const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(2);
 const RESUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for waiting for subscriptions to move to a new address after a topology change.
-const MOVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A sharded move waits for the 3 s reconciliation tick, so this leaves room for a few ticks
+/// while keeping the failover test, which first waits up to 30 s for the promotion, inside
+/// `LONG_CLUSTER_TEST_TIMEOUT`.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wait until every channel of `kind` is subscribed on an address other than its one in
 /// `subs_before`.
