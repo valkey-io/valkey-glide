@@ -7,13 +7,14 @@ import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.ExecAbortException;
 import glide.api.models.exceptions.RequestException;
 import glide.api.models.exceptions.TimeoutException;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 
 /**
@@ -80,6 +81,9 @@ public final class AsyncRegistry {
             this.counter = counter;
         }
 
+        /** Correlation id; set by {@link SlotTable#insert} before the entry is published. */
+        long id;
+
         void release() {
             if (counter != null) {
                 counter.decrementAndGet();
@@ -87,9 +91,130 @@ public final class AsyncRegistry {
         }
     }
 
+    /**
+     * In-flight requests in an array of slots. A correlation id carries its slot index in the low
+     * {@link #INDEX_BITS} bits and a unique sequence number above them, so completion finds the entry
+     * with one array read and one compare-and-set, and a stale or repeated id never matches a newer
+     * occupant of the same slot. Slots are claimed round-robin from a shared cursor; the table
+     * doubles (by adding segments, entries never move) when claims keep finding occupied slots.
+     */
+    static final class SlotTable {
+        static final int INDEX_BITS = 22;
+        private static final int SEGMENT_BITS = 12;
+        private static final int SEGMENT_SIZE = 1 << SEGMENT_BITS;
+        private static final int MAX_SEGMENTS = 1 << (INDEX_BITS - SEGMENT_BITS);
+        private static final long INDEX_MASK = (1L << INDEX_BITS) - 1;
+
+        private final AtomicReferenceArray<AtomicReferenceArray<Entry>> segments =
+                new AtomicReferenceArray<>(MAX_SEGMENTS);
+
+        /** Number of usable slots; a power of two, at least one segment. */
+        private volatile int capacity;
+
+        private final AtomicLong cursor = new AtomicLong(1);
+        private final LongAdder size = new LongAdder();
+
+        SlotTable(int initialCapacity) {
+            int cap = SEGMENT_SIZE;
+            while (cap < initialCapacity && cap < (1 << INDEX_BITS)) cap <<= 1;
+            for (int s = 0; s < cap >> SEGMENT_BITS; s++) {
+                segments.set(s, new AtomicReferenceArray<>(SEGMENT_SIZE));
+            }
+            capacity = cap;
+        }
+
+        private AtomicReferenceArray<Entry> segment(int index) {
+            return segments.get(index >>> SEGMENT_BITS);
+        }
+
+        /** Store the entry in a free slot and return its correlation id (always positive). */
+        long insert(Entry e) {
+            int misses = 0;
+            while (true) {
+                int cap = capacity;
+                long seq = cursor.getAndIncrement();
+                int index = (int) (seq & (cap - 1));
+                long id = (seq << INDEX_BITS) | index;
+                e.id = id;
+                if (segment(index).compareAndSet(index & (SEGMENT_SIZE - 1), null, e)) {
+                    size.increment();
+                    return id;
+                }
+                if (++misses >= 8) {
+                    grow(cap);
+                    misses = 0;
+                }
+            }
+        }
+
+        private synchronized void grow(int seenCapacity) {
+            int cap = capacity;
+            if (cap != seenCapacity || cap >= (1 << INDEX_BITS)) {
+                return;
+            }
+            for (int s = cap >> SEGMENT_BITS; s < (cap << 1) >> SEGMENT_BITS; s++) {
+                segments.set(s, new AtomicReferenceArray<>(SEGMENT_SIZE));
+            }
+            capacity = cap << 1;
+        }
+
+        /** Remove and return the entry for the id, or null if the id is not (or no longer) present. */
+        Entry remove(long id) {
+            if (id <= 0) return null;
+            int index = (int) (id & INDEX_MASK);
+            AtomicReferenceArray<Entry> seg = segments.get(index >>> SEGMENT_BITS);
+            if (seg == null) return null;
+            int off = index & (SEGMENT_SIZE - 1);
+            Entry e = seg.get(off);
+            if (e == null || e.id != id || !seg.compareAndSet(off, e, null)) {
+                return null;
+            }
+            size.decrement();
+            return e;
+        }
+
+        /** Remove the entry only if it still occupies its slot. */
+        boolean remove(long id, Entry e) {
+            int index = (int) (id & INDEX_MASK);
+            AtomicReferenceArray<Entry> seg = segments.get(index >>> SEGMENT_BITS);
+            if (seg != null && seg.compareAndSet(index & (SEGMENT_SIZE - 1), e, null)) {
+                size.decrement();
+                return true;
+            }
+            return false;
+        }
+
+        /** Visit every present entry (weakly consistent, like a concurrent map's iteration). */
+        void forEach(java.util.function.Consumer<Entry> action) {
+            int cap = capacity;
+            for (int s = 0; s < cap >> SEGMENT_BITS; s++) {
+                AtomicReferenceArray<Entry> seg = segments.get(s);
+                for (int i = 0; i < SEGMENT_SIZE; i++) {
+                    Entry e = seg.get(i);
+                    if (e != null) action.accept(e);
+                }
+            }
+        }
+
+        /** Remove every entry, returning the removed ones to the action. */
+        void drain(java.util.function.Consumer<Entry> action) {
+            forEach(
+                    e -> {
+                        if (remove(e.id, e)) action.accept(e);
+                    });
+        }
+
+        int size() {
+            return (int) Math.max(0, size.sum());
+        }
+
+        void resetSequence() {
+            cursor.set(1);
+        }
+    }
+
     /** In-flight requests by correlation id. */
-    private static final ConcurrentHashMap<Long, Entry> activeFutures =
-            new ConcurrentHashMap<>(estimateInitialCapacity());
+    private static final SlotTable activeFutures = new SlotTable(estimateInitialCapacity());
 
     /**
      * Per-client inflight request counters, keyed by the counter key. Read lock-free on the hot path;
@@ -97,9 +222,6 @@ public final class AsyncRegistry {
      */
     private static final ConcurrentHashMap<Long, AtomicInteger> clientInflightCounts =
             new ConcurrentHashMap<>();
-
-    /** Thread-safe ID generator for correlation IDs. */
-    private static final AtomicLong nextId = new AtomicLong(1);
 
     /**
      * Shutdown flag to prevent race conditions between register() and shutdown()/failAllWithError().
@@ -231,12 +353,10 @@ public final class AsyncRegistry {
         AtomicInteger counter =
                 maxInflightRequests > 0 ? acquireInflight(counterKey, maxInflightRequests) : null;
 
-        long correlationId = nextId.getAndIncrement();
-
         @SuppressWarnings("unchecked")
         CompletableFuture<Object> originalFuture = (CompletableFuture<Object>) future;
         Entry entry = new Entry(originalFuture, System.nanoTime(), timeoutMillis, counter);
-        activeFutures.put(correlationId, entry);
+        long correlationId = activeFutures.insert(entry);
 
         // Double-check shutdown flag after insertion to handle race with shutdown()
         if (isShutdown.get()) {
@@ -302,22 +422,22 @@ public final class AsyncRegistry {
      * already completed by someone else (for example cancelled by the caller).
      */
     static void sweepOnce(long nowNanos) {
-        for (Map.Entry<Long, Entry> me : activeFutures.entrySet()) {
-            Entry e = me.getValue();
-            if (e.future.isDone()) {
-                if (activeFutures.remove(me.getKey(), e)) {
-                    e.release();
-                }
-            } else if (e.hasDeadline && nowNanos - e.deadlineNanos >= 0) {
-                long id = me.getKey();
-                if (activeFutures.remove(id, e)) {
-                    e.release();
-                    if (e.future.completeExceptionally(new TimeoutException("Request timed out"))) {
-                        GlideNativeBridge.markTimedOut(id);
+        activeFutures.forEach(
+                e -> {
+                    if (e.future.isDone()) {
+                        if (activeFutures.remove(e.id, e)) {
+                            e.release();
+                        }
+                    } else if (e.hasDeadline && nowNanos - e.deadlineNanos >= 0) {
+                        long id = e.id;
+                        if (activeFutures.remove(id, e)) {
+                            e.release();
+                            if (e.future.completeExceptionally(new TimeoutException("Request timed out"))) {
+                                GlideNativeBridge.markTimedOut(id);
+                            }
+                        }
                     }
-                }
-            }
-        }
+                });
     }
 
     /**
@@ -423,8 +543,8 @@ public final class AsyncRegistry {
         isShutdown.set(true);
 
         // Cancel user futures with interrupt (may be blocked waiting)
-        activeFutures.values().forEach(e -> e.future.cancel(true));
-        activeFutures.clear();
+        activeFutures.drain(e -> e.future.cancel(true));
+        activeFutures.drain(e -> {});
         clientInflightCounts.clear();
 
         stopSweeper();
@@ -454,8 +574,8 @@ public final class AsyncRegistry {
                 (errorMessage == null || errorMessage.isEmpty())
                         ? "Native callback infrastructure failed"
                         : errorMessage;
-        activeFutures.forEach((id, e) -> e.future.completeExceptionally(new ClosingException(msg)));
-        activeFutures.clear();
+        activeFutures.drain(e -> e.future.completeExceptionally(new ClosingException(msg)));
+        activeFutures.drain(e -> {});
         clientInflightCounts.clear();
     }
 
@@ -467,9 +587,9 @@ public final class AsyncRegistry {
     /** Reset all internal state. Intended for test isolation and client shutdown cleanup. */
     public static void reset() {
         isShutdown.set(false);
-        activeFutures.clear();
+        activeFutures.drain(e -> {});
         clientInflightCounts.clear();
-        nextId.set(1);
+        activeFutures.resetSequence();
     }
 
     /**
@@ -479,11 +599,12 @@ public final class AsyncRegistry {
      * @return number of active requests with a Java-side deadline
      */
     public static int getPendingTimeoutCount() {
-        int n = 0;
-        for (Entry e : activeFutures.values()) {
-            if (e.hasDeadline) n++;
-        }
-        return n;
+        int[] n = {0};
+        activeFutures.forEach(
+                e -> {
+                    if (e.hasDeadline) n[0]++;
+                });
+        return n[0];
     }
 
     /**
