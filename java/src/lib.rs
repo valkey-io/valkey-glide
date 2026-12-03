@@ -36,6 +36,12 @@ mod jni_scope;
 mod linked_hashmap;
 mod routing;
 
+thread_local! {
+    /// Per-thread buffer that Java byte[] arguments are copied through on their way into a
+    /// `redis::Cmd`, so submitting a command allocates no temporary Vec per argument.
+    static ARG_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 use errors::{FFIError, handle_errors, run_ffi};
 use jni_client::*;
 
@@ -1882,33 +1888,62 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
             }
         }
 
-        // Extract args from byte[][]
-        let args_vec: Result<Vec<Vec<u8>>, FFIError> = (|| {
+        // Build the command once, on the calling thread: the request type gives the command
+        // name, then every argument is copied from its Java byte[] straight into the Cmd
+        // through a reused per-thread buffer. The Cmd serves the blocking check below and is
+        // moved into the task, so the tokio worker does not copy the arguments again.
+        let proto_rt =
+            protobuf::EnumOrUnknown::<glide_core::command_request::RequestType>::from_i32(
+                request_type,
+            );
+        let rt: glide_core::request_type::RequestType = proto_rt.into();
+        let Some(mut cmd) = rt.get_command() else {
+            jni_client::complete_error_sync(
+                &mut env,
+                callback_id,
+                &format!("Invalid request type: request_type={request_type}"),
+                0,
+            );
+            return Some(());
+        };
+        let args_result: Result<(), FFIError> = (|| {
             if args.is_null() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let length = env.get_array_length(&args)? as usize;
-            let mut args_data = Vec::with_capacity(length);
-            for i in 0..length {
-                let arg_obj = env.get_object_array_element(&args, i as i32)?;
-                let arg_bytes = env.convert_byte_array(JByteArray::from(arg_obj))?;
-                args_data.push(arg_bytes);
-            }
-            Ok(args_data)
+            ARG_SCRATCH.with(|scratch| -> Result<(), FFIError> {
+                let mut buf = scratch.borrow_mut();
+                for i in 0..length {
+                    let arg_obj = env.get_object_array_element(&args, i as i32)?;
+                    let arr = JByteArray::from(arg_obj);
+                    let len = env.get_array_length(&arr)? as usize;
+                    buf.clear();
+                    buf.resize(len, 0);
+                    // SAFETY: u8 and i8 (jbyte) have the same size and alignment.
+                    let as_jbytes = unsafe {
+                        std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut i8, len)
+                    };
+                    env.get_byte_array_region(&arr, 0, as_jbytes)?;
+                    env.delete_local_ref(arr)?;
+                    cmd.arg(&buf[..]);
+                }
+                // Do not keep a large value's buffer alive on this thread.
+                if buf.capacity() > 64 * 1024 {
+                    *buf = Vec::new();
+                }
+                Ok(())
+            })
         })();
 
-        let args_data = match args_vec {
-            Ok(a) => a,
-            Err(e) => {
-                jni_client::complete_error_sync(
-                    &mut env,
-                    callback_id,
-                    &format!("Failed to extract command args: {e}"),
-                    0,
-                );
-                return Some(());
-            }
-        };
+        if let Err(e) = args_result {
+            jni_client::complete_error_sync(
+                &mut env,
+                callback_id,
+                &format!("Failed to extract command args: {e}"),
+                0,
+            );
+            return Some(());
+        }
 
         // Extract route parameters
         let has_route_bool = has_route != 0;
@@ -1924,42 +1959,15 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
 
         let expect_utf8_bool = expect_utf8 != 0;
         let allow_partial_results = allow_partial_results != 0;
+        cmd.set_allow_partial_results(allow_partial_results);
 
         // Synchronously detect if this is a blocking command and raise the flag
         // BEFORE spawning the async task, so the abandon monitor cannot observe
         // is_blocking=0 in the window between spawn() and task execution on
-        // a worker thread (Bug fix: pre-spawn counter race).
+        // a worker thread (Bug fix: pre-spawn counter race). For CustomCommand the
+        // Cmd holds the whole command (name first), so the same check applies.
         let pre_blocking_arc: Option<Arc<AtomicU32>> = {
-            let proto_rt =
-                protobuf::EnumOrUnknown::<glide_core::command_request::RequestType>::from_i32(
-                    request_type,
-                );
-            let rt: glide_core::request_type::RequestType = proto_rt.into();
-            let is_blocking = if matches!(rt, glide_core::request_type::RequestType::CustomCommand)
-            {
-                // For CustomCommand the actual command name is args_data[0].
-                // Use is_blocking_command_name with the remaining args so XREAD BLOCK is
-                // handled correctly.
-                args_data
-                    .first()
-                    .map(|name| {
-                        glide_core::client::is_blocking_command_name(
-                            name.as_slice(),
-                            &args_data[1..],
-                        )
-                    })
-                    .unwrap_or(false)
-            } else if let Some(mut cmd) = rt.get_command() {
-                // Append args so blocking-command detection works for arg-gated
-                // commands like XREAD BLOCK and XREADGROUP BLOCK.
-                for arg in &args_data {
-                    cmd.arg(arg.as_slice());
-                }
-                glide_core::client::is_blocking_command(&cmd)
-            } else {
-                false
-            };
-            if is_blocking {
+            if glide_core::client::is_blocking_command(&cmd) {
                 let arc = if crate::jni_pool::get_pool_client_map().contains_key(&handle_id) {
                     glide_core::pool::get_blocking_flag(handle_id)
                 } else {
@@ -1989,24 +1997,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                             e.to_string(),
                         ))
                     })?;
-
-                // Build redis::Cmd directly from requestType int and args
-                let proto_request_type = protobuf::EnumOrUnknown::<
-                    glide_core::command_request::RequestType,
-                >::from_i32(request_type);
-                let rt: glide_core::request_type::RequestType = proto_request_type.into();
-                let Some(mut cmd) = rt.get_command() else {
-                    return Err(redis::RedisError::from((
-                        redis::ErrorKind::ClientError,
-                        "Invalid request type",
-                        format!("request_type={}", request_type),
-                    )));
-                };
-                for arg in &args_data {
-                    cmd.arg(arg.as_slice());
-                }
-                cmd.set_allow_partial_results(allow_partial_results);
-
+                let mut cmd = cmd;
                 // Apply compression
                 #[allow(clippy::collapsible_if)]
                 if client.is_compression_enabled() {
