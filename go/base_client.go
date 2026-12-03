@@ -163,10 +163,13 @@ func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient
 	requestBytes := C.CBytes(msg)
 	defer C.free(requestBytes)
 
-	clientType, err := buildAsyncClientType(
-		C.SuccessCallback(unsafe.Pointer(C.successCallback)),
-		C.FailureCallback(unsafe.Pointer(C.failureCallback)),
-	)
+	successCb := C.SuccessCallback(unsafe.Pointer(C.successCallback))
+	failureCb := C.FailureCallback(unsafe.Pointer(C.failureCallback))
+	if useBatchedCompletions() {
+		successCb = C.SuccessCallback(unsafe.Pointer(C.completion_success_callback))
+		failureCb = C.FailureCallback(unsafe.Pointer(C.completion_failure_callback))
+	}
+	clientType, err := buildAsyncClientType(successCb, failureCb)
 	if err != nil {
 		return nil, NewClosingError(err.Error())
 	}

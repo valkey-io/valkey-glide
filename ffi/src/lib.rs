@@ -9185,3 +9185,6 @@ pub use pool_ffi::*;
 
 mod rdma_ffi;
 pub use rdma_ffi::*;
+
+mod completion_queue;
+pub use completion_queue::*;
