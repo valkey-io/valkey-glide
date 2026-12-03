@@ -70,7 +70,6 @@
 * Core: With `maxDecompressedSize` set and `raiseOnError` false, batches return a size-limit error for each oversized reply and preserve the other replies ([#7601](https://github.com/valkey-io/valkey-glide/issues/7601))
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
 * Python: offload `GlideClient.create()` off the event-loop thread ([#7814](https://github.com/valkey-io/valkey-glide/pull/7814))
-* Core, Rust: map InvalidClientConfig to GlideError::Configuration ([#7715](https://github.com/valkey-io/valkey-glide/pull/7715))
 
 ### Breaking Changes
 
@@ -79,6 +78,7 @@
 * Rust: Remove `telemetry::shutdown` ([#7708](https://github.com/valkey-io/valkey-glide/pull/7708)).
 * Core, Go, Java, Node, Python, Rust: return the server's NOSCRIPT text in every client ([#7528](https://github.com/valkey-io/valkey-glide/pull/7528))
 * Python, Go: a whitespace-only client AZ is now rejected for AZ-affinity read strategies, like an empty one ([#7788](https://github.com/valkey-io/valkey-glide/pull/7788))
+* Core, Rust: map InvalidClientConfig to GlideError::Configuration ([#7715](https://github.com/valkey-io/valkey-glide/pull/7715))
 
 ### Changes
 
