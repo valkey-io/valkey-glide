@@ -8311,13 +8311,23 @@ mod cluster_async {
                 for name in ["BLOB.RDMA_GET", "BLOB.RDMA_SET"] {
                     let mut transfer = cmd(name);
                     transfer.arg("foo").arg("1").arg("2").arg("3");
-                    let res = connection.req_packed_command(&transfer).await;
-                    let res_err = res.unwrap_err();
-                    assert_eq!(
-                        res_err.kind(),
-                        ErrorKind::ConnectionNotFoundForRoute,
-                        "{name}: {res_err:?}"
-                    );
+                    // Alone, or in a batch after a key command for the same slot, which goes to
+                    // a random node.
+                    for in_batch in [false, true] {
+                        let res = if in_batch {
+                            let mut batch = redis::pipe();
+                            batch.cmd("GET").arg("foo").add_command(transfer.clone());
+                            batch.query_async::<_, Value>(&mut connection).await
+                        } else {
+                            connection.req_packed_command(&transfer).await
+                        };
+                        let res_err = res.unwrap_err();
+                        assert_eq!(
+                            res_err.kind(),
+                            ErrorKind::ConnectionNotFoundForRoute,
+                            "{name}: in_batch: {in_batch}: {res_err:?}"
+                        );
+                    }
                 }
                 assert_eq!(cloned_req_counter.load(Ordering::Relaxed), 0);
                 Ok::<_, RedisError>(())
@@ -8468,6 +8478,122 @@ mod cluster_async {
                 })
                 .unwrap_or_else(|err| panic!("in_pipeline: {in_pipeline}: {err:?}"));
             assert_eq!(values, keys, "in_pipeline: {in_pipeline}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_read_sees_its_write_when_slot_owner_has_no_connection() {
+        // As after a scale-in (#7950): the slot map lists 6380, which refuses every command, as
+        // the owner of the slot of "key1", which moved to 6381; 6379 redirects "key1" there. Every
+        // command of one batch for that slot goes to the same random node, so a read never runs
+        // on 6381 before an earlier write of the batch that 6379 bounced. Each write is followed
+        // by a read, often enough that independent random nodes would reorder one of the pairs.
+        const PAIRS: usize = 50;
+        for (name, multi_key) in [
+            (
+                "test_async_cluster_batch_read_sees_its_write_when_slot_owner_has_no_connection",
+                false,
+            ),
+            (
+                "test_async_cluster_batch_multi_key_read_sees_its_write_when_slot_owner_has_no_connection",
+                true,
+            ),
+        ] {
+            let slots = vec![
+                MockSlotRange {
+                    primary_port: 6379,
+                    replica_ports: vec![],
+                    slot_range: (0_u16..5460_u16),
+                },
+                MockSlotRange {
+                    primary_port: 6380,
+                    replica_ports: vec![],
+                    slot_range: (5461_u16..10922_u16),
+                },
+                MockSlotRange {
+                    primary_port: 6381,
+                    replica_ports: vec![],
+                    slot_range: (10923_u16..16383_u16),
+                },
+            ];
+            let values = Arc::new(std::sync::Mutex::new(HashMap::<Vec<u8>, Vec<u8>>::new()));
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = MockEnv::with_client_builder(
+                ClusterClient::builder(vec![&*format!("redis://{name}")])
+                    .retries(1)
+                    .min_retry_wait(1)
+                    .max_retry_wait(2),
+                name,
+                move |received_cmd: &[u8], port| {
+                    if port == 6380 {
+                        return Err(Err(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionRefused,
+                        )
+                        .into()));
+                    }
+                    respond_startup_with_config(name, received_cmd, Some(slots.clone()), false)?;
+                    if port == 6379 && contains_slice(received_cmd, b"key1") {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                        ));
+                    }
+                    // Each node answers SET, MSET, GET and MGET for the keys it owns.
+                    let args: Vec<Vec<u8>> = from_owned_redis_value(
+                        parse_redis_value(received_cmd).unwrap(),
+                    )
+                    .unwrap();
+                    let mut values = values.lock().unwrap();
+                    let value_of = |key: &Vec<u8>| {
+                        values
+                            .get(key)
+                            .map_or(Value::Nil, |value| Value::BulkString(value.clone().into()))
+                    };
+                    Err(Ok(match args[0].as_slice() {
+                        b"GET" => value_of(&args[1]),
+                        b"MGET" => Value::Array(args[1..].iter().map(value_of).collect()),
+                        _ => {
+                            for pair in args[1..].chunks(2) {
+                                values.insert(pair[0].clone(), pair[1].clone());
+                            }
+                            Value::Okay
+                        }
+                    }))
+                },
+            );
+            // "bar" is in slot 5061, which 6379 owns, and "key1" in slot 9189.
+            let mut pipe = redis::pipe();
+            let mut expected = Vec::new();
+            for pair in 0..PAIRS {
+                let value = format!("v{pair}");
+                if multi_key {
+                    pipe.cmd("MSET")
+                        .arg(&["key1", &value, "bar", &value])
+                        .ignore();
+                    pipe.cmd("MGET").arg(&["key1", "bar"]);
+                    expected.push(vec![value.clone(), value]);
+                } else {
+                    pipe.cmd("SET").arg("key1").arg(&value).ignore();
+                    pipe.cmd("GET").arg("key1");
+                    expected.push(vec![value]);
+                }
+            }
+
+            let reads: Vec<Value> = runtime
+                .block_on(pipe.query_async(&mut connection))
+                .unwrap_or_else(|err| panic!("multi_key: {multi_key}: {err:?}"));
+            let reads: Vec<Vec<String>> = reads
+                .into_iter()
+                .map(|read| match read {
+                    Value::Array(_) => from_owned_redis_value(read).unwrap(),
+                    read => vec![from_owned_redis_value(read).unwrap()],
+                })
+                .collect();
+            assert_eq!(reads, expected, "multi_key: {multi_key}");
         }
     }
 
