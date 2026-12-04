@@ -8,6 +8,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import glide.api.BaseClient;
 import glide.api.GlideClient;
 import glide.api.GlideClusterClient;
+import glide.api.models.Batch;
+import glide.api.models.Script;
+import glide.api.models.commands.ScriptOptions;
+import glide.api.models.scope.IsolatedScope;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -18,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import lombok.SneakyThrows;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -105,6 +111,62 @@ public class OrderingTests {
             report("threads-" + threads, clusterMode, client, all.toArray(new String[0]), false);
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    /**
+     * Batches and scripts start through the same submission queue as single commands: one thread's
+     * mix of the three on the same keys is applied in issue order.
+     */
+    @Test
+    @SneakyThrows
+    public void batches_and_scripts_from_one_thread_apply_in_issue_order() {
+        try (GlideClient client = (GlideClient) createClient(false);
+                Script push = new Script("return redis.call('RPUSH', KEYS[1], ARGV[1])", false)) {
+            String[] keys = newKeys("call-sites");
+            // Load the script before the burst: an EVALSHA answered with NOSCRIPT is sent again
+            // after the script is loaded, after the commands issued behind it.
+            client
+                    .invokeScript(push, ScriptOptions.builder().key(keys[0] + "-load").arg("0").build())
+                    .get();
+            List<CompletableFuture<?>> pending = new ArrayList<>(KEYS * PUSHES_PER_KEY);
+            for (int i = 0; i < PUSHES_PER_KEY; i++) {
+                String[] value = {Integer.toString(i)};
+                for (int k = 0; k < KEYS; k++) {
+                    switch ((i + k) % 3) {
+                        case 0:
+                            pending.add(client.rpush(keys[k], value));
+                            break;
+                        case 1:
+                            pending.add(client.exec(new Batch(false).rpush(keys[k], value), true));
+                            break;
+                        default:
+                            pending.add(
+                                    client.invokeScript(
+                                            push, ScriptOptions.builder().key(keys[k]).arg(value[0]).build()));
+                    }
+                }
+            }
+            CompletableFuture.allOf(pending.toArray(new CompletableFuture[0])).get();
+            report("call-sites", false, client, keys, ORDER_EXPECTED);
+        }
+    }
+
+    /** Commands sent on an isolated scope start through the submission queue too. */
+    @Test
+    @SneakyThrows
+    public void scope_commands_from_one_thread_apply_in_issue_order() {
+        try (GlideClient client = (GlideClient) createClient(false);
+                IsolatedScope scope = client.scopedConnection(Duration.ofSeconds(10)).get()) {
+            String[] keys = Arrays.copyOf(newKeys("scope"), KEYS_PER_THREAD);
+            List<CompletableFuture<String>> pending = new ArrayList<>(KEYS_PER_THREAD * PUSHES_PER_KEY);
+            for (int i = 0; i < PUSHES_PER_KEY; i++) {
+                for (String key : keys) {
+                    pending.add(scope.executeCommand("RPUSH", key, Integer.toString(i)));
+                }
+            }
+            CompletableFuture.allOf(pending.toArray(new CompletableFuture[0])).get();
+            report("scope", false, client, keys, ORDER_EXPECTED);
         }
     }
 
