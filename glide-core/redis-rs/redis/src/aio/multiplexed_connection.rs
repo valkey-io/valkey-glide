@@ -41,6 +41,13 @@ const VECTORED_SINK_HIGH_WATERMARK: usize = 512 * 1024;
 /// Max iovec entries per `write_vectored` call (typical kernel UIO_MAXIOV is
 /// 1024; 64 keeps the stack array small while amortizing syscalls well).
 const MAX_WRITE_SLICES: usize = 64;
+/// Max bytes per `write_vectored` call. On macOS the kernel allocates buffers
+/// for a TCP write in one go, sized by the free send buffer space, so a single
+/// large write can take every free mbuf cluster. Sends on other sockets then
+/// fail with ENOBUFS, and since the kernel does not say how much of a failed
+/// write it queued, the connection has to be dropped. 64 KiB is one kernel
+/// mbuf chain (`sosendmaxchain`).
+const MAX_WRITE_BYTES: usize = 64 * 1024;
 
 pin_project! {
     /// Send-side zero-copy sink: queues the segments of packed commands and
@@ -83,9 +90,15 @@ impl<W: AsyncWrite> VectoredSink<W> {
             }
             let mut slices = [std::io::IoSlice::new(&[]); MAX_WRITE_SLICES];
             let mut n = 0;
+            let mut budget = MAX_WRITE_BYTES;
             for seg in this.queue.iter().take(MAX_WRITE_SLICES) {
-                slices[n] = std::io::IoSlice::new(seg);
+                let len = seg.len().min(budget);
+                slices[n] = std::io::IoSlice::new(&seg[..len]);
                 n += 1;
+                budget -= len;
+                if budget == 0 {
+                    break;
+                }
             }
             match ready!(this.writer.as_mut().poll_write_vectored(cx, &slices[..n])) {
                 Ok(0) => {
@@ -3421,5 +3434,81 @@ mod tests {
         assert!(sink.queue.is_empty());
         assert_eq!(sink.queued_bytes, 0);
         assert_eq!(sink.writer, expected);
+    }
+
+    /// Accepts every write and records how many bytes each call carried.
+    struct RecordingWriter {
+        out: Vec<u8>,
+        call_sizes: Vec<usize>,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.out.extend_from_slice(buf);
+            self.call_sizes.push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut n = 0;
+            for b in bufs {
+                self.out.extend_from_slice(b);
+                n += b.len();
+            }
+            self.call_sizes.push(n);
+            Poll::Ready(Ok(n))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A large value goes out in writes of at most `MAX_WRITE_BYTES`, so no
+    /// single write asks the kernel for buffers for the whole free send space
+    /// (#7720), and the bytes still arrive whole and in order.
+    #[tokio::test]
+    async fn test_vectored_sink_caps_bytes_per_write() {
+        let mut cmd = crate::cmd("SET");
+        cmd.arg("k")
+            .arg_shared(bytes::Bytes::from(vec![b'v'; 4 * MAX_WRITE_BYTES + 7]));
+        let expected = cmd.get_packed_command();
+
+        let mut sink = VectoredSink::new(RecordingWriter {
+            out: Vec::new(),
+            call_sizes: Vec::new(),
+        });
+        Pin::new(&mut sink)
+            .start_send(crate::cmd::SendBuf::Segmented(cmd.get_packed_segments()))
+            .unwrap();
+        futures_util::future::poll_fn(|cx| Pin::new(&mut sink).poll_flush(cx))
+            .await
+            .unwrap();
+
+        assert_eq!(sink.writer.out, expected);
+        assert!(
+            sink.writer.call_sizes.iter().all(|&n| n <= MAX_WRITE_BYTES),
+            "write sizes {:?}",
+            sink.writer.call_sizes
+        );
     }
 }
