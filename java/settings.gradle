@@ -3,6 +3,11 @@ plugins {
     id 'org.gradle.toolchains.foojay-resolver-convention' version '0.10.0'
 }
 
+// Retry transient network failures (e.g. DNS "Try again" for repo.maven.apache.org) when resolving
+// dependencies, with exponential backoff starting at 2s, instead of failing the build (default: 3 tries, 125ms).
+System.setProperty('org.gradle.internal.repository.max.tentatives', '5')
+System.setProperty('org.gradle.internal.repository.initial.backoff', '2000')
+
 rootProject.name = 'glide'
 
 include 'client'
