@@ -2755,7 +2755,10 @@ impl SubmissionQueue {
             runtime.spawn(request);
             return;
         }
-        self.lock().push_back(Box::pin(request));
+        // Boxed before locking: a method call evaluates its receiver, here the lock, before its
+        // argument, so boxing inline would allocate inside the section every caller shares.
+        let request: RequestTask = Box::pin(request);
+        self.lock().push_back(request);
         let queue = Arc::clone(self);
         runtime.spawn(async move {
             // Every task is spawned after its own request was queued, so one is waiting.
