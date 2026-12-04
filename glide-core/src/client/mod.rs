@@ -164,7 +164,6 @@ fn extract_multislot_mget_pipeline_response(value: Value) -> RedisResult<Option<
     }
 }
 
-#[async_trait::async_trait]
 trait ClusterCommandRouter {
     async fn route_command(&mut self, cmd: &Cmd, routing: RoutingInfo) -> RedisResult<Value>;
 
@@ -180,7 +179,6 @@ trait ClusterCommandRouter {
     ) -> RedisResult<Vec<Value>>;
 }
 
-#[async_trait::async_trait]
 impl ClusterCommandRouter for ClusterConnection<GlideConnection> {
     async fn route_command(&mut self, cmd: &Cmd, routing: RoutingInfo) -> RedisResult<Value> {
         self.route_command(cmd, routing).await
@@ -5109,7 +5107,6 @@ mod tests {
         routes_share_primary_connection: bool,
     }
 
-    #[async_trait::async_trait]
     impl ClusterCommandRouter for PipelineMockCluster {
         async fn route_command(&mut self, cmd: &Cmd, routing: RoutingInfo) -> RedisResult<Value> {
             self.calls
