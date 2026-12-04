@@ -24,7 +24,8 @@ fn insecure_tls_connects_without_system_ca_certificates() {
     let empty = tempfile::tempdir().expect("Failed to create temp dir");
     let empty_file = empty.path().join("empty.pem");
     std::fs::write(&empty_file, b"").expect("Failed to write empty CA file");
-    // SAFETY: the only test in this binary, and nothing has read the variables yet.
+    // SAFETY: nothing has read these variables yet, and the only other test in
+    // this binary, from `utilities`, parses a string and never reads them.
     unsafe {
         std::env::set_var("SSL_CERT_FILE", &empty_file);
         std::env::set_var("SSL_CERT_DIR", empty.path());
