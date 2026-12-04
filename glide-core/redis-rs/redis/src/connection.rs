@@ -854,18 +854,53 @@ pub(crate) fn create_rustls_config(
     use crate::tls::ClientTlsParams;
     use rustls_platform_verifier::BuilderVerifierExt;
 
+    // Insecure TLS doesn't verify the server, so it never uses root certificates
+    // or the platform verifier.
+    if insecure {
+        #[cfg(feature = "tls-rustls-insecure")]
+        {
+            // WARNING: This disables certificate verification - use only for testing!
+            // nosemgrep - intentionally dangerous for testing purposes
+            let config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {
+                    supported: rustls::crypto::aws_lc_rs::default_provider()
+                        .signature_verification_algorithms,
+                }));
+            let mut config = match tls_params.and_then(|params| params.client_tls_params) {
+                Some(ClientTlsParams {
+                    client_cert_chain: client_cert,
+                    client_key,
+                }) => config
+                    .with_client_auth_cert(client_cert, client_key)
+                    .map_err(|err| {
+                        tls_config_error(
+                            "Failed to configure client certificate authentication",
+                            err,
+                        )
+                    })?,
+                None => config.with_no_client_auth(),
+            };
+            config.enable_sni = false;
+            return Ok(config);
+        }
+        #[cfg(not(feature = "tls-rustls-insecure"))]
+        fail!((
+            ErrorKind::InvalidClientConfig,
+            "Insecure TLS mode requested but 'tls-rustls-insecure' feature is not enabled. \
+             Enable the feature flag or use secure TLS configuration."
+        ));
+    }
+
     // Build the TLS configuration following rustls best practices:
     // 1. Prefer platform verifier (recommended by rustls team for maximum compatibility)
     // 2. Fall back to custom root certificates only when explicitly provided
     // 3. Support client certificate authentication when needed
     let config = match tls_params {
-        Some(tls_params) if tls_params.root_cert_store.is_some() || insecure => {
+        Some(tls_params) if tls_params.root_cert_store.is_some() => {
             // Custom root certificates explicitly provided - use them instead of platform verifier
-            // This is for cases where specific certificate validation is required.
-            // Insecure mode replaces the verifier below, so it needs no platform roots.
-            let root_cert_store = tls_params
-                .root_cert_store
-                .unwrap_or_else(rustls::RootCertStore::empty);
+            // This is for cases where specific certificate validation is required
+            let root_cert_store = tls_params.root_cert_store.unwrap();
             let config = rustls::ClientConfig::builder().with_root_certificates(root_cert_store);
 
             match tls_params.client_tls_params {
@@ -910,10 +945,6 @@ pub(crate) fn create_rustls_config(
                 None => config.with_no_client_auth(),
             }
         }
-        // Insecure mode replaces the verifier below, so it needs no platform roots.
-        None if insecure => rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
         None => {
             // Default case: use platform verifier with no client authentication
             // This is the recommended default configuration for most applications
@@ -929,39 +960,7 @@ pub(crate) fn create_rustls_config(
         }
     };
 
-    // Handle insecure configurations (only when explicitly requested and feature enabled)
-    match (insecure, cfg!(feature = "tls-rustls-insecure")) {
-        #[cfg(feature = "tls-rustls-insecure")]
-        (true, true) => {
-            // WARNING: This disables certificate verification - use only for testing!
-            // This configuration is inherently insecure and should never be used in production
-            let mut config = config;
-            config.enable_sni = false;
-
-            // Use dangerous certificate verifier that accepts any certificate
-            // nosemgrep - intentionally dangerous for testing purposes
-            config
-                .dangerous()
-                .set_certificate_verifier(Arc::new(NoCertificateVerification {
-                    supported: rustls::crypto::aws_lc_rs::default_provider()
-                        .signature_verification_algorithms,
-                }));
-
-            Ok(config)
-        }
-        (true, false) => {
-            // Insecure mode requested but feature not enabled - this is a configuration error
-            fail!((
-                ErrorKind::InvalidClientConfig,
-                "Insecure TLS mode requested but 'tls-rustls-insecure' feature is not enabled. \
-                 Enable the feature flag or use secure TLS configuration."
-            ));
-        }
-        (false, _) => {
-            // Secure mode (default) - return the properly configured client
-            Ok(config)
-        }
-    }
+    Ok(config)
 }
 
 /// Helper function to create consistent TLS configuration errors
