@@ -11,6 +11,8 @@ import glide.api.GlideClusterClient;
 import glide.api.models.Batch;
 import glide.api.models.Script;
 import glide.api.models.commands.ScriptOptions;
+import glide.api.models.configuration.AdvancedGlideClientConfiguration;
+import glide.api.models.configuration.AdvancedGlideClusterClientConfiguration;
 import glide.api.models.scope.IsolatedScope;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -33,10 +35,10 @@ import org.junit.jupiter.params.provider.ValueSource;
  * the server in the order they were issued, when submission order is turned on.
  *
  * <p>Each key receives an increasing sequence through RPUSH; LRANGE then shows the order in which
- * the server applied the pushes. Every push must be applied exactly once. The order of one thread's
- * commands is asserted in standalone mode when the client starts commands in submission order
- * (GLIDE_SUBMISSION_ORDER=1, set by the submissionOrderTest task) and its runtime has one worker
- * thread (the default). Otherwise the test only reports how many keys were reordered.
+ * the server applied the pushes. Every push must be applied exactly once. The clients are created
+ * with {@code submissionOrder(true)}; the order of one thread's commands is asserted in standalone
+ * mode when the runtime has one worker thread (the default). Otherwise the test only reports how
+ * many keys were reordered.
  *
  * <p>Commands start in order, but a command that finds its node connection's request queue full
  * waits for room, and a later command that finds room is sent first. Cluster mode reaches that
@@ -50,13 +52,9 @@ public class OrderingTests {
     private static final int KEYS_PER_THREAD = 4;
     private static final int PUSHES_PER_KEY = 500;
 
-    /**
-     * Submission order is kept only when GLIDE_SUBMISSION_ORDER=1 turns it on and the runtime has one
-     * worker thread.
-     */
+    /** Submission order is kept only when the runtime has one worker thread. */
     private static final boolean ORDER_EXPECTED =
-            "1".equals(System.getenv().getOrDefault("GLIDE_TOKIO_WORKER_THREADS", "1").trim())
-                    && "1".equals(System.getenv("GLIDE_SUBMISSION_ORDER"));
+            "1".equals(System.getenv().getOrDefault("GLIDE_TOKIO_WORKER_THREADS", "1").trim());
 
     /** Room for every push of every thread to be in flight at once. */
     private static final int INFLIGHT = KEYS * PUSHES_PER_KEY;
@@ -227,10 +225,19 @@ public class OrderingTests {
                                 commonClusterClientConfig()
                                         .inflightRequestsLimit(INFLIGHT)
                                         .requestTimeout(10000)
+                                        .advancedConfiguration(
+                                                AdvancedGlideClusterClientConfiguration.builder()
+                                                        .submissionOrder(true)
+                                                        .build())
                                         .build())
                         .get()
                 : GlideClient.createClient(
-                                commonClientConfig().inflightRequestsLimit(INFLIGHT).requestTimeout(10000).build())
+                                commonClientConfig()
+                                        .inflightRequestsLimit(INFLIGHT)
+                                        .requestTimeout(10000)
+                                        .advancedConfiguration(
+                                                AdvancedGlideClientConfiguration.builder().submissionOrder(true).build())
+                                        .build())
                         .get();
     }
 }
