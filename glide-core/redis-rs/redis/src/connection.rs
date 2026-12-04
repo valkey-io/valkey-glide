@@ -910,6 +910,10 @@ pub(crate) fn create_rustls_config(
                 None => config.with_no_client_auth(),
             }
         }
+        // Insecure mode replaces the verifier below, so it needs no platform roots.
+        None if insecure => rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
         None => {
             // Default case: use platform verifier with no client authentication
             // This is the recommended default configuration for most applications

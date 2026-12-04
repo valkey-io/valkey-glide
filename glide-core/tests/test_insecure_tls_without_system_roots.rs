@@ -14,13 +14,13 @@ mod constants;
 mod utilities;
 
 use crate::utilities::{
-    RedisServer, TestConfiguration, assert_connected, block_on_all, create_connection_request,
+    RedisServer, TestConfiguration, assert_connected, block_on_all, build_tls_file_paths,
+    create_connection_request, wait_for_server_to_become_ready,
 };
 use glide_core::client::StandaloneClient;
-use std::time::{Duration, Instant};
 
 #[test]
-fn insecure_tls_with_a_ca_connects_without_system_ca_certificates() {
+fn insecure_tls_connects_without_system_ca_certificates() {
     let empty = tempfile::tempdir().expect("Failed to create temp dir");
     let empty_file = empty.path().join("empty.pem");
     std::fs::write(&empty_file, b"").expect("Failed to write empty CA file");
@@ -31,19 +31,18 @@ fn insecure_tls_with_a_ca_connects_without_system_ca_certificates() {
     }
 
     block_on_all(async move {
-        let server = RedisServer::new_with_tls(true, None);
+        let tls_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let tls_paths = build_tls_file_paths(&tls_dir);
+        let client_cert = tls_paths.read_redis_cert_as_bytes();
+        let client_key = tls_paths.read_redis_key_as_bytes();
+        let server = RedisServer::new_with_tls(true, Some(tls_paths));
         let server_addr = server.get_client_addr();
-        // The TLS readiness helper needs the system store, so wait for the port.
-        let redis::ConnectionAddr::TcpTls { host, port, .. } = &server_addr else {
-            panic!("expected a TLS address, got {server_addr:?}");
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while std::net::TcpStream::connect((host.as_str(), *port)).is_err() {
-            assert!(Instant::now() < deadline, "server did not start listening");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // The first TLS connection in the process: insecure, with no CA and no
+        // client identity.
+        wait_for_server_to_become_ready(&server_addr).await;
 
-        // `use_tls` selects insecure TLS.
+        // `use_tls` selects insecure TLS. The client identity gives this
+        // connection a TLS config of its own instead of the shared one.
         let mut connection_request = create_connection_request(
             &[server_addr],
             &TestConfiguration {
@@ -53,6 +52,8 @@ fn insecure_tls_with_a_ca_connects_without_system_ca_certificates() {
             },
         );
         connection_request.root_certs = vec![b"not a certificate".to_vec().into()];
+        connection_request.client_cert = client_cert.into();
+        connection_request.client_key = client_key.into();
 
         let mut client =
             StandaloneClient::create_client(connection_request.into(), None, None, None)
