@@ -1693,6 +1693,7 @@ mod tests {
             max_memory_bytes: 10_000,
             ttl: None,
             enable_metrics: true,
+            tracking_prefix: None,
         });
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let (mut response_tx, response_rx) = futures_mpsc::channel(2);
@@ -2222,6 +2223,7 @@ mod tests {
             max_memory_bytes: 10_000,
             ttl: None,
             enable_metrics: false,
+            tracking_prefix: None,
         });
         let mut cached = crate::cmd("GET");
         cached.arg("key");
@@ -2313,6 +2315,7 @@ mod tests {
             max_memory_bytes: 10_000,
             ttl: None,
             enable_metrics: false,
+            tracking_prefix: None,
         });
         let mut cached = crate::cmd("GET");
         cached.arg("key");
@@ -2350,6 +2353,7 @@ mod tests {
             max_memory_bytes: 10_000,
             ttl: None,
             enable_metrics: false,
+            tracking_prefix: None,
         });
         let (command_tx, mut command_rx) = mpsc::unbounded_channel();
         let (mut response_tx, response_rx) = futures_mpsc::channel(1);

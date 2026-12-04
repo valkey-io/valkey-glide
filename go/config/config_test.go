@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/valkey-io/valkey-glide/go/v2/internal/protobuf"
 )
@@ -2225,6 +2226,70 @@ func TestNewClientSideCache_ServerAssistedExplicitlyDisabled(t *testing.T) {
 	assert.NoError(t, err)
 	cache.WithServerAssisted(false)
 	assert.False(t, cache.ServerAssisted)
+}
+
+// TestClientSideCache_TrackingPrefix_Serialization verifies the Go-specific part of the tracking prefix:
+// a prefix that was set reaches the core as its exact bytes, an empty one included, and the optional protobuf
+// field is unset only when WithTrackingPrefix was never called. The request is checked after a round trip
+// through the wire format, because that is what the core reads.
+func TestClientSideCache_TrackingPrefix_Serialization(t *testing.T) {
+	tests := []struct {
+		name     string
+		prefixes []string // applied in order with WithTrackingPrefix
+		thenNil  bool     // assign nil to the field after the calls above
+		expected []byte   // nil means the optional field must be unset
+	}{
+		{name: "not set by default", prefixes: nil, expected: nil},
+		{name: "text prefix", prefixes: []string{"xxx:"}, expected: []byte("xxx:")},
+		{name: "non-ASCII prefix is sent as UTF-8 bytes", prefixes: []string{"ñ:"}, expected: []byte{0xc3, 0xb1, ':'}},
+		{name: "non-UTF-8 prefix is kept byte for byte", prefixes: []string{"\xff\x00:"}, expected: []byte{0xff, 0x00, ':'}},
+		{name: "empty prefix is sent as present and empty", prefixes: []string{""}, expected: []byte{}},
+		{name: "assigning nil removes a prefix that was set", prefixes: []string{"xxx:"}, thenNil: true, expected: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache, err := NewClientSideCache(1024, 60000)
+			require.NoError(t, err)
+			cache.WithServerAssisted(true)
+			for _, prefix := range tt.prefixes {
+				assert.Same(t, cache, cache.WithTrackingPrefix(prefix), "WithTrackingPrefix must return the same instance")
+			}
+			if tt.thenNil {
+				cache.TrackingPrefix = nil
+			}
+
+			wire, err := proto.Marshal(cache.toProtobuf())
+			require.NoError(t, err)
+			pb := &protobuf.ClientSideCache{}
+			require.NoError(t, proto.Unmarshal(wire, pb))
+
+			if tt.expected == nil {
+				assert.Nil(t, pb.TrackingPrefix, "the optional protobuf field must be unset")
+			} else {
+				require.NotNil(t, pb.TrackingPrefix, "the optional protobuf field must be present")
+				assert.Equal(t, tt.expected, pb.TrackingPrefix)
+			}
+		})
+	}
+}
+
+// TestClientSideCache_TrackingPrefix_SemanticValidationLeftToCore verifies that Go does not validate the
+// prefix rules itself: a prefix without ServerAssisted is serialized unchanged into the connection request,
+// so the Rust core is the one that rejects it when the client is created.
+func TestClientSideCache_TrackingPrefix_SemanticValidationLeftToCore(t *testing.T) {
+	cache, err := NewClientSideCache(1024, 60000)
+	require.NoError(t, err)
+	cache.WithTrackingPrefix("xxx:")
+
+	request, err := NewClientConfiguration().
+		WithAddress(&NodeAddress{Host: "localhost", Port: 6379}).
+		WithClientSideCache(cache).
+		ToProtobuf()
+	require.NoError(t, err)
+	require.NotNil(t, request.ClientSideCache)
+	assert.False(t, request.ClientSideCache.ServerAssisted)
+	assert.Equal(t, []byte("xxx:"), request.ClientSideCache.TrackingPrefix)
 }
 
 func TestClientConfiguration_WithInflightRequestsLimit(t *testing.T) {

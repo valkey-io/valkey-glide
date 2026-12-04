@@ -26,6 +26,7 @@
 * Core: add a `search_coordinator` option to route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
 * Java: build batch commands once from the JNI arrays instead of copying each argument through jni-rs ([#7866](https://github.com/valkey-io/valkey-glide/pull/7866))
 * Node, Python, Java, Go: return per-node info results from a dedicated infoWithPartialResults, as NodeResult entries in Java (Reply or Failure, with match) and Go ([#7948](https://github.com/valkey-io/valkey-glide/pull/7948))
+* Core, Java, Python, Node, Go: Add `tracking_prefix` to the client-side cache configuration. With `server_assisted` enabled, GLIDE registers `CLIENT TRACKING ON BCAST PREFIX <prefix>` so a client only receives invalidations for its own key namespace, and the local cache only stores keys under that prefix (keys outside it always go to the server). Clients sharing the same `ClientSideCache` instance must use the same prefix. ([#7503](https://github.com/valkey-io/valkey-glide/issues/7503))
 
 ### Fixes
 

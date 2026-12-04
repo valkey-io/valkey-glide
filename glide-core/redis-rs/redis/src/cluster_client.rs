@@ -54,6 +54,7 @@ struct BuilderParams {
     cache: Option<Arc<dyn GlideCache>>,
     server_assisted_cache: bool,
     search_coordinator: bool,
+    tracking_prefix: Option<Vec<u8>>,
     #[cfg(feature = "rdma")]
     rdma_fabric: Option<glide_rdma::RdmaFabric>,
     address_resolver: Option<Arc<dyn AddressResolver>>,
@@ -165,6 +166,7 @@ pub struct ClusterParams {
     pub(crate) cache: Option<Arc<dyn GlideCache>>,
     pub(crate) server_assisted_cache: bool,
     pub(crate) search_coordinator: bool,
+    pub(crate) tracking_prefix: Option<Vec<u8>>,
     #[cfg(feature = "rdma")]
     pub(crate) rdma_fabric: Option<glide_rdma::RdmaFabric>,
     /// Optional callback for resolving addresses before connection.
@@ -213,6 +215,7 @@ impl ClusterParams {
             cache: value.cache,
             server_assisted_cache: value.server_assisted_cache,
             search_coordinator: value.search_coordinator,
+            tracking_prefix: value.tracking_prefix,
             #[cfg(feature = "rdma")]
             rdma_fabric: value.rdma_fabric,
             address_resolver: value.address_resolver,
@@ -251,6 +254,7 @@ impl ClusterParams {
             cache: None,
             server_assisted_cache: false,
             search_coordinator: false,
+            tracking_prefix: None,
             #[cfg(feature = "rdma")]
             rdma_fabric: None,
             address_resolver: None,
@@ -671,6 +675,13 @@ impl ClusterClientBuilder {
     /// Sets whether server-assisted client-side caching (CLIENT TRACKING) is enabled.
     pub fn server_assisted_cache(mut self, enabled: bool) -> ClusterClientBuilder {
         self.builder_params.server_assisted_cache = enabled;
+        self
+    }
+
+    /// Sets the key prefix registered with `CLIENT TRACKING ON BCAST PREFIX` on every node
+    /// connection. `None` tracks all keys. Only used when `server_assisted_cache` is enabled.
+    pub fn tracking_prefix(mut self, prefix: Option<Vec<u8>>) -> ClusterClientBuilder {
+        self.builder_params.tracking_prefix = prefix;
         self
     }
 

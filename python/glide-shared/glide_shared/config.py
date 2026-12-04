@@ -1175,6 +1175,7 @@ class BaseClientConfiguration:
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+            - Clients sharing the same cache must use the same ``tracking_prefix``.
 
         address_resolver (Optional[AddressResolver]): Optional callback for resolving server addresses
             before connection. When provided, this callback will be invoked for each configured address
@@ -1396,6 +1397,12 @@ class BaseClientConfiguration:
         if cache_config.eviction_policy:
             cache_request.eviction_policy = cache_config.eviction_policy.value
 
+        # Only type checking and encoding happen here; an empty prefix is forwarded
+        # as-is so that the core, which owns the prefix rules, rejects it.
+        tracking_prefix = cache_config._tracking_prefix_bytes()
+        if tracking_prefix is not None:
+            cache_request.tracking_prefix = tracking_prefix
+
     def _create_a_protobuf_conn_request(
         self, cluster_mode: bool = False
     ) -> ConnectionRequest:
@@ -1569,6 +1576,7 @@ class GlideClientConfiguration(BaseClientConfiguration):
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+            - Clients sharing the same cache must use the same ``tracking_prefix``.
         node_discovery_mode (NodeDiscoveryMode): Controls how the client discovers node roles
             and topology in standalone mode. If not set, `STANDARD` will be used.
     """
@@ -1839,6 +1847,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+            - Clients sharing the same cache must use the same ``tracking_prefix``.
         search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH`,
             `FT.AGGREGATE` and `FT.PROFILE`. Cluster mode only.
 
