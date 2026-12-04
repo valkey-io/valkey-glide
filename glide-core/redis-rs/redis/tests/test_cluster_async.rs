@@ -2029,26 +2029,31 @@ mod cluster_async {
         for server in env.cluster.iter_servers() {
             let client =
                 build_single_client(server.connection_info(), &server.tls_paths, false).unwrap();
-            counters.push(
-                client
-                    .get_multiplexed_async_connection(GlideConnectionOptions::default())
-                    .await
-                    .unwrap(),
-            );
+            let mut conn = client
+                .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                .await
+                .unwrap();
+            // The counter's own connection is recognised by its id: the `cmd=` field of
+            // `CLIENT LIST` differs between engines (`client|list`, or `client` on Redis 6).
+            let id: i64 = cmd("CLIENT")
+                .arg("ID")
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            counters.push((conn, format!("id={id}")));
         }
         let name = name.map(|name| format!("name={name}"));
         let mut count = 0;
         for _ in 0..20 {
             count = 0;
-            for conn in counters.iter_mut() {
+            for (conn, own_id) in counters.iter_mut() {
                 let list: String = cmd("CLIENT").arg("LIST").query_async(conn).await.unwrap();
                 count += list
                     .lines()
                     .filter(|line| {
-                        // `flags=N`: a normal client, not a replication link; `cmd=client|list`:
-                        // the counter's own connection.
-                        let counted =
-                            line.contains(" flags=N ") && !line.contains(" cmd=client|list");
+                        // `flags=N`: a normal client, not a replication link.
+                        let counted = line.contains(" flags=N ")
+                            && !line.split(' ').any(|field| field == own_id.as_str());
                         match &name {
                             Some(name) => counted && line.split(' ').any(|field| field == name),
                             None => counted,
@@ -2103,8 +2108,13 @@ mod cluster_async {
         );
         block_on_all(async move {
             let connection = cluster.async_connection(None).await;
-            async fn topology_queries(env: &TestClusterContext) -> u64 {
-                let mut calls = 0;
+            /// Sum over all nodes of the number `field` reads from `INFO section`.
+            async fn info_total(
+                env: &TestClusterContext,
+                section: &str,
+                field: fn(&str) -> Option<u64>,
+            ) -> u64 {
+                let mut total = 0;
                 for server in env.cluster.iter_servers() {
                     let client =
                         build_single_client(server.connection_info(), &server.tls_paths, false)
@@ -2113,23 +2123,27 @@ mod cluster_async {
                         .get_multiplexed_async_connection(GlideConnectionOptions::default())
                         .await
                         .unwrap();
-                    let stats: String = cmd("INFO")
-                        .arg("commandstats")
+                    let info: String = cmd("INFO")
+                        .arg(section)
                         .query_async(&mut conn)
                         .await
                         .unwrap();
-                    calls += stats
-                        .lines()
-                        .filter(|line| line.starts_with("cmdstat_cluster|slots:calls="))
-                        .filter_map(|line| {
-                            line["cmdstat_cluster|slots:calls=".len()..]
-                                .split(',')
-                                .next()
-                        })
-                        .filter_map(|calls| calls.parse::<u64>().ok())
-                        .sum::<u64>();
+                    total += field(&info).unwrap_or(0);
                 }
-                calls
+                total
+            }
+            fn info_field(info: &str, prefix: &str) -> Option<u64> {
+                info.lines()
+                    .find_map(|line| line.strip_prefix(prefix)?.split(',').next()?.parse().ok())
+            }
+            async fn topology_queries(env: &TestClusterContext) -> u64 {
+                // Valkey and Redis 7+ count CLUSTER SLOTS as a subcommand; Redis 6 has only the
+                // CLUSTER total. Never add both: the total includes other CLUSTER subcommands.
+                info_total(env, "commandstats", |info| {
+                    info_field(info, "cmdstat_cluster|slots:calls=")
+                        .or_else(|| info_field(info, "cmdstat_cluster:calls="))
+                })
+                .await
             }
             // The blocked node gets one query per check that picks it; it must time out instead of
             // stalling the periodic checks behind the BLPOP.
