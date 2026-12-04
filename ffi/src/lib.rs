@@ -5753,7 +5753,8 @@ impl RouteInput {
                 route_bytes,
                 route_bytes_len,
             } => unsafe { Self::resolve_protobuf_bytes(route_bytes, route_bytes_len, cmd) },
-            RouteInput::RouteInfo(route_info) => unsafe { Ok(create_route(route_info, Some(cmd))) },
+            RouteInput::RouteInfo(route_info) => unsafe { create_route(route_info, Some(cmd)) }
+                .map_err(|err| RedisError::from((ErrorKind::ClientError, "Invalid route", err))),
         }
     }
 
@@ -6908,6 +6909,9 @@ impl From<&SlotType> for SlotAddr {
 /// * `route_type`, `slot_id` and `slot_type`, if route is a Slot ID route;
 /// * `route_type`, `slot_key` and `slot_type`, if route is a Slot key route;
 /// * `route_type`, `hostname` and `port`, if route is a Address route;
+///
+/// A `slot_key` or `hostname` that is not valid UTF-8 fails the command or batch that uses the
+/// route with an error.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RouteInfo {
@@ -7036,7 +7040,19 @@ pub unsafe extern "C" fn batch(
         set_db_batch_attributes(span, pipeline.commands(), &client_adapter.core.client);
     }
 
-    let (routing, timeout, pipeline_retry_strategy) = unsafe { get_pipeline_options(options_ptr) };
+    let (routing, timeout, pipeline_retry_strategy) =
+        match unsafe { get_pipeline_options(options_ptr) } {
+            Ok(options) => options,
+            Err(err) => {
+                return unsafe {
+                    client_adapter.handle_custom_error(
+                        err,
+                        RequestErrorType::Unspecified,
+                        callback_index,
+                    )
+                };
+            }
+        };
 
     // Increment the blocking counter BEFORE spawning — on the synchronous caller's thread — so the
     // abandon monitor cannot observe a window where the task is in-flight but the counter
@@ -7094,20 +7110,26 @@ pub unsafe extern "C" fn batch(
     })
 }
 
-/// Convert raw C string to a rust string.
+/// Convert a route's raw C string to a rust string; `field` names it in the error.
 ///
 /// # Safety
 ///
 /// * `ptr` must be able to be safely casted to a valid [`CStr`] via [`CStr::from_ptr`]. See the safety documentation of [`std::ffi::CStr::from_ptr`].
-unsafe fn ptr_to_str(ptr: *const c_char) -> String {
+unsafe fn ptr_to_str(ptr: *const c_char, field: &str) -> Result<String, String> {
     if !ptr.is_null() {
-        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().into()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map(Into::into)
+            .map_err(|_| format!("the route's {field} is not valid UTF-8"))
     } else {
-        "".into()
+        Ok("".into())
     }
 }
 
 /// Convert route configuration to a corresponding object.
+///
+/// Returns an error if the route's `slot_key` (for a `SlotKey` route) or `hostname` (for a
+/// `ByAddress` route) is not valid UTF-8.
 ///
 /// # Safety
 /// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`RouteInfo`] struct.
@@ -7116,40 +7138,42 @@ unsafe fn ptr_to_str(ptr: *const c_char) -> String {
 pub(crate) unsafe fn create_route(
     route_ptr: *const RouteInfo,
     cmd: Option<&Cmd>,
-) -> Option<RoutingInfo> {
+) -> Result<Option<RoutingInfo>, String> {
     if route_ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     let route = unsafe { *route_ptr };
-    match route.route_type {
-        RouteType::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
-        RouteType::AllNodes => Some(RoutingInfo::MultiNode((
+    Ok(Some(match route.route_type {
+        RouteType::Random => RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        RouteType::AllNodes => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllNodes,
             cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::AllPrimaries => Some(RoutingInfo::MultiNode((
+        )),
+        RouteType::AllPrimaries => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllMasters,
             cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::SlotId => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
+        )),
+        RouteType::SlotId => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
                 // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
                 // slots.
                 route.slot_id as u16,
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::SlotKey => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(unsafe { ptr_to_str(route.slot_key) }.as_bytes()),
+            )))
+        }
+        RouteType::SlotKey => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(
+                    unsafe { ptr_to_str(route.slot_key, "slot_key") }?.as_bytes(),
+                ),
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::ByAddress => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-            host: unsafe { ptr_to_str(route.hostname) },
+            )))
+        }
+        RouteType::ByAddress => RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: unsafe { ptr_to_str(route.hostname, "hostname") }?,
             port: route.port as u16,
-        })),
-    }
+        }),
+    }))
 }
 
 /// Applies compression to command arguments if compression is enabled.
@@ -7228,29 +7252,6 @@ pub(crate) unsafe fn create_cmd(
     Ok(cmd)
 }
 
-/// Checks that the string a per-command route uses is valid UTF-8, so [`create_route`], which
-/// unwraps the conversion, can't panic across the FFI boundary.
-///
-/// # Safety
-/// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a
-///   [`RouteInfo`] struct whose `slot_key` (for a `SlotKey` route) or `hostname` (for a
-///   `ByAddress` route) is `null` or a valid C string.
-unsafe fn check_route_strings(route_ptr: *const RouteInfo) -> Result<(), String> {
-    if route_ptr.is_null() {
-        return Ok(());
-    }
-    let route = unsafe { *route_ptr };
-    let (ptr, field) = match route.route_type {
-        RouteType::SlotKey => (route.slot_key, "slot_key"),
-        RouteType::ByAddress => (route.hostname, "hostname"),
-        _ => return Ok(()),
-    };
-    if !ptr.is_null() && unsafe { CStr::from_ptr(ptr) }.to_str().is_err() {
-        return Err(format!("the route's {field} is not valid UTF-8"));
-    }
-    Ok(())
-}
-
 /// Convert [`BatchInfo`] to a [`Pipeline`].
 ///
 /// # Safety
@@ -7275,11 +7276,10 @@ pub(crate) unsafe fn create_pipeline(
             Err(err) => return Err(format!("Coudln't create {i:?}'th command: {err:?}")),
         };
         let route_info = unsafe { (**cmd_ptr).route_info };
-        if let Err(err) = unsafe { check_route_strings(route_info) } {
-            return Err(format!("Invalid route for the {i:?}'th command: {err}"));
-        }
         // No command: it only serves a multi-node route's response policy, and those are rejected
-        match unsafe { create_route(route_info, None) } {
+        let route = unsafe { create_route(route_info, None) }
+            .map_err(|err| format!("Invalid route for the {i:?}'th command: {err}"))?;
+        match route {
             None => pipeline.add_command(cmd),
             Some(RoutingInfo::SingleNode(route)) => pipeline.add_command_with_route(cmd, route),
             Some(RoutingInfo::MultiNode(_)) => {
@@ -7414,6 +7414,41 @@ mod tests_create_pipeline_routes {
     }
 
     #[test]
+    fn non_utf8_batch_and_command_routes_are_rejected_without_panicking() {
+        let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+        for route in [
+            RouteInfo {
+                slot_key: bad.as_ptr(),
+                ..route_info(RouteType::SlotKey)
+            },
+            RouteInfo {
+                hostname: bad.as_ptr(),
+                port: 6379,
+                ..route_info(RouteType::ByAddress)
+            },
+        ] {
+            let options = BatchOptionsInfo {
+                retry_server_error: false,
+                retry_connection_error: false,
+                has_timeout: false,
+                timeout: 0,
+                route_info: &route,
+            };
+            let Err(err) = (unsafe { get_pipeline_options(&options) }) else {
+                panic!("non-UTF-8 batch route string was accepted");
+            };
+            assert!(err.contains("is not valid UTF-8"), "{err}");
+
+            let mut cmd = redis::cmd("CLUSTER");
+            cmd.arg("MYID");
+            let err = unsafe { RouteInput::RouteInfo(&route).resolve(&cmd) }
+                .expect_err("non-UTF-8 command route string");
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(err.to_string().contains("is not valid UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
     fn multi_node_routes_are_rejected() {
         for route_type in [RouteType::AllNodes, RouteType::AllPrimaries] {
             let err = pipeline_with_route(Some(&route_info(route_type)))
@@ -7428,15 +7463,17 @@ mod tests_create_pipeline_routes {
 
 /// Convert [`BatchOptionsInfo`] to a tuple of corresponding values.
 ///
+/// Returns an error if the route is invalid. See [`create_route`].
+///
 /// # Safety
 /// * `ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`BatchOptionsInfo`] struct.
 /// * `route_info` in dereferenced [`BatchOptionsInfo`] struct must contain a [`RouteInfo`] pointer.
 ///   See description of [`RouteInfo`] and the safety documentation of [`create_route`].
 pub(crate) unsafe fn get_pipeline_options(
     ptr: *const BatchOptionsInfo,
-) -> (Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy) {
+) -> Result<(Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy), String> {
     if ptr.is_null() {
-        return (None, None, PipelineRetryStrategy::new(false, false));
+        return Ok((None, None, PipelineRetryStrategy::new(false, false)));
     }
     let info = unsafe { *ptr };
     let timeout = if info.has_timeout {
@@ -7444,13 +7481,14 @@ pub(crate) unsafe fn get_pipeline_options(
     } else {
         None
     };
-    let route = unsafe { create_route(info.route_info, None) };
+    let route = unsafe { create_route(info.route_info, None) }
+        .map_err(|err| format!("Invalid batch route: {err}"))?;
 
-    (
+    Ok((
         route,
         timeout,
         PipelineRetryStrategy::new(info.retry_server_error, info.retry_connection_error),
-    )
+    ))
 }
 
 /// Helper function to extract and validate command name from RequestType.

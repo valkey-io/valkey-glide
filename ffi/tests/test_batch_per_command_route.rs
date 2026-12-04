@@ -403,5 +403,18 @@ fn batch_routes_each_command_to_its_node_and_rejects_invalid_route_combinations(
         "unexpected error: {error}"
     );
 
+    let non_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+    let error = run_batch(
+        client,
+        &[BatchCmd::new(&myid(), None)],
+        false,
+        Some(by_slot_key(&non_utf8)),
+    )
+    .expect_err("a non-UTF-8 batch-level slot key fails the batch");
+    assert!(
+        error.contains("Invalid batch route: the route's slot_key is not valid UTF-8"),
+        "unexpected error: {error}"
+    );
+
     unsafe { close_client(client) };
 }
