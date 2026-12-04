@@ -2136,6 +2136,9 @@ mod cluster_async {
                 info.lines()
                     .find_map(|line| line.strip_prefix(prefix)?.split(',').next()?.parse().ok())
             }
+            async fn blocked_clients(env: &TestClusterContext) -> u64 {
+                info_total(env, "clients", |info| info_field(info, "blocked_clients:")).await
+            }
             async fn topology_queries(env: &TestClusterContext) -> u64 {
                 // Valkey and Redis 7+ count CLUSTER SLOTS as a subcommand; Redis 6 has only the
                 // CLUSTER total. Never add both: the total includes other CLUSTER subcommands.
@@ -2153,7 +2156,15 @@ mod cluster_async {
             // each check that picks the blocked node costs a connection timeout, so how many are
             // answered in a given time varies from run to run.
             let checks = async {
-                sleep(Duration::from_millis(300).into()).await;
+                // The count only means something while the BLPOP holds its connection.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while blocked_clients(&cluster).await == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the BLPOP never blocked"
+                    );
+                    sleep(Duration::from_millis(50).into()).await;
+                }
                 let before = topology_queries(&cluster).await;
                 let deadline = std::time::Instant::now() + Duration::from_secs(15);
                 let mut answered = 0;
