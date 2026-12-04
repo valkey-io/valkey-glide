@@ -363,14 +363,9 @@ mod tests {
     }
 
     // Note: a test that exercises the `create_rustls_config` failure path
-    // (e.g. insecure mode without the `tls-rustls-insecure` feature) was
-    // considered, but is unreachable in any currently-buildable config:
-    //
-    //   * With the `tls-rustls-insecure` feature on (the default), insecure
-    //     mode succeeds and the failure branch isn't hit.
-    //   * With it off, `connection.rs::create_rustls_config` itself fails
-    //     to compile due to a pre-existing non-exhaustive-match bug
-    //     unrelated to this PR.
+    // (insecure mode without the `tls-rustls-insecure` feature) was
+    // considered, but it only runs with that feature off, and the feature is
+    // on by default and in every glide-core build.
     //
     // After the cache-only-Ok change, the properties such a test would
     // guard (correct `ErrorKind` propagation and no error caching) are
