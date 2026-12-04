@@ -390,6 +390,16 @@ tasks.register('scopeTest', Test) {
     finalizedBy jacocoTestReport, jacocoTestCoverageVerification
 }
 
+// OrderingTests asserts the order only with submission order on. The variable is read once per
+// process, so the class runs again in a test JVM of its own with it set.
+tasks.register('submissionOrderTest', Test) {
+    environment 'GLIDE_SUBMISSION_ORDER', '1'
+    filter {
+        includeTestsMatching 'glide.OrderingTests'
+    }
+}
+check.dependsOn 'submissionOrderTest'
+
 // Configure Java 8 testing if enabled
 if (project.hasProperty('testJava8') && project.testJava8 == 'true') {
     tasks.named('test', Test).configure {

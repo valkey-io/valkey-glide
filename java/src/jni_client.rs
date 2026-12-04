@@ -151,6 +151,51 @@ pub(crate) fn get_runtime() -> &'static Runtime {
     })
 }
 
+/// Commands queued by [`spawn_command`] that no task has started yet.
+static QUEUED_COMMANDS: Mutex<std::collections::VecDeque<QueuedCommand>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+type QueuedCommand = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Starts a command's task on the shared runtime.
+///
+/// Each command is spawned as its own task from the caller's thread, and tokio does not start
+/// such tasks in spawn order: a worker regularly takes a newly spawned task ahead of the tasks it
+/// has already queued. With `GLIDE_SUBMISSION_ORDER=1`, a spawned task therefore does not run its
+/// own command: it runs the oldest command that has not started yet, so commands start, and are
+/// sent, in the order they were submitted, whichever task runs first. Otherwise each task runs
+/// its own command.
+pub(crate) fn spawn_command(command: impl Future<Output = ()> + Send + 'static) {
+    static ORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ordered = *ORDERED.get_or_init(|| {
+        submission_order_requested(std::env::var("GLIDE_SUBMISSION_ORDER").ok().as_deref())
+    });
+    if ordered {
+        spawn_in_submission_order(get_runtime(), command);
+    } else {
+        get_runtime().spawn(command);
+    }
+}
+
+/// Ordered starting is opt-in: only the value `1` turns it on.
+fn submission_order_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn spawn_in_submission_order(
+    runtime: &Runtime,
+    command: impl Future<Output = ()> + Send + 'static,
+) {
+    QUEUED_COMMANDS.lock().push_back(Box::pin(command));
+    runtime.spawn(async {
+        // Every task is spawned after its own command was queued, so one is waiting.
+        let oldest = QUEUED_COMMANDS.lock().pop_front();
+        if let Some(command) = oldest {
+            command.await;
+        }
+    });
+}
+
 /// Handle table for native clients.
 type JniHandleTable = Arc<DashMap<u64, GlideClient>>;
 type PendingMap = Arc<DashMap<u64, ConnectionRequest>>;
@@ -1078,7 +1123,10 @@ pub fn complete_error_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes};
+    use super::{
+        client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes,
+        spawn_in_submission_order, submission_order_requested,
+    };
     use glide_core::errors::{RequestErrorType, error_type};
     use redis::{RedisError, Value, parse_redis_value};
 
@@ -1160,6 +1208,46 @@ mod tests {
         assert_eq!(
             i32::from_be_bytes(bytes[null_offset + 1..null_offset + 5].try_into().unwrap()),
             -1
+        );
+    }
+
+    #[test]
+    fn submission_order_is_opt_in() {
+        assert!(!submission_order_requested(None));
+        assert!(submission_order_requested(Some("1")));
+        for value in ["0", "", "true", " 1", "01", "2"] {
+            assert!(!submission_order_requested(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn commands_start_in_submission_order() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for i in 0..10_000 {
+            let started = started.clone();
+            spawn_in_submission_order(&runtime, async move {
+                started.lock().unwrap().push(i);
+                // Requeue on the worker, as a command waiting for its reply does.
+                tokio::task::yield_now().await;
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while started.lock().unwrap().len() < 10_000 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "commands did not all start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let started = started.lock().unwrap();
+        assert!(
+            started.windows(2).all(|w| w[0] < w[1]),
+            "commands started out of order"
         );
     }
 }

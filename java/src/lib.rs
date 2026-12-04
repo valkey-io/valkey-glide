@@ -1691,7 +1691,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             }
         };
 
-        get_runtime().spawn(async move {
+        spawn_command(async move {
             // RAII guard: ensures is_blocking counter is decremented on every exit path —
             // client-not-found, routing/pipeline errors (via ?), normal completion,
             // or cancellation.
@@ -1974,7 +1974,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
             }
         };
 
-        get_runtime().spawn(async move {
+        spawn_command(async move {
             // Guard arms immediately on task entry — counter was already incremented before spawn.
             // This ensures the counter is decremented on every exit path: normal completion,
             // early ?-return inside the inner async block, and task cancellation.
@@ -2239,8 +2239,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
         };
 
         // Spawn async task for script execution using FFI-imported patterns
-        let runtime = get_runtime();
-        runtime.spawn(async move {
+        spawn_command(async move {
             // RAII guard: ensures is_blocking counter is decremented on every exit path —
             // routing errors, client-not-found, normal completion, or cancellation.
             // Guard arms immediately on task entry — counter was already incremented before spawn.
@@ -2532,8 +2531,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeClusterScanA
         let count_value = if count > 0 { Some(count as u32) } else { None };
 
         // Spawn async task for cluster scan execution
-        let runtime = get_runtime();
-        runtime.spawn(async move {
+        spawn_command(async move {
             let client_result = ensure_client_for_handle(client_handle_id).await;
             match client_result {
                 Ok(mut client) => {
