@@ -3242,8 +3242,16 @@ async fn create_cluster_client(
     // background re-read task. The handle is wired into the cluster reconnect loop
     // so rotated certificates are adopted on reconnect (see
     // `refresh_cert_params_in_cluster_params`).
-    let cert_material_manager =
-        build_cluster_cert_material_manager(&request, root_cert_bytes.clone()).await?;
+    //
+    // With path-based material the cluster keeps insecure TLS, which never verifies the
+    // server, so the manager doesn't parse the CA, as in standalone mode.
+    let cert_material_manager = build_cluster_cert_material_manager(
+        &request,
+        root_cert_bytes
+            .clone()
+            .filter(|_| tls_mode != TlsMode::InsecureTls),
+    )
+    .await?;
     let cert_material_handle = cert_material_manager.as_ref().map(|m| m.get_handle());
 
     // `tls_params` seeds the initial nodes and (when present) is handed to the
@@ -5607,6 +5615,36 @@ mod tests {
                 assert!(!message.contains("InvalidClientConfig"), "{message}");
             }
         }
+    }
+
+    /// A cluster client with insecure TLS and a path-based client identity stays
+    /// insecure, so, as in standalone mode, it never parses the CA.
+    #[tokio::test]
+    async fn test_insecure_cluster_with_path_based_identity_ignores_the_ca() {
+        let test_data = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tls_reload/test_data");
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: true,
+            tls_mode: Some(TlsMode::InsecureTls),
+            root_certs: vec![b"not a certificate".to_vec()],
+            client_cert_path: Some(format!("{test_data}/cert_a.pem")),
+            client_key_path: Some(format!("{test_data}/key_a.pem")),
+            ..Default::default()
+        };
+
+        // Nothing listens on port 1, so creation fails, but not on the CA.
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("nothing listens on port 1"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, ConnectionError::Cluster(e) if e.kind() != redis::ErrorKind::InvalidClientConfig),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
