@@ -7147,11 +7147,13 @@ pub(crate) unsafe fn create_route(
         RouteType::Random => RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
         RouteType::AllNodes => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllNodes,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
         )),
         RouteType::AllPrimaries => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllMasters,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
         )),
         RouteType::SlotId => {
             RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
