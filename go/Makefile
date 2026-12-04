@@ -23,7 +23,7 @@ GLIDE_NAME = GlideGo
 GLIDE_VERSION ?= unknown
 # Cargo features of the FFI library, e.g. `GLIDE_FFI_FEATURES=mimalloc make build`.
 GLIDE_FFI_FEATURES ?=
-FFI_FEATURE_FLAGS := $(if $(GLIDE_FFI_FEATURES),--features $(GLIDE_FFI_FEATURES))
+FFI_FEATURE_FLAGS := $(if $(GLIDE_FFI_FEATURES),--features "$(GLIDE_FFI_FEATURES)")
 
 ifndef TARGET_TRIPLET
 ifeq ($(UNAME), Darwin)
