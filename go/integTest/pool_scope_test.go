@@ -577,6 +577,42 @@ func (suite *GlideTestSuite) TestScopeNoScriptErrorKeepsServerText() {
 	}
 }
 
+// A scope whose connection the server closed reports it as closed, and the pool
+// does not hand that connection to the next scope. Standalone only: the kill is
+// sent from the parent client, and a cluster parent would have to route it to
+// the scope's node.
+func (suite *GlideTestSuite) TestScopeKilledConnectionIsReportedAndNotReused() {
+	t := suite.T()
+	suite.skipMode(t, false)
+	client, err := glide.NewClient(suite.defaultClientConfig())
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx := context.Background()
+	scope, err := client.ScopedConnection(ctx, 10*time.Second, "")
+	require.NoError(t, err)
+
+	scopeClientID, err := scope.ExecuteCommand(ctx, "CLIENT", "ID")
+	require.NoError(t, err)
+	killed, err := client.CustomCommand(ctx, []string{"CLIENT", "KILL", "ID", scopeClientID})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), killed)
+
+	_, err = scope.Ping(ctx)
+	require.Error(t, err)
+	assert.Regexp(t,
+		"^scope command error: Scope connection closed `.*`\\. Release the scope and acquire a new one$",
+		err.Error())
+	scope.Close()
+
+	fresh, err := client.ScopedConnection(ctx, 10*time.Second, "")
+	require.NoError(t, err)
+	defer fresh.Close()
+	result, err := fresh.Ping(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "PONG", result)
+}
+
 func (suite *GlideTestSuite) TestScopeGetSet() {
 	t := suite.T()
 	for _, tc := range scopeModes() {

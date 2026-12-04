@@ -249,6 +249,42 @@ public class IsolatedScopeIntegrationTest {
         System.out.println("Scope reuse test PASSED!");
     }
 
+    /**
+     * A scope whose connection the server closed reports it as closed, and the pool does not hand
+     * that connection to the next scope.
+     */
+    @Test
+    public void testKilledScopeConnectionIsReportedAndNotReused() throws Exception {
+        GlideClient client = GlideClient.createClient(getTestClientConfig()).get(10, TimeUnit.SECONDS);
+        try {
+            IsolatedScope scope =
+                    client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
+            String scopeClientId = scope.executeCommand("CLIENT", "ID").get(5, TimeUnit.SECONDS);
+            assertEquals(
+                    1L,
+                    client
+                            .customCommand(new String[] {"CLIENT", "KILL", "ID", scopeClientId})
+                            .get(5, TimeUnit.SECONDS));
+
+            ExecutionException exception =
+                    assertThrows(ExecutionException.class, () -> scope.ping().get(5, TimeUnit.SECONDS));
+            assertInstanceOf(ClosingException.class, exception.getCause());
+            String message = exception.getCause().getMessage();
+            assertTrue(
+                    message.matches(
+                            "Scope connection closed `.*`\\. Release the scope and acquire a new one"),
+                    message);
+            scope.close();
+
+            try (IsolatedScope fresh =
+                    client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS)) {
+                assertEquals("PONG", fresh.ping().get(5, TimeUnit.SECONDS));
+            }
+        } finally {
+            client.close();
+        }
+    }
+
     @Test
     public void testScopeCloseIdempotent() throws Exception {
         System.out.println("\n=== Test: Scope close is idempotent ===");

@@ -197,6 +197,41 @@ describe("IsolatedScope", () => {
         TIMEOUT,
     );
 
+    /**
+     * A scope whose connection the server closed reports it as closed, and the
+     * pool does not hand that connection to the next scope.
+     */
+    it(
+        "killed scope connection is reported and not reused",
+        async () => {
+            const scope = await IsolatedScope.acquire(client, connReqBytes);
+            const scopeClientId = await scope.executeCommand("CLIENT", "ID");
+            expect(scopeClientId).not.toBeNull();
+            expect(
+                await client.customCommand([
+                    "CLIENT",
+                    "KILL",
+                    "ID",
+                    scopeClientId as string,
+                ]),
+            ).toBe(1);
+
+            await expect(scope.ping()).rejects.toThrow(
+                /^Scope connection closed `.*`\. Release the scope and acquire a new one$/,
+            );
+            scope.release();
+
+            const fresh = await IsolatedScope.acquire(client, connReqBytes);
+
+            try {
+                expect(await fresh.ping()).toBe("PONG");
+            } finally {
+                fresh.release();
+            }
+        },
+        TIMEOUT,
+    );
+
     it(
         "INCR command",
         async () => {
