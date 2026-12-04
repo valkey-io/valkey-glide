@@ -6316,6 +6316,82 @@ mod pipeline_routing_tests {
 }
 
 #[cfg(test)]
+mod disable_management_connections_tests {
+    use super::connections_container::ConnectionDetails;
+    use super::connections_logic::{
+        check_node_connections, AsyncClusterNode, RefreshConnectionType,
+    };
+    use crate::aio::ConnectionLike;
+    use crate::cluster_client::ClusterParams;
+    use crate::{Cmd, Pipeline, PipelineRetryStrategy, RedisFuture, Value};
+
+    /// A connection that answers every command with PONG, so the health check passes.
+    #[derive(Clone)]
+    struct PongConnection;
+
+    impl ConnectionLike for PongConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            Box::pin(async { Ok(Value::SimpleString("PONG".to_string())) })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a Pipeline,
+            _offset: usize,
+            count: usize,
+            _pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            Box::pin(async move { Ok(vec![Value::SimpleString("PONG".to_string()); count]) })
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn check_node_connections_ignores_the_missing_management_connection() {
+        // A node holding only a healthy user connection is what every node looks like with the
+        // option on. Reporting it unhealthy would make every slot refresh replace the connection.
+        let node: AsyncClusterNode<PongConnection> = AsyncClusterNode::new(
+            ConnectionDetails {
+                conn: PongConnection,
+                ip: None,
+                az: None,
+            }
+            .into_future(),
+            None,
+        );
+        let mut params = ClusterParams::default_for_test(None);
+        assert_eq!(
+            check_node_connections(
+                &node,
+                &params,
+                RefreshConnectionType::AllConnections,
+                "node:6379"
+            )
+            .await,
+            Some(RefreshConnectionType::OnlyManagementConnection)
+        );
+        params.disable_management_connections = true;
+        assert_eq!(
+            check_node_connections(
+                &node,
+                &params,
+                RefreshConnectionType::AllConnections,
+                "node:6379"
+            )
+            .await,
+            None
+        );
+    }
+}
+
+#[cfg(test)]
 mod recovery_queue_tests {
     use super::{fail_queued_senders, CmdArg, Operation, PendingRequest, RequestInfo, Response};
     use crate::{aio::MultiplexedConnection, ErrorKind};
