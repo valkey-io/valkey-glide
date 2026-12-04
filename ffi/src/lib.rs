@@ -2776,9 +2776,18 @@ impl SubmissionQueue {
     }
 }
 
-/// Ordered submission is opt-in: only `GLIDE_SUBMISSION_ORDER=1` turns it on.
+/// The `GLIDE_SUBMISSION_ORDER` fallback: only `1` turns ordered submission on.
 fn ordered_submission(value: Result<String, std::env::VarError>) -> bool {
     value.as_deref() == Ok("1")
+}
+
+/// Whether a new client starts its commands in submission order: its `submission_order` option
+/// when the caller set it, else the environment, which is read only in that case.
+fn submission_order(
+    option: Option<bool>,
+    env: impl FnOnce() -> Result<String, std::env::VarError>,
+) -> bool {
+    option.unwrap_or_else(|| ordered_submission(env()))
 }
 
 /// Stack size of every runtime thread that runs a connect. It is exact: `RUST_MIN_STACK` in the
@@ -3018,6 +3027,25 @@ mod tests_block_on_worker {
         assert!(ordered_submission(Ok("1".to_string())));
         for other in ["0", "", "true", " 1"] {
             assert!(!ordered_submission(Ok(other.to_string())), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn submission_order_option_takes_precedence_over_the_variable() {
+        let unset = || Err(std::env::VarError::NotPresent);
+        let one = || Ok("1".to_string());
+        // A set option must not read the environment.
+        let unread = || -> Result<String, std::env::VarError> { panic!("read the variable") };
+        assert!(submission_order(Some(true), unread));
+        assert!(!submission_order(Some(false), unread));
+        assert!(!submission_order(Some(false), one));
+        assert!(submission_order(None, one));
+        assert!(!submission_order(None, unset));
+        for other in ["0", "", "true"] {
+            assert!(
+                !submission_order(None, || Ok(other.to_string())),
+                "{other:?}"
+            );
         }
     }
 
@@ -3268,6 +3296,8 @@ fn create_client_internal(
         .into());
     }
     let has_external_blocking_provider = credential_provider.is_some();
+    // Taken before `request` moves into the core's request, which has no use for it.
+    let submission_order_option = request.submission_order;
     let runtime = match &client_type {
         ClientType::SyncClient => {
             // current_thread runtime: block_on drives the reactor directly on the
@@ -3405,10 +3435,10 @@ fn create_client_internal(
         has_external_blocking_provider,
         background_runtime: ManuallyDrop::new(background_runtime),
         core,
-        // Read per client: a running client keeps the mode it was created with.
-        submissions: SubmissionQueue::new(ordered_submission(std::env::var(
-            "GLIDE_SUBMISSION_ORDER",
-        ))),
+        // Decided per client: a running client keeps the mode it was created with.
+        submissions: SubmissionQueue::new(submission_order(submission_order_option, || {
+            std::env::var("GLIDE_SUBMISSION_ORDER")
+        })),
         pubsub_callback: pubsub_callback_store.clone(),
         caller_dispatch,
     });
