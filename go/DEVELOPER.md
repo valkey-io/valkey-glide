@@ -144,6 +144,9 @@ Before starting this step, make sure you've installed all software requirements.
     ```
 
     To build the FFI library with mimalloc as its allocator (off by default), run `GLIDE_FFI_FEATURES=mimalloc make build`.
+    Go's build cache does not detect changes to the Rust library, which `make build` replaces at the same path, so run
+    `go clean -cache` after changing `GLIDE_FFI_FEATURES`; otherwise `go build` and `go test` can reuse binaries linked
+    against the previous library.
 
 4. Install Go development tools with:
 
