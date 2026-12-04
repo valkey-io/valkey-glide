@@ -66,6 +66,7 @@ pub use write::ValkeyWrite;
 pub use error::GlideError;
 pub use routes::MultiNodeRoute;
 pub use routes::Route;
+pub use routes::SingleNodeRoute;
 pub use routes::SlotType;
 
 // Client
