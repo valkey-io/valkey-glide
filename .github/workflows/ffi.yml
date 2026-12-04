@@ -95,6 +95,10 @@ jobs:
               working-directory: ./ffi
               run: cargo test --locked
 
+            - name: Run glide-ffi tests with the mimalloc allocator
+              working-directory: ./ffi
+              run: cargo test --locked --features mimalloc
+
             - name: Install libfabric
               uses: ./.github/actions/install-libfabric
 
