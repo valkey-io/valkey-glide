@@ -1237,3 +1237,125 @@ fn a_device_region_needs_a_client_with_device_memory() {
         close_client(client);
     }
 }
+
+/// Replies to the requests of [`test_async_client_applies_unawaited_commands_in_submission_order`].
+static ORDER_TEST_REPLIES: AtomicUsize = AtomicUsize::new(0);
+static ORDER_TEST_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+extern "C-unwind" fn order_test_success(_index: usize, _response: *const CommandResponse) {
+    ORDER_TEST_REPLIES.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "C-unwind" fn order_test_failure(
+    _index: usize,
+    _err_msg: *const c_char,
+    _error_type: RequestErrorType,
+) {
+    ORDER_TEST_FAILURES.fetch_add(1, Ordering::SeqCst);
+    ORDER_TEST_REPLIES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// `LRANGE key 0 -1` of a list of numbers, over a plain RESP connection.
+fn read_number_list(port: u16, key: &str) -> Vec<usize> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    fn read_length(reader: &mut impl BufRead) -> usize {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read reply");
+        line[1..].trim_end().parse().expect("length")
+    }
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let mut writer = stream.try_clone().expect("clone stream");
+    let mut reader = BufReader::new(stream);
+    write!(
+        writer,
+        "*4\r\n$6\r\nLRANGE\r\n${}\r\n{key}\r\n$1\r\n0\r\n$2\r\n-1\r\n",
+        key.len()
+    )
+    .expect("send LRANGE");
+    let count = read_length(&mut reader);
+    (0..count)
+        .map(|_| {
+            let len = read_length(&mut reader);
+            let mut item = vec![0u8; len + 2];
+            reader.read_exact(&mut item).expect("read item");
+            std::str::from_utf8(&item[..len]).unwrap().parse().unwrap()
+        })
+        .collect()
+}
+
+/// With `GLIDE_SUBMISSION_ORDER=1`, commands that an async client is given without waiting for
+/// their replies are applied in the order they were submitted.
+#[test]
+fn test_async_client_applies_unawaited_commands_in_submission_order() {
+    // The switch is read from the environment when a client is created. Setting it in this
+    // process would race with the tests running in parallel, so run this test again in a child
+    // process that has it set.
+    if std::env::var("GLIDE_SUBMISSION_ORDER").as_deref() != Ok("1") {
+        let status = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "test_async_client_applies_unawaited_commands_in_submission_order",
+                "--nocapture",
+            ])
+            .env("GLIDE_SUBMISSION_ORDER", "1")
+            .status()
+            .expect("run the test with GLIDE_SUBMISSION_ORDER=1");
+        assert!(status.success(), "failed with GLIDE_SUBMISSION_ORDER=1");
+        return;
+    }
+    const KEYS: usize = 4;
+    const COMMANDS: usize = 1000;
+    let server = Server::new();
+    let request = create_connection_request(server.port);
+    let client_type = Box::into_raw(Box::new(ClientType::AsyncClient {
+        success_callback: order_test_success,
+        failure_callback: order_test_failure,
+        allow_stack_response: false,
+    }));
+    let keys: Vec<String> = (0..KEYS).map(|k| format!("submission-order-{k}")).collect();
+    unsafe {
+        let response = create_client(request.as_ptr(), request.len(), client_type, None, None, 0);
+        assert!(!response.is_null() && (*response).connection_error_message.is_null());
+        let client = (*response).conn_ptr;
+        for i in 0..COMMANDS {
+            let key = &keys[i % KEYS];
+            let value = i.to_string();
+            let args = [key.as_ptr() as usize, value.as_ptr() as usize];
+            let lens = [key.len() as c_ulong, value.len() as c_ulong];
+            let result = command(
+                client,
+                i,
+                RequestType::RPush,
+                2,
+                args.as_ptr(),
+                lens.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+            );
+            assert!(
+                result.is_null(),
+                "an async client answers through its callbacks"
+            );
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while ORDER_TEST_REPLIES.load(Ordering::SeqCst) < COMMANDS {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "not every request was answered"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        close_client(client);
+        free_connection_response(response as *mut ConnectionResponse);
+    }
+    assert_eq!(ORDER_TEST_FAILURES.load(Ordering::SeqCst), 0);
+    for (k, key) in keys.iter().enumerate() {
+        let sent: Vec<usize> = (k..COMMANDS).step_by(KEYS).collect();
+        assert_eq!(
+            read_number_list(server.port, key),
+            sent,
+            "order of RPUSH {key}"
+        );
+    }
+}
