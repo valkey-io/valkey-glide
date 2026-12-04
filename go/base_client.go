@@ -81,12 +81,7 @@ type baseClient struct {
 	resolverID uintptr
 }
 
-// setMessageHandler assigns a message handler to the client for processing pub/sub messages
-func (client *baseClient) setMessageHandler(handler *MessageHandler) {
-	client.messageHandler = handler
-}
-
-// getMessageHandler returns the currently assigned message handler
+// getMessageHandler returns the message handler assigned at creation.
 func (client *baseClient) getMessageHandler() *MessageHandler {
 	return client.messageHandler
 }
@@ -154,7 +149,7 @@ func buildAsyncClientType(successCb C.SuccessCallback, failureCb C.FailureCallba
 // Passes the pointers to callback functions which will be invoked when the command succeeds or fails.
 // Once the connection is established, this function invokes `free_connection_response` exposed by rust library to free the
 // connection_response to avoid any memory leaks.
-func createClient(cfg clientConfiguration) (*baseClient, error) {
+func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient, error) {
 	request, err := cfg.ToProtobuf()
 	if err != nil {
 		return nil, err
@@ -175,7 +170,8 @@ func createClient(cfg clientConfiguration) (*baseClient, error) {
 	if err != nil {
 		return nil, NewClosingError(err.Error())
 	}
-	client := &baseClient{pending: make(map[uintptr]struct{}), mu: &sync.Mutex{}}
+	// Registry readers must see a fully initialized handler on the first push.
+	client := &baseClient{pending: make(map[uintptr]struct{}), mu: &sync.Mutex{}, messageHandler: handler}
 
 	// Determine resolver callback, credential provider callback, and shared client ID.
 	// A single clientID is passed to create_client and forwarded to both callbacks.
@@ -399,6 +395,18 @@ func (client *baseClient) executeCommandWithRoute(
 	args []string,
 	route config.Route,
 ) (*C.struct_CommandResponse, error) {
+	return client.executeCommandWithOptions(ctx, requestType, args, route, false)
+}
+
+// executeCommandWithOptions is executeCommandWithRoute, plus allowPartialResults: when true, a command sent to several
+// nodes returns each node's reply or error instead of failing on the first node error.
+func (client *baseClient) executeCommandWithOptions(
+	ctx context.Context,
+	requestType C.RequestType,
+	args []string,
+	route config.Route,
+	allowPartialResults bool,
+) (*C.struct_CommandResponse, error) {
 	// Check if context is already done
 	select {
 	case <-ctx.Done():
@@ -446,17 +454,31 @@ func (client *baseClient) executeCommandWithRoute(
 		return nil, NewClosingError("executeCommand failed: the client is closed")
 	}
 	requestID := client.beginRequest(resultChannel)
-	C.command(
-		client.coreClient,
-		C.uintptr_t(requestID),
-		uint32(requestType),
-		C.size_t(len(args)),
-		cArgsPtr,
-		argLengthsPtr,
-		routeBytesPtr,
-		routeBytesCount,
-		C.uint64_t(spanPtr),
-	)
+	if allowPartialResults {
+		C.command_with_partial_results(
+			client.coreClient,
+			C.uintptr_t(requestID),
+			uint32(requestType),
+			C.size_t(len(args)),
+			cArgsPtr,
+			argLengthsPtr,
+			routeBytesPtr,
+			routeBytesCount,
+			C.uint64_t(spanPtr),
+		)
+	} else {
+		C.command(
+			client.coreClient,
+			C.uintptr_t(requestID),
+			uint32(requestType),
+			C.size_t(len(args)),
+			cArgsPtr,
+			argLengthsPtr,
+			routeBytesPtr,
+			routeBytesCount,
+			C.uint64_t(spanPtr),
+		)
+	}
 	client.mu.Unlock()
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
@@ -1639,15 +1661,48 @@ func (client *baseClient) Append(ctx context.Context, key string, value string) 
 //
 //	ctx   - The context for controlling the command execution.
 //	key   - The key to delete.
-//	value - The comparison value. The key is only deleted if its current value matches exactly.
+//	value - The value to compare against the key.
 //
 // Return value:
 //
-//	`true` if `key` was deleted, `false` if `key` did not exist or its value did not match `value`.
+//	`true` if `key` was deleted, `false` otherwise.
 //
 // [valkey.io]: https://valkey.io/commands/delifeq/
 func (client *baseClient) DelIfEq(ctx context.Context, key string, value string) (bool, error) {
 	result, err := client.executeCommand(ctx, C.DelIfEq, []string{key, value})
+	if err != nil {
+		return models.DefaultBoolResponse, err
+	}
+
+	return handleBoolResponse(result)
+}
+
+// Deletes `key` if its value meets the given condition.
+//
+// Since:
+//
+//	Valkey 9.2 and above.
+//
+// See [valkey.io] for details.
+//
+// Parameters:
+//
+//	ctx       - The context for controlling the command execution.
+//	key       - The key to delete.
+//	options   - The condition for deleting the key.
+//
+// Return value:
+//
+//	`true` if `key` was deleted, `false` otherwise.
+//
+// [valkey.io]: https://valkey.io/commands/delex/
+func (client *baseClient) DelEx(ctx context.Context, key string, options options.DelexOptions) (bool, error) {
+	optionArgs, err := options.ToArgs()
+	if err != nil {
+		return models.DefaultBoolResponse, err
+	}
+
+	result, err := client.executeCommand(ctx, C.DelEx, append([]string{key}, optionArgs...))
 	if err != nil {
 		return models.DefaultBoolResponse, err
 	}

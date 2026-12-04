@@ -15,7 +15,7 @@ use redis::{
 };
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs, io,
     net::{SocketAddr, TcpListener},
     ops::Deref,
@@ -106,10 +106,19 @@ pub enum Module {
     Json,
 }
 
+/// Ports already handed out in this process. Servers are spawned without waiting for them to
+/// bind, so the bind probe alone can give the same free port to two servers.
+static HANDED_OUT_PORTS: Lazy<Mutex<HashSet<u16>>> = Lazy::new(Default::default);
+
 pub fn get_available_port() -> u16 {
+    let mut handed_out = HANDED_OUT_PORTS.lock().unwrap();
     let attempts = 100;
     for _ in 0..attempts {
-        let port = rand::random::<u16>().max(6379);
+        // Below Linux's ephemeral range (32768-60999), so outgoing connections can't take it.
+        let port = rand::thread_rng().gen_range(10000..32768);
+        if handed_out.contains(&port) {
+            continue;
+        }
 
         let addr4 = format!("{}:{}", IP_ADDRESS_V4, port)
             .parse::<SocketAddr>()
@@ -132,6 +141,7 @@ pub fn get_available_port() -> u16 {
             continue;
         }
 
+        handed_out.insert(port);
         return port;
     }
 
@@ -789,7 +799,7 @@ pub async fn setup_acl(addr: &ConnectionAddr, connection_info: &RedisConnectionI
         redis: RedisConnectionInfo::default(),
     })
     .unwrap();
-    let mut connection = retry(|| async {
+    let connection = retry(|| async {
         client
             .get_multiplexed_async_connection(GlideConnectionOptions::default())
             .await
@@ -1076,7 +1086,7 @@ pub async fn kill_connection_via_addr(addr: &ConnectionAddr, password: Option<&s
         },
     })
     .unwrap();
-    let mut conn = retry(|| async {
+    let conn = retry(|| async {
         client
             .get_multiplexed_async_connection(GlideConnectionOptions::default())
             .await

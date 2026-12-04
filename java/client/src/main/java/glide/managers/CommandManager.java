@@ -63,6 +63,11 @@ public class CommandManager {
     /** Core client connection. */
     private final GlideCoreClient coreClient;
 
+    /** See {@link GlideCoreClient#detachFromPool()}. */
+    public void detachFromPool() {
+        coreClient.detachFromPool();
+    }
+
     public CommandManager(GlideCoreClient coreClient) {
         this.coreClient = coreClient;
     }
@@ -177,6 +182,19 @@ public class CommandManager {
             Route route,
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
         return submitCommandAsync(requestType, stringsToBytes(arguments), route, true, responseHandler);
+    }
+
+    /**
+     * Submit a command with route that returns each node's reply or error, instead of failing on the
+     * first node error, when it is sent to several nodes. String args expect UTF-8 response.
+     */
+    public <T> CompletableFuture<T> submitNewCommandWithPartialResults(
+            RequestType requestType,
+            String[] arguments,
+            Route route,
+            GlideExceptionCheckedFunction<Response, T> responseHandler) {
+        return submitCommandAsync(
+                requestType, stringsToBytes(arguments), route, true, true, responseHandler);
     }
 
     /** Submit a command with route. GlideString args expect binary response. */
@@ -691,6 +709,16 @@ public class CommandManager {
             Route route,
             boolean expectUtf8Response,
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
+        return submitCommandAsync(requestType, args, route, expectUtf8Response, false, responseHandler);
+    }
+
+    private <T> CompletableFuture<T> submitCommandAsync(
+            RequestType requestType,
+            byte[][] args,
+            Route route,
+            boolean expectUtf8Response,
+            boolean allowPartialResults,
+            GlideExceptionCheckedFunction<Response, T> responseHandler) {
 
         if (!coreClient.isConnected()) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
@@ -715,7 +743,12 @@ public class CommandManager {
                             routeArgs.routeType,
                             routeArgs.routeParam,
                             expectUtf8Response,
-                            coreClient.getRequestTimeoutMillis(),
+                            allowPartialResults,
+                            // A partial-results call gets each node's outcome at the request timeout
+                            // minus a margin, and the core watchdog ends it at the timeout plus that
+                            // margin. A Java timer at the timeout would race the map, so defer to the
+                            // core (0 = no Java-side timer).
+                            allowPartialResults ? 0 : coreClient.getRequestTimeoutMillis(),
                             spanPtr);
 
             return jniFuture
@@ -760,6 +793,7 @@ public class CommandManager {
                             routeArgs.routeType,
                             routeArgs.routeParam,
                             expectUtf8Response,
+                            false,
                             0,
                             spanPtr);
 

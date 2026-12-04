@@ -14,7 +14,37 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/valkey-io/valkey-glide/go/v2/config"
 )
+
+// TestCreateClientRegistersWithMessageHandler verifies that a client is visible to the
+// Pub/Sub callback only with its message handler already set, so the first push is not dropped.
+func TestCreateClientRegistersWithMessageHandler(t *testing.T) {
+	address := &config.NodeAddress{Host: "127.0.0.1", Port: 1}
+	configs := map[string]clientConfiguration{
+		"standalone": config.NewClientConfiguration().WithAddress(address).WithLazyConnect(true),
+		"cluster":    config.NewClusterClientConfiguration().WithAddress(address).WithLazyConnect(true),
+	}
+	for name, cfg := range configs {
+		t.Run(name, func(t *testing.T) {
+			handler := NewMessageHandler(nil, nil)
+			client, err := createClient(cfg, handler)
+			if err != nil {
+				t.Fatalf("createClient: %v", err)
+			}
+			defer client.Close()
+
+			registered := getClientByPtr(uintptr(client.coreClient))
+			if registered == nil {
+				t.Fatal("client not registered")
+			}
+			if got := registered.getMessageHandler(); got != handler {
+				t.Fatalf("registered client handler = %p, want %p", got, handler)
+			}
+		})
+	}
+}
 
 // TestBeginRequestRegistersAndTracksRequest verifies that new requests are visible to both the FFI callback and Close.
 func TestBeginRequestRegistersAndTracksRequest(t *testing.T) {
