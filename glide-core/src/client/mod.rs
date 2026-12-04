@@ -3004,7 +3004,7 @@ impl Client {
                     }
                     Err(crate::iam::GlideIAMError::InvalidRefreshInterval { max, actual }) => {
                         Err(ConnectionError::Configuration(format!(
-                            "IAM authentication requires a refresh interval between 1 and {max} seconds, got {actual}"
+                            "IAM authentication requires a refresh interval of at least 1 and less than {max} seconds, got {actual}"
                         )))
                     }
                     Err(e) => Err(ConnectionError::IAMError(e.to_string())),
