@@ -1,9 +1,9 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-//! Tests that the `CmdInfo` struct layout matches the declarations bindings use: the CFFI
-//! `typedef struct CmdInfo` in `python/glide-shared/glide_shared/_glide_ffi.py`, and Go's
-//! cbindgen-generated `lib.h`. A binding built against a different layout makes the core read
-//! past the end of each `CmdInfo` it passes.
+//! Pins the Rust `CmdInfo` struct layout. It doesn't read any binding's declaration: Python's
+//! CFFI `typedef struct CmdInfo` is checked against the same numbers in
+//! `python/tests/windows_wheel_smoke.py`. A binding built against a different layout makes the
+//! core read past the end of each `CmdInfo` it passes.
 
 use glide_ffi::CmdInfo;
 use std::mem;
