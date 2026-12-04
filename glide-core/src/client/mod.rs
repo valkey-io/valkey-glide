@@ -214,11 +214,10 @@ async fn execute_cluster_command_owned(
     cmd: &Cmd,
     final_routing: RoutingInfo,
     has_explicit_routing: bool,
-    client_side_cache_enabled: bool,
 ) -> RedisResult<Value> {
-    let can_batch_multislot_mget = !client_side_cache_enabled
-        && should_route_multislot_mget_as_pipeline(cmd, &final_routing, has_explicit_routing)
-        && client.multislot_routes_share_primary_connection(&final_routing);
+    let can_batch_multislot_mget =
+        should_route_multislot_mget_as_pipeline(cmd, &final_routing, has_explicit_routing)
+            && client.multislot_routes_share_primary_connection(&final_routing);
 
     if !can_batch_multislot_mget {
         return client.route_command(cmd, final_routing).await;
@@ -1626,9 +1625,7 @@ impl Client {
     /// `cmd_name` is `Routable::command()` of `cmd` (`None` iff `cmd` has no
     /// arguments), computed once by the caller. `search_coordinator` is the
     /// client's flag, passed by value because `self_clone` is `None` for most
-    /// commands. `client_side_cache_enabled` is whether the client has a
-    /// client-side cache, which a multi-slot MGET must go through the direct
-    /// path to use. `fan_out` is set only for a partial-results fan-out: a shared
+    /// commands. `fan_out` is set only for a partial-results fan-out: a shared
     /// copy of `cmd` for redis-rs, and the fan-out deadline.
     #[allow(clippy::too_many_arguments)]
     async fn execute_command_owned(
@@ -1637,7 +1634,6 @@ impl Client {
         cmd_name: Option<&[u8]>,
         routing: Option<RoutingInfo>,
         search_coordinator: bool,
-        client_side_cache_enabled: bool,
         fan_out: Option<(Arc<Cmd>, Instant)>,
         client: ClientWrapper,
         compression_manager: Option<Arc<CompressionManager>>,
@@ -1682,7 +1678,6 @@ impl Client {
                             cmd,
                             final_routing,
                             has_explicit_routing,
-                            client_side_cache_enabled,
                         )
                         .await
                     }
@@ -2009,7 +2004,6 @@ impl Client {
                     cmd_name.as_ref().map(CmdName::as_bytes),
                     routing,
                     self.shared.search_coordinator,
-                    self.client_side_cache.is_some(),
                     fan_out.clone(),
                     client,
                     compression_manager,
@@ -2114,7 +2108,6 @@ impl Client {
                     cmd_name.as_ref().map(CmdName::as_bytes),
                     routing,
                     self.shared.search_coordinator,
-                    self.client_side_cache.is_some(),
                     None,
                     client,
                     compression_manager,
@@ -5169,7 +5162,7 @@ mod tests {
             routes_share_primary_connection: true,
         };
 
-        let result = execute_cluster_command_owned(&mut client, &mget, routing, false, false)
+        let result = execute_cluster_command_owned(&mut client, &mget, routing, false)
             .await
             .unwrap();
 
@@ -5184,39 +5177,6 @@ mod tests {
         ));
         assert!(matches!(
             &client.calls[1],
-            MockClusterCall::Command(command, routing)
-                if command == &expected_command && routing == &expected_routing
-        ));
-    }
-
-    #[tokio::test]
-    async fn eligible_multislot_mget_with_cache_uses_direct_route() {
-        let mut mget = redis::cmd("MGET");
-        for key_index in 0..MULTISLOT_MGET_TEST_KEY_COUNT {
-            mget.arg(format!("key-{key_index}"));
-        }
-        let routing = RoutingInfo::for_routable(&mget)
-            .expect("MGET keys must produce multi-slot routing information");
-        let expected_command = mget.get_packed_command();
-        let expected_routing = routing.clone();
-        let mut client = PipelineMockCluster {
-            calls: Vec::new(),
-            pipeline_values: Vec::new(),
-            command_value: Value::Array(vec![Value::Nil; MULTISLOT_MGET_TEST_KEY_COUNT]),
-            routes_share_primary_connection: false,
-        };
-
-        let result = execute_cluster_command_owned(&mut client, &mget, routing, false, true)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            result,
-            Value::Array(vec![Value::Nil; MULTISLOT_MGET_TEST_KEY_COUNT])
-        );
-        assert_eq!(client.calls.len(), 1);
-        assert!(matches!(
-            &client.calls[0],
             MockClusterCall::Command(command, routing)
                 if command == &expected_command && routing == &expected_routing
         ));
@@ -5242,7 +5202,7 @@ mod tests {
             routes_share_primary_connection: false,
         };
 
-        let result = execute_cluster_command_owned(&mut client, &mget, routing, false, false)
+        let result = execute_cluster_command_owned(&mut client, &mget, routing, false)
             .await
             .unwrap();
 
@@ -5277,7 +5237,7 @@ mod tests {
             routes_share_primary_connection: true,
         };
 
-        let result = execute_cluster_command_owned(&mut client, &mget, routing, false, false)
+        let result = execute_cluster_command_owned(&mut client, &mget, routing, false)
             .await
             .unwrap();
 
@@ -5304,7 +5264,7 @@ mod tests {
                 routes_share_primary_connection: true,
             };
 
-            let error = execute_cluster_command_owned(&mut client, &mget, routing, false, false)
+            let error = execute_cluster_command_owned(&mut client, &mget, routing, false)
                 .await
                 .unwrap_err();
 

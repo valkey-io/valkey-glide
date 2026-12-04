@@ -630,8 +630,9 @@ where
     /// Returns whether all routes resolve to one connected primary.
     ///
     /// This is intentionally false for replica-read strategies because their route selection may
-    /// vary between this check and pipeline dispatch. It never waits for the slot map's lock, so
-    /// it is also false while a topology refresh holds or waits for it.
+    /// vary between this check and pipeline dispatch. It is also false when a client-side cache
+    /// is configured, which pipelines bypass, and while a topology refresh holds or waits for
+    /// the slot map's lock, which it never waits for.
     pub fn routes_share_primary_connection<'a>(
         &self,
         routes: impl IntoIterator<Item = &'a Route>,
@@ -765,6 +766,10 @@ pub(crate) struct InnerCore<C> {
     /// reads it without taking `cluster_params`' lock. While it is set, every request goes
     /// through the event loop (see `InnerCore::fast_path_connection`).
     server_assisted_cache: bool,
+    /// Whether `ClusterParams::cache` is set, fixed for the client's life. Only a single command
+    /// sent through a connection consults the cache, so a pipeline would bypass it
+    /// (see `InnerCore::routes_share_primary_connection`).
+    client_side_cache: bool,
     cluster_params: ParkingLotRwLock<ClusterParams>,
     pending_requests_tx: mpsc::UnboundedSender<PendingRequest<C>>,
     pending_requests_rx: std::sync::Mutex<mpsc::UnboundedReceiver<PendingRequest<C>>>,
@@ -824,6 +829,9 @@ where
         &self,
         routes: impl IntoIterator<Item = &'a Route>,
     ) -> bool {
+        if self.client_side_cache {
+            return false;
+        }
         // Declining sends the request down the direct path, which waits for the slot map's
         // lock on the event loop instead of on the caller's task.
         self.conn_lock
@@ -1615,6 +1623,7 @@ mod iam_token_refresh_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::default())),
             cluster_params: ParkingLotRwLock::new(params),
             pending_requests_tx,
@@ -2177,6 +2186,7 @@ where
         let inner = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: cluster_params.server_assisted_cache,
+            client_side_cache: cluster_params.cache.is_some(),
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 Default::default(),
                 connections,
@@ -6563,6 +6573,7 @@ mod circular_moved_address_normalization_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -6661,6 +6672,7 @@ mod circular_moved_address_normalization_tests {
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -6944,6 +6956,7 @@ pub(super) mod refresh_task_resolution_tests {
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 connection_map,
@@ -7118,6 +7131,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -7173,6 +7187,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -7300,6 +7315,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 connections,
@@ -8017,6 +8033,7 @@ pub(super) mod refresh_task_resolution_tests {
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -8296,6 +8313,18 @@ pub(super) mod refresh_task_resolution_tests {
         assert!(core.routes_share_primary_connection(&mget_routes(&[100, 200])));
         assert!(core.routes_share_primary_connection(&mget_routes(&[9000, 9100])));
         assert!(!core.routes_share_primary_connection(&mget_routes(&[100, 9000])));
+    }
+
+    #[tokio::test]
+    async fn routes_share_primary_connection_declines_when_a_cache_is_configured() {
+        let address = "resolved-node:6381";
+        let mut core = core_with_single_node_slot_map(address);
+        Arc::get_mut(&mut core)
+            .expect("the core has no other owner yet")
+            .client_side_cache = true;
+        complete_refresh(&core, address, 6381);
+
+        assert!(!core.routes_share_primary_connection(&mget_routes(&[100, 200, 300])));
     }
 
     #[tokio::test]

@@ -453,6 +453,93 @@ pub(crate) mod test_cache {
         });
     }
 
+    /// Verify that a multi-slot MGET whose slots share one primary still uses the cache.
+    /// A pipeline writes to the connection without consulting the cache, so the cache
+    /// lookups below stay at zero if that request is sent as a pipeline.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_mget_cache_multi_slot_same_primary_cluster() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(ClientSideCache {
+                        cache_id: "test_cache_mget_multi_slot_same_primary".into(),
+                        max_cache_kb: 10,
+                        entry_ttl_ms: 0,
+                        eviction_policy: None,
+                        enable_metrics: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            // Slots below 5461 belong to the first primary of the shared three-primary
+            // test cluster.
+            let mut slots = std::collections::HashSet::new();
+            let mut keys = Vec::new();
+            for key_index in 0.. {
+                let key = format!("mget-cache-same-primary-{key_index}");
+                if get_slot(key.as_bytes()) < 5461 && slots.insert(get_slot(key.as_bytes())) {
+                    keys.push(key);
+                }
+                if keys.len() == 3 {
+                    break;
+                }
+            }
+
+            let mut expected = Vec::new();
+            for (key_index, key) in keys.iter().enumerate() {
+                let value = format!("value-{key_index}");
+                let mut set_cmd = redis::cmd("SET");
+                set_cmd.arg(key).arg(&value);
+                test_basics
+                    .client
+                    .send_command(&mut set_cmd, None)
+                    .await
+                    .unwrap();
+                expected.push(Value::BulkString(value.into_bytes().into()));
+            }
+
+            let mut reset_cmd = redis::cmd("CONFIG");
+            reset_cmd.arg("RESETSTAT");
+            test_basics
+                .client
+                .send_command(&mut reset_cmd, None)
+                .await
+                .unwrap();
+
+            for _ in 0..2 {
+                let mut mget = redis::cmd("MGET");
+                for key in &keys {
+                    mget.arg(key);
+                }
+                assert_eq!(
+                    test_basics
+                        .client
+                        .send_command(&mut mget, None)
+                        .await
+                        .unwrap(),
+                    Value::Array(expected.clone())
+                );
+            }
+
+            assert_command_count(&mut test_basics.client, "MGET", 3, true).await;
+            assert_eq!(
+                test_basics.client.cache_total_lookups().unwrap(),
+                Value::Int(6)
+            );
+            assert_eq!(
+                test_basics.client.cache_hit_rate().unwrap(),
+                Value::Double(0.5)
+            );
+        });
+    }
+
     /// Verify that server-assisted invalidation refetches only the changed MGET key across shards.
     #[rstest]
     #[serial_test::serial]
