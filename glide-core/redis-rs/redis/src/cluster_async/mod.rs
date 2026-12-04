@@ -4138,7 +4138,7 @@ where
                     response_policy,
                 ) {
                     Ok(value) => value,
-                    Err(err) => Value::ServerError(err.into()),
+                    Err(err) => Value::ServerError(ServerError::from_error_keeping_kind(err)),
                 };
 
                 final_responses.push(aggregated_response);
@@ -6116,7 +6116,7 @@ mod pipeline_routing_tests {
             vec![
                 Value::ServerError(ServerError::KnownError {
                     kind: ServerErrorKind::Moved,
-                    detail: Some("An error was signalled by the server: 127.0.0.1".to_string()),
+                    detail: Some("127.0.0.1".to_string()),
                 }),
                 Value::BulkString(b"unchanged".to_vec().into()),
             ]
@@ -8325,6 +8325,36 @@ pub(super) mod refresh_task_resolution_tests {
         complete_refresh(&core, address, 6381);
 
         assert!(!core.routes_share_primary_connection(&mget_routes(&[100, 200, 300])));
+    }
+
+    #[tokio::test]
+    async fn aggregating_a_multi_slot_pipeline_command_keeps_the_kind_of_a_timeout() {
+        use crate::cluster_routing::{MultiSlotArgPattern, MultipleNodeRoutingInfo};
+
+        let timeout: RedisError = std::io::Error::from(std::io::ErrorKind::TimedOut).into();
+        let pipeline_responses = vec![vec![(
+            Some("resolved-node:6381".to_owned()),
+            Value::ServerError(ServerError::from_error_keeping_kind(timeout)),
+        )]];
+        let response_policies = HashMap::from([(
+            0,
+            (
+                MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
+                Some(ResponsePolicy::CombineArrays),
+            ),
+        )]);
+
+        let mut aggregated =
+            ClusterConnInner::<RecordingConnection>::aggregate_pipeline_multi_node_commands(
+                pipeline_responses,
+                response_policies,
+            )
+            .await;
+
+        let Value::ServerError(error) = aggregated.remove(0) else {
+            panic!("a failed command aggregates to a server error");
+        };
+        assert!(RedisError::from(error).is_timeout());
     }
 
     #[tokio::test]
