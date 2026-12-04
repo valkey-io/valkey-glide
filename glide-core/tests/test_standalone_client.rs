@@ -2089,6 +2089,107 @@ mod standalone_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_discover_all_names_unreachable_primary(
+        #[values(false, true)] seed_fails: bool,
+        #[values(false, true)] primary_is_seed: bool,
+    ) {
+        // A replica that reports a primary address nothing listens on, as a managed service
+        // can do when it reports internal replication addresses. With `seed_fails`, a second
+        // seed address cannot be connected either, so the seed error is reported as well.
+        // With `primary_is_seed`, the unreachable primary is also a seed address, so it is
+        // not connected again during discovery but must still be named as the primary.
+        let unreachable_port = get_available_port();
+        let mut responses = create_replica_response();
+        responses.insert(
+            "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+            Value::BulkString(
+                format!(
+                    "role:slave\r\nmaster_host:{IP_ADDRESS_V4}\r\nmaster_port:{unreachable_port}\r\n"
+                )
+                .into_bytes()
+                .into(),
+            ),
+        );
+        let mocks = vec![ServerMock::new_with_listener(
+            responses,
+            get_listener_on_available_port(),
+        )];
+        let mut addresses = get_mock_addresses(&mocks);
+        let unreachable_seed_port = get_available_port();
+        if seed_fails {
+            addresses.push(redis::ConnectionAddr::Tcp(
+                IP_ADDRESS_V4.to_string(),
+                unreachable_seed_port,
+            ));
+        }
+        if primary_is_seed {
+            addresses.push(redis::ConnectionAddr::Tcp(
+                IP_ADDRESS_V4.to_string(),
+                unreachable_port,
+            ));
+        }
+
+        let mut connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        connection_request.node_discovery_mode =
+            glide_core::connection_request::NodeDiscoveryMode::DiscoverAll.into();
+        connection_request.connection_retry_strategy =
+            Some(glide_core::connection_request::ConnectionRetryStrategy {
+                number_of_retries: 1,
+                factor: 1,
+                exponent_base: 1,
+                ..Default::default()
+            })
+            .into();
+
+        block_on_all(async {
+            let message =
+                match StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                {
+                    Ok(_) => panic!("expected the client creation to fail"),
+                    Err(err) => format!("{err:?}"),
+                };
+            assert!(message.contains("No primary node found"), "{message}");
+            assert!(
+                message.contains(&format!(
+                    "could not be connected: {IP_ADDRESS_V4}:{unreachable_port}"
+                )),
+                "{message}"
+            );
+            assert!(message.contains("STANDARD"), "{message}");
+            if seed_fails {
+                assert!(
+                    message.contains(&format!("{IP_ADDRESS_V4}:{unreachable_seed_port}")),
+                    "{message}"
+                );
+            }
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_discover_all_completes_when_no_new_address_is_reported() {
+        // Every address reported in INFO REPLICATION is already a seed (here, the mock
+        // primary reports no replica addresses), so discovery has nothing to connect.
+        let servers = create_primary_mock_with_replicas(1);
+        let addresses = get_mock_addresses(&servers);
+        let mut connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        connection_request.node_discovery_mode =
+            glide_core::connection_request::NodeDiscoveryMode::DiscoverAll.into();
+
+        block_on_all(async {
+            StandaloneClient::create_client(connection_request.into(), None, None, None)
+                .await
+                .unwrap();
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_mode_blocks_write_commands() {
         // Use a primary mock so the connection succeeds, then test write blocking
         let servers = create_primary_mock_with_replicas(0);
