@@ -285,6 +285,32 @@ class TestGlideClients:
             for i in range(num_of_concurrent_tasks):
                 tg.start_soon(exec_command, i)
 
+    @pytest.mark.parametrize("cluster_mode", [False])
+    async def test_submission_order_applies_unawaited_commands_in_order(
+        self, cluster_mode: bool, anyio_backend_name: str
+    ):
+        """With submission_order=True, commands submitted without awaiting are applied in order."""
+        if anyio_backend_name == "trio":
+            pytest.skip("trio starts the tasks of a task group in any order")
+        client = await GlideClient.create(
+            GlideClientConfiguration(
+                addresses=pytest.standalone_cluster.nodes_addr,  # type: ignore
+                advanced_config=AdvancedGlideClientConfiguration(submission_order=True),
+            )
+        )
+        keys = [get_random_string(10) for _ in range(8)]
+        commands = 2000
+        try:
+            async with anyio.create_task_group() as tg:
+                for i in range(commands):
+                    tg.start_soon(client.rpush, keys[i % len(keys)], [str(i)])
+            for k, key in enumerate(keys):
+                sent = [str(i).encode() for i in range(k, commands, len(keys))]
+                assert await client.lrange(key, 0, -1) == sent
+            await client.delete(keys)
+        finally:
+            await client.close()
+
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_can_connect_with_auth_requirepass(
