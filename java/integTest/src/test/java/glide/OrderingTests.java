@@ -28,11 +28,14 @@ import org.junit.jupiter.params.provider.ValueSource;
  *
  * <p>Each key receives an increasing sequence through RPUSH; LRANGE then shows the order in which
  * the server applied the pushes. Every push must be applied exactly once. The order of one thread's
- * commands is asserted when the client starts commands in submission order
+ * commands is asserted in standalone mode when the client starts commands in submission order
  * (GLIDE_SUBMISSION_ORDER=1, set by the submissionOrderTest task) and its runtime has one worker
- * thread (the default). Otherwise, and with several submitting threads, the test only reports how
- * many keys were reordered: in a cluster, a command that waits for room on a busy node connection
- * can still be overtaken by a later one.
+ * thread (the default). Otherwise the test only reports how many keys were reordered.
+ *
+ * <p>Commands start in order, but a command that finds its node connection's request queue full
+ * waits for room, and a later command that finds room is sent first. Cluster mode reaches that
+ * point under load (CI runners), so there, and with several submitting threads, the order is
+ * reported, not asserted.
  */
 @Timeout(120)
 public class OrderingTests {
@@ -65,7 +68,7 @@ public class OrderingTests {
                 }
             }
             CompletableFuture.allOf(pending.toArray(new CompletableFuture[0])).get();
-            report("one-thread", clusterMode, client, keys, ORDER_EXPECTED);
+            report("one-thread", clusterMode, client, keys, ORDER_EXPECTED && !clusterMode);
         }
     }
 
