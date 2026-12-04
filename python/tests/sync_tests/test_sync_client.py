@@ -7246,7 +7246,10 @@ class TestCommands:
             MinId(),
             MaxId(),
             10,
-            StreamPendingOptions(min_idle_time_ms=1, consumer_name=consumer1),
+            # 1-4 was claimed by xclaim just before this call, which reset its idle time to 0, so a
+            # min idle time of 1 ms would randomly filter it out. Use 0 to keep the option exercised
+            # without depending on timing.
+            StreamPendingOptions(min_idle_time_ms=0, consumer_name=consumer1),
         )
         # note: streams ID 0-0 and 0-4 are still pending, all others were acknowledged
         assert len(range_result) == 2
