@@ -99,7 +99,9 @@ class ValkeyCluster:
             args_list = [sys.executable, SCRIPT_FILE]
             if self.tls:
                 args_list.append("--tls")
-            args_list.extend(["stop", "--cluster-folder", self.cluster_folder])
+            args_list.extend(
+                ["stop", "--cluster-folder", self.cluster_folder, "--keep-folder"]
+            )  # DIAG7720
             p = subprocess.Popen(
                 args_list,
                 stdout=subprocess.PIPE,

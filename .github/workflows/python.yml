@@ -219,6 +219,18 @@ jobs:
               with:
                   os: ${{ matrix.host.OS }}
 
+            - name: DIAG7720 kernel network state (before) and sampler
+              if: ${{ matrix.host.OS == 'macos' }}
+              run: |
+                  sw_vers || true
+                  sysctl hw.memsize hw.ncpu hw.model kern.ipc.maxsockbuf kern.ipc.nmbclusters kern.ipc.njclbytes net.inet.tcp.sendspace net.inet.tcp.recvspace net.inet.tcp.autorcvbufmax net.inet.tcp.autosndbufmax net.inet.tcp.doautorcvbuf || true
+                  netstat -m || true
+                  vm_stat || true
+                  memory_pressure -Q 2>/dev/null || true
+                  mkdir -p "$GITHUB_WORKSPACE/utils/clusters"
+                  nohup bash -c 'while true; do echo "== $(date +%H:%M:%S)"; netstat -m | grep -E "in use|denied|delayed|allocated to network"; vm_stat | grep -E "Pages free|occupied by compressor|Swapouts"; sleep 1; done' > "$GITHUB_WORKSPACE/utils/clusters/diag7720_netstat.log" 2>&1 &
+                  echo $! > "$RUNNER_TEMP/diag7720_sampler.pid"
+
             - name: Test with pytest
               if: ${{ env.RUN_FULL_MATRIX != 'true' && env.RUN_SYNC_ONLY == 'false' && env.RUN_ASYNC_ONLY == 'false' }}
               working-directory: ./python
@@ -313,6 +325,16 @@ jobs:
                   python3 dev.py test --args -n 4 --dist loadgroup -m "not serial_only" --async-backend=asyncio --unix-socket --html=pytest_report_unix_socket.html --self-contained-html
                   python3 dev.py test --args -m serial_only --async-backend=asyncio --unix-socket --html=pytest_report_unix_socket_serial.html --self-contained-html
 
+            - name: DIAG7720 kernel network state (after)
+              if: ${{ always() && matrix.host.OS == 'macos' }}
+              run: |
+                  kill "$(cat "$RUNNER_TEMP/diag7720_sampler.pid")" 2>/dev/null || true
+                  netstat -m || true
+                  vm_stat || true
+                  memory_pressure -Q 2>/dev/null || true
+                  grep -h -E "No buffer space|Error writing to client|Reading from client|output buffer limits|Connection with replica .* lost|Closing client" "$GITHUB_WORKSPACE"/utils/clusters/*/*/server.log | sed -E 's/^[0-9]+:[A-Z] [0-9]+ [A-Za-z]+ [0-9]+ [0-9:.]+ //; s/id=[0-9]+ addr=[^ ]+ laddr=[^ ]+ fd=[0-9]+ //' | cut -c1-200 | sort | uniq -c | sort -rn | head -40 || true
+                  log show --last 3h --predicate 'sender == "kernel"' 2>/dev/null | grep -i -E "mbuf|mb_map|nobuf|jumbo" | tail -40 || true
+
             - uses: ./.github/actions/test-benchmark
               with:
                   language-flag: -python
@@ -340,7 +362,7 @@ jobs:
         name: Python PubSubTests - ${{ matrix.python }}, EngineVersion - ${{ matrix.engine.version }}, Target - ${{ matrix.host.TARGET }}
         runs-on: ${{ matrix.host.RUNNER }}
         needs: [get-matrices, approve-self-hosted]
-        if: always() && needs.get-matrices.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
+        if: false # DIAG7720
         timeout-minutes: 120
         strategy:
             fail-fast: false
@@ -461,7 +483,7 @@ jobs:
 
     lint:
         runs-on: ubuntu-24.04
-        if: ${{ inputs.containers-only != true }}
+        if: false # DIAG7720
         timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -486,7 +508,7 @@ jobs:
 
     docs-test:
         runs-on: ubuntu-24.04
-        if: ${{ inputs.containers-only != true }}
+        if: false # DIAG7720
         timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

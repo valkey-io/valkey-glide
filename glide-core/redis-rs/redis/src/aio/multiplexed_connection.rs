@@ -107,7 +107,15 @@ impl<W: AsyncWrite> VectoredSink<W> {
                         }
                     }
                 }
-                Err(err) => return Poll::Ready(Err(err.into())),
+                Err(err) => {
+                    eprintln!(
+                        "DIAG7720 client write error: {err} kind={:?} raw_os_error={:?} queued_bytes={}",
+                        err.kind(),
+                        err.raw_os_error(),
+                        *this.queued_bytes
+                    );
+                    return Poll::Ready(Err(err.into()));
+                }
             }
         }
     }
@@ -393,10 +401,15 @@ where
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), ()>> {
         loop {
             let item = match ready!(self.as_mut().project().sink_stream.poll_next(cx)) {
+                Some(Err(err)) => {
+                    eprintln!("DIAG7720 client read error: {err} in_flight={}", self.in_flight.len());
+                    Err(err)
+                }
                 Some(result) => result,
                 // The redis response stream is not going to produce any more items so we `Err`
                 // to break out of the `forward` combinator and stop handling requests
                 None => {
+                    eprintln!("DIAG7720 client read EOF in_flight={}", self.in_flight.len());
                     // Flush before glide hears about the disconnect and reconnects.
                     let this = self.as_mut().project();
                     flush_if_tracking(this.tracking_on, this.cache.as_deref());
