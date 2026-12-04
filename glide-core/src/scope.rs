@@ -1667,7 +1667,9 @@ fn classify_acquire(
         };
     };
     let acquisition_slot = acquisition_slot_for(&target, routing_slot);
-    let next = match pool.try_acquire(registry, target.clone(), runtime_db, acquisition_slot) {
+    let acquired = pool.try_acquire(registry, target.clone(), runtime_db, acquisition_slot);
+    logs.extend(dropped_closed_logs(&mut pool));
+    let next = match acquired {
         ScopeAcquire::Reused(scope_id) => {
             // Parent teardown unregisters the pool before sweeping the registry,
             // so if the pool is gone here the sweep may have missed this entry.
@@ -1749,19 +1751,21 @@ pub(crate) async fn resync_idle_connection_database(
     // `reidle_after_resync` nor the failure decrement runs). `commit()` on success
     // keeps the count (connection returns to idle); `Drop` reclaims the slot when
     // the connection is discarded or the task unwinds.
-    let (mut conn, request_timeout, reservation) = {
+    let (taken, logs) = {
         let mut guard = pool.lock();
-        match guard.take_idle_for_resync(target, runtime_db) {
-            Some(c) => {
-                let reservation = crate::pool::ScopeReservation::for_slot(
-                    guard.total_count.clone(),
-                    guard.wakeup.clone(),
-                );
-                (c, guard.config.request_timeout, reservation)
-            }
-            // Another acquire raced us and took or fixed it; nothing to do.
-            None => return,
-        }
+        let taken = guard.take_idle_for_resync(target, runtime_db).map(|c| {
+            let reservation = crate::pool::ScopeReservation::for_slot(
+                guard.total_count.clone(),
+                guard.wakeup.clone(),
+            );
+            (c, guard.config.request_timeout, reservation)
+        });
+        (taken, dropped_closed_logs(&mut guard))
+    };
+    logs.into_iter().for_each(DeferredLog::write);
+    // Another acquire raced us and took or fixed it; nothing to do.
+    let Some((mut conn, request_timeout, reservation)) = taken else {
+        return;
     };
 
     // SELECT onto the runtime database off-lock (single round-trip).
@@ -1841,6 +1845,22 @@ pub fn get_parent_client(client_id: u64) -> Option<Client> {
 /// command) would otherwise flip the record on each retry and warn every time.
 /// Without any of this the borrower only ever sees "pool exhausted" while the
 /// slot stays uncovered.
+/// One debug line per closed idle connection the pool dropped under the lock.
+#[cfg(feature = "proto")]
+fn dropped_closed_logs(pool: &mut ScopePool) -> Vec<DeferredLog> {
+    pool.drain_dropped_closed()
+        .into_iter()
+        .map(|dropped| DeferredLog {
+            identifier: "pool",
+            level: glide_logger::Level::Debug,
+            message: format!(
+                "Dropped closed idle scope connection to {:?} (idle {:?})",
+                dropped.target, dropped.idle_for
+            ),
+        })
+        .collect()
+}
+
 #[cfg(feature = "proto")]
 fn unresolved_target_log(
     pool: &mut ScopePool,

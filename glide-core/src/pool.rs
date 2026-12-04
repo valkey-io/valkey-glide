@@ -1304,6 +1304,8 @@ pub struct ScopePool {
     /// `Drop`, can signal without reaching back to the handle. Carries no
     /// payload; the woken acquire re-runs the classifier to learn what changed.
     pub wakeup: Arc<Notify>,
+    /// Closed idle connections dropped under the lock and not yet logged.
+    dropped_closed: Vec<DroppedScope>,
 }
 
 /// Saturating give-back for the sites the guard doesn't own (idle eviction,
@@ -1384,6 +1386,13 @@ pub struct EvictedScope {
     pub target: ScopeTarget,
 }
 
+/// An idle connection the pool dropped because its socket had closed.
+#[derive(Debug)]
+pub struct DroppedScope {
+    pub target: ScopeTarget,
+    pub idle_for: Duration,
+}
+
 /// Outcome of [`ScopePool::try_acquire`], which owns the `max_total` reservation
 /// for the acquire path. The prewarm path reserves through the same guard.
 #[derive(Debug)]
@@ -1446,6 +1455,7 @@ impl ScopePool {
             #[cfg(feature = "proto")]
             last_create_warn: None,
             wakeup: Arc::new(Notify::new()),
+            dropped_closed: Vec::new(),
         }
     }
 
@@ -1559,17 +1569,21 @@ impl ScopePool {
     }
 
     /// Free the slot of an idle connection whose socket closed while it sat in
-    /// the pool. Dropping `conn` releases the pipeline; the driver is already gone.
-    fn drop_closed_idle(&self, conn: ScopedConnection) {
+    /// the pool. Dropping `conn` releases the pipeline; the driver has exited or
+    /// is about to. Recorded for [`Self::drain_dropped_closed`] rather than
+    /// logged here, since every caller holds the pool lock.
+    fn drop_closed_idle(&mut self, conn: ScopedConnection) {
         saturating_dec(&self.total_count);
-        glide_logger::log_debug(
-            "pool",
-            format!(
-                "Dropped closed idle scope connection to {:?} (idle {:?})",
-                conn.target,
-                Instant::now().duration_since(conn.last_idle_at)
-            ),
-        );
+        self.dropped_closed.push(DroppedScope {
+            target: conn.target,
+            idle_for: Instant::now().duration_since(conn.last_idle_at),
+        });
+    }
+
+    /// Take the closed idle connections dropped since the last drain, for the
+    /// caller to log once the pool lock is released.
+    pub fn drain_dropped_closed(&mut self) -> Vec<DroppedScope> {
+        std::mem::take(&mut self.dropped_closed)
     }
 
     /// Reserve one slot against `max_total` without consulting idle connections.
@@ -2279,6 +2293,14 @@ mod release_disposition_tests {
             1,
             "the evicted slot is freed; only the new reservation is counted"
         );
+        let dropped = pool.drain_dropped_closed();
+        assert_eq!(
+            dropped.len(),
+            1,
+            "the drop is recorded for logging: {dropped:?}"
+        );
+        assert_eq!(dropped[0].target, ScopeTarget::Standalone);
+        assert!(pool.drain_dropped_closed().is_empty());
     }
 
     #[tokio::test]
@@ -2298,6 +2320,7 @@ mod release_disposition_tests {
         );
         assert!(pool.idle.is_empty());
         assert_eq!(pool.total_count.load(Ordering::Acquire), 0);
+        assert_eq!(pool.drain_dropped_closed().len(), 1);
     }
 
     #[tokio::test]
