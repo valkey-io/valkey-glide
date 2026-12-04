@@ -26,6 +26,7 @@
 * Core: add a `search_coordinator` option to route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
 * Java: build batch commands once from the JNI arrays instead of copying each argument through jni-rs ([#7866](https://github.com/valkey-io/valkey-glide/pull/7866))
 * Node, Python, Java, Go: return per-node info results from a dedicated infoWithPartialResults, as NodeResult entries in Java (Reply or Failure, with match) and Go ([#7948](https://github.com/valkey-io/valkey-glide/pull/7948))
+* Core/FFI: a command in a non-atomic cluster batch can have its own single-node route, through `Pipeline::add_command_with_route` in the core and `CmdInfo.route_info` in the FFI ([#7697](https://github.com/valkey-io/valkey-glide/issues/7697))
 
 ### Fixes
 
@@ -79,6 +80,7 @@
 * Rust: Remove `telemetry::shutdown` ([#7708](https://github.com/valkey-io/valkey-glide/pull/7708)).
 * Core, Go, Java, Node, Python, Rust: return the server's NOSCRIPT text in every client ([#7528](https://github.com/valkey-io/valkey-glide/pull/7528))
 * Python, Go: a whitespace-only client AZ is now rejected for AZ-affinity read strategies, like an empty one ([#7788](https://github.com/valkey-io/valkey-glide/pull/7788))
+* FFI: `CmdInfo` gains a trailing `route_info` pointer; bindings that build `CmdInfo` must add it and set it to null for an unrouted command, since one that doesn't still compiles ([#7697](https://github.com/valkey-io/valkey-glide/issues/7697))
 
 ### Changes
 
