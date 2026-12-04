@@ -132,14 +132,12 @@ fn extract_request_type_from_cmd(cmd: &Cmd) -> Option<RequestType> {
 }
 
 fn should_route_multislot_mget_as_pipeline(
-    cmd: &Cmd,
+    cmd_name: Option<&[u8]>,
     routing: &RoutingInfo,
     has_explicit_routing: bool,
 ) -> bool {
     !has_explicit_routing
-        && cmd
-            .command()
-            .is_some_and(|command| command.eq_ignore_ascii_case(b"MGET"))
+        && cmd_name.is_some_and(|name| name.eq_ignore_ascii_case(b"MGET"))
         && matches!(
             routing,
             RoutingInfo::MultiNode((
@@ -212,11 +210,12 @@ impl ClusterCommandRouter for ClusterConnection<GlideConnection> {
 async fn execute_cluster_command_owned(
     client: &mut impl ClusterCommandRouter,
     cmd: &Cmd,
+    cmd_name: Option<&[u8]>,
     final_routing: RoutingInfo,
     has_explicit_routing: bool,
 ) -> RedisResult<Value> {
     let can_batch_multislot_mget =
-        should_route_multislot_mget_as_pipeline(cmd, &final_routing, has_explicit_routing)
+        should_route_multislot_mget_as_pipeline(cmd_name, &final_routing, has_explicit_routing)
             && client.multislot_routes_share_primary_connection(&final_routing);
 
     if !can_batch_multislot_mget {
@@ -1676,6 +1675,7 @@ impl Client {
                         execute_cluster_command_owned(
                             &mut client,
                             cmd,
+                            cmd_name,
                             final_routing,
                             has_explicit_routing,
                         )
@@ -5004,6 +5004,7 @@ pub fn create_test_glide_client() -> Client {
 mod tests {
     use std::time::Duration;
 
+    use redis::cluster_routing::Routable;
     use redis::{Cmd, PipelineRetryStrategy, RedisResult, Value, parse_redis_value};
 
     /// A command's reply can land after the pool discarded its client and
@@ -5058,16 +5059,22 @@ mod tests {
         ));
 
         assert!(should_route_multislot_mget_as_pipeline(
-            &mget, &routing, false
+            mget.command().as_deref(),
+            &routing,
+            false
         ));
         assert!(!should_route_multislot_mget_as_pipeline(
-            &mget, &routing, true
+            mget.command().as_deref(),
+            &routing,
+            true
         ));
 
         let mut get = redis::cmd("GET");
         get.arg("key-1");
         assert!(!should_route_multislot_mget_as_pipeline(
-            &get, &routing, false
+            get.command().as_deref(),
+            &routing,
+            false
         ));
     }
 
@@ -5149,7 +5156,9 @@ mod tests {
         let routing = RoutingInfo::for_routable(&mget)
             .expect("MGET keys must produce multi-slot routing information");
         assert!(should_route_multislot_mget_as_pipeline(
-            &mget, &routing, false
+            mget.command().as_deref(),
+            &routing,
+            false
         ));
         let expected_command = mget.get_packed_command();
         let expected_routing = routing.clone();
@@ -5162,9 +5171,15 @@ mod tests {
             routes_share_primary_connection: true,
         };
 
-        let result = execute_cluster_command_owned(&mut client, &mget, routing, false)
-            .await
-            .unwrap();
+        let result = execute_cluster_command_owned(
+            &mut client,
+            &mget,
+            mget.command().as_deref(),
+            routing,
+            false,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             result,
@@ -5191,7 +5206,9 @@ mod tests {
         let routing = RoutingInfo::for_routable(&mget)
             .expect("MGET keys must produce multi-slot routing information");
         assert!(should_route_multislot_mget_as_pipeline(
-            &mget, &routing, false
+            mget.command().as_deref(),
+            &routing,
+            false
         ));
         let expected_command = mget.get_packed_command();
         let expected_routing = routing.clone();
@@ -5202,9 +5219,15 @@ mod tests {
             routes_share_primary_connection: false,
         };
 
-        let result = execute_cluster_command_owned(&mut client, &mget, routing, false)
-            .await
-            .unwrap();
+        let result = execute_cluster_command_owned(
+            &mut client,
+            &mget,
+            mget.command().as_deref(),
+            routing,
+            false,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             result,
@@ -5237,9 +5260,15 @@ mod tests {
             routes_share_primary_connection: true,
         };
 
-        let result = execute_cluster_command_owned(&mut client, &mget, routing, false)
-            .await
-            .unwrap();
+        let result = execute_cluster_command_owned(
+            &mut client,
+            &mget,
+            mget.command().as_deref(),
+            routing,
+            false,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result, expected_value);
         assert!(matches!(
@@ -5264,9 +5293,15 @@ mod tests {
                 routes_share_primary_connection: true,
             };
 
-            let error = execute_cluster_command_owned(&mut client, &mget, routing, false)
-                .await
-                .unwrap_err();
+            let error = execute_cluster_command_owned(
+                &mut client,
+                &mget,
+                mget.command().as_deref(),
+                routing,
+                false,
+            )
+            .await
+            .unwrap_err();
 
             assert_eq!(error.kind(), ErrorKind::ResponseError);
             assert!(
