@@ -16,7 +16,9 @@ use std::sync::{RwLock, RwLockWriteGuard};
 #[derive(Clone)]
 pub(crate) enum Redirect {
     Moved(String),
-    /// (addr, should_exec_asking) - if `should_exec_asking` is true,  the `ASKING` command would be executed as part of `get_connection`.
+    /// (addr, should_exec_asking) - if `should_exec_asking` is true, the request is preceded by `ASKING`.
+    /// The sync client sends it first. The async client writes it in the same write as the command,
+    /// or as a request of its own (see `cluster_async::Connect::sends_asking_with_command`).
     Ask(String, bool),
 }
 
@@ -117,6 +119,16 @@ pub enum MultipleNodeRoutingInfo {
     /// The `MultiSlotArgPattern` specifies the pattern of the command’s arguments, indicating how they are organized
     /// (e.g., only keys, key-value pairs, etc).
     MultiSlot((Vec<(Route, Vec<usize>)>, MultiSlotArgPattern)),
+}
+
+impl MultipleNodeRoutingInfo {
+    /// Whether [`crate::Cmd::set_allow_partial_results`] applies to a command
+    /// sent to these nodes with `response_policy`: all nodes or all primaries,
+    /// with the `Special` response policy or none.
+    pub fn allows_partial_results(&self, response_policy: Option<ResponsePolicy>) -> bool {
+        matches!(self, Self::AllNodes | Self::AllMasters)
+            && matches!(response_policy, None | Some(ResponsePolicy::Special))
+    }
 }
 
 /// Takes a routable and an iterator of indices, which is assued to be created from`MultipleNodeRoutingInfo::MultiSlot`,
@@ -256,6 +268,7 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
     Ok(Value::Array(results.into_iter().map(Value::Int).collect()))
 }
 /// Aggregate array responses into a single map.
+// TODO #7689: Count each channel once per node reply before summing across nodes.
 pub fn combine_map_results(values: Vec<Value>) -> RedisResult<Value> {
     let mut map: HashMap<bytes::Bytes, i64> = HashMap::new();
 
@@ -635,6 +648,37 @@ impl ResponsePolicy {
     }
 }
 
+fn has_cursor_option<R>(r: &R) -> bool
+where
+    R: Routable + ?Sized,
+{
+    has_search_flag(r, b"WITHCURSOR")
+}
+
+fn has_search_flag<R>(r: &R, flag: &[u8]) -> bool
+where
+    R: Routable + ?Sized,
+{
+    let mut found = false;
+    r.visit_args_from(3, &mut |arg| {
+        found = arg.eq_ignore_ascii_case(flag);
+        !found
+    });
+    found
+}
+
+fn is_keyless_search_command<R>(cmd: &[u8], r: &R) -> bool
+where
+    R: Routable + ?Sized,
+{
+    if has_search_flag(r, b"LOCALONLY") {
+        return false;
+    }
+    cmd.eq_ignore_ascii_case(b"FT.PROFILE")
+        || ((cmd.eq_ignore_ascii_case(b"FT.SEARCH") || cmd.eq_ignore_ascii_case(b"FT.AGGREGATE"))
+            && !has_cursor_option(r))
+}
+
 enum RouteBy {
     AllNodes,
     AllPrimaries,
@@ -743,6 +787,18 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
 
         b"MIGRATE" => RouteBy::ThirdArg,
 
+        // The RDMA transfer commands are of the form:
+        // BLOB.RDMA_GET <key> <rkey> <remote-address> <length> [<rkey> <remote-address> <length> ...]
+        // BLOB.RDMA_SET <key> <total-length> [CRC <crc32c>] <rkey> <remote-address> <length> [...]
+        //
+        // Both go to the key's primary: they are deliberately left out of
+        // `is_readonly_cmd`, so no read-from-replica setting sends a read to a
+        // replica. The large-object module does not replicate its objects yet, so a
+        // replica holds none of them and would answer every read as a missing key.
+        // Add `BLOB.RDMA_GET` there once the module replicates. For the same reason,
+        // `is_key_routing_command` keeps both out of the random-node fallback.
+        b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => RouteBy::FirstKey,
+
         b"LMPOP" | b"SINTERCARD" | b"ZDIFF" | b"ZINTER" | b"ZINTERCARD" | b"ZMPOP" | b"ZUNION" => {
             RouteBy::SecondArgAfterKeyCount
         }
@@ -838,6 +894,13 @@ impl RoutingInfo {
                     // Consequently, SPUBLISH does not meet the requirement of being a command that triggers MOVED errors.
                     // TODO: remove this when PRIMARY_PREFERRED route for SPUBLISH is added
                     false
+                } else if matches!(cmd, b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET") {
+                    // An RDMA transfer must reach the key's primary. A random node may be a
+                    // replica that was sent READONLY, which answers an RDMA read itself instead
+                    // of replying MOVED. The large-object module does not replicate its objects
+                    // yet, so that replica would report a missing key. Failing instead makes the
+                    // client refresh its slot map and retry against the primary.
+                    false
                 } else {
                     true
                 }
@@ -848,12 +911,66 @@ impl RoutingInfo {
         }
     }
 
+    /// Returns true when `r` is a search query that any shard can coordinate and that
+    /// is therefore routed to a random slot rather than the slot of its index name.
+    pub fn is_keyless_search_query<R>(r: &R) -> bool
+    where
+        R: Routable + ?Sized,
+    {
+        r.arg_idx(0)
+            .is_some_and(|cmd| is_keyless_search_command(cmd, r))
+    }
+
     /// Returns the routing info for `r`.
     pub fn for_routable<R>(r: &R) -> Option<RoutingInfo>
     where
         R: Routable + ?Sized,
     {
+        Self::for_routable_with_search_coordinator(r, false)
+    }
+
+    /// Returns the routing info for `r`. When `search_coordinator` is true, keyless search
+    /// queries are routed to a random replica-eligible slot instead of the index-name slot.
+    pub fn for_routable_with_search_coordinator<R>(
+        r: &R,
+        search_coordinator: bool,
+    ) -> Option<RoutingInfo>
+    where
+        R: Routable + ?Sized,
+    {
         let cmd = &r.command()?[..];
+
+        if cmd.eq_ignore_ascii_case(b"FT.CURSOR") || cmd.eq_ignore_ascii_case(b"FT.HYBRID") {
+            // FT.CURSOR: index name is arg 2 (arg 1 is READ/DEL), so FirstKey would hash the subcommand
+            return r
+                .arg_idx(if cmd.eq_ignore_ascii_case(b"FT.CURSOR") {
+                    2
+                } else {
+                    1
+                })
+                .map(|key| {
+                    RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(get_route(
+                        false, key,
+                    )))
+                });
+        }
+        if (cmd.eq_ignore_ascii_case(b"FT.AGGREGATE") || cmd.eq_ignore_ascii_case(b"FT.SEARCH"))
+            && has_cursor_option(r)
+        {
+            return r.arg_idx(1).map(|key| {
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(get_route(false, key)))
+            });
+        }
+
+        if search_coordinator && is_keyless_search_command(cmd, r) {
+            return Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    random_slot(),
+                    SlotAddr::ReplicaOptional,
+                )),
+            ));
+        }
+
         match base_routing(cmd) {
             RouteBy::AllNodes => Some(RoutingInfo::MultiNode((
                 MultipleNodeRoutingInfo::AllNodes,
@@ -988,6 +1105,12 @@ pub fn is_readonly(routable: &impl Routable) -> bool {
         Some(cmd) => is_readonly_cmd(cmd.as_slice()),
         None => false,
     }
+}
+
+/// Returns `true` if the given `cmd` is an RDMA transfer, which lends the
+/// client's memory to the server until the server replies.
+pub(crate) fn lends_memory(cmd: &[u8]) -> bool {
+    matches!(cmd, b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET")
 }
 
 /// Returns `true` if the given `cmd` is a readonly command.
@@ -1232,20 +1355,41 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
     )
 }
 
+/// Whether `primary` (an ASCII-uppercased first argument) names a container
+/// command, for which [`Routable::command`] appends the subcommand
+/// (`CLIENT SETNAME`, `CONFIG GET`, ...). Exposed so callers that build the same
+/// name without allocating share this one list.
+pub fn is_container_command(primary: &[u8]) -> bool {
+    matches!(
+        primary,
+        b"XGROUP"
+            | b"OBJECT"
+            | b"SLOWLOG"
+            | b"FUNCTION"
+            | b"MODULE"
+            | b"COMMAND"
+            | b"PUBSUB"
+            | b"CONFIG"
+            | b"MEMORY"
+            | b"XINFO"
+            | b"CLIENT"
+            | b"ACL"
+            | b"SCRIPT"
+            | b"CLUSTER"
+            | b"LATENCY"
+            | b"SENTINEL"
+    )
+}
+
 /// Objects that implement this trait define a request that can be routed by a cluster client to different nodes in the cluster.
 pub trait Routable {
     /// Convenience function to return ascii uppercase version of the
     /// the first argument (i.e., the command).
     fn command(&self) -> Option<Vec<u8>> {
-        let primary_command = self.arg_idx(0).map(|x| x.to_ascii_uppercase())?;
-        let mut primary_command = match primary_command.as_slice() {
-            b"XGROUP" | b"OBJECT" | b"SLOWLOG" | b"FUNCTION" | b"MODULE" | b"COMMAND"
-            | b"PUBSUB" | b"CONFIG" | b"MEMORY" | b"XINFO" | b"CLIENT" | b"ACL" | b"SCRIPT"
-            | b"CLUSTER" | b"LATENCY" | b"SENTINEL" => primary_command,
-            _ => {
-                return Some(primary_command);
-            }
-        };
+        let mut primary_command = self.arg_idx(0).map(|x| x.to_ascii_uppercase())?;
+        if !is_container_command(&primary_command) {
+            return Some(primary_command);
+        }
 
         Some(match self.arg_idx(1) {
             Some(secondary_command) => {
@@ -1266,6 +1410,16 @@ pub trait Routable {
 
     /// Returns index of argument that matches `candidate`, if it exists
     fn position(&self, candidate: &[u8]) -> Option<usize>;
+
+    /// Calls `visit` with each argument from index `start` on, in order, until it
+    /// returns false. Arguments that are not plain data are visited as empty slices.
+    fn visit_args_from(&self, start: usize, visit: &mut dyn FnMut(&[u8]) -> bool) {
+        for arg in (start..).map_while(|idx| self.arg_idx(idx)) {
+            if !visit(arg) {
+                break;
+            }
+        }
+    }
 }
 
 impl Routable for Cmd {
@@ -1278,6 +1432,18 @@ impl Routable for Cmd {
             Arg::Simple(d) => d.eq_ignore_ascii_case(candidate),
             _ => false,
         })
+    }
+
+    fn visit_args_from(&self, start: usize, visit: &mut dyn FnMut(&[u8]) -> bool) {
+        for arg in self.args_iter().skip(start) {
+            let keep_going = match arg {
+                Arg::Simple(data) => visit(data),
+                _ => visit(&[]),
+            };
+            if !keep_going {
+                break;
+            }
+        }
     }
 }
 
@@ -1299,6 +1465,20 @@ impl Routable for Value {
                 _ => false,
             }),
             _ => None,
+        }
+    }
+
+    fn visit_args_from(&self, start: usize, visit: &mut dyn FnMut(&[u8]) -> bool) {
+        if let Value::Array(args) = self {
+            for arg in args.iter().skip(start) {
+                let keep_going = match arg {
+                    Value::BulkString(data) => visit(data),
+                    _ => visit(&[]),
+                };
+                if !keep_going {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1522,6 +1702,7 @@ impl IntoIterator for &ShardAddrs {
 pub struct Route(u16, SlotAddr);
 
 impl Route {
+    // TODO #7681: Reject slot IDs above 16383 when building a slot-ID route.
     /// Returns a new Route.
     pub fn new(slot: u16, slot_addr: SlotAddr) -> Self {
         Self(slot, slot_addr)
@@ -1556,9 +1737,120 @@ mod tests_routing {
         ResponsePolicy, Route, RoutingInfo, ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
     };
     use crate::cluster_routing::{is_readonly, is_readonly_cmd, Routable, ShardUpdateResult};
-    use crate::{cluster_topology::slot, cmd, parser::parse_redis_value, Value};
+    use crate::{cluster_topology::slot, cmd, parser::parse_redis_value, Cmd, Value};
     use core::panic;
     use std::sync::{Arc, RwLock};
+
+    /// `BLOB.RDMA_GET <key> <rkey> <remote-address> <length>`, the read half of an RDMA
+    /// transfer.
+    fn rdma_get(key: &str) -> crate::Cmd {
+        let mut command = cmd("BLOB.RDMA_GET");
+        command
+            .arg(key)
+            .arg("439041101") // rkey
+            .arg("140229324210176") // remote-address
+            .arg("262144"); // window length
+        command
+    }
+
+    /// `BLOB.RDMA_SET <key> <total-length> <rkey> <remote-address> <length>`, the write half.
+    fn rdma_set(key: &str) -> crate::Cmd {
+        let mut command = cmd("BLOB.RDMA_SET");
+        command
+            .arg(key)
+            .arg("262144") // payload length
+            .arg("439041101") // rkey
+            .arg("140229324210176") // remote-address
+            .arg("262144"); // window length
+        command
+    }
+
+    /// `BLOB.RDMA_SET <key> <total-length> CRC <crc32c> <rkey> <remote-address> <length>`,
+    /// the write half with a checksum for the server to verify.
+    fn rdma_set_with_crc(key: &str) -> crate::Cmd {
+        let mut command = cmd("BLOB.RDMA_SET");
+        command
+            .arg(key)
+            .arg("262144") // payload length
+            .arg("CRC")
+            .arg("3632233996") // crc32c
+            .arg("439041101") // rkey
+            .arg("140229324210176") // remote-address
+            .arg("262144"); // window length
+        command
+    }
+
+    fn rdma_cmd(name: &str, key: &str) -> crate::Cmd {
+        match name {
+            "BLOB.RDMA_GET" => rdma_get(key),
+            "BLOB.RDMA_SET" => rdma_set(key),
+            "BLOB.RDMA_SET CRC" => rdma_set_with_crc(key),
+            other => panic!("not a RDMA transfer command: {other}"),
+        }
+    }
+
+    fn slot_of(routable: &impl Routable) -> u16 {
+        match RoutingInfo::for_routable(routable) {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                route.slot()
+            }
+            other => panic!("expected a single specific node, got {other:?}"),
+        }
+    }
+
+    fn slot_addr_of(routable: &impl Routable) -> SlotAddr {
+        match RoutingInfo::for_routable(routable) {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                route.slot_addr()
+            }
+            other => panic!("expected a single specific node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allows_partial_results_only_with_a_per_node_response_policy() {
+        use MultipleNodeRoutingInfo::{AllMasters, AllNodes};
+        assert!(AllMasters.allows_partial_results(Some(ResponsePolicy::Special)));
+        assert!(AllNodes.allows_partial_results(None));
+        assert!(!AllNodes.allows_partial_results(Some(ResponsePolicy::AllSucceeded)));
+    }
+
+    #[test]
+    fn test_routing_info_rdma_routes_by_its_key() {
+        let mut plain = cmd("GET");
+        plain.arg("foo");
+        let expected = slot_of(&plain);
+
+        for name in ["BLOB.RDMA_GET", "BLOB.RDMA_SET", "BLOB.RDMA_SET CRC"] {
+            assert_eq!(
+                slot_of(&rdma_cmd(name, "foo")),
+                expected,
+                "{name} should hash the same key as GET"
+            );
+        }
+    }
+
+    #[test]
+    fn test_routing_info_rdma_reads_are_pinned_to_the_primary() {
+        // Unlike a plain GET: the large-object module does not replicate its
+        // objects yet, so only the primary can answer an RDMA read.
+        let mut plain_get = cmd("GET");
+        plain_get.arg("foo");
+        assert_eq!(slot_addr_of(&plain_get), SlotAddr::ReplicaOptional);
+
+        assert_eq!(slot_addr_of(&rdma_get("foo")), SlotAddr::Master);
+        assert_eq!(slot_addr_of(&rdma_set("foo")), SlotAddr::Master);
+        assert_eq!(slot_addr_of(&rdma_set_with_crc("foo")), SlotAddr::Master);
+    }
+
+    #[test]
+    fn test_rdma_transfers_do_not_fall_back_to_a_random_node() {
+        // A random node may be a READONLY replica, which would answer an RDMA read
+        // itself instead of replying MOVED.
+        assert!(RoutingInfo::is_key_routing_command(b"GET"));
+        assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_GET"));
+        assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_SET"));
+    }
 
     #[test]
     fn test_routing_info_mixed_capatalization() {
@@ -2074,6 +2366,7 @@ mod tests_routing {
         );
     }
 
+    // TODO #7689: Add a case with a channel repeated within one node's reply.
     #[test]
     fn test_combine_map_results() {
         let input = vec![];
@@ -2203,5 +2496,353 @@ mod tests_routing {
         assert!(!is_readonly_cmd(
             Routable::command(&test_cmd).unwrap().as_slice()
         ));
+    }
+
+    fn assert_routes_to_primary_of_key(cmd: &Cmd, key_arg: &str) {
+        assert_routes_to_primary_of_key_with(cmd, key_arg, false);
+    }
+
+    fn assert_routes_to_primary_of_key_with(cmd: &Cmd, key_arg: &str, search_coordinator: bool) {
+        let routing = RoutingInfo::for_routable_with_search_coordinator(cmd, search_coordinator);
+        let expected_slot = crate::cluster_topology::get_slot(key_arg.as_bytes());
+        match routing {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                assert_eq!(route.slot(), expected_slot, "routed to the wrong slot");
+                assert_eq!(
+                    route.slot_addr(),
+                    SlotAddr::Master,
+                    "must route to the primary, not a replica"
+                );
+            }
+            other => panic!("expected SpecificNode(Master), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ft_cursor_read_routes_to_primary() {
+        let mut cmd = cmd("FT.CURSOR");
+        cmd.arg("READ").arg("myindex").arg("12345");
+        assert_routes_to_primary_of_key(&cmd, "myindex");
+    }
+
+    #[test]
+    fn test_ft_cursor_del_routes_to_primary() {
+        let mut cmd = cmd("FT.CURSOR");
+        cmd.arg("DEL").arg("myindex").arg("12345");
+        assert_routes_to_primary_of_key(&cmd, "myindex");
+    }
+
+    #[test]
+    fn test_ft_hybrid_routes_to_primary() {
+        let mut cmd = cmd("FT.HYBRID");
+        cmd.arg("myindex").arg("SEARCH").arg("hello").arg("VSIM");
+        assert_routes_to_primary_of_key(&cmd, "myindex");
+    }
+
+    #[test]
+    fn test_ft_aggregate_withcursor_routes_to_primary() {
+        let mut cmd = cmd("FT.AGGREGATE");
+        cmd.arg("myindex")
+            .arg("*")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg("10");
+        assert_routes_to_primary_of_key(&cmd, "myindex");
+    }
+
+    #[test]
+    fn test_ft_search_withcursor_routes_to_primary() {
+        let mut cmd = cmd("FT.SEARCH");
+        cmd.arg("myindex")
+            .arg("*")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg("10");
+        assert_routes_to_primary_of_key(&cmd, "myindex");
+    }
+
+    #[test]
+    fn test_ft_aggregate_without_withcursor_still_prefers_replica() {
+        let mut cmd = cmd("FT.AGGREGATE");
+        cmd.arg("myindex").arg("*");
+        let routing = RoutingInfo::for_routable(&cmd);
+        match routing {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                assert_eq!(
+                    route.slot_addr(),
+                    SlotAddr::ReplicaOptional,
+                    "plain FT.AGGREGATE (no WITHCURSOR) must still prefer a replica"
+                );
+            }
+            other => panic!("expected SpecificNode(ReplicaOptional), got {other:?}"),
+        }
+    }
+
+    fn assert_routes_to_random_replica_optional_slots(build: impl Fn() -> Cmd) {
+        let mut slots = std::collections::HashSet::new();
+        for _ in 0..200 {
+            match RoutingInfo::for_routable_with_search_coordinator(&build(), true) {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    assert_eq!(route.slot_addr(), SlotAddr::ReplicaOptional);
+                    slots.insert(route.slot());
+                }
+                other => panic!("expected SpecificNode(ReplicaOptional), got {other:?}"),
+            }
+        }
+        assert!(
+            slots.len() > 1,
+            "routing must not be pinned to a single slot"
+        );
+    }
+
+    #[test]
+    fn test_ft_search_routes_to_random_slot() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("FT.SEARCH");
+            c.arg("myindex").arg("*");
+            c
+        });
+    }
+
+    #[test]
+    fn test_ft_profile_routes_to_random_slot() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("FT.PROFILE");
+            c.arg("myindex").arg("SEARCH").arg("QUERY").arg("*");
+            c
+        });
+    }
+
+    #[test]
+    fn test_ft_aggregate_without_withcursor_routes_to_random_slot() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("FT.AGGREGATE");
+            c.arg("myindex").arg("*");
+            c
+        });
+    }
+
+    #[test]
+    fn test_keyless_search_routes_by_index_slot_without_search_coordinator() {
+        for (name, args) in [
+            ("FT.SEARCH", vec!["myindex", "*"]),
+            ("FT.AGGREGATE", vec!["myindex", "*"]),
+            ("FT.PROFILE", vec!["myindex", "SEARCH", "QUERY", "*"]),
+        ] {
+            let mut c = cmd(name);
+            for arg in &args {
+                c.arg(*arg);
+            }
+            let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+            for _ in 0..50 {
+                match RoutingInfo::for_routable(&c) {
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                        assert_eq!(route.slot(), expected_slot, "{name}");
+                        assert_eq!(route.slot_addr(), SlotAddr::ReplicaOptional, "{name}");
+                    }
+                    other => panic!("{name}: expected SpecificNode, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_withcursor_as_query_text_is_not_a_cursor_option() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("WITHCURSOR");
+            assert!(RoutingInfo::is_keyless_search_query(&c), "{name}");
+            assert_routes_to_random_replica_optional_slots(|| {
+                let mut c = cmd(name);
+                c.arg("myindex").arg("WITHCURSOR");
+                c
+            });
+        }
+    }
+
+    #[test]
+    fn test_withcursor_option_after_query_pins_to_index_primary() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("WITHCURSOR").arg("WITHCURSOR");
+            assert!(!RoutingInfo::is_keyless_search_query(&c), "{name}");
+            assert_routes_to_primary_of_key(&c, "myindex");
+        }
+    }
+
+    #[test]
+    fn test_withcursor_option_pins_to_index_primary_with_search_coordinator() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex")
+                .arg("*")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg("10");
+            assert_routes_to_primary_of_key_with(&c, "myindex", true);
+            let mut c = cmd(name);
+            c.arg("myindex").arg("*").arg("LOAD").arg("1");
+            c.arg(b"@f".as_slice());
+            c.arg("WITHCURSOR");
+            assert_routes_to_primary_of_key_with(&c, "myindex", true);
+        }
+    }
+
+    #[test]
+    fn test_withcursor_as_query_text_routes_by_index_slot_without_search_coordinator() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("WITHCURSOR");
+            let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+            match RoutingInfo::for_routable(&c) {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    assert_eq!(route.slot(), expected_slot, "{name}");
+                    assert_eq!(route.slot_addr(), SlotAddr::ReplicaOptional, "{name}");
+                }
+                other => panic!("{name}: expected SpecificNode, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_withcursor_token_after_the_query_always_pins_to_index_primary() {
+        let cases: [(&str, &[&str]); 8] = [
+            ("FT.SEARCH", &["INKEYS", "1", "WITHCURSOR"]),
+            ("FT.SEARCH", &["SORTBY", "WITHCURSOR", "DESC"]),
+            ("FT.SEARCH", &["LIMIT", "WITHCURSOR", "10"]),
+            ("FT.SEARCH", &["PARAMS", "2", "p", "WITHCURSOR"]),
+            ("FT.AGGREGATE", &["LOAD", "1", "params", "WITHCURSOR"]),
+            (
+                "FT.AGGREGATE",
+                &[
+                    "GROUPBY",
+                    "0",
+                    "REDUCE",
+                    "COUNT",
+                    "0",
+                    "AS",
+                    "limit",
+                    "WITHCURSOR",
+                ],
+            ),
+            ("FT.AGGREGATE", &["SORTBY", "WITHCURSOR"]),
+            ("FT.AGGREGATE", &["WITHCURSOR", "COUNT", "1"]),
+        ];
+        for (name, tail) in cases {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("*");
+            for a in tail {
+                c.arg(*a);
+            }
+            assert!(!RoutingInfo::is_keyless_search_query(&c), "{name} {tail:?}");
+            assert_routes_to_primary_of_key_with(&c, "myindex", true);
+            assert_routes_to_primary_of_key_with(&c, "myindex", false);
+        }
+    }
+    #[test]
+    fn test_localonly_search_keeps_index_slot_route_with_search_coordinator() {
+        let cases: [(&str, &[&str]); 4] = [
+            ("FT.SEARCH", &["myindex", "*", "LOCALONLY"]),
+            ("FT.AGGREGATE", &["myindex", "*", "LOCALONLY"]),
+            (
+                "FT.PROFILE",
+                &["myindex", "SEARCH", "QUERY", "*", "LOCALONLY"],
+            ),
+            ("FT.SEARCH", &["myindex", "*", "INKEYS", "1", "LOCALONLY"]),
+        ];
+        for (name, args) in cases {
+            let mut c = cmd(name);
+            for a in args {
+                c.arg(*a);
+            }
+            assert!(!RoutingInfo::is_keyless_search_query(&c), "{name} {args:?}");
+            let routing = RoutingInfo::for_routable_with_search_coordinator(&c, true);
+            let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+            match routing {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    assert_eq!(route.slot(), expected_slot, "{name} {args:?}");
+                }
+                other => panic!("{name} {args:?}: expected index slot route, got {other:?}"),
+            }
+        }
+        let mut c = cmd("FT.SEARCH");
+        c.arg("myindex").arg("@t:{LOCALONLY}");
+        assert!(RoutingInfo::is_keyless_search_query(&c));
+    }
+    #[test]
+    fn test_ft_info_still_routes_by_index_slot() {
+        let mut c = cmd("FT.INFO");
+        c.arg("myindex");
+        let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+        match RoutingInfo::for_routable(&c) {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                assert_eq!(route.slot(), expected_slot);
+            }
+            other => panic!("expected SpecificNode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ft_search_commands_route_case_insensitively() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("ft.search");
+            c.arg("myindex").arg("*");
+            c
+        });
+        let mut c = cmd("ft.search");
+        c.arg("myindex").arg("*").arg("withcursor");
+        assert_routes_to_primary_of_key(&c, "myindex");
+    }
+
+    #[test]
+    fn test_is_keyless_search_query_classification() {
+        let search = |name: &str, extra: &[&str]| {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("*");
+            for a in extra {
+                c.arg(*a);
+            }
+            RoutingInfo::is_keyless_search_query(&c)
+        };
+        assert!(search("FT.SEARCH", &[]));
+        assert!(search("FT.AGGREGATE", &[]));
+        assert!(search("FT.PROFILE", &[]));
+        assert!(!search("FT.SEARCH", &["WITHCURSOR"]));
+        assert!(!search("FT.AGGREGATE", &["WITHCURSOR"]));
+        assert!(!search("FT.INFO", &[]));
+        assert!(!search("GET", &[]));
+    }
+
+    #[test]
+    fn test_ft_aggregate_withcursor_detection_is_not_fooled_by_other_commands() {
+        let mut cmd = cmd("FT.AGGREGATE");
+        cmd.arg("myindex")
+            .arg("*")
+            .arg("LOAD")
+            .arg("1")
+            .arg("NOTWITHCURSORFIELD");
+        let routing = RoutingInfo::for_routable(&cmd);
+        match routing {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                assert_eq!(
+                    route.slot_addr(),
+                    SlotAddr::ReplicaOptional,
+                    "a field value that merely CONTAINS \"withcursor\" as a \
+                     substring must not trigger primary pinning"
+                );
+            }
+            other => panic!("expected SpecificNode(ReplicaOptional), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ft_aggregate_withcursor_false_positive_from_exact_value_still_routes_to_primary() {
+        let mut cmd = cmd("FT.AGGREGATE");
+        cmd.arg("myindex")
+            .arg("*")
+            .arg("LOAD")
+            .arg("1")
+            .arg("WITHCURSOR");
+        assert_routes_to_primary_of_key(&cmd, "myindex");
     }
 }

@@ -23,7 +23,7 @@ use redis::ObjectType;
 use redis::ScanStateRC;
 use redis::cluster_routing::ResponsePolicy;
 // Routable trait provides the command() method used for response policy lookup.
-// In miri-tests with mock-redis, this may appear unused due to mock implementations.
+// In miri-tests with mock-glide-core-engine, this may appear unused due to mock implementations.
 #[allow(unused_imports)]
 use redis::cluster_routing::Routable;
 use redis::cluster_routing::{
@@ -40,13 +40,37 @@ use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Condvar;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{
     ffi::{CString, c_void},
-    os::raw::{c_char, c_double, c_long, c_ulong},
+    os::raw::{c_char, c_double, c_ulong},
 };
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
+
+/// RAII guard that decrements the `is_blocking` counter when dropped.
+/// Ensures the counter is always decremented on every exit path from a blocking
+/// command dispatch (normal completion, early return, cancellation).
+#[cfg(feature = "pool-support")]
+struct UnmarkOnDrop(Option<Arc<AtomicU32>>);
+#[cfg(feature = "pool-support")]
+impl Drop for UnmarkOnDrop {
+    fn drop(&mut self) {
+        if let Some(arc) = self.0.take() {
+            // Atomic CAS decrement: avoids the TOCTOU window between load and fetch_sub.
+            // If count > 0, decrement atomically; if already 0, do nothing (no underflow).
+            //TODO: (#7175) `fetch_update` is deprecated for `try_update` since Rust 1.99, but `try_update`
+            // needs 1.95 and the MSRV is 1.94.1.
+            #[allow(deprecated)]
+            let _ = arc.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| if v > 0 { Some(v - 1) } else { None },
+            );
+        }
+    }
+}
 
 #[repr(C)]
 pub struct ScriptHashBuffer {
@@ -168,6 +192,11 @@ pub unsafe extern "C" fn free_drop_script_error(error: *mut c_char) {
 #[derive(Debug, Clone)]
 pub struct CommandResponse {
     pub response_type: ResponseType,
+    /// The integer of an `Int` response. For an `Error` response (an error
+    /// nested in a reply, such as a failed node in a partial-results map),
+    /// [`RequestErrorType::Timeout`] for a node that did not answer in time,
+    /// [`RequestErrorType::Disconnect`] for a node the client lost or could not
+    /// connect to, else 0.
     pub int_value: i64,
     pub float_value: c_double,
     pub bool_value: bool,
@@ -185,13 +214,13 @@ pub struct CommandResponse {
     /// recycled afterwards, so a stale pointer reads (or corrupts) unrelated
     /// future response data rather than faulting.
     pub string_value: *mut c_char,
-    pub string_value_len: c_long,
+    pub string_value_len: i64,
 
     /// Below two values are related to each other.
     /// `array_value` represents the array of CommandResponse.
     /// `array_value_len` represents the length of the array.
     pub array_value: *mut CommandResponse,
-    pub array_value_len: c_long,
+    pub array_value_len: i64,
 
     /// Below two values represent the Map structure inside CommandResponse.
     /// The map is transformed into an array of (map_key: CommandResponse, map_value: CommandResponse) and passed to the foreign language.
@@ -203,7 +232,7 @@ pub struct CommandResponse {
     /// `sets_value` represents the set of CommandResponse.
     /// `sets_value_len` represents the length of the set.
     pub sets_value: *mut CommandResponse,
-    pub sets_value_len: c_long,
+    pub sets_value_len: i64,
 
     /// Pointer to the `ResponseArena` that owns this response tree.
     /// Non-null when this response was allocated via the arena allocator.
@@ -320,7 +349,7 @@ pub type FailureCallback = unsafe extern "C-unwind" fn(
 /// The pointers are only valid during the callback execution and will be freed
 /// automatically when the callback returns. Any data needed beyond the callback's
 /// execution must be copied.
-pub type PubSubCallback = unsafe extern "C-unwind" fn(
+type NonNullPubSubCallback = unsafe extern "C-unwind" fn(
     client_ptr: usize,
     kind: PushKind,
     message: *const u8,
@@ -330,6 +359,21 @@ pub type PubSubCallback = unsafe extern "C-unwind" fn(
     pattern: *const u8,
     pattern_len: i64,
 ) -> ();
+
+/// Nullable PubSub callback. C represents this as the same typed function pointer,
+/// where `NULL` disables callback delivery.
+pub type PubSubCallback = Option<
+    unsafe extern "C-unwind" fn(
+        client_ptr: usize,
+        kind: PushKind,
+        message: *const u8,
+        message_len: i64,
+        channel: *const u8,
+        channel_len: i64,
+        pattern: *const u8,
+        pattern_len: i64,
+    ) -> (),
+>;
 
 /// Address resolver callback that is called to resolve server addresses before connection.
 ///
@@ -353,7 +397,7 @@ pub type PubSubCallback = unsafe extern "C-unwind" fn(
 /// * `resolved_host_buf` must point to `resolved_host_buf_len` consecutive writable bytes.
 /// * `resolved_host_len` must be a valid pointer to a writable `usize`.
 /// * The callback must write the resolved host into `resolved_host_buf` and set `resolved_host_len`.
-pub type AddressResolverCallback = unsafe extern "C-unwind" fn(
+type NonNullAddressResolverCallback = unsafe extern "C-unwind" fn(
     client_id: usize,
     host: *const u8,
     host_len: usize,
@@ -363,9 +407,38 @@ pub type AddressResolverCallback = unsafe extern "C-unwind" fn(
     resolved_host_len: *mut usize,
 ) -> u16;
 
-/// A wrapper around an FFI address resolver callback that implements the `AddressResolver` trait.
+/// Nullable address resolver callback. C represents this as the same typed
+/// function pointer, where `NULL` selects the built-in resolver.
+///
+/// # Threads
+/// While an FFI call blocks its caller on the client's work, the callback runs on the thread of
+/// a caller blocked on the client. That covers creating the client, a lazy client's first
+/// command, and every resolution made while a command, batch or script of a synchronous client
+/// waits, such as for a redirect or a topology refresh. When several threads are blocked on one
+/// client, it runs on one of them, not necessarily the one whose call needed it. Otherwise, for
+/// example during a periodic topology check between commands, an RDMA transfer, or a command of
+/// an asynchronous client, it runs on a GLIDE runtime thread.
+///
+/// The callback must not call back into GLIDE. On a blocked caller's thread, creating a client
+/// with a `create_client` function, or running a command, batch or script on a synchronous
+/// client, from inside it fails with an error; other calls are not checked. It should also
+/// return quickly, since the client waits for it.
+pub type AddressResolverCallback = Option<
+    unsafe extern "C-unwind" fn(
+        client_id: usize,
+        host: *const u8,
+        host_len: usize,
+        port: u16,
+        resolved_host_buf: *mut u8,
+        resolved_host_buf_len: usize,
+        resolved_host_len: *mut usize,
+    ) -> u16,
+>;
+
+/// A wrapper around an FFI address resolver callback.
+#[derive(Clone, Copy)]
 struct FFIAddressResolver {
-    callback: AddressResolverCallback,
+    callback: NonNullAddressResolverCallback,
     client_id: usize,
 }
 
@@ -379,7 +452,28 @@ impl std::fmt::Debug for FFIAddressResolver {
     }
 }
 
-impl redis::AddressResolver for FFIAddressResolver {
+/// The client's [`redis::AddressResolver`]: runs the callback on an FFI caller blocked on the
+/// client when there is one; see [`CallerDispatch`].
+struct DispatchedResolver {
+    resolver: FFIAddressResolver,
+    dispatch: Arc<CallerDispatch>,
+}
+
+impl std::fmt::Debug for DispatchedResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.resolver.fmt(f)
+    }
+}
+
+impl redis::AddressResolver for DispatchedResolver {
+    fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+        let (resolver, host) = (self.resolver, host.to_owned());
+        self.dispatch.run(move || resolver.resolve(&host, port))
+    }
+}
+
+impl FFIAddressResolver {
+    /// Calls the foreign resolver on this thread.
     fn resolve(&self, host: &str, port: u16) -> (String, u16) {
         // Provide a buffer for the resolved host (1024 bytes should be more than enough for a hostname)
         let mut resolved_host_buf = vec![0u8; 1024];
@@ -408,7 +502,7 @@ impl redis::AddressResolver for FFIAddressResolver {
         match std::str::from_utf8(&resolved_host_buf[..resolved_host_len]) {
             Ok(resolved_host) => (resolved_host.to_string(), resolved_port),
             Err(_) => {
-                logger_core::log_error_lazy!(
+                glide_logger::log_error_lazy!(
                     "address_resolver",
                     "Address resolver returned invalid UTF-8 for host, using original address"
                 );
@@ -427,6 +521,36 @@ impl redis::AddressResolver for FFIAddressResolver {
 pub struct ConnectionResponse {
     pub conn_ptr: *const c_void,
     pub connection_error_message: *const c_char,
+    /// The kind of error in `connection_error_message`; [`ConnectionErrorType::Unspecified`] on success.
+    /// Appended last so callers built against the two-field layout still read the first two fields.
+    pub connection_error_type: ConnectionErrorType,
+}
+
+/// The kind of error a [`ConnectionResponse`] carries, so the wrapper can raise a matching exception.
+///
+/// cbindgen:prefix-with-name
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionErrorType {
+    /// Any other failure, including failing to connect or authenticate.
+    Unspecified = 0,
+    /// The connection request was rejected by validation, before any connection was attempted.
+    Configuration = 1,
+}
+
+/// A client creation failure and its [`ConnectionErrorType`].
+struct CreateClientError {
+    error_type: ConnectionErrorType,
+    message: String,
+}
+
+impl From<String> for CreateClientError {
+    fn from(message: String) -> Self {
+        CreateClientError {
+            error_type: ConnectionErrorType::Unspecified,
+            message,
+        }
+    }
 }
 
 /// Represents an error returned from a command execution.
@@ -781,14 +905,1090 @@ pub unsafe extern "C" fn reinit_async_pipe(pipe_write_fd: i32) {
     // Replace the stale writer. The old one is intentionally leaked —
     // its mutex/condvar are in undefined state post-fork.
     ASYNC_PIPE.store(ptr, std::sync::atomic::Ordering::Release);
+}
 
-    // Also reinitialize the timeout watchdog — its thread is dead post-fork.
-    glide_core::timeout_watchdog::TimeoutWatchdog::reinit_global();
+#[cfg(windows)]
+fn pipe_write_len(remaining: usize) -> libc::c_uint {
+    remaining.min(libc::c_uint::MAX as usize) as libc::c_uint
+}
+
+#[cfg(not(windows))]
+fn pipe_write_len(remaining: usize) -> usize {
+    remaining
+}
+
+#[cfg(test)]
+mod pipe_write_tests {
+    use super::pipe_write_len;
+
+    #[test]
+    fn oversized_write_is_split_at_platform_limit() {
+        #[cfg(windows)]
+        {
+            let total = libc::c_uint::MAX as usize + 17;
+            let first_write = pipe_write_len(total);
+            let second_write = pipe_write_len(total - first_write as usize);
+            assert_eq!(first_write, libc::c_uint::MAX);
+            assert_eq!(second_write, 17);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            pipe_write_len(libc::c_uint::MAX as usize + 1),
+            libc::c_uint::MAX as usize + 1
+        );
+    }
+}
+
+/// Allocate a client id from core's one global sequence, shared by pooled
+/// clients and every id-keyed registry. Bindings must draw pipe/registry ids
+/// from here rather than a local counter, or ids collide across the process.
+#[unsafe(no_mangle)]
+pub extern "C" fn glide_allocate_client_id() -> u64 {
+    glide_core::pool::allocate_client_id()
 }
 
 /// Create a new `SharedPipeWriter` and spawn its flush thread.
 /// Returns a `&'static` reference by leaking the allocation (lives for
 /// the lifetime of the process).
+/// Internal non-null form of [`CredentialProviderCallback`].
+type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
+    client_id: usize,
+    access_key_id_buf: *mut u8,
+    access_key_id_buf_len: usize,
+    access_key_id_len: *mut usize,
+    secret_access_key_buf: *mut u8,
+    secret_access_key_buf_len: usize,
+    secret_access_key_len: *mut usize,
+    session_token_buf: *mut u8,
+    session_token_buf_len: usize,
+    session_token_len: *mut usize,
+    expires_at_epoch_millis: *mut i64,
+) -> u8;
+
+/// Nullable custom AWS credential-provider callback accepted by
+/// [`create_client_with_credential_provider`] and [`create_client_from_uri`]. Pass `None`/`NULL`
+/// to use the default AWS credential chain.
+///
+/// The Rust core invokes the callback whenever it needs fresh credentials to generate an IAM
+/// token, possibly many times while the client is active. All string outputs must be UTF-8. The
+/// provider must remain callable for the client's lifetime and produce a complete, coherent set of
+/// credentials on every invocation. Buffer negotiation may cause two invocations for one
+/// credential fetch, and credentials may change between them.
+///
+/// Each invocation has a 10-second client-observed deadline. Tokio cannot forcibly stop arbitrary
+/// synchronous user code, so a callback that exceeds the deadline may continue on a detached
+/// blocking worker after the request fails or the client closes. While that invocation is still
+/// running, this provider rejects new logical fetches immediately instead of invoking or queueing
+/// another callback; callback admission resumes only after the timed-out invocation returns.
+/// Providers must return promptly or cooperate with their own cancellation mechanism. Client close
+/// does not wait for such workers, and they no longer remain owned by the closed client's runtime.
+///
+/// The callback status values are:
+///
+/// * `0` - failure; no retry is made.
+/// * `1` - success; every reported length must be the exact number of bytes written to that buffer.
+/// * `2` - buffer too small; do not write to any credential buffer. Set all three reported lengths
+///   to the exact required byte lengths. Each required length and their sum must be no greater than
+///   1,048,576 bytes. The callback is retried at most once, with the full 1,048,576-byte capacity
+///   for every credential buffer. A second `2` status fails the credential fetch.
+///
+/// All other status values are invalid.
+///
+/// # Parameters
+/// * `client_id` - The client identifier passed to the client creation function.
+/// * `access_key_id_buf` - Buffer to write the AWS Access Key ID into.
+/// * `access_key_id_buf_len` - Capacity of `access_key_id_buf`.
+/// * `access_key_id_len` - Output: actual or required byte length of the AWS Access Key ID.
+/// * `secret_access_key_buf` - Buffer to write the AWS Secret Access Key into.
+/// * `secret_access_key_buf_len` - Capacity of `secret_access_key_buf`.
+/// * `secret_access_key_len` - Output: actual or required byte length of the AWS Secret Access Key.
+/// * `session_token_buf` - Buffer to write the optional Session Token into (may be left empty).
+/// * `session_token_buf_len` - Capacity of `session_token_buf`.
+/// * `session_token_len` - Output: actual or required byte length of the Session Token. Write 0 for no token.
+/// * `expires_at_epoch_millis` - Output: optional expiry as Unix epoch milliseconds. Write any value less than or equal to 0 to indicate no expiry.
+///
+/// # Safety
+/// The callback function pointer must remain valid while the client is active and until every
+/// already-entered invocation has returned. A timed-out invocation may still be running after
+/// `close_client`. All pointer parameters passed to the callback are valid only for the duration
+/// of that invocation.
+pub type CredentialProviderCallback = Option<
+    unsafe extern "C-unwind" fn(
+        client_id: usize,
+        access_key_id_buf: *mut u8,
+        access_key_id_buf_len: usize,
+        access_key_id_len: *mut usize,
+        secret_access_key_buf: *mut u8,
+        secret_access_key_buf_len: usize,
+        secret_access_key_len: *mut usize,
+        session_token_buf: *mut u8,
+        session_token_buf_len: usize,
+        session_token_len: *mut usize,
+        expires_at_epoch_millis: *mut i64,
+    ) -> u8,
+>;
+
+const CREDENTIAL_CALLBACK_FAILURE: u8 = 0;
+const CREDENTIAL_CALLBACK_SUCCESS: u8 = 1;
+const CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL: u8 = 2;
+const INITIAL_CREDENTIAL_BUFFER_SIZE: usize = 2048;
+/// Production maximum accepted size of any individual credential field and all fields combined.
+const MAX_CREDENTIALS_BUFFER_SIZE: usize = 1024 * 1024;
+/// Reduced cap used only under Miri to avoid interpreting multi-megabyte zero-filled buffers.
+#[cfg(miri)]
+const MIRI_MAX_CREDENTIALS_BUFFER_SIZE: usize = 16 * 1024;
+#[cfg(miri)]
+const ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE: usize = MIRI_MAX_CREDENTIALS_BUFFER_SIZE;
+#[cfg(not(miri))]
+const ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE: usize = MAX_CREDENTIALS_BUFFER_SIZE;
+const UNSET_CREDENTIAL_LENGTH: usize = usize::MAX;
+
+type FFICredentials = (
+    String,
+    String,
+    Option<String>,
+    Option<std::time::SystemTime>,
+);
+
+#[derive(Debug)]
+struct CredentialCallbackResult {
+    status: u8,
+    lengths: [usize; 3],
+    expires_at_millis: i64,
+}
+
+/// Wraps a C `CredentialProviderCallback` function pointer as a `glide_core::iam::CredentialsProvider`.
+struct FFICredentialsProvider {
+    callback: NonNullCredentialProviderCallback,
+    client_id: usize,
+    invocation_in_progress: Arc<AtomicBool>,
+}
+// SAFETY: The callback is a C function pointer safe to share across threads. The only mutable
+// provider state is synchronized through `invocation_in_progress`.
+unsafe impl Send for FFICredentialsProvider {}
+unsafe impl Sync for FFICredentialsProvider {}
+
+/// Releases one provider's nonblocking admission gate only after the actual callback call returns
+/// or unwinds. If foreign code never returns, this guard remains on its detached worker's stack and
+/// later logical fetches continue to fail fast.
+struct CredentialProviderInvocationGuard(Arc<AtomicBool>);
+
+impl Drop for CredentialProviderInvocationGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl FFICredentialsProvider {
+    fn credentials_error(message: impl Into<String>) -> glide_core::iam::GlideIAMError {
+        glide_core::iam::GlideIAMError::CredentialsError(message.into())
+    }
+
+    fn allocate_buffer(
+        size: usize,
+        field: &str,
+    ) -> Result<Vec<u8>, glide_core::iam::GlideIAMError> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(size).map_err(|error| {
+            Self::credentials_error(format!(
+                "Failed to allocate {size} bytes for custom credential field {field}: {error}"
+            ))
+        })?;
+        buffer.resize(size, 0);
+        Ok(buffer)
+    }
+
+    fn invoke_callback(
+        &self,
+        access_key_id_buf: &mut [u8],
+        secret_access_key_buf: &mut [u8],
+        session_token_buf: &mut [u8],
+    ) -> Result<CredentialCallbackResult, glide_core::iam::GlideIAMError> {
+        let mut lengths = [UNSET_CREDENTIAL_LENGTH; 3];
+        let mut expires_at_millis = 0;
+
+        // `C-unwind` plus `catch_unwind` lets tests and Rust-based adapters report a Rust panic as
+        // a credentials error. It does not make unwinding a foreign exception into Rust safe.
+        let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            (self.callback)(
+                self.client_id,
+                access_key_id_buf.as_mut_ptr(),
+                access_key_id_buf.len(),
+                &mut lengths[0],
+                secret_access_key_buf.as_mut_ptr(),
+                secret_access_key_buf.len(),
+                &mut lengths[1],
+                session_token_buf.as_mut_ptr(),
+                session_token_buf.len(),
+                &mut lengths[2],
+                &mut expires_at_millis,
+            )
+        }))
+        .map_err(|_| Self::credentials_error("Custom credentials provider callback panicked"))?;
+
+        Ok(CredentialCallbackResult {
+            status,
+            lengths,
+            expires_at_millis,
+        })
+    }
+
+    fn validate_resize_lengths(
+        lengths: [usize; 3],
+        capacities: [usize; 3],
+    ) -> Result<(), glide_core::iam::GlideIAMError> {
+        if lengths.contains(&UNSET_CREDENTIAL_LENGTH) {
+            return Err(Self::credentials_error(
+                "Custom credentials provider returned buffer-too-small without setting all three required lengths",
+            ));
+        }
+        if lengths[0] == 0 || lengths[1] == 0 {
+            return Err(Self::credentials_error(
+                "Custom credentials provider returned buffer-too-small with an empty required credential field",
+            ));
+        }
+        if !lengths
+            .iter()
+            .zip(capacities)
+            .any(|(required, capacity)| *required > capacity)
+        {
+            return Err(Self::credentials_error(
+                "Custom credentials provider returned buffer-too-small without requiring a larger buffer",
+            ));
+        }
+        if lengths
+            .iter()
+            .any(|length| *length > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE)
+        {
+            return Err(Self::credentials_error(format!(
+                "Custom credentials provider required a field larger than the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
+            )));
+        }
+        let aggregate = lengths.iter().try_fold(0usize, |total, length| {
+            total.checked_add(*length).ok_or_else(|| {
+                Self::credentials_error("Custom credential required lengths overflowed usize")
+            })
+        })?;
+        if aggregate > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE {
+            return Err(Self::credentials_error(format!(
+                "Custom credentials provider required {aggregate} aggregate bytes, exceeding the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_success(
+        result: CredentialCallbackResult,
+        access_key_id_buf: &[u8],
+        secret_access_key_buf: &[u8],
+        session_token_buf: &[u8],
+    ) -> Result<FFICredentials, glide_core::iam::GlideIAMError> {
+        if result.lengths.contains(&UNSET_CREDENTIAL_LENGTH) {
+            return Err(Self::credentials_error(
+                "Custom credentials provider returned success without setting all three lengths",
+            ));
+        }
+        if result.lengths[0] == 0 || result.lengths[1] == 0 {
+            return Err(Self::credentials_error(
+                "Custom credentials provider returned success with an empty required credential field",
+            ));
+        }
+
+        let capacities = [
+            access_key_id_buf.len(),
+            secret_access_key_buf.len(),
+            session_token_buf.len(),
+        ];
+        let field_names = ["access_key_id", "secret_access_key", "session_token"];
+        for ((length, capacity), field) in result.lengths.iter().zip(capacities).zip(field_names) {
+            if *length > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE {
+                return Err(Self::credentials_error(format!(
+                    "Custom credentials provider reported {field} length {length} exceeding the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
+                )));
+            }
+            if *length > capacity {
+                return Err(Self::credentials_error(format!(
+                    "Custom credentials provider reported {field} length {length} exceeding buffer size {capacity}"
+                )));
+            }
+        }
+        let aggregate = result.lengths.iter().try_fold(0usize, |total, length| {
+            total.checked_add(*length).ok_or_else(|| {
+                Self::credentials_error("Custom credential lengths overflowed usize")
+            })
+        })?;
+        if aggregate > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE {
+            return Err(Self::credentials_error(format!(
+                "Custom credentials provider reported {aggregate} aggregate bytes, exceeding the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
+            )));
+        }
+
+        let decode = |bytes: &[u8], field: &str| {
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|error| {
+                    Self::credentials_error(format!("Invalid UTF-8 in {field}: {error}"))
+                })
+        };
+        let access_key_id = decode(&access_key_id_buf[..result.lengths[0]], "access_key_id")?;
+        let secret_access_key = decode(
+            &secret_access_key_buf[..result.lengths[1]],
+            "secret_access_key",
+        )?;
+        if access_key_id.trim().is_empty() {
+            return Err(Self::credentials_error(
+                "Custom credentials provider returned an empty access_key_id",
+            ));
+        }
+        if secret_access_key.trim().is_empty() {
+            return Err(Self::credentials_error(
+                "Custom credentials provider returned an empty secret_access_key",
+            ));
+        }
+        let session_token = if result.lengths[2] == 0 {
+            None
+        } else {
+            Some(decode(
+                &session_token_buf[..result.lengths[2]],
+                "session_token",
+            )?)
+        };
+        let expires_at = if result.expires_at_millis > 0 {
+            std::time::SystemTime::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_millis(
+                    result.expires_at_millis as u64,
+                ))
+                .map(Some)
+                .ok_or_else(|| {
+                    Self::credentials_error(format!(
+                        "Custom credentials provider expiry {} milliseconds overflows SystemTime",
+                        result.expires_at_millis
+                    ))
+                })?
+        } else {
+            None
+        };
+
+        Ok((access_key_id, secret_access_key, session_token, expires_at))
+    }
+
+    /// Invoke the callback and return the AWS credentials.
+    fn call(&self) -> Result<FFICredentials, glide_core::iam::GlideIAMError> {
+        if self
+            .invocation_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Self::credentials_error(
+                "Previous credential provider invocation is still running",
+            ));
+        }
+        // Admission intentionally spans the complete logical fetch so a status-2 sizing retry can
+        // invoke the foreign callback a second time without interacting with this gate.
+        let _invocation_guard =
+            CredentialProviderInvocationGuard(Arc::clone(&self.invocation_in_progress));
+
+        let mut access_key_id_buf =
+            Self::allocate_buffer(INITIAL_CREDENTIAL_BUFFER_SIZE, "access_key_id")?;
+        let mut secret_access_key_buf =
+            Self::allocate_buffer(INITIAL_CREDENTIAL_BUFFER_SIZE, "secret_access_key")?;
+        let mut session_token_buf =
+            Self::allocate_buffer(INITIAL_CREDENTIAL_BUFFER_SIZE, "session_token")?;
+
+        let first = self.invoke_callback(
+            &mut access_key_id_buf,
+            &mut secret_access_key_buf,
+            &mut session_token_buf,
+        )?;
+        let result = match first.status {
+            CREDENTIAL_CALLBACK_FAILURE => {
+                return Err(Self::credentials_error(
+                    "Custom credentials provider callback returned failure",
+                ));
+            }
+            CREDENTIAL_CALLBACK_SUCCESS => first,
+            CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL => {
+                let capacities = [
+                    access_key_id_buf.len(),
+                    secret_access_key_buf.len(),
+                    session_token_buf.len(),
+                ];
+                Self::validate_resize_lengths(first.lengths, capacities)?;
+                // Allocate the full policy limit for every field rather than trusting the first
+                // invocation's exact sizes. A stateless provider may rotate credentials before the
+                // retry; the independently validated retry can still succeed if its coherent result
+                // remains within the per-field and aggregate policy.
+                access_key_id_buf =
+                    Self::allocate_buffer(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE, "access_key_id")?;
+                secret_access_key_buf =
+                    Self::allocate_buffer(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE, "secret_access_key")?;
+                session_token_buf =
+                    Self::allocate_buffer(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE, "session_token")?;
+
+                let retry = self.invoke_callback(
+                    &mut access_key_id_buf,
+                    &mut secret_access_key_buf,
+                    &mut session_token_buf,
+                )?;
+                match retry.status {
+                    CREDENTIAL_CALLBACK_FAILURE => {
+                        return Err(Self::credentials_error(
+                            "Custom credentials provider callback returned failure on retry",
+                        ));
+                    }
+                    CREDENTIAL_CALLBACK_SUCCESS => retry,
+                    CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL => {
+                        return Err(Self::credentials_error(
+                            "Custom credentials provider callback requested a second resize",
+                        ));
+                    }
+                    status => {
+                        return Err(Self::credentials_error(format!(
+                            "Custom credentials provider callback returned unknown status {status} on retry"
+                        )));
+                    }
+                }
+            }
+            status => {
+                return Err(Self::credentials_error(format!(
+                    "Custom credentials provider callback returned unknown status {status}"
+                )));
+            }
+        };
+
+        Self::parse_success(
+            result,
+            &access_key_id_buf,
+            &secret_access_key_buf,
+            &session_token_buf,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests_ffi_credentials_provider {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    #[cfg(not(miri))]
+    #[test]
+    fn production_credentials_buffer_cap_is_one_mib() {
+        assert_eq!(MAX_CREDENTIALS_BUFFER_SIZE, 1024 * 1024);
+        assert_eq!(
+            ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE,
+            MAX_CREDENTIALS_BUFFER_SIZE
+        );
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn miri_credentials_buffer_cap_is_16_kib() {
+        assert_eq!(MAX_CREDENTIALS_BUFFER_SIZE, 1024 * 1024);
+        assert_eq!(MIRI_MAX_CREDENTIALS_BUFFER_SIZE, 16 * 1024);
+        assert_eq!(
+            ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE,
+            MIRI_MAX_CREDENTIALS_BUFFER_SIZE
+        );
+        assert!(MIRI_MAX_CREDENTIALS_BUFFER_SIZE > INITIAL_CREDENTIAL_BUFFER_SIZE);
+    }
+
+    #[derive(Clone)]
+    struct CallbackStep {
+        status: u8,
+        lengths: [Option<usize>; 3],
+        fields: [Vec<u8>; 3],
+        expires_at_millis: i64,
+    }
+
+    impl CallbackStep {
+        fn success(access_key: Vec<u8>, secret_key: Vec<u8>, session_token: Vec<u8>) -> Self {
+            let lengths = [
+                Some(access_key.len()),
+                Some(secret_key.len()),
+                Some(session_token.len()),
+            ];
+            Self {
+                status: CREDENTIAL_CALLBACK_SUCCESS,
+                lengths,
+                fields: [access_key, secret_key, session_token],
+                expires_at_millis: 0,
+            }
+        }
+
+        fn status(status: u8, lengths: [Option<usize>; 3]) -> Self {
+            Self {
+                status,
+                lengths,
+                fields: [Vec::new(), Vec::new(), Vec::new()],
+                expires_at_millis: 0,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct CallbackState {
+        steps: VecDeque<CallbackStep>,
+        capacities: Vec<[usize; 3]>,
+    }
+
+    thread_local! {
+        static CALLBACK_STATE: RefCell<CallbackState> = RefCell::new(CallbackState::default());
+    }
+
+    fn set_steps(steps: impl IntoIterator<Item = CallbackStep>) {
+        CALLBACK_STATE.with(|state| {
+            *state.borrow_mut() = CallbackState {
+                steps: steps.into_iter().collect(),
+                capacities: Vec::new(),
+            };
+        });
+    }
+
+    fn capacities() -> Vec<[usize; 3]> {
+        CALLBACK_STATE.with(|state| state.borrow().capacities.clone())
+    }
+
+    unsafe extern "C-unwind" fn scripted_callback(
+        _client_id: usize,
+        access_key_id_buf: *mut u8,
+        access_key_id_buf_len: usize,
+        access_key_id_len: *mut usize,
+        secret_access_key_buf: *mut u8,
+        secret_access_key_buf_len: usize,
+        secret_access_key_len: *mut usize,
+        session_token_buf: *mut u8,
+        session_token_buf_len: usize,
+        session_token_len: *mut usize,
+        expires_at_epoch_millis: *mut i64,
+    ) -> u8 {
+        let capacities = [
+            access_key_id_buf_len,
+            secret_access_key_buf_len,
+            session_token_buf_len,
+        ];
+        let step = CALLBACK_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.capacities.push(capacities);
+            state
+                .steps
+                .pop_front()
+                .expect("unexpected callback invocation")
+        });
+        let length_ptrs = [access_key_id_len, secret_access_key_len, session_token_len];
+        for (length, output) in step.lengths.iter().zip(length_ptrs) {
+            if let Some(length) = length {
+                unsafe { *output = *length };
+            }
+        }
+        unsafe { *expires_at_epoch_millis = step.expires_at_millis };
+
+        let buffer_ptrs = [access_key_id_buf, secret_access_key_buf, session_token_buf];
+        for ((field, buffer), capacity) in step.fields.iter().zip(buffer_ptrs).zip(capacities) {
+            if !field.is_empty() && field.len() <= capacity {
+                unsafe { std::ptr::copy_nonoverlapping(field.as_ptr(), buffer, field.len()) };
+            }
+        }
+        step.status
+    }
+
+    unsafe extern "C-unwind" fn panicking_callback(
+        _client_id: usize,
+        _access_key_id_buf: *mut u8,
+        _access_key_id_buf_len: usize,
+        _access_key_id_len: *mut usize,
+        _secret_access_key_buf: *mut u8,
+        _secret_access_key_buf_len: usize,
+        _secret_access_key_len: *mut usize,
+        _session_token_buf: *mut u8,
+        _session_token_buf_len: usize,
+        _session_token_len: *mut usize,
+        _expires_at_epoch_millis: *mut i64,
+    ) -> u8 {
+        panic!("Rust callback panic")
+    }
+
+    static BLOCKING_CALLBACK_ENTERED: AtomicBool = AtomicBool::new(false);
+    static BLOCKING_CALLBACK_RELEASED: AtomicBool = AtomicBool::new(false);
+    static BLOCKING_CALLBACK_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C-unwind" fn blocking_callback(
+        _client_id: usize,
+        access_key_id_buf: *mut u8,
+        access_key_id_buf_len: usize,
+        access_key_id_len: *mut usize,
+        secret_access_key_buf: *mut u8,
+        secret_access_key_buf_len: usize,
+        secret_access_key_len: *mut usize,
+        _session_token_buf: *mut u8,
+        _session_token_buf_len: usize,
+        session_token_len: *mut usize,
+        expires_at_epoch_millis: *mut i64,
+    ) -> u8 {
+        BLOCKING_CALLBACK_CALLS.fetch_add(1, Ordering::SeqCst);
+        BLOCKING_CALLBACK_ENTERED.store(true, Ordering::Release);
+        while !BLOCKING_CALLBACK_RELEASED.load(Ordering::Acquire) {
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+
+        let access = b"access";
+        let secret = b"secret";
+        if access.len() > access_key_id_buf_len || secret.len() > secret_access_key_buf_len {
+            return CREDENTIAL_CALLBACK_FAILURE;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(access.as_ptr(), access_key_id_buf, access.len());
+            std::ptr::copy_nonoverlapping(secret.as_ptr(), secret_access_key_buf, secret.len());
+            *access_key_id_len = access.len();
+            *secret_access_key_len = secret.len();
+            *session_token_len = 0;
+            *expires_at_epoch_millis = 0;
+        }
+        CREDENTIAL_CALLBACK_SUCCESS
+    }
+
+    fn provider(callback: NonNullCredentialProviderCallback) -> FFICredentialsProvider {
+        FFICredentialsProvider {
+            callback,
+            client_id: 42,
+            invocation_in_progress: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn call_scripted() -> Result<FFICredentials, glide_core::iam::GlideIAMError> {
+        provider(scripted_callback).call()
+    }
+
+    #[test]
+    fn single_flight_fails_fast_recovers_and_is_isolated_per_provider() {
+        const CONTENDERS: usize = 8;
+        BLOCKING_CALLBACK_ENTERED.store(false, Ordering::Release);
+        BLOCKING_CALLBACK_RELEASED.store(false, Ordering::Release);
+        BLOCKING_CALLBACK_CALLS.store(0, Ordering::SeqCst);
+
+        let contended_provider = Arc::new(provider(blocking_callback));
+        let start = Arc::new(std::sync::Barrier::new(CONTENDERS + 1));
+        let (results_tx, results_rx) = std::sync::mpsc::channel();
+        let mut threads = Vec::new();
+        for _ in 0..CONTENDERS {
+            let provider = Arc::clone(&contended_provider);
+            let start = Arc::clone(&start);
+            let results_tx = results_tx.clone();
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                results_tx.send(provider.call()).unwrap();
+            }));
+        }
+        drop(results_tx);
+        start.wait();
+
+        let entered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !BLOCKING_CALLBACK_ENTERED.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < entered_deadline,
+                "no contender entered the callback"
+            );
+            std::thread::yield_now();
+        }
+        for _ in 0..CONTENDERS - 1 {
+            let error = results_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("contending provider call did not fail fast")
+                .expect_err("only one logical fetch may enter the callback");
+            assert!(error.to_string().contains("still running"), "{error}");
+        }
+        assert_eq!(BLOCKING_CALLBACK_CALLS.load(Ordering::SeqCst), 1);
+
+        BLOCKING_CALLBACK_RELEASED.store(true, Ordering::Release);
+        let credentials = results_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("admitted callback did not finish after release")
+            .expect("admitted callback should succeed");
+        assert_eq!(credentials.0, "access");
+        assert_eq!(credentials.1, "secret");
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        // The RAII guard releases admission after the actual callback returns.
+        contended_provider
+            .call()
+            .expect("the next logical fetch should be admitted");
+        assert_eq!(BLOCKING_CALLBACK_CALLS.load(Ordering::SeqCst), 2);
+
+        // Distinct direct clients/providers own distinct gates and can enter concurrently.
+        BLOCKING_CALLBACK_ENTERED.store(false, Ordering::Release);
+        BLOCKING_CALLBACK_RELEASED.store(false, Ordering::Release);
+        BLOCKING_CALLBACK_CALLS.store(0, Ordering::SeqCst);
+        let first = Arc::new(provider(blocking_callback));
+        let second = Arc::new(provider(blocking_callback));
+        let first_thread = std::thread::spawn(move || first.call());
+        let second_thread = std::thread::spawn(move || second.call());
+        let entered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while BLOCKING_CALLBACK_CALLS.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < entered_deadline,
+                "separate providers did not enter concurrently"
+            );
+            std::thread::yield_now();
+        }
+        BLOCKING_CALLBACK_RELEASED.store(true, Ordering::Release);
+        first_thread.join().unwrap().unwrap();
+        second_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn success_under_initial_capacity() {
+        set_steps([CallbackStep::success(
+            b"access".to_vec(),
+            b"secret".to_vec(),
+            b"token".to_vec(),
+        )]);
+
+        let credentials = call_scripted().expect("callback should succeed");
+
+        assert_eq!(credentials.0, "access");
+        assert_eq!(credentials.1, "secret");
+        assert_eq!(credentials.2.as_deref(), Some("token"));
+        assert_eq!(capacities(), vec![[INITIAL_CREDENTIAL_BUFFER_SIZE; 3]]);
+    }
+
+    #[test]
+    fn success_at_exact_initial_capacity() {
+        let access_key = vec![b'a'; INITIAL_CREDENTIAL_BUFFER_SIZE];
+        let secret_key = vec![b'b'; INITIAL_CREDENTIAL_BUFFER_SIZE];
+        let session_token = vec![b'c'; INITIAL_CREDENTIAL_BUFFER_SIZE];
+        set_steps([CallbackStep::success(
+            access_key.clone(),
+            secret_key.clone(),
+            session_token.clone(),
+        )]);
+
+        let credentials = call_scripted().expect("exact-capacity callback should succeed");
+
+        assert_eq!(credentials.0.as_bytes(), access_key);
+        assert_eq!(credentials.1.as_bytes(), secret_key);
+        assert_eq!(
+            credentials.2.as_deref().map(str::as_bytes),
+            Some(&*session_token)
+        );
+        assert_eq!(capacities().len(), 1);
+    }
+
+    #[test]
+    fn buffer_too_small_retries_with_full_caps_and_accepts_changed_larger_result() {
+        let first_required = [3000, 2500, 2200];
+        let access_key = vec![b'd'; 4000];
+        let secret_key = vec![b'e'; 3500];
+        let session_token = vec![b'f'; 3000];
+        set_steps([
+            CallbackStep::status(
+                CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                first_required.map(Some),
+            ),
+            CallbackStep::success(
+                access_key.clone(),
+                secret_key.clone(),
+                session_token.clone(),
+            ),
+        ]);
+
+        let credentials = call_scripted().expect("changed retry credentials should succeed");
+
+        assert_eq!(credentials.0.as_bytes(), access_key);
+        assert_eq!(credentials.1.as_bytes(), secret_key);
+        assert_eq!(
+            credentials.2.as_deref().map(str::as_bytes),
+            Some(&*session_token)
+        );
+        assert_eq!(
+            capacities(),
+            vec![
+                [INITIAL_CREDENTIAL_BUFFER_SIZE; 3],
+                [ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE; 3],
+            ]
+        );
+    }
+
+    #[test]
+    fn buffer_contents_from_buffer_too_small_status_are_ignored() {
+        let mut resize = CallbackStep::status(
+            CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+            [Some(3000), Some(6), Some(0)],
+        );
+        resize.fields = [vec![0xff; 8], vec![0xff; 6], Vec::new()];
+        set_steps([
+            resize,
+            CallbackStep::success(b"a".repeat(3000), b"secret".to_vec(), Vec::new()),
+        ]);
+
+        let credentials = call_scripted().expect("retry output should replace status-2 bytes");
+
+        assert_eq!(credentials.0, "a".repeat(3000));
+        assert_eq!(credentials.1, "secret");
+        assert_eq!(credentials.2, None);
+    }
+
+    #[test]
+    fn buffer_too_small_requires_lengths_for_all_three_fields() {
+        for missing in 0..3 {
+            let mut lengths = [Some(3000), Some(6), Some(0)];
+            lengths[missing] = None;
+            set_steps([CallbackStep::status(
+                CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                lengths,
+            )]);
+
+            let error = call_scripted().expect_err("an omitted required length must fail");
+
+            assert!(error.to_string().contains("all three required lengths"));
+            assert_eq!(capacities().len(), 1);
+        }
+    }
+
+    #[test]
+    fn empty_session_token_is_optional_and_nonpositive_expiry_is_none() {
+        let mut step = CallbackStep::success(b"access".to_vec(), b"secret".to_vec(), Vec::new());
+        step.expires_at_millis = -1;
+        set_steps([step]);
+
+        let credentials = call_scripted().expect("optional fields should be accepted");
+
+        assert_eq!(credentials.2, None);
+        assert_eq!(credentials.3, None);
+    }
+
+    #[test]
+    fn failure_status_resets_admission_without_retrying_that_fetch() {
+        set_steps([
+            CallbackStep::status(CREDENTIAL_CALLBACK_FAILURE, [None; 3]),
+            CallbackStep::success(b"access".to_vec(), b"secret".to_vec(), Vec::new()),
+        ]);
+        let provider = provider(scripted_callback);
+
+        let error = provider.call().expect_err("failure status must fail");
+        assert!(error.to_string().contains("returned failure"));
+
+        let credentials = provider
+            .call()
+            .expect("a provider error must release admission for the next fetch");
+        assert_eq!(
+            (credentials.0.as_str(), credentials.1.as_str()),
+            ("access", "secret")
+        );
+        assert_eq!(capacities().len(), 2);
+    }
+
+    #[test]
+    fn unknown_status_is_rejected_without_retry() {
+        set_steps([CallbackStep::status(9, [None; 3])]);
+
+        let error = call_scripted().expect_err("unknown status must fail");
+
+        assert!(error.to_string().contains("unknown status 9"));
+        assert_eq!(capacities().len(), 1);
+    }
+
+    #[test]
+    fn malformed_buffer_too_small_is_rejected() {
+        let malformed = [
+            [Some(0), Some(6), Some(3000)],
+            [Some(6), Some(0), Some(3000)],
+            [Some(6), Some(6), Some(6)],
+        ];
+        for lengths in malformed {
+            set_steps([CallbackStep::status(
+                CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                lengths,
+            )]);
+
+            assert!(call_scripted().is_err());
+            assert_eq!(capacities().len(), 1);
+        }
+    }
+
+    #[test]
+    fn repeated_buffer_too_small_is_rejected_after_one_retry() {
+        set_steps([
+            CallbackStep::status(
+                CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                [Some(3000), Some(6), Some(0)],
+            ),
+            CallbackStep::status(
+                CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                [Some(4000), Some(6), Some(0)],
+            ),
+        ]);
+
+        let error = call_scripted().expect_err("a second resize request must fail");
+
+        assert!(error.to_string().contains("second resize"));
+        assert_eq!(capacities().len(), 2);
+    }
+
+    #[test]
+    fn retry_failure_and_unknown_status_are_controlled_errors() {
+        for (status, expected) in [
+            (CREDENTIAL_CALLBACK_FAILURE, "failure on retry"),
+            (9, "unknown status 9 on retry"),
+        ] {
+            set_steps([
+                CallbackStep::status(
+                    CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                    [Some(3000), Some(6), Some(0)],
+                ),
+                CallbackStep::status(status, [None; 3]),
+            ]);
+
+            let error = call_scripted().expect_err("retry status must fail");
+
+            assert!(error.to_string().contains(expected));
+            assert_eq!(capacities().len(), 2);
+        }
+    }
+
+    #[test]
+    fn retry_success_lengths_are_validated_independently() {
+        let malformed = [
+            [None, Some(6), Some(0)],
+            [Some(0), Some(6), Some(0)],
+            [
+                Some(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE + 1),
+                Some(6),
+                Some(0),
+            ],
+            [
+                Some(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE / 2 + 1),
+                Some(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE / 2),
+                Some(0),
+            ],
+        ];
+        for lengths in malformed {
+            set_steps([
+                CallbackStep::status(
+                    CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                    [Some(3000), Some(6), Some(0)],
+                ),
+                CallbackStep::status(CREDENTIAL_CALLBACK_SUCCESS, lengths),
+            ]);
+
+            assert!(call_scripted().is_err());
+            assert_eq!(capacities().len(), 2);
+        }
+    }
+
+    #[test]
+    fn resize_lengths_over_per_field_or_aggregate_cap_are_rejected() {
+        let over_cap = [
+            [
+                Some(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE + 1),
+                Some(6),
+                Some(0),
+            ],
+            [
+                Some(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE / 2 + 1),
+                Some(ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE / 2 + 1),
+                Some(0),
+            ],
+        ];
+        for lengths in over_cap {
+            set_steps([CallbackStep::status(
+                CREDENTIAL_CALLBACK_BUFFER_TOO_SMALL,
+                lengths,
+            )]);
+
+            assert!(call_scripted().is_err());
+            assert_eq!(capacities().len(), 1);
+        }
+    }
+
+    #[test]
+    fn success_length_larger_than_capacity_is_rejected_before_slicing() {
+        set_steps([CallbackStep::status(
+            CREDENTIAL_CALLBACK_SUCCESS,
+            [Some(INITIAL_CREDENTIAL_BUFFER_SIZE + 1), Some(6), Some(0)],
+        )]);
+
+        let error = call_scripted().expect_err("oversized success length must fail");
+
+        assert!(error.to_string().contains("exceeding buffer size"));
+    }
+
+    #[test]
+    fn invalid_utf8_in_any_field_is_rejected() {
+        let cases = [
+            [vec![0xff], b"secret".to_vec(), Vec::new()],
+            [b"access".to_vec(), vec![0xff], Vec::new()],
+            [b"access".to_vec(), b"secret".to_vec(), vec![0xff]],
+        ];
+        for [access_key, secret_key, session_token] in cases {
+            set_steps([CallbackStep::success(access_key, secret_key, session_token)]);
+
+            let error = call_scripted().expect_err("invalid UTF-8 must fail");
+
+            assert!(error.to_string().contains("Invalid UTF-8"));
+        }
+    }
+
+    #[test]
+    fn whitespace_only_required_fields_are_rejected() {
+        let cases = [
+            (b" \t\n".to_vec(), b"secret".to_vec()),
+            (b"access".to_vec(), b" \t\n".to_vec()),
+        ];
+        for (access_key, secret_key) in cases {
+            set_steps([CallbackStep::success(access_key, secret_key, Vec::new())]);
+
+            let error = call_scripted().expect_err("whitespace-only required field must fail");
+
+            assert!(error.to_string().contains("empty"));
+        }
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_preserved() {
+        set_steps([CallbackStep::success(
+            b" access ".to_vec(),
+            b"\tsecret\n".to_vec(),
+            b" token ".to_vec(),
+        )]);
+
+        let credentials = call_scripted().expect("nonempty whitespace-surrounded values are valid");
+
+        assert_eq!(credentials.0, " access ");
+        assert_eq!(credentials.1, "\tsecret\n");
+        assert_eq!(credentials.2.as_deref(), Some(" token "));
+    }
+
+    #[test]
+    fn huge_positive_expiry_does_not_panic() {
+        let mut step = CallbackStep::success(b"access".to_vec(), b"secret".to_vec(), Vec::new());
+        step.expires_at_millis = i64::MAX;
+        set_steps([step]);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call_scripted));
+
+        let credentials = result.expect("expiry conversion must not panic");
+        match credentials {
+            Ok(credentials) => assert!(credentials.3.is_some()),
+            Err(error) => assert!(error.to_string().contains("overflows SystemTime")),
+        }
+    }
+
+    #[test]
+    fn rust_callback_panic_is_controlled_and_resets_admission() {
+        let provider = provider(panicking_callback);
+
+        for _ in 0..2 {
+            let error = provider
+                .call()
+                .expect_err("Rust callback panic must be contained");
+            assert!(error.to_string().contains("callback panicked"), "{error}");
+        }
+    }
+}
+
 fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
     let w = Box::new(SharedPipeWriter {
         buffer: std::sync::Mutex::new(Vec::with_capacity(FRAME_SIZE * 64)),
@@ -834,12 +2034,9 @@ fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
                 }
                 let mut off = 0;
                 while off < data.len() {
+                    let write_len = pipe_write_len(data.len() - off);
                     let w = unsafe {
-                        libc::write(
-                            fd,
-                            data[off..].as_ptr() as *const libc::c_void,
-                            data.len() - off,
-                        )
+                        libc::write(fd, data[off..].as_ptr() as *const libc::c_void, write_len)
                     };
                     if w > 0 {
                         off += w as usize;
@@ -861,16 +2058,63 @@ fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
 }
 
 /// A `GlideClient` adapter.
+///
+/// The runtimes are `ManuallyDrop` so that [`Drop`] can choose how to tear them
+/// down: the last `Arc<ClientAdapter>` may be released from inside another
+/// tokio runtime (a pool task discarding a client), where a plain `Runtime` drop
+/// panics.
 pub struct ClientAdapter {
-    runtime: Runtime,
+    runtime: ManuallyDrop<Runtime>,
     pipe_client_id: std::sync::atomic::AtomicU64,
+    /// How an async client's push handler delivers pushes, fixed at creation.
+    async_push_delivery: AsyncPushDeliveryMode,
+    /// Provider callbacks may outlive their timeout and must not block runtime destruction.
+    has_external_blocking_provider: bool,
     /// Background runtime for spawned tasks (connection drivers, reconnection, cluster manager).
     /// Only used by sync clients with current_thread main runtime — tokio::spawn calls during
     /// client creation are directed here via _guard so they run independently of block_on.
     /// For async/multi_thread clients this is None since the main runtime handles everything.
-    background_runtime: Option<Runtime>,
+    background_runtime: ManuallyDrop<Option<Runtime>>,
     core: Arc<CommandExecutionCore>,
-    pubsub_callback: Arc<std::sync::RwLock<Option<PubSubCallback>>>,
+    pubsub_callback: Arc<std::sync::RwLock<PubSubCallback>>,
+    /// Set when the client has an address resolver, which then runs on the thread blocked in a
+    /// sync command; see [`CallerDispatch`].
+    caller_dispatch: Option<Arc<CallerDispatch>>,
+}
+
+impl Drop for ClientAdapter {
+    fn drop(&mut self) {
+        // SAFETY: each field is taken exactly once, here, and never read again.
+        let runtime = unsafe { ManuallyDrop::take(&mut self.runtime) };
+        let background_runtime = unsafe { ManuallyDrop::take(&mut self.background_runtime) };
+        if self.has_external_blocking_provider {
+            shutdown_external_provider_runtime(runtime);
+            if let Some(rt) = background_runtime {
+                shutdown_external_provider_runtime(rt);
+            }
+        } else {
+            shutdown_owned_runtime(runtime);
+            if let Some(rt) = background_runtime {
+                shutdown_owned_runtime(rt);
+            }
+        }
+    }
+}
+
+/// Dropping a `Runtime` blocks until its blocking pool drains, which tokio
+/// forbids from inside another runtime. `shutdown_background` releases it
+/// without that wait.
+fn shutdown_owned_runtime(rt: Runtime) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        rt.shutdown_background();
+    } else {
+        drop(rt);
+    }
+}
+
+/// A timed-out synchronous provider cannot be cancelled; detach its runtime so close is nonblocking.
+fn shutdown_external_provider_runtime(rt: Runtime) {
+    rt.shutdown_background();
 }
 
 struct CommandExecutionCore {
@@ -900,6 +2144,11 @@ impl ClientAdapter {
     where
         Fut: Future<Output = RedisResult<Value>> + Send + 'static,
     {
+        // Boxed first, so only a pointer moves through the frames below (`block_on_sync`,
+        // `block_on_worker`, the runtime's spawn) on the foreign caller's thread, whose stack can
+        // be 128 KiB (musl). A request future of a few KiB, such as one that awaits the unboxed
+        // `send_command`, moved by value through them overflows that stack in a debug build.
+        let request_future = Box::pin(request_future);
         match self.core.client_type {
             ClientType::AsyncClient {
                 success_callback,
@@ -966,22 +2215,59 @@ impl ClientAdapter {
                 std::ptr::null_mut()
             }
             ClientType::SyncClient => {
-                // Enter background runtime context inside the future so tokio::spawn
-                // calls within the command (e.g. reconnection, lazy subscribe) land
-                // on the background runtime where TCP I/O is registered.
-                // Note: block_on overrides any context entered before it, so the
-                // guard must be held inside the future being polled.
-                let bg = self
-                    .background_runtime
-                    .as_ref()
-                    .map(|rt| rt.handle().clone());
-                let result = self.runtime.block_on(async {
-                    let _guard = bg.as_ref().map(|h| h.enter());
-                    request_future.await
-                });
+                let result = self.block_on_sync(request_future).and_then(|result| result);
                 Self::handle_result(result, None, None, request_id, response_buf, false)
             }
         }
+    }
+
+    /// Blocks the calling thread until `future` finishes. Sync clients only.
+    ///
+    /// A lazy client connects inside its first command, so until it has connected the future
+    /// runs on the background worker, off the caller's stack. Otherwise the caller polls it.
+    /// Either way, a client with an address resolver runs the resolver on the caller meanwhile.
+    fn block_on_sync<F>(&self, future: F) -> RedisResult<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if CallerDispatch::is_pumping() {
+            return Err(reentrant_call_error());
+        }
+        let dispatch = self.caller_dispatch.as_deref();
+        if self.core.client.is_lazy()
+            && let Some(bg) = self.background_runtime.as_ref()
+        {
+            return block_on_worker(bg, dispatch, future).map_err(|err| {
+                RedisError::from((
+                    ErrorKind::ClientError,
+                    "Command task on the runtime worker failed",
+                    err,
+                ))
+            });
+        }
+        // Enter background runtime context inside the future so tokio::spawn
+        // calls within the command (e.g. reconnection, lazy subscribe) land
+        // on the background runtime where TCP I/O is registered.
+        // Note: block_on overrides any context entered before it, so the
+        // guard must be held inside the future being polled.
+        let bg = self
+            .background_runtime
+            .as_ref()
+            .map(|rt| rt.handle().clone());
+        Ok(match dispatch {
+            None => self.runtime.block_on(async {
+                let _guard = bg.as_ref().map(|h| h.enter());
+                future.await
+            }),
+            Some(dispatch) => {
+                let caller = dispatch.register();
+                self.runtime.block_on(async {
+                    let _guard = bg.as_ref().map(|h| h.enter());
+                    caller.pump(future).await
+                })
+            }
+        })
     }
 
     /// Handles the result of a command and returns a `CommandResult`.
@@ -1034,12 +2320,12 @@ impl ClientAdapter {
                                     Value::BulkString(data) => {
                                         resp.response_type = ResponseType::String;
                                         resp.string_value = data.as_ptr() as *mut c_char;
-                                        resp.string_value_len = data.len() as c_long;
+                                        resp.string_value_len = data.len() as i64;
                                     }
                                     Value::SimpleString(text) => {
                                         resp.response_type = ResponseType::String;
                                         resp.string_value = text.as_ptr() as *mut c_char;
-                                        resp.string_value_len = text.len() as c_long;
+                                        resp.string_value_len = text.len() as i64;
                                     }
                                     _ => unreachable!(),
                                 }
@@ -1316,17 +2602,18 @@ fn extract_pubsub_data(push_msg: &redis::PushInfo) -> Option<(Vec<u8>, Vec<u8>, 
 /// - Passes raw pointers that must remain valid for the callback duration
 /// - The caller must ensure client_adapter_ptr points to a valid ClientAdapter
 unsafe fn process_push_notification(
-    push_msg: redis::PushInfo,
-    pubsub_callback: PubSubCallback,
+    push_msg: &redis::PushInfo,
+    pubsub_callback: NonNullPubSubCallback,
     client_adapter_ptr: usize,
 ) {
-    let (message, channel, pattern) = if push_msg.kind == redis::PushKind::Disconnection {
-        (vec![], vec![], None)
-    } else {
-        let Some(data) = extract_pubsub_data(&push_msg) else {
-            return;
-        };
-        data
+    if push_msg.kind != redis::PushKind::Message
+        && push_msg.kind != redis::PushKind::PMessage
+        && push_msg.kind != redis::PushKind::SMessage
+    {
+        return;
+    }
+    let Some((message, channel, pattern)) = extract_pubsub_data(push_msg) else {
+        return;
     };
 
     let (message_ptr, message_len) = convert_vec_to_pointer(message);
@@ -1339,7 +2626,7 @@ unsafe fn process_push_notification(
     unsafe {
         pubsub_callback(
             client_adapter_ptr,
-            push_msg.kind.into(),
+            push_msg.kind.clone().into(),
             message_ptr,
             message_len,
             channel_ptr,
@@ -1364,15 +2651,524 @@ unsafe fn process_push_notification(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AsyncPushDeliveryMode {
+    Direct,
+    Pipe(u64),
+    Disabled,
+}
+
+fn async_push_delivery_mode(
+    pubsub_callback: PubSubCallback,
+    pipe_client_id: u64,
+) -> AsyncPushDeliveryMode {
+    if pubsub_callback.is_some() {
+        AsyncPushDeliveryMode::Direct
+    } else if pipe_client_id != 0 {
+        AsyncPushDeliveryMode::Pipe(pipe_client_id)
+    } else {
+        AsyncPushDeliveryMode::Disabled
+    }
+}
+
+/// Attempts one delivery using the mode captured when the client was created.
+/// Returns `false` only while a Python pipe client is waiting for pipe setup.
+fn dispatch_async_push_notification(
+    push_msg: &redis::PushInfo,
+    callback_store: &std::sync::RwLock<PubSubCallback>,
+    delivery_mode: AsyncPushDeliveryMode,
+    client_adapter_ptr: usize,
+    pipe: Option<&SharedPipeWriter>,
+) -> bool {
+    if (push_msg.kind == redis::PushKind::Message
+        || push_msg.kind == redis::PushKind::PMessage
+        || push_msg.kind == redis::PushKind::SMessage)
+        && let Ok(guard) = callback_store.read()
+        && let Some(callback) = *guard
+    {
+        unsafe {
+            process_push_notification(push_msg, callback, client_adapter_ptr);
+        }
+        return true;
+    }
+
+    match delivery_mode {
+        AsyncPushDeliveryMode::Pipe(pipe_client_id) => {
+            let Some(pipe) = pipe else {
+                return false;
+            };
+            if push_msg.kind == redis::PushKind::Disconnection {
+                let kind: i32 = PushKind::from(push_msg.kind.clone()) as i32;
+                pipe.push_pubsub_inline(pipe_client_id, kind, &[], &[], &[]);
+            } else if (push_msg.kind == redis::PushKind::Message
+                || push_msg.kind == redis::PushKind::PMessage
+                || push_msg.kind == redis::PushKind::SMessage)
+                && let Some((message, channel, pattern)) = extract_pubsub_data(push_msg)
+            {
+                let kind: i32 = PushKind::from(push_msg.kind.clone()) as i32;
+                let pattern = pattern.as_deref().unwrap_or(&[]);
+                let total_len = message.len() + channel.len() + pattern.len();
+                if total_len > MAX_INLINE_PUBSUB {
+                    pipe.push_pubsub_pointer(pipe_client_id, kind, &message, &channel, pattern);
+                } else {
+                    pipe.push_pubsub_inline(pipe_client_id, kind, &message, &channel, pattern);
+                }
+            }
+        }
+        AsyncPushDeliveryMode::Direct | AsyncPushDeliveryMode::Disabled => {}
+    }
+    true
+}
+
+/// Stack size of every runtime thread that runs a connect. It is exact: `RUST_MIN_STACK` in the
+/// host process neither shrinks nor grows these threads.
+const RUNTIME_THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
+
+/// Builds a multi-thread runtime whose threads have [`RUNTIME_THREAD_STACK_SIZE`] stacks.
+/// `worker_threads` of `None` keeps tokio's default worker count.
+#[allow(clippy::disallowed_methods)] // the one place allowed to build a multi-thread runtime
+fn worker_runtime(name: &str, worker_threads: Option<usize>) -> std::io::Result<Runtime> {
+    let mut builder = Builder::new_multi_thread();
+    builder
+        .enable_all()
+        .thread_name(name)
+        .thread_stack_size(RUNTIME_THREAD_STACK_SIZE);
+    if let Some(count) = worker_threads {
+        builder.worker_threads(count);
+    }
+    builder.build()
+}
+
+/// Runs `future` on a worker thread of `rt` and blocks the caller until it finishes.
+///
+/// Foreign callers choose the calling thread, and its stack can be too small for a connect:
+/// musl gives non-main threads 128 KiB, while a TLS cluster connect needs more. Runtimes built
+/// by [`worker_runtime`] give their workers [`RUNTIME_THREAD_STACK_SIZE`]. A panic in `future`
+/// resumes on the caller, as if the caller had polled it. With a `dispatch`, the caller runs the
+/// callbacks the worker hands it while it waits.
+fn block_on_worker<F>(
+    rt: &Runtime,
+    dispatch: Option<&CallerDispatch>,
+    future: F,
+) -> Result<F::Output, String>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    assert!(
+        rt.handle().runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread,
+        "block_on_worker needs worker threads; current_thread polls on the caller"
+    );
+    let joined = match dispatch {
+        None => rt.block_on(rt.spawn(future)),
+        Some(dispatch) => {
+            // Registered before the spawn, so the worker never misses the caller.
+            let caller = dispatch.register();
+            rt.block_on(caller.pump(rt.spawn(future)))
+        }
+    };
+    match joined {
+        Ok(output) => Ok(output),
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+thread_local! {
+    /// Set while this thread is blocked in an FFI call and runs the callbacks handed to it.
+    static PUMPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A foreign callback a runtime thread hands to the FFI caller blocked on its work.
+type CallerJob = Box<dyn FnOnce() + Send>;
+
+/// Runs a client's foreign callbacks on the thread that called into the FFI.
+///
+/// While an FFI call blocks its caller on the client's work (creation, a sync command), the
+/// caller registers here and runs the callbacks the client's runtime threads hand it, until the
+/// work finishes. Some bindings can only run their code on that thread: PHP runs PHP code only
+/// on the request thread. With no caller blocked, a callback runs where it is raised.
+///
+/// There is one per client and nothing process-wide, so a forked child that creates a client
+/// starts with a fresh one.
+#[derive(Default)]
+struct CallerDispatch {
+    queue: std::sync::Mutex<CallerQueue>,
+    /// Wakes a blocked caller when a callback is queued for it.
+    queued: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct CallerQueue {
+    /// Callers blocked on the client and running its callbacks.
+    callers: usize,
+    jobs: std::collections::VecDeque<CallerJob>,
+}
+
+impl CallerDispatch {
+    /// Whether this thread is blocked in an FFI call and runs callbacks meanwhile. An FFI call
+    /// made on it now comes from one of those callbacks, and would wait on the call running it.
+    fn is_pumping() -> bool {
+        PUMPING.get()
+    }
+
+    /// Runs `f` on a caller blocked on the client if there is one, otherwise here, and returns
+    /// its result.
+    fn run<R, F>(&self, f: F) -> R
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        if Self::is_pumping() {
+            // This thread is a blocked caller, polling the work itself.
+            return f();
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut queue = self.lock();
+            if queue.callers == 0 {
+                drop(queue);
+                return f();
+            }
+            queue.jobs.push_back(Box::new(move || {
+                let _ = reply_tx.send(f());
+            }));
+        }
+        self.queued.notify_one();
+        // A caller leaving runs what is still queued, so every queued job runs.
+        reply_rx
+            .recv()
+            .expect("the caller running this callback unwound")
+    }
+
+    /// Registers the calling thread as blocked on the client until the returned guard drops.
+    fn register(&self) -> BlockedCaller<'_> {
+        self.lock().callers += 1;
+        BlockedCaller {
+            dispatch: self,
+            _pumping: PumpingMark {
+                was_pumping: PUMPING.replace(true),
+            },
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CallerQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn run_queued(&self) {
+        let jobs = std::mem::take(&mut self.lock().jobs);
+        jobs.into_iter().for_each(|job| job());
+    }
+}
+
+/// A caller registered with a [`CallerDispatch`]. Dropping it unregisters the caller and runs
+/// the callbacks still queued, so none waits for a caller that has left.
+struct BlockedCaller<'a> {
+    dispatch: &'a CallerDispatch,
+    /// Dropped after the queue is drained, so the drain still counts as pumping.
+    _pumping: PumpingMark,
+}
+
+/// Restores [`PUMPING`] when dropped, also when a callback unwinds.
+struct PumpingMark {
+    was_pumping: bool,
+}
+
+impl Drop for PumpingMark {
+    fn drop(&mut self) {
+        PUMPING.set(self.was_pumping);
+    }
+}
+
+impl BlockedCaller<'_> {
+    /// Awaits `future`, running the callbacks handed to this caller meanwhile.
+    async fn pump<F: Future>(&self, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut queued = std::pin::pin!(self.dispatch.queued.notified());
+        std::future::poll_fn(|cx| {
+            while queued.as_mut().poll(cx).is_ready() {
+                self.dispatch.run_queued();
+                queued.set(self.dispatch.queued.notified());
+            }
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+}
+
+impl Drop for BlockedCaller<'_> {
+    fn drop(&mut self) {
+        let jobs = {
+            let mut queue = self.dispatch.lock();
+            queue.callers -= 1;
+            std::mem::take(&mut queue.jobs)
+        };
+        // Still marked as pumping, so a callback run here cannot call back in either.
+        jobs.into_iter().for_each(|job| job());
+    }
+}
+
+/// The error for an FFI call made from inside a callback that a blocked caller is running.
+const REENTRANT_CALL: &str = "GLIDE cannot be called from inside an address resolver callback";
+
+fn reentrant_call_error() -> RedisError {
+    RedisError::from((ErrorKind::ClientError, REENTRANT_CALL))
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests_block_on_worker {
+    use super::*;
+
+    fn runtime() -> Runtime {
+        worker_runtime("test worker", Some(1)).unwrap()
+    }
+
+    #[test]
+    fn runs_the_future_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let polled_on = block_on_worker(&runtime(), None, async { std::thread::current().id() });
+        assert_ne!(polled_on.unwrap(), caller);
+    }
+
+    /// Raises a callback on a new thread. The receiver gets the thread it was raised on and the
+    /// thread it ran on.
+    fn raise_on_another_thread(
+        dispatch: &Arc<CallerDispatch>,
+    ) -> std::sync::mpsc::Receiver<(std::thread::ThreadId, std::thread::ThreadId)> {
+        let (sent, received) = std::sync::mpsc::channel();
+        let dispatch = dispatch.clone();
+        std::thread::spawn(move || {
+            let ran_on = dispatch.run(|| std::thread::current().id());
+            let _ = sent.send((std::thread::current().id(), ran_on));
+        });
+        received
+    }
+
+    /// Waits for `received` with a deadline, so a callback that never returns fails the test
+    /// instead of hanging it.
+    fn within_deadline<T>(received: &std::sync::mpsc::Receiver<T>) -> T {
+        received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the callback did not return in time")
+    }
+
+    #[test]
+    fn a_callback_raised_after_its_caller_left_runs_where_it_is_raised() {
+        let dispatch = Arc::new(CallerDispatch::default());
+        drop(dispatch.register());
+        let (raised_on, ran_on) = within_deadline(&raise_on_another_thread(&dispatch));
+        assert_eq!(ran_on, raised_on);
+    }
+
+    #[test]
+    fn a_callback_raised_on_the_blocked_caller_runs_inline() {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dispatch = CallerDispatch::default();
+            let _caller = dispatch.register();
+            let ran_on = dispatch.run(|| std::thread::current().id());
+            let _ = sent.send((std::thread::current().id(), ran_on));
+        });
+        let (caller, ran_on) = within_deadline(&received);
+        assert_eq!(ran_on, caller);
+    }
+
+    /// Waits until another thread has queued a callback on `dispatch`.
+    fn wait_until_queued(dispatch: &CallerDispatch) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while dispatch.lock().jobs.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the callback was never queued"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_callback_queued_as_its_caller_leaves_runs_on_that_caller() {
+        let dispatch = Arc::new(CallerDispatch::default());
+        let caller = dispatch.register();
+        let ran = raise_on_another_thread(&dispatch);
+        wait_until_queued(&dispatch);
+        drop(caller);
+        let (_, ran_on) = within_deadline(&ran);
+        assert_eq!(ran_on, std::thread::current().id());
+    }
+
+    #[test]
+    fn a_caller_whose_last_callback_unwinds_stops_pumping() {
+        let dispatch = CallerDispatch::default();
+        let caller = dispatch.register();
+        std::thread::scope(|scope| {
+            let raiser = scope.spawn(|| dispatch.run(|| panic!("the resolver panicked")));
+            wait_until_queued(&dispatch);
+            let left = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(caller)));
+            assert!(left.is_err(), "the callback did not run as the caller left");
+            assert!(!CallerDispatch::is_pumping());
+            assert!(raiser.join().is_err(), "the raiser missed the unwind");
+        });
+    }
+
+    #[test]
+    fn creating_a_client_from_a_callback_on_the_blocked_caller_fails() {
+        let dispatch = Arc::new(CallerDispatch::default());
+        let in_task = dispatch.clone();
+        let error = block_on_worker(&runtime(), Some(&dispatch), async move {
+            in_task.run(|| {
+                create_client_internal(&[], ClientType::SyncClient, None, None, None, 0, 0)
+                    .err()
+                    .map(|error| error.message)
+            })
+        })
+        .unwrap();
+        assert_eq!(error.as_deref(), Some(REENTRANT_CALL));
+    }
+
+    /// A lazy sync client: creating it connects nowhere.
+    #[cfg(feature = "pool-support")]
+    fn lazy_sync_client() -> *const c_void {
+        let mut request = connection_request::ConnectionRequest::new();
+        request.lazy_connect = true;
+        let mut address = connection_request::NodeAddress::new();
+        address.host = "127.0.0.1".into();
+        address.port = 1;
+        request.addresses.push(address);
+        let bytes = request.write_to_bytes().unwrap();
+        create_client_internal(&bytes, ClientType::SyncClient, None, None, None, 0, 0)
+            .unwrap_or_else(|error| panic!("{}", error.message))
+            .cast()
+    }
+
+    #[cfg(feature = "pool-support")]
+    unsafe fn blocking_command(client: *const c_void) -> *mut CommandResult {
+        let args = [b"key".as_slice(), b"0".as_slice()];
+        let ptrs = args.map(|arg| arg.as_ptr() as usize);
+        let lens = args.map(|arg| arg.len() as c_ulong);
+        unsafe {
+            command(
+                client,
+                0,
+                RequestType::BLPop,
+                2,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        }
+    }
+
+    #[cfg(feature = "pool-support")]
+    unsafe fn script(client: *const c_void) -> *mut CommandResult {
+        let hash = c"0000000000000000000000000000000000000000";
+        unsafe {
+            invoke_script(
+                client,
+                0,
+                hash.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        }
+    }
+
+    #[cfg(feature = "pool-support")]
+    unsafe fn empty_batch(client: *const c_void) -> *mut CommandResult {
+        let info = BatchInfo {
+            cmd_count: 0,
+            cmds: std::ptr::NonNull::dangling().as_ptr(),
+            is_atomic: false,
+        };
+        unsafe { batch(client, 0, &info, false, std::ptr::null(), 0) }
+    }
+
+    /// A pooled client marks a blocking call in flight before dispatching it. A call rejected
+    /// on the blocked caller must clear that mark, or the pool discards the client on release.
+    #[cfg(feature = "pool-support")]
+    #[rstest::rstest]
+    #[case::command(blocking_command)]
+    #[case::script(script)]
+    #[case::batch(empty_batch)]
+    fn a_rejected_call_clears_its_pooled_blocking_mark(
+        #[case] call: unsafe fn(*const c_void) -> *mut CommandResult,
+    ) {
+        let client = lazy_sync_client();
+        let client_id = client as u64;
+        crate::pool_ffi::get_pool_adapter_map().insert(client as usize, (u64::MAX, client_id));
+        let blocking = Arc::new(AtomicU32::new(0));
+        glide_core::pool::register_blocking_flag(client_id, blocking.clone());
+
+        let dispatch = CallerDispatch::default();
+        let caller = dispatch.register();
+        let result = unsafe { call(client) };
+        drop(caller);
+
+        let error = unsafe {
+            assert!(!result.is_null() && !(*result).command_error.is_null());
+            let message = CStr::from_ptr((*(*result).command_error).command_error_message)
+                .to_string_lossy()
+                .into_owned();
+            free_command_result(result);
+            message
+        };
+        glide_core::pool::unregister_blocking_flag(client_id);
+        crate::pool_ffi::get_pool_adapter_map().remove(&(client as usize));
+        unsafe { close_client(client) };
+        assert!(error.contains(REENTRANT_CALL), "unexpected error: {error}");
+        assert_eq!(blocking.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_panic_resumes_on_the_caller_with_its_payload() {
+        let rt = runtime();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_worker(&rt, None, async {
+                std::panic::panic_any("connect panicked")
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"connect panicked"));
+    }
+}
+
+/// `client_id` is passed to the address resolver and credential provider callbacks.
+/// `pipe_client_id` routes an async client's results and pushes through the async pipe; 0 opts out.
 fn create_client_internal(
     connection_request_bytes: &[u8],
     client_type: ClientType,
-    pubsub_callback: Option<PubSubCallback>,
-    address_resolver: Option<AddressResolverCallback>,
+    pubsub_callback: PubSubCallback,
+    address_resolver: AddressResolverCallback,
+    credential_provider: Option<NonNullCredentialProviderCallback>,
     client_id: usize,
-) -> Result<*const ClientAdapter, String> {
+    pipe_client_id: u64,
+) -> Result<*const ClientAdapter, CreateClientError> {
+    // Checked before any runtime is built: dropping one here would panic.
+    if CallerDispatch::is_pumping() {
+        return Err(REENTRANT_CALL.to_string().into());
+    }
     let request = connection_request::ConnectionRequest::parse_from_bytes(connection_request_bytes)
         .map_err(|err| err.to_string())?;
+    if request.credential_provider_key.is_some() {
+        return Err(if credential_provider.is_some() {
+            "Direct C FFI clients cannot mix the credential_provider callback with the unsupported credential_provider_key protobuf field".to_string()
+        } else {
+            "The credential_provider_key protobuf field is not supported by direct C FFI clients; pass a credential_provider callback instead".to_string()
+        }
+        .into());
+    }
+    let has_external_blocking_provider = credential_provider.is_some();
     let runtime = match &client_type {
         ClientType::SyncClient => {
             // current_thread runtime: block_on drives the reactor directly on the
@@ -1396,15 +3192,10 @@ fn create_client_internal(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1)
                 .max(1);
-            Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(worker_threads)
-                .thread_name("Valkey-GLIDE thread")
-                .build()
-                .map_err(|err| {
-                    let redis_error: redis::RedisError = err.into();
-                    errors::error_message(&redis_error)
-                })?
+            worker_runtime("Valkey-GLIDE thread", Some(worker_threads)).map_err(|err| {
+                let redis_error: redis::RedisError = err.into();
+                errors::error_message(&redis_error)
+            })?
         }
     };
 
@@ -1414,21 +3205,17 @@ fn create_client_internal(
     // current_thread runtime which only polls tasks inside block_on.
     let background_runtime = match &client_type {
         ClientType::SyncClient => Some(
-            Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(1)
-                .thread_name("Valkey-GLIDE background")
-                .build()
-                .map_err(|err| {
-                    let redis_error: redis::RedisError = err.into();
-                    errors::error_message(&redis_error)
-                })?,
+            worker_runtime("Valkey-GLIDE background", Some(1)).map_err(|err| {
+                let redis_error: redis::RedisError = err.into();
+                errors::error_message(&redis_error)
+            })?,
         ),
         _ => None,
     };
 
     // Always create push channels to support dynamic pubsub
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let caller_dispatch = address_resolver.map(|_| Arc::new(CallerDispatch::default()));
 
     let client = {
         // Create the client on the background runtime so all TCP I/O and spawned
@@ -1436,18 +3223,73 @@ fn create_client_internal(
         // The current_thread runtime is only used for block_on in the command path.
         let create_rt = background_runtime.as_ref().unwrap_or(&runtime);
         let mut connection_request = ConnectionRequest::from(request);
+        if has_external_blocking_provider
+            && connection_request
+                .authentication_info
+                .as_ref()
+                .and_then(|auth_info| auth_info.iam_config.as_ref())
+                .is_none()
+        {
+            return Err(
+                "A credential_provider callback was supplied but the connection request contains no IAM configuration"
+                    .to_string()
+                    .into(),
+            );
+        }
 
         // Set the address resolver if provided
-        if let Some(resolver_callback) = address_resolver {
-            connection_request.address_resolver = Some(Arc::new(FFIAddressResolver {
-                callback: resolver_callback,
-                client_id,
+        if let (Some(resolver_callback), Some(dispatch)) = (address_resolver, &caller_dispatch) {
+            connection_request.address_resolver = Some(Arc::new(DispatchedResolver {
+                resolver: FFIAddressResolver {
+                    callback: resolver_callback,
+                    client_id,
+                },
+                dispatch: dispatch.clone(),
             }));
         }
 
-        create_rt
-            .block_on(GlideClient::new(connection_request, Some(push_tx)))
-            .map_err(|err| err.to_string())?
+        if let Some(callback) = credential_provider {
+            let provider = FFICredentialsProvider {
+                callback,
+                client_id,
+                invocation_in_progress: Arc::new(AtomicBool::new(false)),
+            };
+            connection_request
+                .authentication_info
+                .as_mut()
+                .and_then(|auth_info| auth_info.iam_config.as_mut())
+                .expect("credential provider IAM configuration was validated above")
+                .credentials_provider = Some(Arc::new(move || provider.call()));
+        }
+
+        block_on_worker(
+            create_rt,
+            caller_dispatch.as_deref(),
+            GlideClient::new(connection_request, Some(push_tx)),
+        )
+        .map_err(CreateClientError::from)
+        .and_then(|client| {
+            client.map_err(|err| CreateClientError {
+                error_type: if err.is_configuration() {
+                    ConnectionErrorType::Configuration
+                } else {
+                    ConnectionErrorType::Unspecified
+                },
+                message: err.to_string(),
+            })
+        })
+    };
+    let client = match client {
+        Ok(client) => client,
+        Err(error) => {
+            if has_external_blocking_provider {
+                shutdown_external_provider_runtime(runtime);
+                if let Some(rt) = background_runtime {
+                    shutdown_external_provider_runtime(rt);
+                }
+            }
+            return Err(error);
+        }
     };
 
     // Create the client adapter that will be returned and used as conn_ptr
@@ -1458,11 +3300,14 @@ fn create_client_internal(
     });
     let pubsub_callback_store = Arc::new(std::sync::RwLock::new(pubsub_callback));
     let client_adapter = Arc::new(ClientAdapter {
-        runtime,
-        pipe_client_id: std::sync::atomic::AtomicU64::new(client_id as u64),
-        background_runtime,
+        runtime: ManuallyDrop::new(runtime),
+        pipe_client_id: std::sync::atomic::AtomicU64::new(pipe_client_id),
+        async_push_delivery: async_push_delivery_mode(pubsub_callback, pipe_client_id),
+        has_external_blocking_provider,
+        background_runtime: ManuallyDrop::new(background_runtime),
         core,
         pubsub_callback: pubsub_callback_store.clone(),
+        caller_dispatch,
     });
     let client_adapter_ptr = Arc::as_ptr(&client_adapter).addr();
 
@@ -1473,7 +3318,7 @@ fn create_client_internal(
         .as_ref()
         .unwrap_or(&client_adapter.runtime);
     let callback_store = pubsub_callback_store.clone();
-    let pipe_cid = client_id as u64;
+    let async_push_delivery = client_adapter.async_push_delivery;
     if is_sync {
         // Sync clients: direct callback (CFFI acquires GIL automatically).
         spawn_runtime.spawn(async move {
@@ -1485,52 +3330,25 @@ fn create_client_internal(
                     && let Some(callback) = *guard
                 {
                     unsafe {
-                        process_push_notification(push_msg, callback, client_adapter_ptr);
+                        process_push_notification(&push_msg, callback, client_adapter_ptr);
                     }
                 }
             }
         });
     } else {
-        // Async clients: route through ASYNC_PIPE.
         spawn_runtime.spawn(async move {
             while let Some(push_msg) = push_rx.recv().await {
-                if pipe_cid != 0 {
-                    // Wait for ASYNC_PIPE if not yet initialized (brief spin during startup)
-                    let w = loop {
-                        if let Some(w) = get_async_pipe() {
-                            break w;
-                        }
-                        std::hint::spin_loop();
-                    };
-                    if push_msg.kind == redis::PushKind::Disconnection {
-                        let kind: i32 = PushKind::from(push_msg.kind) as i32;
-                        w.push_pubsub_inline(pipe_cid, kind, &[], &[], &[]);
-                    } else if (push_msg.kind == redis::PushKind::Message
-                        || push_msg.kind == redis::PushKind::PMessage
-                        || push_msg.kind == redis::PushKind::SMessage)
-                        && let Some((message, channel, pattern)) = extract_pubsub_data(&push_msg)
-                    {
-                        let kind: i32 = PushKind::from(push_msg.kind) as i32;
-                        let pat_slice = pattern.as_deref().unwrap_or(&[]);
-                        let total_len = message.len() + channel.len() + pat_slice.len();
-                        if total_len > MAX_INLINE_PUBSUB {
-                            w.push_pubsub_pointer(pipe_cid, kind, &message, &channel, pat_slice);
-                        } else {
-                            w.push_pubsub_inline(pipe_cid, kind, &message, &channel, pat_slice);
-                        }
-                    }
-                    continue;
-                }
-                // Fallback: direct callback (Go/other languages)
-                if (push_msg.kind == redis::PushKind::Message
-                    || push_msg.kind == redis::PushKind::PMessage
-                    || push_msg.kind == redis::PushKind::SMessage)
-                    && let Ok(guard) = callback_store.read()
-                    && let Some(callback) = *guard
-                {
-                    unsafe {
-                        process_push_notification(push_msg, callback, client_adapter_ptr);
-                    }
+                // Python creates its pipe immediately after native construction.
+                // Retain this push and yield until that setup window closes rather
+                // than falling back to a callback or silently dropping it.
+                while !dispatch_async_push_notification(
+                    &push_msg,
+                    &callback_store,
+                    async_push_delivery,
+                    client_adapter_ptr,
+                    get_async_pipe(),
+                ) {
+                    tokio::task::yield_now().await;
                 }
             }
         });
@@ -1547,25 +3365,57 @@ fn create_client_internal(
     Ok(Arc::into_raw(client_adapter))
 }
 
-/// Creates a new `ClientAdapter` with a new `GlideClient` configured using a Protobuf `ConnectionRequest`.
+unsafe fn create_client_response(
+    connection_request_bytes: *const u8,
+    connection_request_len: usize,
+    client_type: *const ClientType,
+    pubsub_callback: PubSubCallback,
+    address_resolver: AddressResolverCallback,
+    client_id: usize,
+    credential_provider: CredentialProviderCallback,
+) -> *const ConnectionResponse {
+    assert!(!connection_request_bytes.is_null());
+    let request_bytes =
+        unsafe { std::slice::from_raw_parts(connection_request_bytes, connection_request_len) };
+    let client_type = unsafe { &*client_type };
+    connection_response(create_client_internal(
+        request_bytes,
+        client_type.clone(),
+        pubsub_callback,
+        address_resolver,
+        credential_provider,
+        client_id,
+        client_id as u64,
+    ))
+}
+
+/// Boxes a client creation result as the `ConnectionResponse` returned across the C ABI.
+fn connection_response(
+    result: Result<*const ClientAdapter, CreateClientError>,
+) -> *const ConnectionResponse {
+    let response = match result {
+        Err(err) => ConnectionResponse {
+            conn_ptr: std::ptr::null(),
+            connection_error_message: CString::into_raw(
+                CString::new(err.message).expect("Couldn't convert error message to CString"),
+            ),
+            connection_error_type: err.error_type,
+        },
+        Ok(client) => ConnectionResponse {
+            conn_ptr: client as *const c_void,
+            connection_error_message: std::ptr::null(),
+            connection_error_type: ConnectionErrorType::Unspecified,
+        },
+    };
+    Box::into_raw(Box::new(response))
+}
+
+/// Creates a direct client using the stable legacy six-argument C ABI.
 ///
-/// The returned `ConnectionResponse` will only be freed by calling [`free_connection_response`].
-///
-/// `connection_request_bytes` is an array of bytes that will be parsed into a Protobuf `ConnectionRequest` object.
-/// `connection_request_len` is the number of bytes in `connection_request_bytes`.
-/// `success_callback` is the callback that will be called when a command succeeds.
-/// `failure_callback` is the callback that will be called when a command fails.
-/// `pubsub_callback` is an optional callback for pubsub messages. Pass 0 (null) to create a client without pubsub support.
+/// This entrypoint never installs a custom credential provider.
 ///
 /// # Safety
-///
-/// * `connection_request_bytes` must point to `connection_request_len` consecutive properly initialized bytes. It must be a well-formed Protobuf `ConnectionRequest` object. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
-/// * `connection_request_len` must not be greater than the length of the connection request bytes array. It must also not be greater than the max value of a signed pointer-sized integer.
-/// * The `conn_ptr` pointer in the returned `ConnectionResponse` must live while the client is open/active and must be explicitly freed by calling [`close_client``].
-/// * The `connection_error_message` pointer in the returned `ConnectionResponse` must live until the returned `ConnectionResponse` pointer is passed to [`free_connection_response``].
-/// * Both the `success_callback` and `failure_callback` function pointers need to live while the client is open/active. The caller is responsible for freeing both callbacks.
-/// * If `pubsub_callback` is non-zero, it must be a valid function pointer that lives while the client is open/active.
-// TODO: Consider making this async
+/// The pointer and callback requirements of the original direct-client API apply.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn create_client(
     connection_request_bytes: *const u8,
@@ -1575,44 +3425,49 @@ pub unsafe extern "C-unwind" fn create_client(
     address_resolver: AddressResolverCallback,
     client_id: usize,
 ) -> *const ConnectionResponse {
-    assert!(!connection_request_bytes.is_null());
-    let request_bytes =
-        unsafe { std::slice::from_raw_parts(connection_request_bytes, connection_request_len) };
-    let client_type = unsafe { &*client_type };
+    unsafe {
+        create_client_response(
+            connection_request_bytes,
+            connection_request_len,
+            client_type,
+            pubsub_callback,
+            address_resolver,
+            client_id,
+            None,
+        )
+    }
+}
 
-    // Convert callback pointer to Option - 0 means no callback
-    let callback_opt = if pubsub_callback as usize == 0 {
-        None
-    } else {
-        Some(pubsub_callback)
-    };
-
-    // Convert address resolver pointer to Option - 0 means no resolver
-    let resolver_opt = if address_resolver as usize == 0 {
-        None
-    } else {
-        Some(address_resolver)
-    };
-
-    let response = match create_client_internal(
-        request_bytes,
-        client_type.clone(),
-        callback_opt,
-        resolver_opt,
-        client_id,
-    ) {
-        Err(err) => ConnectionResponse {
-            conn_ptr: std::ptr::null(),
-            connection_error_message: CString::into_raw(
-                CString::new(err).expect("Couldn't convert error message to CString"),
-            ),
-        },
-        Ok(client) => ConnectionResponse {
-            conn_ptr: client as *const c_void,
-            connection_error_message: std::ptr::null(),
-        },
-    };
-    Box::into_raw(Box::new(response))
+/// Creates a direct client with an optional custom IAM credential provider.
+///
+/// This additive ABI preserves the complete six-argument [`create_client`] prefix and appends the
+/// provider callback. A non-null provider requires IAM configuration and must satisfy the callback
+/// lifetime and buffer contracts documented by [`CredentialProviderCallback`].
+///
+/// # Safety
+/// The [`create_client`] safety contract applies. The provider must remain callable until all
+/// already-entered invocations return, including an invocation that times out and outlives close.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
+    connection_request_bytes: *const u8,
+    connection_request_len: usize,
+    client_type: *const ClientType,
+    pubsub_callback: PubSubCallback,
+    address_resolver: AddressResolverCallback,
+    client_id: usize,
+    credential_provider: CredentialProviderCallback,
+) -> *const ConnectionResponse {
+    unsafe {
+        create_client_response(
+            connection_request_bytes,
+            connection_request_len,
+            client_type,
+            pubsub_callback,
+            address_resolver,
+            client_id,
+            credential_provider,
+        )
+    }
 }
 
 /// Creates a new client from a URI string and optional JSON configuration.
@@ -1624,12 +3479,13 @@ pub unsafe extern "C-unwind" fn create_client(
 /// # Parameters
 ///
 /// * `uri_str`: A null-terminated C string containing the connection URI.
-///   Preferred format: `valkey://` (or `valkey+unix://` for Unix sockets) and `valkeys://` for TLS. `redis://`, `redis+unix://`, and `rediss://` are accepted for compatibility.
+///   Preferred format: `valkey://` (or `valkey+unix://` for Unix sockets) and `valkeys://` for TLS. `redis://`, `redis+unix://`, `unix://`, and `rediss://` are accepted for compatibility.
 ///   Examples:
 ///   - `valkey://localhost:6379`
 ///   - `valkeys://:password@example.com:6380/0`
 ///   - `valkey://user:pass@localhost:6379/1`
 ///   - `redis://localhost:6379` (Redis-compatible alias)
+///   - `valkey+unix:///run/valkey/valkey.sock?db=1&user=name&pass=secret` (Unix domain socket, standalone only)
 ///
 /// * `extra_options_json`: Optional null-terminated C string containing additional connection options as JSON.
 ///   Can be null if no extra options are needed. Supported options include:
@@ -1651,6 +3507,7 @@ pub unsafe extern "C-unwind" fn create_client(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
+///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)
@@ -1663,6 +3520,13 @@ pub unsafe extern "C-unwind" fn create_client(
 ///
 /// * `pubsub_callback`: Optional callback function for pub/sub messages (0 for none).
 ///
+/// * `client_id`: Passed to `credential_provider`. Allocate it with [`glide_allocate_client_id`]
+///   (cast to `usize`); pass 0 when there is no provider.
+///
+/// * `credential_provider`: Optional custom AWS credential provider. Pass `NULL` to use the default
+///   AWS credential chain. A non-null provider requires `iam_credentials` in `extra_options_json`
+///   and must satisfy the [`CredentialProviderCallback`] contract.
+///
 /// # Returns
 ///
 /// A pointer to a `ConnectionResponse`. The caller must call [`free_connection_response`] when done.
@@ -1671,11 +3535,11 @@ pub unsafe extern "C-unwind" fn create_client(
 ///
 /// ```c
 /// // Simple URI
-/// create_client_from_uri("valkey://localhost:6379", NULL, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", NULL, &client_type, 0, 0, NULL);
 ///
 /// // URI with basic options
 /// const char* basic_opts = "{\"request_timeout\": 5000, \"client_name\": \"myapp\"}";
-/// create_client_from_uri("valkey://localhost:6379", basic_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", basic_opts, &client_type, 0, 0, NULL);
 ///
 /// // URI with advanced options
 /// const char* advanced_opts = "{"
@@ -1689,7 +3553,7 @@ pub unsafe extern "C-unwind" fn create_client(
 ///     "},"
 ///     "\"client_az\": \"us-west-2a\""
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", advanced_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", advanced_opts, &client_type, 0, 0, NULL);
 ///
 /// // TLS with custom CA certificates
 /// const char* tls_opts = "{"
@@ -1697,7 +3561,7 @@ pub unsafe extern "C-unwind" fn create_client(
 ///     "\"client_cert\": \"-----BEGIN CERTIFICATE-----\\n...\","
 ///     "\"client_key\": \"-----BEGIN PRIVATE KEY-----\\n...\""
 /// "}";
-/// create_client_from_uri("valkeys://secure.example.com:6380", tls_opts, &client_type, 0);
+/// create_client_from_uri("valkeys://secure.example.com:6380", tls_opts, &client_type, 0, 0, NULL);
 ///
 /// // Compression and periodic checks
 /// const char* compression_opts = "{"
@@ -1711,7 +3575,7 @@ pub unsafe extern "C-unwind" fn create_client(
 ///         "\"manual_interval\": {\"duration_in_sec\": 30}"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", compression_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", compression_opts, &client_type, 0, 0, NULL);
 ///
 /// // AWS IAM authentication
 /// const char* iam_opts = "{"
@@ -1722,7 +3586,7 @@ pub unsafe extern "C-unwind" fn create_client(
 ///         "\"refresh_interval_seconds\": 900"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://my-cluster.aws.com:6379", iam_opts, &client_type, 0);
+/// create_client_from_uri("valkey://my-cluster.aws.com:6379", iam_opts, &client_type, 0, 0, NULL);
 ///
 /// // Pre-subscribe to pub/sub channels
 /// const char* pubsub_opts = "{"
@@ -1732,7 +3596,7 @@ pub unsafe extern "C-unwind" fn create_client(
 ///         "\"2\": [\"shard-channel\"]"      // Sharded
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", pubsub_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", pubsub_opts, &client_type, 0, 0, NULL);
 ///
 /// // Client-side caching
 /// const char* cache_opts = "{"
@@ -1743,7 +3607,7 @@ pub unsafe extern "C-unwind" fn create_client(
 ///         "\"enable_metrics\": true"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", cache_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", cache_opts, &client_type, 0, 0, NULL);
 /// ```
 ///
 /// # Safety
@@ -1752,63 +3616,38 @@ pub unsafe extern "C-unwind" fn create_client(
 /// * If `extra_options_json` is non-null, it must be a valid null-terminated C string containing valid JSON.
 /// * `client_type` must be a valid pointer to a `ClientType`.
 /// * If `pubsub_callback` is non-zero, it must be a valid function pointer that lives while the client is open/active.
+/// * If `credential_provider` is non-null, the [`CredentialProviderCallback`] safety contract applies.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn create_client_from_uri(
     uri_str: *const c_char,
     extra_options_json: *const c_char,
     client_type: *const ClientType,
     pubsub_callback: PubSubCallback,
+    client_id: usize,
+    credential_provider: CredentialProviderCallback,
 ) -> *const ConnectionResponse {
     assert!(!uri_str.is_null());
     let client_type = unsafe { &*client_type };
-
-    // Convert callback pointer to Option - 0 means no callback
-    let callback_opt = if pubsub_callback as usize == 0 {
-        None
-    } else {
-        Some(pubsub_callback)
-    };
-
-    let response = match create_client_from_uri_internal(uri_str, extra_options_json) {
-        Err(err) => ConnectionResponse {
-            conn_ptr: std::ptr::null(),
-            connection_error_message: CString::into_raw(
-                CString::new(err).expect("Couldn't convert error message to CString"),
-            ),
-        },
-        Ok(connection_request) => {
-            // Convert ConnectionRequest to protobuf bytes to reuse existing logic
-            let request_bytes = connection_request
+    let result = create_client_from_uri_internal(uri_str, extra_options_json)
+        .and_then(|request| {
+            // Serialize to protobuf bytes to reuse the protobuf client creation path.
+            request
                 .write_to_bytes()
-                .map_err(|err| format!("Failed to serialize connection request: {}", err));
-
-            match request_bytes {
-                Err(err) => ConnectionResponse {
-                    conn_ptr: std::ptr::null(),
-                    connection_error_message: CString::into_raw(
-                        CString::new(err).expect("Couldn't convert error message to CString"),
-                    ),
-                },
-                Ok(bytes) => {
-                    match create_client_internal(&bytes, client_type.clone(), callback_opt, None, 0)
-                    {
-                        Err(err) => ConnectionResponse {
-                            conn_ptr: std::ptr::null(),
-                            connection_error_message: CString::into_raw(
-                                CString::new(err)
-                                    .expect("Couldn't convert error message to CString"),
-                            ),
-                        },
-                        Ok(client) => ConnectionResponse {
-                            conn_ptr: client as *const c_void,
-                            connection_error_message: std::ptr::null(),
-                        },
-                    }
-                }
-            }
-        }
-    };
-    Box::into_raw(Box::new(response))
+                .map_err(|err| format!("Failed to serialize connection request: {err}"))
+        })
+        .map_err(CreateClientError::from)
+        .and_then(|bytes| {
+            create_client_internal(
+                &bytes,
+                client_type.clone(),
+                pubsub_callback,
+                None,
+                credential_provider,
+                client_id,
+                0, // URI clients never use the async pipe.
+            )
+        });
+    connection_response(result)
 }
 
 /// Normalizes Valkey URI schemes to their Redis equivalents understood by `parse_redis_url`.
@@ -1831,6 +3670,125 @@ fn parse_connection_url(input: &str) -> Option<url::Url> {
     redis::parse_redis_url(normalize_uri_scheme(input).as_ref())
 }
 
+fn decode_uri_str(encoded: &str, component: &str) -> Result<Option<String>, String> {
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    percent_encoding::percent_decode(encoded.as_bytes())
+        .decode_utf8()
+        .map(|decoded| Some(decoded.into_owned()))
+        .map_err(|_| format!("{component} in URI is not valid UTF-8"))
+}
+
+/// Fills in the address, credentials and database of a TCP connection URI.
+fn apply_tcp_uri(
+    url: &url::Url,
+    request: &mut connection_request::ConnectionRequest,
+) -> Result<(), String> {
+    // Extract host and port.
+    let host = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        Some(url::Host::Ipv4(addr)) => addr.to_string(),
+        Some(url::Host::Ipv6(addr)) => addr.to_string(),
+        None => return Err("URI missing host".to_string()),
+    };
+    let port = url.port().unwrap_or(6379) as u32;
+
+    let mut node_address = connection_request::NodeAddress::new();
+    node_address.host = host.into();
+    node_address.port = port;
+    request.addresses.push(node_address);
+
+    // `url` returns userinfo percent-encoded; decode it or AUTH fails on reserved chars (#6659)
+    let username = decode_uri_str(url.username(), "Username")?;
+    let password = decode_uri_str(url.password().unwrap_or_default(), "Password")?;
+    // Either part alone is valid: password-only uses the default user; username-only is for IAM.
+    if username.is_some() || password.is_some() {
+        let mut auth_info = connection_request::AuthenticationInfo::new();
+        auth_info.username = username.unwrap_or_default().into();
+        auth_info.password = password.unwrap_or_default().into();
+        request.authentication_info = ::protobuf::MessageField::some(auth_info);
+    }
+
+    // Extract database ID from path
+    if let Some(segments) = url.path_segments()
+        && let Some(db_str) = segments.into_iter().next()
+        && !db_str.is_empty()
+    {
+        let db_id = db_str
+            .parse::<u32>()
+            .map_err(|e| format!("Invalid database ID '{}': {}", db_str, e))?;
+        request.database_id = db_id;
+    }
+    Ok(())
+}
+
+/// Fills in the address, database and credentials of a Unix domain socket URI such as
+/// `valkey+unix:///run/valkey/valkey.sock?db=1&user=name&pass=secret`. Query values are
+/// percent-decoded like URI userinfo, so `+` stays `+`.
+fn apply_unix_socket_uri(
+    url: &url::Url,
+    request: &mut connection_request::ConnectionRequest,
+) -> Result<(), String> {
+    // Reject an authority instead of silently dropping its credentials.
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "Unix socket URI must pass credentials as `user` and `pass` query parameters"
+                .to_string(),
+        );
+    }
+    if url.host_str().is_some_and(|host| !host.is_empty()) {
+        return Err("Unix socket URI must not contain a host".to_string());
+    }
+    // An unencoded `#` in a query value would otherwise silently truncate it.
+    if url.fragment().is_some() {
+        return Err("Unix socket URI must not contain a fragment; encode `#` as `%23`".to_string());
+    }
+    let path = url
+        .to_file_path()
+        .map_err(|_| "Invalid Unix socket path in URI".to_string())?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| "Unix socket path in URI is not valid UTF-8".to_string())?;
+    let mut node_address = connection_request::NodeAddress::new();
+    node_address.unix_socket_path = Some(path.into());
+    request.addresses.push(node_address);
+
+    let (mut username, mut password) = (None, None);
+    for pair in url.query().unwrap_or_default().split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        // Errors never echo a key or value: a mistyped separator such as
+        // `?db=0?pass=secret` would put the password inside one.
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "db" => {
+                let db = decode_uri_str(value, "Query parameter `db`")?.unwrap_or_default();
+                request.database_id = db
+                    .parse::<u32>()
+                    .map_err(|e| format!("Invalid database ID in query parameter `db`: {e}"))?;
+            }
+            "user" => username = decode_uri_str(value, "Query parameter `user`")?,
+            "pass" => password = decode_uri_str(value, "Query parameter `pass`")?,
+            _ => {
+                return Err(
+                    "Unsupported query parameter in Unix socket URI; use `db`, `user` or `pass`"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    // As in TCP URIs, either part alone is valid.
+    if username.is_some() || password.is_some() {
+        let mut auth_info = connection_request::AuthenticationInfo::new();
+        auth_info.username = username.unwrap_or_default().into();
+        auth_info.password = password.unwrap_or_default().into();
+        request.authentication_info = ::protobuf::MessageField::some(auth_info);
+    }
+    Ok(())
+}
+
 /// Internal function to parse URI and JSON options into a ConnectionRequest protobuf message.
 fn create_client_from_uri_internal(
     uri_str: *const c_char,
@@ -1849,55 +3807,10 @@ fn create_client_from_uri_internal(
     // Build base ConnectionRequest from URI
     let mut request = connection_request::ConnectionRequest::new();
 
-    // Extract host and port.
-    let host = match url.host() {
-        Some(url::Host::Domain(domain)) => domain.to_string(),
-        Some(url::Host::Ipv4(addr)) => addr.to_string(),
-        Some(url::Host::Ipv6(addr)) => addr.to_string(),
-        None => return Err("URI missing host".to_string()),
-    };
-    let port = url.port().unwrap_or(6379) as u32;
-
-    let mut node_address = connection_request::NodeAddress::new();
-    node_address.host = host.into();
-    node_address.port = port;
-    request.addresses.push(node_address);
-
-    // Extract authentication. `url::Url::password()` / `::username()` return the
-    // *percent-encoded* substring per RFC 3986 §3.2.1; the caller is expected
-    // to decode. Forwarding the encoded form as-is causes AUTH to fail whenever
-    // the password contains reserved characters (@, :, /, ?, #, %, +, space,
-    // non-ASCII) — see valkey-glide/issues/6659. This mirrors the decode step
-    // redis-rs itself performs at glide-core/redis-rs/redis/src/connection.rs:370,379.
-    if let Some(password) = url.password() {
-        let mut auth_info = connection_request::AuthenticationInfo::new();
-        auth_info.password = percent_encoding::percent_decode(password.as_bytes())
-            .decode_utf8()
-            .map_err(|_| "Password in URI is not valid UTF-8".to_string())?
-            .into_owned()
-            .into();
-
-        // Handle username if present
-        if !url.username().is_empty() {
-            auth_info.username = percent_encoding::percent_decode(url.username().as_bytes())
-                .decode_utf8()
-                .map_err(|_| "Username in URI is not valid UTF-8".to_string())?
-                .into_owned()
-                .into();
-        }
-
-        request.authentication_info = ::protobuf::MessageField::some(auth_info);
-    }
-
-    // Extract database ID from path
-    if let Some(segments) = url.path_segments()
-        && let Some(db_str) = segments.into_iter().next()
-        && !db_str.is_empty()
-    {
-        let db_id = db_str
-            .parse::<u32>()
-            .map_err(|e| format!("Invalid database ID '{}': {}", db_str, e))?;
-        request.database_id = db_id;
+    if matches!(url.scheme(), "unix" | "redis+unix") {
+        apply_unix_socket_uri(&url, &mut request)?;
+    } else {
+        apply_tcp_uri(&url, &mut request)?;
     }
 
     // Set TLS mode based on scheme (valkeys:// is normalized to rediss:// before parsing)
@@ -1922,6 +3835,97 @@ fn create_client_from_uri_internal(
     }
 
     Ok(request)
+}
+
+#[cfg(test)]
+mod tests_pipe_client_id {
+    //! Only the protobuf entry points set a nonzero pipe ID.
+    use super::*;
+    use std::ffi::CString;
+
+    const CLIENT_ID: usize = 0x1234;
+
+    unsafe extern "C-unwind" fn ignore_success(_: usize, _: *const CommandResponse) {}
+
+    unsafe extern "C-unwind" fn ignore_failure(_: usize, _: *const c_char, _: RequestErrorType) {}
+
+    fn async_client() -> ClientType {
+        ClientType::AsyncClient {
+            success_callback: ignore_success,
+            failure_callback: ignore_failure,
+            allow_stack_response: false,
+        }
+    }
+
+    /// Returns the pipe ID and push delivery mode of the created client, then closes it.
+    unsafe fn pipe_routing(response: *const ConnectionResponse) -> (u64, AsyncPushDeliveryMode) {
+        unsafe {
+            let adapter = (*response).conn_ptr as *const ClientAdapter;
+            assert!(
+                !adapter.is_null(),
+                "{:?}",
+                CStr::from_ptr((*response).connection_error_message)
+            );
+            let routing = (
+                (*adapter).pipe_client_id.load(Ordering::Relaxed),
+                (*adapter).async_push_delivery,
+            );
+            close_client((*response).conn_ptr);
+            free_connection_response(response as *mut ConnectionResponse);
+            routing
+        }
+    }
+
+    #[test]
+    fn uri_client_never_uses_the_async_pipe() {
+        let uri = CString::new("valkey://127.0.0.1:1").unwrap();
+        let options = CString::new(r#"{"lazy_connect": true}"#).unwrap();
+        let client_type = async_client();
+        let response = unsafe {
+            create_client_from_uri(
+                uri.as_ptr(),
+                options.as_ptr(),
+                &client_type,
+                None,
+                CLIENT_ID,
+                None,
+            )
+        };
+        assert_eq!(
+            unsafe { pipe_routing(response) },
+            (0, AsyncPushDeliveryMode::Disabled)
+        );
+    }
+
+    #[test]
+    fn protobuf_client_uses_its_client_id_as_pipe_id() {
+        let mut request = connection_request::ConnectionRequest::new();
+        request.lazy_connect = true;
+        let mut address = connection_request::NodeAddress::new();
+        address.host = "127.0.0.1".into();
+        address.port = 1;
+        request.addresses.push(address);
+        let request = request.write_to_bytes().unwrap();
+        let client_type = async_client();
+        let response = unsafe {
+            create_client_with_credential_provider(
+                request.as_ptr(),
+                request.len(),
+                &client_type,
+                None,
+                None,
+                CLIENT_ID,
+                None,
+            )
+        };
+        assert_eq!(
+            unsafe { pipe_routing(response) },
+            (
+                CLIENT_ID as u64,
+                AsyncPushDeliveryMode::Pipe(CLIENT_ID as u64)
+            )
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2073,6 +4077,253 @@ mod tests_create_client_from_uri_internal {
             .expect_err("expected missing-host error");
         assert!(err.contains("URI missing host"), "unexpected error: {err}");
     }
+
+    fn parse_uri_with_options(
+        uri: &str,
+        options_json: &str,
+    ) -> Result<connection_request::ConnectionRequest, String> {
+        let c_uri = CString::new(uri).unwrap();
+        let c_options = CString::new(options_json).unwrap();
+        create_client_from_uri_internal(c_uri.as_ptr(), c_options.as_ptr())
+    }
+
+    fn iam_options_json(refresh_interval_seconds: &str) -> String {
+        format!(
+            r#"{{"iam_credentials": {{"cluster_name": "my-cluster", "region": "us-east-1", "service_type": "ELASTICACHE", "refresh_interval_seconds": {refresh_interval_seconds}}}}}"#
+        )
+    }
+
+    #[test]
+    fn search_coordinator_option_defaults_off_and_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        assert!(!request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": true}"#).unwrap();
+        assert!(request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": false}"#).unwrap();
+        assert!(!request.search_coordinator);
+    }
+
+    #[test]
+    fn search_coordinator_option_rejects_non_boolean() {
+        let mut request = connection_request::ConnectionRequest::new();
+        let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
+            .expect_err("expected type error");
+        assert!(
+            err.contains("search_coordinator must be a boolean"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn username_only_uri_keeps_username() {
+        let req = parse_uri("redis://iam-user@127.0.0.1:6379");
+        let auth = req.authentication_info.as_ref().expect("auth info missing");
+        assert_eq!(&*auth.username, "iam-user");
+        assert_eq!(&*auth.password, "");
+    }
+
+    #[test]
+    fn percent_encoded_username_only_is_decoded() {
+        let req = parse_uri("redis://us%3Aer@127.0.0.1:6379");
+        let auth = req.authentication_info.as_ref().expect("auth info missing");
+        assert_eq!(&*auth.username, "us:er");
+        assert_eq!(&*auth.password, "");
+    }
+
+    #[test]
+    fn invalid_utf8_in_username_only_returns_error() {
+        let c_uri = CString::new("redis://%C3%28@127.0.0.1:6379").unwrap();
+        let err = create_client_from_uri_internal(c_uri.as_ptr(), std::ptr::null())
+            .expect_err("expected UTF-8 error");
+        assert!(
+            err.contains("Username in URI is not valid UTF-8"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_password_keeps_username() {
+        let req = parse_uri("redis://user:@127.0.0.1:6379");
+        let auth = req.authentication_info.as_ref().expect("auth info missing");
+        assert_eq!(&*auth.username, "user");
+        assert_eq!(&*auth.password, "");
+    }
+
+    #[test]
+    fn uri_without_userinfo_has_no_authentication_info() {
+        let req = parse_uri("redis://127.0.0.1:6379");
+        assert!(req.authentication_info.is_none());
+    }
+
+    #[test]
+    fn username_only_uri_with_iam_credentials_sets_both() {
+        let req =
+            parse_uri_with_options("redis://iam-user@127.0.0.1:6379", &iam_options_json("300"))
+                .unwrap_or_else(|e| panic!("failed to parse: {e}"));
+        let auth = req.authentication_info.as_ref().expect("auth info missing");
+        assert_eq!(&*auth.username, "iam-user");
+        assert_eq!(&*auth.password, "");
+        let iam = auth
+            .iam_credentials
+            .as_ref()
+            .expect("iam credentials missing");
+        assert_eq!(&*iam.cluster_name, "my-cluster");
+        assert_eq!(&*iam.region, "us-east-1");
+        assert_eq!(iam.refresh_interval_seconds, Some(300));
+    }
+
+    #[test]
+    fn zero_refresh_interval_is_preserved_for_core_validation() {
+        let req = parse_uri_with_options("redis://iam-user@127.0.0.1:6379", &iam_options_json("0"))
+            .unwrap_or_else(|e| panic!("failed to parse: {e}"));
+        let iam = req
+            .authentication_info
+            .as_ref()
+            .and_then(|auth| auth.iam_credentials.as_ref())
+            .expect("iam credentials missing");
+        assert_eq!(iam.refresh_interval_seconds, Some(0));
+    }
+
+    #[test]
+    fn refresh_interval_above_u32_max_is_rejected() {
+        let err = parse_uri_with_options(
+            "redis://iam-user@127.0.0.1:6379",
+            &iam_options_json("4294967296"),
+        )
+        .expect_err("expected refresh interval error");
+        assert!(
+            err.contains("refresh_interval_seconds must be a positive integer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_uris_set_unix_socket_path() {
+        for uri in [
+            "valkey+unix:///run/valkey/valkey.sock",
+            "VALKEY+UNIX:///run/valkey/valkey.sock",
+            "redis+unix:///run/valkey/valkey.sock",
+            "unix:///run/valkey/valkey.sock",
+        ] {
+            let req = parse_uri(uri);
+            assert_eq!(req.addresses.len(), 1, "{uri}");
+            let addr = &req.addresses[0];
+            assert_eq!(
+                addr.unix_socket_path.as_deref(),
+                Some("/run/valkey/valkey.sock"),
+                "{uri}"
+            );
+            assert_eq!(&*addr.host, "", "{uri}");
+            assert_eq!(addr.port, 0, "{uri}");
+            assert_eq!(req.database_id, 0, "{uri}");
+            assert_eq!(
+                req.tls_mode.enum_value_or_default(),
+                connection_request::TlsMode::NoTls,
+                "{uri}"
+            );
+            assert!(req.authentication_info.is_none(), "{uri}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_uri_reads_db_and_credentials_from_query() {
+        // Same query parameters as redis-rs's Unix socket URLs.
+        let req = parse_uri("valkey+unix:///tmp/valkey.sock?db=2&user=alice&pass=s%40cret");
+        assert_eq!(
+            req.addresses[0].unix_socket_path.as_deref(),
+            Some("/tmp/valkey.sock")
+        );
+        assert_eq!(req.database_id, 2);
+        let auth = req.authentication_info.as_ref().expect("auth info missing");
+        assert_eq!(&*auth.username, "alice");
+        assert_eq!(&*auth.password, "s@cret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_uri_username_only_keeps_username() {
+        let req = parse_uri("valkey+unix:///tmp/valkey.sock?user=iam-user");
+        let auth = req.authentication_info.as_ref().expect("auth info missing");
+        assert_eq!(&*auth.username, "iam-user");
+        assert_eq!(&*auth.password, "");
+    }
+
+    #[cfg(unix)]
+    fn unix_uri_error(uri: &str) -> String {
+        let c_uri = CString::new(uri).unwrap();
+        create_client_from_uri_internal(c_uri.as_ptr(), std::ptr::null())
+            .expect_err(&format!("expected {uri} to be rejected"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_uri_percent_decodes_path_and_credentials() {
+        // `+` stays literal in query values, as in URI userinfo; `%20` is a space.
+        let req = parse_uri("unix:///tmp/my%20dir/valkey.sock?pass=a+b%20c");
+        assert_eq!(
+            req.addresses[0].unix_socket_path.as_deref(),
+            Some("/tmp/my dir/valkey.sock")
+        );
+        let auth = req.authentication_info.as_ref().expect("auth info missing");
+        assert_eq!(&*auth.username, "");
+        assert_eq!(&*auth.password, "a+b c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_uri_rejects_invalid_forms() {
+        for (uri, expected) in [
+            (
+                "redis+unix://example.com/tmp/valkey.sock",
+                "must not contain a host",
+            ),
+            (
+                "redis+unix://localhost/tmp/valkey.sock",
+                "must not contain a host",
+            ),
+            (
+                "valkey+unix://alice:secret@localhost/tmp/valkey.sock",
+                "`user` and `pass` query parameters",
+            ),
+            ("unix:valkey.sock", "Invalid Unix socket path"),
+            (
+                "valkey+unix:///tmp/valkey.sock?database=1",
+                "Unsupported query parameter",
+            ),
+            ("valkey+unix:///tmp/valkey.sock?pass=%FF", "not valid UTF-8"),
+            (
+                "valkey+unix:///tmp/valkey.sock?db=abc",
+                "Invalid database ID",
+            ),
+            (
+                "valkey+unix:///tmp/valkey.sock?pass=ab#cd",
+                "must not contain a fragment",
+            ),
+        ] {
+            let err = unix_uri_error(uri);
+            assert!(err.contains(expected), "{uri}: unexpected error: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_uri_errors_do_not_echo_query_text() {
+        // A mistyped separator puts the password inside another key or value.
+        for uri in [
+            "valkey+unix:///tmp/valkey.sock?db=0?pass=hunter2",
+            "valkey+unix:///tmp/valkey.sock?db=0;pass=hunter2",
+            "valkey+unix:///tmp/valkey.sock?pass:hunter2",
+            "valkey+unix:///tmp/valkey.sock?pass:hunter2=%FF",
+        ] {
+            let err = unix_uri_error(uri);
+            assert!(
+                !err.contains("hunter2"),
+                "{uri}: error leaks the password: {err}"
+            );
+        }
+    }
 }
 
 fn is_known_connection_options_json_key(key: &str) -> bool {
@@ -2096,6 +4347,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "lib_name"
             | "tcp_nodelay"
             | "lazy_connect"
+            | "search_coordinator"
             | "read_only"
             | "node_discovery_mode"
             | "pubsub_reconciliation_interval_ms"
@@ -2356,6 +4608,14 @@ fn apply_json_options(
         request.lazy_connect = enabled;
     }
 
+    // Handle search_coordinator
+    if let Some(coordinator) = obj.get("search_coordinator") {
+        let enabled = coordinator
+            .as_bool()
+            .ok_or_else(|| "search_coordinator must be a boolean".to_string())?;
+        request.search_coordinator = enabled;
+    }
+
     // Handle read_only
     if let Some(read_only) = obj.get("read_only") {
         let enabled = read_only
@@ -2500,9 +4760,13 @@ fn apply_json_options(
         }
 
         if let Some(refresh_interval) = iam_obj.get("refresh_interval_seconds") {
-            let interval_val = refresh_interval.as_u64().ok_or_else(|| {
-                "iam_credentials.refresh_interval_seconds must be a positive integer".to_string()
-            })? as u32;
+            let interval_val = refresh_interval
+                .as_u64()
+                .and_then(|seconds| u32::try_from(seconds).ok()) // reject > u32::MAX
+                .ok_or_else(|| {
+                    "iam_credentials.refresh_interval_seconds must be a positive integer"
+                        .to_string()
+                })?;
             iam_creds.refresh_interval_seconds = Some(interval_val);
         }
 
@@ -2623,6 +4887,16 @@ fn apply_json_options(
 ///
 /// `client_adapter_ptr` is a pointer to a valid `GlideClient` returned in the `ConnectionResponse` from [`create_client`].
 ///
+/// With RDMA, this also revokes every region the client registered, as
+/// `rdma_close_regions` does, and only logs a region that fails to close. It
+/// does not free the regions: the caller still owns each one and frees it with
+/// `free_rdma_region`.
+///
+/// This is not a way to cancel a transfer, since it frees the client the
+/// transfer may still be using. To cancel one, call `rdma_close_regions` from
+/// another thread, and call this only once every `rdma_get` and `rdma_set` on
+/// the client has returned.
+///
 /// # Panics
 ///
 /// This function panics when called with a null `client_adapter_ptr`.
@@ -2633,6 +4907,8 @@ fn apply_json_options(
 /// * `close_client` must be called after `free_connection_response` has been called to avoid creating a dangling pointer in the `ConnectionResponse`.
 /// * `client_adapter_ptr` must be obtained from the `ConnectionResponse` returned from [`create_client`].
 /// * `client_adapter_ptr` must be valid until `close_client` is called.
+/// * No `rdma_get`, `rdma_set`, `register_rdma_region`, or `rdma_close_regions`
+///   call on the client may be running or start after this is called.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn close_client(client_adapter_ptr: *const c_void) {
     assert!(!client_adapter_ptr.is_null());
@@ -2641,8 +4917,22 @@ pub unsafe extern "C" fn close_client(client_adapter_ptr: *const c_void) {
     #[cfg(feature = "pool-support")]
     {
         let client_id = client_adapter_ptr as usize as u64;
-        glide_core::pool::get_client_scope_pools().remove(&client_id);
         glide_core::scope::unregister_client(client_id);
+    }
+
+    // Revoke RDMA regions so the server can no longer reach the caller's memory.
+    #[cfg(feature = "rdma")]
+    {
+        // SAFETY: the caller's reference is still held until the decrement below.
+        let adapter = unsafe { &*(client_adapter_ptr as *const ClientAdapter) };
+        if let Err(error) = adapter.core.client.close_rdma() {
+            glide_logger::log_error(
+                "close_client",
+                format!(
+                    "could not revoke every RDMA region, so a transfer may still be waiting: {error}"
+                ),
+            );
+        }
     }
 
     // This will bring the strong count down to 0 once all client requests are done.
@@ -2784,10 +5074,10 @@ unsafe fn convert_double_pointer_to_vec<'a>(
     result
 }
 
-fn convert_vec_to_pointer<T>(vec: Vec<T>) -> (*mut T, c_long) {
+fn convert_vec_to_pointer<T>(vec: Vec<T>) -> (*mut T, i64) {
     // into_boxed_slice guarantees capacity == len (unlike shrink_to_fit which is a hint).
     // This is critical because from_raw_parts later uses len as capacity for dealloc.
-    let len = vec.len() as c_long;
+    let len = vec.len() as i64;
     let ptr = Box::into_raw(vec.into_boxed_slice()) as *mut T;
     (ptr, len)
 }
@@ -2880,15 +5170,17 @@ impl ResponseArena {
     /// Accepts anything convertible to `Bytes`; `Vec<u8>` converts zero-copy.
     ///
     /// The returned pointer aliases the (possibly shared) `Bytes` buffer —
-    /// for zero-copy `BulkString`s that is the decoded network frame, shared
-    /// by every other slice of the same response and recycled through
-    /// `buf_pool` after release. It is therefore read-only and valid only
+    /// for zero-copy `BulkString`s that is the buffer the decoder took the
+    /// frame from: for most frames up to 4 KiB, the connection's read buffer
+    /// itself, shared with other responses decoded from it; otherwise a copy
+    /// of the frame (recycled through `buf_pool` after release above 4 KiB),
+    /// shared by every slice of that frame. It is therefore read-only and valid only
     /// until the arena releases its strings (`return_to_pool`); see the
     /// `CommandResponse::string_value` contract.
-    fn store_string(&mut self, data: impl Into<bytes::Bytes>) -> (*mut c_char, c_long) {
+    fn store_string(&mut self, data: impl Into<bytes::Bytes>) -> (*mut c_char, i64) {
         let data = data.into();
         let ptr = data.as_ptr() as *mut c_char;
-        let len = data.len() as c_long;
+        let len = data.len() as i64;
         self.strings.push(data);
         (ptr, len)
     }
@@ -2988,7 +5280,7 @@ impl ResponseArena {
                     self.build_into(ci, item, child_bufs)?;
                 }
                 self.nodes[idx].response_type = ResponseType::Array;
-                self.nodes[idx].array_value_len = child_count as c_long;
+                self.nodes[idx].array_value_len = child_count as i64;
                 self.nodes[idx].array_value = child_start as *mut CommandResponse;
             }
             Value::Map(map) => {
@@ -3009,7 +5301,7 @@ impl ResponseArena {
                     self.nodes[wrapper_start + i].map_value = vi as *mut CommandResponse;
                 }
                 self.nodes[idx].response_type = ResponseType::Map;
-                self.nodes[idx].array_value_len = num_entries as c_long;
+                self.nodes[idx].array_value_len = num_entries as i64;
                 self.nodes[idx].array_value = wrapper_start as *mut CommandResponse;
             }
             Value::Set(arr) => {
@@ -3023,12 +5315,23 @@ impl ResponseArena {
                     self.build_into(ci, item, &[])?;
                 }
                 self.nodes[idx].response_type = ResponseType::Sets;
-                self.nodes[idx].sets_value_len = child_count as c_long;
+                self.nodes[idx].sets_value_len = child_count as i64;
                 self.nodes[idx].sets_value = child_start as *mut CommandResponse;
             }
             Value::ServerError(server_error) => {
-                let msg = error_message(&server_error.into()).into_bytes();
+                let error = server_error.into();
+                let msg = error_message(&error).into_bytes();
                 let (ptr, len) = self.store_string(msg);
+                // Only a node that did not answer in time or that the client has
+                // no connection to is marked, so a nested error without partial
+                // results keeps `int_value` 0.
+                let error_type = errors::error_type(&error);
+                if matches!(
+                    error_type,
+                    RequestErrorType::Timeout | RequestErrorType::Disconnect
+                ) {
+                    self.nodes[idx].int_value = error_type as i64;
+                }
                 self.nodes[idx].response_type = ResponseType::Error;
                 self.nodes[idx].string_value = ptr;
                 self.nodes[idx].string_value_len = len;
@@ -3139,6 +5442,50 @@ mod tests_response_arena {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn error_nodes_carry_their_request_error_type() {
+        let value = Value::Array(vec![
+            redis::parse_redis_value(b"-EXECABORT aborted\r\n").unwrap(),
+            redis::parse_redis_value(b"-ERR boom\r\n").unwrap(),
+            // A server reply coded `Timeout` is not a client timeout.
+            redis::parse_redis_value(b"-Timeout limit was reached\r\n").unwrap(),
+            // A node that did not answer in a partial-results reply.
+            Value::ServerError(redis::ServerError::ExtensionError {
+                code: redis::TIMEOUT_ERROR_CODE.into(),
+                detail: Some("timed out".into()),
+            }),
+            // A node the client has no connection to.
+            Value::ServerError(redis::ServerError::from_error_keeping_kind(
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+            )),
+        ]);
+
+        let (root, arena_ptr) =
+            valkey_value_to_arena_response(value, &[]).expect("arena build failed");
+        unsafe {
+            let root = &*root;
+            // Only a client timeout or connection error is marked; other
+            // nested errors keep 0.
+            let expected = [
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Timeout,
+                RequestErrorType::Disconnect,
+            ];
+            for (i, error_type) in expected.into_iter().enumerate() {
+                let node = &*root.array_value.add(i);
+                assert!(matches!(node.response_type, ResponseType::Error));
+                // MIRI links a stub `glide_core::errors::error_type` that always
+                // returns `Unspecified`; the classification is only real here.
+                if !cfg!(miri) {
+                    assert_eq!(node.int_value, error_type as i64, "node {i}");
+                }
+            }
+            free_response_arena(arena_ptr);
+        }
+    }
 
     /// Owner for `Bytes::from_owner` that records when the allocation is
     /// released, so tests can observe whether a `Bytes` slice is still
@@ -3332,6 +5679,54 @@ pub unsafe extern "C-unwind" fn command(
     }
 }
 
+/// Same as [`command`], but a command sent to all nodes or all primaries whose
+/// reply is a map keyed by node address (such as `INFO`) returns an entry for
+/// every target node instead of failing on the first node error. A failed
+/// node's entry is an `Error` response whose `int_value` is `Timeout` if the
+/// node did not answer in time, `Disconnect` if the client lost its connection
+/// to the node or could not connect to it, and `Unspecified` otherwise. A node
+/// has not answered in time when it has not answered by the request timeout
+/// minus a margin of a tenth of it, kept between 2 ms and 100 ms (a quarter of
+/// it under 8 ms), and the call itself fails with a timeout if it has not
+/// finished by the request timeout plus the same margin. Node failures fail the
+/// call only when the client has no connection to any target node; otherwise
+/// every target node gets an entry, even when all of them fail. Other routes
+/// behave as with [`command`].
+///
+/// # Safety
+///
+/// Same contract as [`command`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn command_with_partial_results(
+    client_adapter_ptr: *const c_void,
+    request_id: usize,
+    command_type: RequestType,
+    arg_count: c_ulong,
+    args: *const usize,
+    args_len: *const c_ulong,
+    route_bytes: *const u8,
+    route_bytes_len: usize,
+    span_ptr: u64,
+) -> *mut CommandResult {
+    unsafe {
+        execute_command(
+            client_adapter_ptr,
+            request_id,
+            command_type,
+            arg_count,
+            args,
+            args_len,
+            RouteInput::ProtobufBytes {
+                route_bytes,
+                route_bytes_len,
+            },
+            None,
+            span_ptr,
+            true,
+        )
+    }
+}
+
 /// Where routing info came from across the FFI boundary: legacy protobuf
 /// bytes ([`command_with_buffer`]) or a [`RouteInfo`] C-struct
 /// ([`command_with_route_info`]).
@@ -3502,6 +5897,7 @@ unsafe fn execute_command(
     route_input: RouteInput,
     response_buffer: Option<ResponseBuffer>,
     span_ptr: u64,
+    allow_partial_results: bool,
 ) -> *mut CommandResult {
     let client_adapter = unsafe {
         // we increment the strong count to ensure that the client is not dropped just because we turned it into an Arc.
@@ -3581,6 +5977,7 @@ unsafe fn execute_command(
     if span_ptr != 0 {
         cmd.set_span(unsafe { get_unsafe_span_from_ptr(Some(span_ptr)) });
     }
+    cmd.set_allow_partial_results(allow_partial_results);
 
     if let Some(ref span) = cmd.span() {
         set_db_attributes(span, &cmd, &client_adapter.core.client);
@@ -3593,7 +5990,7 @@ unsafe fn execute_command(
         }
     };
 
-    // Inflight tracking is handled by send_command() via InflightRequestTracker on Cmd.
+    // Inflight tracking is handled by send_command(), which reserves its own slot.
     let mut client = client_adapter.core.client.clone();
 
     // Abandon monitor integration: for pool-borrowed clients refresh the inactivity
@@ -3605,27 +6002,41 @@ unsafe fn execute_command(
         .map(|entry| *entry.value())
         .and_then(|(pool_id, client_id)| {
             glide_core::pool::refresh_client_activity(pool_id, client_id);
-            if glide_core::client::is_blocking_command(&cmd)
-                && glide_core::pool::mark_client_blocking(pool_id, client_id, true)
-            {
-                Some((pool_id, client_id))
+            if glide_core::client::is_blocking_command(&cmd) {
+                // Increment is_blocking counter via pre-fetched Arc — no pool mutex (#6971).
+                glide_core::pool::get_blocking_flag(client_id).map(|arc| {
+                    arc.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    (pool_id, client_id, arc)
+                })
             } else {
                 None
             }
         });
     #[cfg(not(feature = "pool-support"))]
-    let blocking_flag: Option<(u64, u64)> = None;
+    let blocking_flag: Option<(u64, u64, std::sync::Arc<std::sync::atomic::AtomicU32>)> = None;
+    // Armed now and moved into the future, so the counter is decremented on every exit path,
+    // including a future dropped before its first poll (a call the client rejects).
+    #[cfg(feature = "pool-support")]
+    let unmark_guard = blocking_flag
+        .as_ref()
+        .map(|(_, _, arc)| UnmarkOnDrop(Some(arc.clone())));
 
     client_adapter.execute_request_with_buffer(
         request_id,
         async move {
-            let result = client.send_command(&mut cmd, routing_info).await;
-            // Unmark blocking after command completes
             #[cfg(feature = "pool-support")]
-            if let Some((pool_id, client_id)) = blocking_flag {
-                glide_core::pool::mark_client_blocking(pool_id, client_id, false);
+            let _unmark_guard = unmark_guard;
+            // No pool support — blocking flag guard not needed (blocking_flag is always None).
+            let result = client.send_command(&mut cmd, routing_info).await;
+            // Refresh activity BEFORE the UnmarkOnDrop guard fires so the abandon
+            // monitor never observes counter=0 with a stale borrowed_at.
+            // UnmarkOnDrop handles the counter decrement on all exit paths
+            // (normal completion, early return, task abort) — consistent with
+            // invoke_script and batch which use only the guard.
+            #[cfg(feature = "pool-support")]
+            if let Some((pool_id, client_id, _arc)) = blocking_flag {
+                glide_core::pool::refresh_client_activity(pool_id, client_id);
             }
-            let _ = blocking_flag; // suppress unused warning when pool-support disabled
             result
         },
         response_buffer,
@@ -3695,6 +6106,7 @@ unsafe fn execute_command_with_buffer(
             },
             response_buffer,
             span_ptr,
+            false,
         )
     }
 }
@@ -3907,6 +6319,8 @@ fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<RoutingInfo
         ))),
         Value::SlotIdRoute(slot_id_route) => Ok(Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
+                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
+                // slots.
                 slot_id_route.slot_id as u16,
                 get_slot_addr(&slot_id_route.slot_type)?,
             )),
@@ -4086,6 +6500,7 @@ pub unsafe extern "C-unwind" fn request_cluster_scan(
         ClusterScanArgs::builder().build()
     };
 
+    // TODO #7161: Update to use new glide_core::Client methods.
     let scan_state_cursor = if cursor_id.is_empty() || cursor_id == "0" {
         ScanStateRC::new()
     } else {
@@ -4410,27 +6825,50 @@ pub unsafe extern "C-unwind" fn invoke_script(
     if let Some((pool_id, client_id)) = script_pool_ids {
         glide_core::pool::refresh_client_activity(pool_id, client_id);
     }
+    // Pre-fetch the blocking Arc so script execution can set is_blocking lock-free (#6971).
+    #[cfg(feature = "pool-support")]
+    let script_blocking_arc =
+        script_pool_ids.and_then(|(_, client_id)| glide_core::pool::get_blocking_flag(client_id));
     #[cfg(not(feature = "pool-support"))]
     let script_pool_ids: Option<(u64, u64)> = None;
+    #[cfg(not(feature = "pool-support"))]
+    let script_blocking_arc: Option<std::sync::Arc<std::sync::atomic::AtomicU32>> = None;
+
+    // Increment the blocking counter BEFORE spawning — on the synchronous caller's thread — so the
+    // abandon monitor cannot observe a window where the task is in-flight but the counter
+    // is still 0 (#6971).
+    // Conservative: mark blocking for the full batch/script duration regardless
+    // of whether the payload contains a blocking command.
+    #[cfg(feature = "pool-support")]
+    if let Some(ref arc) = script_blocking_arc {
+        arc.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    // RAII guard: ensures is_blocking counter is decremented on every exit path: routing
+    // errors (get_route ?), normal completion, cancellation, or a future dropped before its
+    // first poll. Armed with the increment and moved into the future.
+    #[cfg(feature = "pool-support")]
+    let unmark_guard = UnmarkOnDrop(script_blocking_arc.clone());
 
     client_adapter.execute_request(request_id, async move {
-        // Mark as blocking for duration of script execution
         #[cfg(feature = "pool-support")]
-        if let Some((pool_id, client_id)) = script_pool_ids {
-            glide_core::pool::mark_client_blocking(pool_id, client_id, true);
-        }
+        let _unmark_guard = unmark_guard;
 
         let routing_info = get_route(route, None)?;
         let result = client
             .invoke_script(hash_str, &keys_vec, &args_vec, routing_info)
             .await;
 
-        // Unmark blocking after script completes
+        // Refresh activity timestamp so the abandon monitor does not
+        // reclaim this client immediately after a long blocking script.
+        // The RAII guard handles clearing the is_blocking flag on drop.
         #[cfg(feature = "pool-support")]
-        if let Some((pool_id, client_id)) = script_pool_ids {
-            glide_core::pool::mark_client_blocking(pool_id, client_id, false);
+        if script_blocking_arc.is_some()
+            && let Some((pool_id, client_id)) = script_pool_ids
+        {
+            glide_core::pool::refresh_client_activity(pool_id, client_id);
         }
         let _ = script_pool_ids;
+        let _ = script_blocking_arc;
 
         result
     })
@@ -4546,8 +6984,14 @@ pub unsafe extern "C" fn batch(
     if let Some((pool_id, client_id)) = batch_pool_ids {
         glide_core::pool::refresh_client_activity(pool_id, client_id);
     }
+    // Pre-fetch the blocking Arc so batch execution can set is_blocking lock-free (#6971).
+    #[cfg(feature = "pool-support")]
+    let batch_blocking_arc =
+        batch_pool_ids.and_then(|(_, client_id)| glide_core::pool::get_blocking_flag(client_id));
     #[cfg(not(feature = "pool-support"))]
     let batch_pool_ids: Option<(u64, u64)> = None;
+    #[cfg(not(feature = "pool-support"))]
+    let batch_blocking_arc: Option<std::sync::Arc<std::sync::atomic::AtomicU32>> = None;
 
     // Get compression manager for batch operations
     let compression_manager = client_adapter.core.client.compression_manager();
@@ -4577,12 +7021,24 @@ pub unsafe extern "C" fn batch(
 
     let (routing, timeout, pipeline_retry_strategy) = unsafe { get_pipeline_options(options_ptr) };
 
+    // Increment the blocking counter BEFORE spawning — on the synchronous caller's thread — so the
+    // abandon monitor cannot observe a window where the task is in-flight but the counter
+    // is still 0 (#6971).
+    // Conservative: mark blocking for the full batch/script duration regardless
+    // of whether the payload contains a blocking command.
+    #[cfg(feature = "pool-support")]
+    if let Some(ref arc) = batch_blocking_arc {
+        arc.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    // RAII guard: ensures is_blocking counter is decremented on every exit path: normal
+    // completion, decompression error, cancellation, or a future dropped before its first
+    // poll. Armed with the increment and moved into the future.
+    #[cfg(feature = "pool-support")]
+    let unmark_guard = UnmarkOnDrop(batch_blocking_arc.clone());
+
     client_adapter.execute_request(callback_index, async move {
-        // Mark as blocking for duration of batch execution
         #[cfg(feature = "pool-support")]
-        if let Some((pool_id, client_id)) = batch_pool_ids {
-            glide_core::pool::mark_client_blocking(pool_id, client_id, true);
-        }
+        let _unmark_guard = unmark_guard;
 
         let result = if pipeline.is_atomic() {
             client
@@ -4600,28 +7056,24 @@ pub unsafe extern "C" fn batch(
                 .await
         };
 
-        // Unmark blocking after batch completes
+        // Refresh activity timestamp so the abandon monitor does not
+        // reclaim this client immediately after a long blocking batch.
+        // The RAII guard handles clearing the is_blocking flag on drop.
         #[cfg(feature = "pool-support")]
-        if let Some((pool_id, client_id)) = batch_pool_ids {
-            glide_core::pool::mark_client_blocking(pool_id, client_id, false);
+        if batch_blocking_arc.is_some()
+            && let Some((pool_id, client_id)) = batch_pool_ids
+        {
+            glide_core::pool::refresh_client_activity(pool_id, client_id);
         }
         let _ = batch_pool_ids;
+        let _ = batch_blocking_arc;
 
-        // Process batch response for decompression if compression is enabled
-        match result {
-            Ok(value) => glide_core::compression::try_decompress_batch_response(
-                value,
-                compression_manager_for_decompression.as_deref(),
-            )
-            .map_err(|e| {
-                redis::RedisError::from((
-                    redis::ErrorKind::IoError,
-                    "Decompression error",
-                    e.to_string(),
-                ))
-            }),
-            Err(e) => Err(e),
-        }
+        let decompressed = glide_core::compression::try_decompress_batch_response(
+            result?,
+            compression_manager_for_decompression.as_deref(),
+            raise_on_error,
+        )?;
+        Ok(decompressed)
     })
 }
 
@@ -4664,6 +7116,8 @@ pub(crate) unsafe fn create_route(
         ))),
         RouteType::SlotId => Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
+                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
+                // slots.
                 route.slot_id as u16,
                 (&route.slot_type).into(),
             )),
@@ -4821,7 +7275,7 @@ fn extract_command_name(request_type: RequestType, context: &str) -> Option<Stri
     let cmd = match request_type.get_command() {
         Some(cmd) => cmd,
         None => {
-            logger_core::log_error(
+            glide_logger::log_error(
                 "ffi_otel",
                 format!("{context}: RequestType has no command available"),
             );
@@ -4835,7 +7289,7 @@ fn extract_command_name(request_type: RequestType, context: &str) -> Option<Stri
         Some(bytes) => match std::str::from_utf8(bytes.as_slice()) {
             Ok(name) => name.to_owned(),
             Err(e) => {
-                logger_core::log_error(
+                glide_logger::log_error(
                     "ffi_otel",
                     format!("{context}: Command bytes are not valid UTF-8: {e}"),
                 );
@@ -4847,7 +7301,7 @@ fn extract_command_name(request_type: RequestType, context: &str) -> Option<Stri
 
     // Validate command name length (reasonable limit to prevent abuse)
     if command_name.len() > 256 {
-        logger_core::log_error(
+        glide_logger::log_error(
             "ffi_otel",
             format!(
                 "{context}: Command name too long ({} chars), max 256",
@@ -4874,7 +7328,7 @@ pub extern "C" fn create_otel_span(request_type: RequestType) -> u64 {
     let ptr = Arc::into_raw(arc);
     let span_ptr = ptr as u64;
 
-    logger_core::log_debug(
+    glide_logger::log_debug(
         "ffi_otel",
         format!(
             "create_otel_span: Successfully created span '{command_name}' with pointer 0x{span_ptr:x}",
@@ -4895,7 +7349,7 @@ pub extern "C" fn create_batch_otel_span() -> u64 {
     let ptr = Arc::into_raw(arc);
     let span_ptr = ptr as u64;
 
-    logger_core::log_debug(
+    glide_logger::log_debug(
         "ffi_otel",
         format!(
             "create_batch_otel_span: Successfully created batch span with pointer 0x{span_ptr:x}",
@@ -4938,6 +7392,48 @@ unsafe fn required_c_str<'a>(ptr: *const c_char, field_name: &str) -> Result<&'a
         .map_err(|err| format!("{field_name} is not valid UTF-8: {err}"))
 }
 
+/// Validates a span name C string and returns it as a UTF-8 string slice.
+///
+/// # Safety
+/// * If `span_name` is not null, it must point to a valid, null-terminated C string.
+/// * The pointed-to memory must remain valid for the returned string slice lifetime.
+unsafe fn validate_span_name<'a>(span_name: *const c_char, context: &str) -> Option<&'a str> {
+    let name_str = match unsafe { required_c_str(span_name, "span_name") } {
+        Ok(value) => value,
+        Err(err) => {
+            glide_logger::log_error("ffi_otel", format!("{context}: {err}"));
+            return None;
+        }
+    };
+
+    // Validate string length (reasonable limit to prevent abuse)
+    // Note: Empty names are allowed as per test expectations
+    if name_str.len() > 256 {
+        glide_logger::log_error(
+            "ffi_otel",
+            format!(
+                "{context}: span_name too long ({} bytes), max 256",
+                name_str.len()
+            ),
+        );
+        return None;
+    }
+
+    // Validate string content (basic sanity check for control characters)
+    if name_str
+        .chars()
+        .any(|c| c.is_control() && c != '\t' && c != '\n' && c != '\r')
+    {
+        glide_logger::log_error(
+            "ffi_otel",
+            format!("{context}: span_name contains invalid control characters"),
+        );
+        return None;
+    }
+
+    Some(name_str)
+}
+
 fn span_to_ffi_pointer(span: GlideSpan) -> u64 {
     let arc = Arc::new(span);
     let ptr = Arc::into_raw(arc);
@@ -4955,7 +7451,7 @@ unsafe fn create_span_with_remote_context(
     let trace_id = match unsafe { required_c_str(trace_id, "trace_id") } {
         Ok(value) => value,
         Err(err) => {
-            logger_core::log_warn(
+            glide_logger::log_warn(
                 "ffi_otel",
                 format!("{function_name}: {err}. Creating independent span as fallback."),
             );
@@ -4966,7 +7462,7 @@ unsafe fn create_span_with_remote_context(
     let span_id = match unsafe { required_c_str(span_id, "span_id") } {
         Ok(value) => value,
         Err(err) => {
-            logger_core::log_warn(
+            glide_logger::log_warn(
                 "ffi_otel",
                 format!("{function_name}: {err}. Creating independent span as fallback."),
             );
@@ -4977,7 +7473,7 @@ unsafe fn create_span_with_remote_context(
     let trace_state = match unsafe { optional_c_str(trace_state, "trace_state") } {
         Ok(value) => value,
         Err(err) => {
-            logger_core::log_warn(
+            glide_logger::log_warn(
                 "ffi_otel",
                 format!("{function_name}: {err}. Creating independent span as fallback."),
             );
@@ -4994,7 +7490,7 @@ unsafe fn create_span_with_remote_context(
     ) {
         Ok(span) => span,
         Err(err) => {
-            logger_core::log_warn(
+            glide_logger::log_warn(
                 "ffi_otel",
                 format!(
                     "{function_name}: failed to create span with remote context: {err}. Creating independent span as fallback.",
@@ -5026,7 +7522,7 @@ pub unsafe extern "C" fn create_batch_otel_span_with_parent(parent_span_ptr: u64
 
     // Handle parent span pointer validation with graceful fallback
     if parent_span_ptr == 0 {
-        logger_core::log_warn(
+        glide_logger::log_warn(
             "ffi_otel",
             "create_batch_otel_span_with_parent: parent_span_ptr is null (0), creating independent batch span as fallback",
         );
@@ -5035,7 +7531,7 @@ pub unsafe extern "C" fn create_batch_otel_span_with_parent(parent_span_ptr: u64
         let arc = Arc::new(span);
         let ptr = Arc::into_raw(arc);
         let span_ptr = ptr as u64;
-        logger_core::log_debug(
+        glide_logger::log_debug(
             "ffi_otel",
             format!(
                 "create_batch_otel_span_with_parent: Created independent fallback batch span with pointer 0x{span_ptr:x}",
@@ -5051,7 +7547,7 @@ pub unsafe extern "C" fn create_batch_otel_span_with_parent(parent_span_ptr: u64
             match parent_span.add_span(command_name) {
                 Ok(child_span) => child_span,
                 Err(e) => {
-                    logger_core::log_warn(
+                    glide_logger::log_warn(
                         "ffi_otel",
                         format!(
                             "create_batch_otel_span_with_parent: Failed to create child batch span with parent 0x{parent_span_ptr:x}: {e}. Creating independent batch span as fallback.",
@@ -5063,7 +7559,7 @@ pub unsafe extern "C" fn create_batch_otel_span_with_parent(parent_span_ptr: u64
             }
         }
         Err(e) => {
-            logger_core::log_warn(
+            glide_logger::log_warn(
                 "ffi_otel",
                 format!(
                     "create_batch_otel_span_with_parent: Invalid parent span pointer 0x{parent_span_ptr:x}: {e}. Creating independent batch span as fallback.",
@@ -5079,7 +7575,7 @@ pub unsafe extern "C" fn create_batch_otel_span_with_parent(parent_span_ptr: u64
     let ptr = Arc::into_raw(arc);
     let span_ptr = ptr as u64;
 
-    logger_core::log_debug(
+    glide_logger::log_debug(
         "ffi_otel",
         format!(
             "create_batch_otel_span_with_parent: Successfully created batch span with parent 0x{parent_span_ptr:x}, child pointer 0x{span_ptr:x}",
@@ -5104,53 +7600,10 @@ pub unsafe extern "C" fn create_batch_otel_span_with_parent(parent_span_ptr: u64
 /// * The caller is responsible for eventually calling drop_otel_span with the returned pointer
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn create_named_otel_span(span_name: *const c_char) -> u64 {
-    // Validate input pointer
-    if span_name.is_null() {
-        logger_core::log_error(
-            "ffi_otel",
-            "create_named_otel_span: span_name pointer is null",
-        );
-        return 0;
-    }
-
-    // Convert C string to Rust string with safe error handling
-    let c_str = unsafe { CStr::from_ptr(span_name) };
-
-    let name_str = match c_str.to_str() {
-        Ok(s) => s,
-        Err(e) => {
-            logger_core::log_error(
-                "ffi_otel",
-                format!("create_named_otel_span: span_name is not valid UTF-8: {e}",),
-            );
-            return 0;
-        }
+    let name_str = match unsafe { validate_span_name(span_name, "create_named_otel_span") } {
+        Some(name) => name,
+        None => return 0,
     };
-
-    // Validate string length (reasonable limit to prevent abuse)
-    // Note: Empty names are allowed as per test expectations
-    if name_str.len() > 256 {
-        logger_core::log_error(
-            "ffi_otel",
-            format!(
-                "create_named_otel_span: span_name too long ({} chars), max 256",
-                name_str.len()
-            ),
-        );
-        return 0;
-    }
-
-    // Validate string content (basic sanity check for control characters)
-    if name_str
-        .chars()
-        .any(|c| c.is_control() && c != '\t' && c != '\n' && c != '\r')
-    {
-        logger_core::log_error(
-            "ffi_otel",
-            "create_named_otel_span: span_name contains invalid control characters",
-        );
-        return 0;
-    }
 
     // Create the named span using existing new_span method
     let span = GlideOpenTelemetry::new_span(name_str);
@@ -5158,7 +7611,7 @@ pub unsafe extern "C" fn create_named_otel_span(span_name: *const c_char) -> u64
     let ptr = Arc::into_raw(arc);
     let span_ptr = ptr as u64;
 
-    logger_core::log_debug(
+    glide_logger::log_debug(
         "ffi_otel",
         format!(
             "create_named_otel_span: Successfully created named span '{name_str}' with pointer 0x{span_ptr:x}",
@@ -5192,7 +7645,7 @@ pub unsafe extern "C" fn create_otel_span_with_parent(
 
     // Handle parent span pointer validation with graceful fallback
     if parent_span_ptr == 0 {
-        logger_core::log_warn(
+        glide_logger::log_warn(
             "ffi_otel",
             "create_otel_span_with_parent: parent_span_ptr is null (0), creating independent span as fallback",
         );
@@ -5201,7 +7654,7 @@ pub unsafe extern "C" fn create_otel_span_with_parent(
         let arc = Arc::new(span);
         let ptr = Arc::into_raw(arc);
         let span_ptr = ptr as u64;
-        logger_core::log_debug(
+        glide_logger::log_debug(
             "ffi_otel",
             format!(
                 "create_otel_span_with_parent: Created independent fallback span '{command_name}' with pointer 0x{span_ptr:x}",
@@ -5217,7 +7670,7 @@ pub unsafe extern "C" fn create_otel_span_with_parent(
             match parent_span.add_span(&command_name) {
                 Ok(child_span) => child_span,
                 Err(e) => {
-                    logger_core::log_warn(
+                    glide_logger::log_warn(
                         "ffi_otel",
                         format!(
                             "create_otel_span_with_parent: Failed to create child span '{command_name}' with parent 0x{parent_span_ptr:x}: {e}. Creating independent span as fallback.",
@@ -5229,7 +7682,7 @@ pub unsafe extern "C" fn create_otel_span_with_parent(
             }
         }
         Err(e) => {
-            logger_core::log_warn(
+            glide_logger::log_warn(
                 "ffi_otel",
                 format!(
                     "create_otel_span_with_parent: Invalid parent span pointer 0x{parent_span_ptr:x}: {e}. Creating independent span as fallback.",
@@ -5245,7 +7698,7 @@ pub unsafe extern "C" fn create_otel_span_with_parent(
     let ptr = Arc::into_raw(arc);
     let span_ptr = ptr as u64;
 
-    logger_core::log_debug(
+    glide_logger::log_debug(
         "ffi_otel",
         format!(
             "create_otel_span_with_parent: Successfully created span '{command_name}' with parent 0x{parent_span_ptr:x}, child pointer 0x{span_ptr:x}",
@@ -5286,6 +7739,44 @@ pub unsafe extern "C" fn create_otel_span_with_trace_context(
     }
 }
 
+/// Creates an OpenTelemetry span with a custom name as a child of a remote span context.
+/// Invalid remote context falls back to creating an independent span.
+/// Returns 0 if `span_name` is rejected.
+///
+/// This is the remote context counterpart of [`create_named_otel_span`], for callers that
+/// name spans themselves rather than deriving the name from a [`RequestType`].
+///
+/// # Safety
+/// * `span_name`, `trace_id`, `span_id`, and `trace_state` may be null.
+/// * Any non-null string pointer must point to a valid, null-terminated UTF-8 C string.
+/// * The caller is responsible for eventually calling [`drop_otel_span`] with the returned pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn create_named_otel_span_with_trace_context(
+    span_name: *const c_char,
+    trace_id: *const c_char,
+    span_id: *const c_char,
+    trace_flags: u8,
+    trace_state: *const c_char,
+) -> u64 {
+    let name_str =
+        match unsafe { validate_span_name(span_name, "create_named_otel_span_with_trace_context") }
+        {
+            Some(name) => name,
+            None => return 0,
+        };
+
+    unsafe {
+        create_span_with_remote_context(
+            name_str,
+            trace_id,
+            span_id,
+            trace_flags,
+            trace_state,
+            "create_named_otel_span_with_trace_context",
+        )
+    }
+}
+
 /// Creates an OpenTelemetry batch span as a child of a remote span context.
 /// Invalid remote context falls back to creating an independent batch span.
 ///
@@ -5321,13 +7812,13 @@ pub unsafe extern "C" fn create_batch_otel_span_with_trace_context(
 pub unsafe extern "C" fn drop_otel_span(span_ptr: u64) {
     // Validate span pointer
     if span_ptr == 0 {
-        logger_core::log_debug("ffi_otel", "drop_otel_span: Ignoring null span pointer (0)");
+        glide_logger::log_debug("ffi_otel", "drop_otel_span: Ignoring null span pointer (0)");
         return;
     }
 
     // Validate pointer alignment and bounds (basic safety checks)
     if !span_ptr.is_multiple_of(8) {
-        logger_core::log_error(
+        glide_logger::log_error(
             "ffi_otel",
             format!("drop_otel_span: Invalid span pointer - misaligned: 0x{span_ptr:x}",),
         );
@@ -5339,7 +7830,7 @@ pub unsafe extern "C" fn drop_otel_span(span_ptr: u64) {
     const MAX_VALID_ADDRESS: u64 = 0x7FFF_FFFF_FFFF_FFF8; // Max user space on most 64-bit systems
 
     if span_ptr < MIN_VALID_ADDRESS {
-        logger_core::log_error(
+        glide_logger::log_error(
             "ffi_otel",
             format!("drop_otel_span: Invalid span pointer - address too low: 0x{span_ptr:x}",),
         );
@@ -5347,7 +7838,7 @@ pub unsafe extern "C" fn drop_otel_span(span_ptr: u64) {
     }
 
     if span_ptr > MAX_VALID_ADDRESS {
-        logger_core::log_error(
+        glide_logger::log_error(
             "ffi_otel",
             format!("drop_otel_span: Invalid span pointer - address too high: 0x{span_ptr:x}",),
         );
@@ -5363,7 +7854,7 @@ pub unsafe extern "C" fn drop_otel_span(span_ptr: u64) {
 
         match result {
             Ok(_) => {
-                logger_core::log_debug(
+                glide_logger::log_debug(
                     "ffi_otel",
                     format!(
                         "drop_otel_span: Successfully dropped span with pointer 0x{span_ptr:x}",
@@ -5371,7 +7862,7 @@ pub unsafe extern "C" fn drop_otel_span(span_ptr: u64) {
                 );
             }
             Err(_) => {
-                logger_core::log_error(
+                glide_logger::log_error(
                     "ffi_otel",
                     format!(
                         "drop_otel_span: Panic occurred while dropping span pointer 0x{span_ptr:x} - likely invalid pointer",
@@ -5596,28 +8087,28 @@ pub enum Level {
     OFF = 5,
 }
 
-impl From<logger_core::Level> for Level {
-    fn from(level: logger_core::Level) -> Self {
+impl From<glide_logger::Level> for Level {
+    fn from(level: glide_logger::Level) -> Self {
         match level {
-            logger_core::Level::Error => Level::ERROR,
-            logger_core::Level::Warn => Level::WARN,
-            logger_core::Level::Info => Level::INFO,
-            logger_core::Level::Debug => Level::DEBUG,
-            logger_core::Level::Trace => Level::TRACE,
-            logger_core::Level::Off => Level::OFF,
+            glide_logger::Level::Error => Level::ERROR,
+            glide_logger::Level::Warn => Level::WARN,
+            glide_logger::Level::Info => Level::INFO,
+            glide_logger::Level::Debug => Level::DEBUG,
+            glide_logger::Level::Trace => Level::TRACE,
+            glide_logger::Level::Off => Level::OFF,
         }
     }
 }
 
-impl From<Level> for logger_core::Level {
+impl From<Level> for glide_logger::Level {
     fn from(level: Level) -> Self {
         match level {
-            Level::ERROR => logger_core::Level::Error,
-            Level::WARN => logger_core::Level::Warn,
-            Level::INFO => logger_core::Level::Info,
-            Level::DEBUG => logger_core::Level::Debug,
-            Level::TRACE => logger_core::Level::Trace,
-            Level::OFF => logger_core::Level::Off,
+            Level::ERROR => glide_logger::Level::Error,
+            Level::WARN => glide_logger::Level::Warn,
+            Level::INFO => glide_logger::Level::Info,
+            Level::DEBUG => glide_logger::Level::Debug,
+            Level::TRACE => glide_logger::Level::Trace,
+            Level::OFF => glide_logger::Level::Off,
         }
     }
 }
@@ -5673,7 +8164,7 @@ pub unsafe extern "C" fn glide_log(
         }
     };
 
-    logger_core::log(level.into(), id_str, msg_str);
+    glide_logger::log(level.into(), id_str, msg_str);
 
     Box::into_raw(Box::new(LogResult {
         log_error: std::ptr::null_mut(),
@@ -5731,7 +8222,7 @@ pub unsafe extern "C" fn init(level: *const Level, file_name: *const c_char) -> 
         }
     };
 
-    let logger_level = logger_core::init(level_option, file_name_option);
+    let logger_level = glide_logger::init(level_option, file_name_option);
 
     Box::into_raw(Box::new(LogResult {
         log_error: std::ptr::null_mut(),
@@ -5767,29 +8258,30 @@ pub unsafe extern "C" fn free_log_result(result_ptr: *mut LogResult) {
 /// Statistics structure containing telemetry data.
 ///
 /// This struct provides compression and connection statistics for the client.
+/// All fields use fixed-width integers to preserve counters and timestamps on Windows.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Statistics {
     /// Total number of connections opened to Valkey
-    pub total_connections: c_ulong,
+    pub total_connections: u64,
     /// Total number of GLIDE clients
-    pub total_clients: c_ulong,
+    pub total_clients: u64,
     /// Total number of values compressed
-    pub total_values_compressed: c_ulong,
+    pub total_values_compressed: u64,
     /// Total number of values decompressed
-    pub total_values_decompressed: c_ulong,
+    pub total_values_decompressed: u64,
     /// Total original bytes before compression
-    pub total_original_bytes: c_ulong,
+    pub total_original_bytes: u64,
     /// Total bytes after compression
-    pub total_bytes_compressed: c_ulong,
+    pub total_bytes_compressed: u64,
     /// Total bytes after decompression
-    pub total_bytes_decompressed: c_ulong,
+    pub total_bytes_decompressed: u64,
     /// Number of times compression was skipped
-    pub compression_skipped_count: c_ulong,
+    pub compression_skipped_count: u64,
     /// Number of times subscriptions were out of sync during reconciliation
-    pub subscription_out_of_sync_count: c_ulong,
+    pub subscription_out_of_sync_count: u64,
     /// Timestamp of last successful subscription sync (milliseconds since epoch)
-    pub subscription_last_sync_timestamp: c_ulong,
+    pub subscription_last_sync_timestamp: u64,
 }
 
 /// Get compression and connection statistics.
@@ -5803,31 +8295,32 @@ pub struct Statistics {
 #[unsafe(no_mangle)]
 pub extern "C" fn get_statistics() -> Statistics {
     Statistics {
-        total_connections: Telemetry::total_connections() as c_ulong,
-        total_clients: Telemetry::total_clients() as c_ulong,
-        total_values_compressed: Telemetry::total_values_compressed() as c_ulong,
-        total_values_decompressed: Telemetry::total_values_decompressed() as c_ulong,
-        total_original_bytes: Telemetry::total_original_bytes() as c_ulong,
-        total_bytes_compressed: Telemetry::total_bytes_compressed() as c_ulong,
-        total_bytes_decompressed: Telemetry::total_bytes_decompressed() as c_ulong,
-        compression_skipped_count: Telemetry::compression_skipped_count() as c_ulong,
-        subscription_out_of_sync_count: Telemetry::subscription_out_of_sync_count() as c_ulong,
-        subscription_last_sync_timestamp: Telemetry::subscription_last_sync_timestamp() as c_ulong,
+        total_connections: Telemetry::total_connections() as u64,
+        total_clients: Telemetry::total_clients() as u64,
+        total_values_compressed: Telemetry::total_values_compressed() as u64,
+        total_values_decompressed: Telemetry::total_values_decompressed() as u64,
+        total_original_bytes: Telemetry::total_original_bytes() as u64,
+        total_bytes_compressed: Telemetry::total_bytes_compressed() as u64,
+        total_bytes_decompressed: Telemetry::total_bytes_decompressed() as u64,
+        compression_skipped_count: Telemetry::compression_skipped_count() as u64,
+        subscription_out_of_sync_count: Telemetry::subscription_out_of_sync_count() as u64,
+        subscription_last_sync_timestamp: Telemetry::subscription_last_sync_timestamp(),
     }
 }
 
-/// Returns the minimum size in bytes for compression.
+/// Returns the smallest value accepted for the compression `min_compression_size` setting.
 ///
-/// This constant represents the minimum size a value must be to be eligible for compression.
-/// It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is always larger
-/// than just the compression header itself.
+/// This constant is the lower bound for the configurable minimum compression size; the default
+/// threshold is 64 bytes. It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is
+/// always larger than just the compression header itself.
 ///
 /// This function allows language bindings to validate compression configuration without
 /// hardcoding the constant, ensuring consistency with the Rust core implementation.
 ///
 /// # Returns
 ///
-/// The minimum compression size in bytes (currently 6 bytes: 5-byte header + 1 byte data).
+/// The smallest accepted `min_compression_size` in bytes (currently 6 bytes: 5-byte header + 1 byte
+/// data).
 #[unsafe(no_mangle)]
 pub extern "C" fn get_min_compressed_size() -> c_ulong {
     glide_core::compression::MIN_COMPRESSED_SIZE as c_ulong
@@ -5856,7 +8349,7 @@ pub unsafe extern "C" fn register_pubsub_callback(
 
     match client_adapter.pubsub_callback.write() {
         Ok(mut guard) => {
-            *guard = Some(pubsub_callback);
+            *guard = pubsub_callback;
             std::ptr::null()
         }
         Err(_) => CString::new("Failed to acquire write lock on pubsub callback")
@@ -5962,9 +8455,26 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
                 return Box::into_raw(Box::new(ConnectionResponse {
                     conn_ptr: std::ptr::null(),
                     connection_error_message: err_msg.into_raw(),
+                    connection_error_type: ConnectionErrorType::Unspecified,
                 }));
             }
         };
+    if connection_request.credential_provider_key.is_some()
+        || connection_request
+            .authentication_info
+            .as_ref()
+            .is_some_and(|auth| auth.iam_credentials.is_some())
+    {
+        let err_msg = CString::new(
+            "Monitor clients do not support IAM authentication or credential_provider_key",
+        )
+        .unwrap_or_default();
+        return Box::into_raw(Box::new(ConnectionResponse {
+            conn_ptr: std::ptr::null(),
+            connection_error_message: err_msg.into_raw(),
+            connection_error_type: ConnectionErrorType::Unspecified,
+        }));
+    }
     // Extract address, tls, and auth from the protobuf ConnectionRequest BEFORE .into(),
     // so this compiles against the mock-glide-core stub (which lacks these fields).
     let Some(proto_addr) = connection_request.addresses.first() else {
@@ -5972,11 +8482,16 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         return Box::into_raw(Box::new(ConnectionResponse {
             conn_ptr: std::ptr::null(),
             connection_error_message: err_msg.into_raw(),
+            connection_error_type: ConnectionErrorType::Unspecified,
         }));
     };
     let address = NodeAddress {
         host: proto_addr.host.to_string(),
         port: proto_addr.port as u16,
+        unix_socket_path: proto_addr
+            .unix_socket_path
+            .as_deref()
+            .map(std::path::PathBuf::from),
     };
     let tls_mode = match connection_request.tls_mode.enum_value_or_default() {
         glide_core::connection_request::TlsMode::NoTls => glide_core::client::TlsMode::NoTls,
@@ -6025,7 +8540,20 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         cache: None,
     };
 
-    let runtime = match Builder::new_multi_thread().enable_all().build() {
+    // Only the request validation is a configuration error. `MonitorClient::new` can also fail
+    // with `InvalidClientConfig` while setting up the connection (for example TLS), and those
+    // failures keep the unspecified type they had before 2.6.
+    if let Err(e) = MonitorClient::validate(&address, &redis_conn_info, tls_mode) {
+        let err_msg =
+            CString::new(format!("Failed to create monitor client: {e}")).unwrap_or_default();
+        return Box::into_raw(Box::new(ConnectionResponse {
+            conn_ptr: std::ptr::null(),
+            connection_error_message: err_msg.into_raw(),
+            connection_error_type: ConnectionErrorType::Configuration,
+        }));
+    }
+
+    let runtime = match worker_runtime("Valkey-GLIDE monitor", None) {
         Ok(r) => r,
         Err(e) => {
             let err_msg =
@@ -6033,6 +8561,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
             return Box::into_raw(Box::new(ConnectionResponse {
                 conn_ptr: std::ptr::null(),
                 connection_error_message: err_msg.into_raw(),
+                connection_error_type: ConnectionErrorType::Unspecified,
             }));
         }
     };
@@ -6068,8 +8597,10 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         }
     });
 
-    let monitor_client = match runtime
-        .block_on(async { MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await })
+    let monitor_client = match block_on_worker(&runtime, None, async move {
+        MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await
+    })
+    .and_then(|client| client.map_err(|err| err.to_string()))
     {
         Ok(c) => c,
         Err(e) => {
@@ -6078,6 +8609,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
             return Box::into_raw(Box::new(ConnectionResponse {
                 conn_ptr: std::ptr::null(),
                 connection_error_message: err_msg.into_raw(),
+                connection_error_type: ConnectionErrorType::Unspecified,
             }));
         }
     };
@@ -6099,6 +8631,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
     Box::into_raw(Box::new(ConnectionResponse {
         conn_ptr,
         connection_error_message: std::ptr::null(),
+        connection_error_type: ConnectionErrorType::Unspecified,
     }))
 }
 
@@ -6170,6 +8703,7 @@ pub unsafe extern "C-unwind" fn command_with_route_info(
             RouteInput::RouteInfo(route_info),
             buf_option,
             span_ptr,
+            false,
         )
     }
 }
@@ -6186,13 +8720,14 @@ mod tests_push_notification_safety {
     static LAST_CALLBACK_DATA: Mutex<Option<CallbackCapture>> = Mutex::new(None);
 
     struct CallbackCapture {
+        client_id: usize,
         message: Vec<u8>,
         channel: Vec<u8>,
         pattern: Option<Vec<u8>>,
     }
 
     unsafe extern "C-unwind" fn counting_callback(
-        _client_ptr: usize,
+        client_id: usize,
         _kind: PushKind,
         message: *const u8,
         message_len: i64,
@@ -6211,6 +8746,7 @@ mod tests_push_notification_safety {
                 Some(std::slice::from_raw_parts(pattern, pattern_len as usize).to_vec())
             };
             *LAST_CALLBACK_DATA.lock().unwrap() = Some(CallbackCapture {
+                client_id,
                 message: msg,
                 channel: ch,
                 pattern: pat,
@@ -6221,6 +8757,216 @@ mod tests_push_notification_safety {
     fn reset_callback_count() {
         CALLBACK_INVOCATIONS.store(0, Ordering::SeqCst);
         *LAST_CALLBACK_DATA.lock().unwrap() = None;
+    }
+
+    fn message_push() -> redis::PushInfo {
+        redis::PushInfo {
+            kind: redis::PushKind::Message,
+            data: vec![
+                Value::BulkString(b"channel".to_vec().into()),
+                Value::BulkString(b"message".to_vec().into()),
+            ],
+        }
+    }
+
+    #[test]
+    fn async_direct_callback_ignores_initialized_global_pipe() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_callback_count();
+        let callback_store =
+            std::sync::RwLock::new(Some(counting_callback as NonNullPubSubCallback));
+        let provider_resolver_id = usize::MAX / 2 + 302;
+        let adapter_id = usize::MAX / 2 + 303;
+        let pipe = SharedPipeWriter {
+            buffer: std::sync::Mutex::new(Vec::new()),
+            condvar: Condvar::new(),
+            pipe_fd: -1,
+        };
+        let delivery = async_push_delivery_mode(
+            Some(counting_callback as NonNullPubSubCallback),
+            provider_resolver_id as u64,
+        );
+
+        assert_eq!(delivery, AsyncPushDeliveryMode::Direct);
+        assert!(dispatch_async_push_notification(
+            &message_push(),
+            &callback_store,
+            delivery,
+            adapter_id,
+            Some(&pipe),
+        ));
+
+        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            LAST_CALLBACK_DATA
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .client_id,
+            adapter_id
+        );
+        assert!(pipe.buffer.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn async_direct_callback_ignores_disconnection_while_pipe_delivery_is_preserved() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_callback_count();
+        let callback_store =
+            std::sync::RwLock::new(Some(counting_callback as NonNullPubSubCallback));
+        let pipe = SharedPipeWriter {
+            buffer: std::sync::Mutex::new(Vec::new()),
+            condvar: Condvar::new(),
+            pipe_fd: -1,
+        };
+        let push = redis::PushInfo {
+            kind: redis::PushKind::Disconnection,
+            data: vec![],
+        };
+
+        assert!(dispatch_async_push_notification(
+            &push,
+            &callback_store,
+            AsyncPushDeliveryMode::Direct,
+            559,
+            Some(&pipe),
+        ));
+        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
+        assert!(pipe.buffer.lock().unwrap().is_empty());
+
+        assert!(dispatch_async_push_notification(
+            &push,
+            &callback_store,
+            AsyncPushDeliveryMode::Pipe(560),
+            559,
+            Some(&pipe),
+        ));
+        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
+        let frame = pipe.buffer.lock().unwrap();
+        assert_eq!(&frame[..8], &560u64.to_ne_bytes());
+        assert_eq!(&frame[8..16], &u64::MAX.to_ne_bytes());
+        assert_eq!(
+            &frame[32..36],
+            &(PushKind::PushDisconnection as i32).to_ne_bytes()
+        );
+    }
+
+    #[test]
+    fn async_python_null_callback_waits_for_pipe_setup() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_callback_count();
+        let callback_store = std::sync::RwLock::new(None);
+        let pipe = SharedPipeWriter {
+            buffer: std::sync::Mutex::new(Vec::new()),
+            condvar: Condvar::new(),
+            pipe_fd: -1,
+        };
+        let delivery = async_push_delivery_mode(None, 555);
+        let push = message_push();
+
+        assert_eq!(delivery, AsyncPushDeliveryMode::Pipe(555));
+        assert!(!dispatch_async_push_notification(
+            &push,
+            &callback_store,
+            delivery,
+            666,
+            None,
+        ));
+        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
+        assert!(pipe.buffer.lock().unwrap().is_empty());
+
+        assert!(dispatch_async_push_notification(
+            &push,
+            &callback_store,
+            delivery,
+            666,
+            Some(&pipe),
+        ));
+        let frame = pipe.buffer.lock().unwrap();
+        assert_eq!(&frame[..8], &555u64.to_ne_bytes());
+        assert_eq!(&frame[8..16], &u64::MAX.to_ne_bytes());
+    }
+
+    #[test]
+    fn async_pipe_client_honors_late_direct_callback_then_resumes_pipe_delivery() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_callback_count();
+        let callback_store = std::sync::RwLock::new(None);
+        let adapter_id = 557;
+        let pipe = SharedPipeWriter {
+            buffer: std::sync::Mutex::new(Vec::new()),
+            condvar: Condvar::new(),
+            pipe_fd: -1,
+        };
+        let delivery = async_push_delivery_mode(None, 556);
+
+        *callback_store.write().unwrap() = Some(counting_callback as NonNullPubSubCallback);
+        assert!(dispatch_async_push_notification(
+            &message_push(),
+            &callback_store,
+            delivery,
+            adapter_id,
+            Some(&pipe),
+        ));
+        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            LAST_CALLBACK_DATA
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .client_id,
+            adapter_id
+        );
+        assert!(pipe.buffer.lock().unwrap().is_empty());
+
+        *callback_store.write().unwrap() = None;
+        assert!(dispatch_async_push_notification(
+            &message_push(),
+            &callback_store,
+            delivery,
+            adapter_id,
+            Some(&pipe),
+        ));
+        let frame = pipe.buffer.lock().unwrap();
+        assert_eq!(&frame[..8], &556u64.to_ne_bytes());
+        assert_eq!(&frame[8..16], &u64::MAX.to_ne_bytes());
+    }
+
+    #[test]
+    fn async_disabled_client_honors_late_direct_callback() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_callback_count();
+        let callback_store = std::sync::RwLock::new(None);
+        let adapter_id = 558;
+        let pipe = SharedPipeWriter {
+            buffer: std::sync::Mutex::new(Vec::new()),
+            condvar: Condvar::new(),
+            pipe_fd: -1,
+        };
+        let delivery = async_push_delivery_mode(None, 0);
+
+        *callback_store.write().unwrap() = Some(counting_callback as NonNullPubSubCallback);
+        assert!(dispatch_async_push_notification(
+            &message_push(),
+            &callback_store,
+            delivery,
+            adapter_id,
+            Some(&pipe),
+        ));
+
+        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            LAST_CALLBACK_DATA
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .client_id,
+            adapter_id
+        );
+        assert!(pipe.buffer.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -6235,7 +8981,7 @@ mod tests_push_notification_safety {
             ],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         // Only one BulkString element after filtering, so the frame is too short
         // and is silently dropped (no callback invocation).
@@ -6255,7 +9001,7 @@ mod tests_push_notification_safety {
             ],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         // Two BulkString elements remain after filtering the Int, enough for delivery.
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
@@ -6275,7 +9021,7 @@ mod tests_push_notification_safety {
             data: vec![Value::BulkString(b"only_one".to_vec().into())],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
     }
@@ -6289,7 +9035,7 @@ mod tests_push_notification_safety {
             data: vec![],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
     }
@@ -6303,7 +9049,7 @@ mod tests_push_notification_safety {
             data: vec![Value::Int(1), Value::Int(2), Value::Int(3)],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
     }
@@ -6320,7 +9066,7 @@ mod tests_push_notification_safety {
             ],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
         let data = LAST_CALLBACK_DATA.lock().unwrap();
@@ -6343,7 +9089,7 @@ mod tests_push_notification_safety {
             ],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
         let data = LAST_CALLBACK_DATA.lock().unwrap();
@@ -6368,7 +9114,7 @@ mod tests_push_notification_safety {
             ],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         // Callback is invoked with the first 3 elements; extra elements are never
         // allocated as pointers (no leak). We verify the callback received the
@@ -6412,25 +9158,6 @@ mod tests_push_notification_safety {
     }
 
     #[test]
-    fn test_disconnection_with_empty_data_reaches_callback() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        reset_callback_count();
-        let push_msg = redis::PushInfo {
-            kind: redis::PushKind::Disconnection,
-            data: vec![],
-        };
-        unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
-        }
-        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
-        let data = LAST_CALLBACK_DATA.lock().unwrap();
-        let capture = data.as_ref().unwrap();
-        assert!(capture.message.is_empty());
-        assert!(capture.channel.is_empty());
-        assert!(capture.pattern.is_none());
-    }
-
-    #[test]
     fn test_malformed_message_frame_still_dropped() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_callback_count();
@@ -6439,7 +9166,7 @@ mod tests_push_notification_safety {
             data: vec![Value::Int(99)],
         };
         unsafe {
-            process_push_notification(push_msg, counting_callback, 0);
+            process_push_notification(&push_msg, counting_callback, 0);
         }
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
     }
@@ -6450,3 +9177,6 @@ mod tests_push_notification_safety {
 mod pool_ffi;
 #[cfg(feature = "pool-support")]
 pub use pool_ffi::*;
+
+mod rdma_ffi;
+pub use rdma_ffi::*;

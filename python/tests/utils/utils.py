@@ -1,13 +1,18 @@
 import json
+import os
 import random
 import string
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from typing import (
     Any,
+    AsyncIterator,
     Awaitable,
     Callable,
     Dict,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -35,11 +40,17 @@ from glide_shared.commands.bitmap import (
 )
 from glide_shared.commands.command_args import Limit, ListDirection, OrderBy
 from glide_shared.commands.core_options import (
+    ConditionalChange,
+    ExpireOptions,
     ExpiryGetEx,
+    ExpirySet,
+    ExpiryType,
     ExpiryTypeGetEx,
     FlushMode,
     InfoSection,
     InsertPosition,
+    OnlyIfEqual,
+    OnlyIfNotEqual,
 )
 from glide_shared.commands.memory import MemoryStats, MemoryStatsDb
 from glide_shared.commands.sorted_set import (
@@ -92,7 +103,7 @@ from glide_shared.constants import (
     TResult,
 )
 from glide_shared.exceptions import TimeoutError as GlideTimeoutError
-from glide_shared.routes import AllNodes, SlotKeyRoute, SlotType
+from glide_shared.routes import AllNodes, ByAddressRoute, SlotKeyRoute, SlotType
 from glide_sync import GlideClient as SyncGlideClient
 from glide_sync import GlideClusterClient as SyncGlideClusterClient
 from glide_sync import TGlideClient as TSyncGlideClient
@@ -100,6 +111,7 @@ from glide_sync.logger import Level as SyncLogLevel
 from packaging import version
 
 from tests.utils.cluster import ValkeyCluster
+from tests.utils.cluster_skip_guard import CLUSTER_ENDPOINTS_UNAVAILABLE_SKIP
 
 TAnyGlideClient = Union[TGlideClient, TSyncGlideClient]
 
@@ -221,19 +233,79 @@ def trigger_latency_spike_sync(glide_client: TSyncGlideClient) -> None:
     glide_client.config_set({"latency-monitor-threshold": prev_threshold})
 
 
-def parse_info_response(res: Union[bytes, Dict[bytes, bytes]]) -> Dict[str, str]:
-    res_first = get_first_result(res)
-    res_decoded = res_first.decode() if isinstance(res_first, bytes) else res_first
-    info_lines = [
-        line for line in res_decoded.splitlines() if line and not line.startswith("#")
-    ]
-    info_dict = {}
-    for line in info_lines:
-        splitted_line = line.split(":")
-        key = splitted_line[0]
-        value = splitted_line[1]
-        info_dict[key] = value
-    return info_dict
+async def get_info(
+    client: TGlideClient, sections: Optional[List[InfoSection]] = None
+) -> List[Dict[str, str]]:
+    """
+    Returns the fields and values from the given INFO sections.
+    For cluster clients, the command is sent to all primary nodes.
+
+    Args:
+        client: A client that is connected to the server.
+        sections: The INFO sections to request. Defaults to the default sections.
+
+    Returns:
+        A list with one dictionary per node reply, mapping each INFO field name to its value.
+    """
+    info = await client.info(sections)
+    return _parse_info_replies(info)
+
+
+def sync_get_info(
+    client: TSyncGlideClient, sections: Optional[List[InfoSection]] = None
+) -> List[Dict[str, str]]:
+    """
+    Returns the fields and values from the given INFO sections.
+    For cluster clients, the command is sent to all primary nodes.
+
+    Args:
+        client: A client that is connected to the server.
+        sections: The INFO sections to request. Defaults to the default sections.
+
+    Returns:
+        A list with one dictionary per node reply, mapping each INFO field name to its value.
+    """
+    info = client.info(sections)
+    return _parse_info_replies(info)
+
+
+def _parse_info_replies(info: TClusterResponse[bytes]) -> List[Dict[str, str]]:
+    """
+    Parses the INFO reply from each node into a dictionary of field names to values.
+
+    Args:
+        info: The INFO response. For cluster clients, maps each node to its reply.
+
+    Returns:
+        A list with one dictionary per node reply, mapping each INFO field name to its value.
+    """
+    replies = info.values() if isinstance(info, dict) else [info]
+    result = []
+    for reply in replies:
+        fields = {}
+        for line in cast(bytes, reply).decode().splitlines():
+            if line and not line.startswith("#"):
+                key, _, value = line.partition(":")
+                fields[key] = value
+        result.append(fields)
+    return result
+
+
+def parse_int(value: Optional[str], name: str) -> int:
+    """
+    Asserts that value is an integer and returns it.
+
+    Args:
+        value: The value to parse.
+        name: The name that identifies the value in the failure message.
+
+    Returns:
+        The integer value.
+    """
+    try:
+        return int(cast(str, value))
+    except (TypeError, ValueError):
+        pytest.fail(f'{name} is not an integer: "{value}"')
 
 
 def get_random_string(length):
@@ -244,26 +316,26 @@ def get_random_string(length):
 async def check_if_server_version_lt(client: TGlideClient, min_version: str) -> bool:
     global version_str
     if not version_str:
-        info = parse_info_response(await client.info([InfoSection.SERVER]))
+        info = (await get_info(client, [InfoSection.SERVER]))[0]
         version_str = info.get("valkey_version") or info.get("redis_version")  # type: ignore
     assert version_str is not None, "Server version not found in INFO response"
     return version.parse(version_str) < version.parse(min_version)
 
 
 def sync_check_if_server_version_lt(client: TSyncGlideClient, min_version: str) -> bool:
-    info = parse_info_response(client.info([InfoSection.SERVER]))
+    info = sync_get_info(client, [InfoSection.SERVER])[0]
     version_str = info.get("valkey_version") or info.get("redis_version")
     assert version_str is not None, "Server version not found in INFO response"
     return version.parse(version_str) < version.parse(min_version)
 
 
 async def get_version(client: TGlideClient) -> str:
-    info = parse_info_response(await client.info([InfoSection.SERVER]))
+    info = (await get_info(client, [InfoSection.SERVER]))[0]
     return info.get("valkey_version") or info.get("redis_version")  # type: ignore
 
 
 def sync_get_version(client: TSyncGlideClient) -> str:
-    info = parse_info_response(client.info([InfoSection.SERVER]))
+    info = sync_get_info(client, [InfoSection.SERVER])[0]
     return info.get("valkey_version") or info.get("redis_version")  # type: ignore
 
 
@@ -272,6 +344,22 @@ BGSAVE_RESPONSES = {
     "Background saving started",
     "Background saving scheduled",
 }
+
+# One field from each default INFO section.
+INFO_DEFAULT_FIELDS = [
+    "redis_version",  # server
+    "connected_clients",  # clients
+    "used_memory",  # memory
+    "rdb_changes_since_last_save",  # persistence
+    "total_commands_processed",  # stats
+    "role",  # replication
+    "used_cpu_sys",  # cpu
+    "cluster_enabled",  # cluster
+]
+
+# Expected server responses for the "rdb_*_bgsave_type" INFO persistence fields.
+# Since Valkey 9.2.0.
+BGSAVE_TYPES = {"fork", "forkless", "none"}
 
 # Expected server responses for BGREWRITEAOF.
 BGREWRITEAOF_RESPONSES = {
@@ -347,6 +435,157 @@ def sync_wait_for(
     raise TimeoutError(failure)
 
 
+def assert_unix_socket_client(client_info: object) -> str:
+    """Asserts that a CLIENT INFO reply flags the connection as a Unix socket (`U`)."""
+    text = client_info.decode() if isinstance(client_info, bytes) else str(client_info)
+    flags = next(field for field in text.split() if field.startswith("flags="))
+    assert "U" in flags[len("flags=") :], text
+    return text
+
+
+# While a script or function runs, the server does not read other clients'
+# commands until busy-reply-threshold (default 5000 ms) elapses, so a kill or
+# stats poll against a running script cannot complete sooner than that.
+# lua-time-limit is the pre-7.0 name and remains an alias on later servers.
+# CONFIG SET is server-global; the suite starts separate servers per xdist
+# worker, so lowering it here cannot reach another worker's tests.
+_BUSY_REPLY_THRESHOLD_MS = "100"
+_DEFAULT_BUSY_REPLY_THRESHOLD_MS = "5000"
+
+
+def _busy_reply_threshold_args(ms: str) -> List[str]:
+    return ["CONFIG", "SET", "lua-time-limit", ms]
+
+
+@asynccontextmanager
+async def low_busy_reply_threshold(client: TGlideClient) -> AsyncIterator[None]:
+    """The pooled server outlives the test, so the default is restored on exit."""
+    if isinstance(client, GlideClusterClient):
+        await client.custom_command(
+            _busy_reply_threshold_args(_BUSY_REPLY_THRESHOLD_MS), AllNodes()
+        )
+    else:
+        await client.custom_command(
+            _busy_reply_threshold_args(_BUSY_REPLY_THRESHOLD_MS)
+        )
+    try:
+        yield
+    finally:
+        if isinstance(client, GlideClusterClient):
+            await client.custom_command(
+                _busy_reply_threshold_args(_DEFAULT_BUSY_REPLY_THRESHOLD_MS), AllNodes()
+            )
+        else:
+            await client.custom_command(
+                _busy_reply_threshold_args(_DEFAULT_BUSY_REPLY_THRESHOLD_MS)
+            )
+
+
+@contextmanager
+def sync_low_busy_reply_threshold(client: TSyncGlideClient) -> Iterator[None]:
+    """The pooled server outlives the test, so the default is restored on exit."""
+    if isinstance(client, SyncGlideClusterClient):
+        client.custom_command(
+            _busy_reply_threshold_args(_BUSY_REPLY_THRESHOLD_MS), AllNodes()
+        )
+    else:
+        client.custom_command(_busy_reply_threshold_args(_BUSY_REPLY_THRESHOLD_MS))
+    try:
+        yield
+    finally:
+        if isinstance(client, SyncGlideClusterClient):
+            client.custom_command(
+                _busy_reply_threshold_args(_DEFAULT_BUSY_REPLY_THRESHOLD_MS), AllNodes()
+            )
+        else:
+            client.custom_command(
+                _busy_reply_threshold_args(_DEFAULT_BUSY_REPLY_THRESHOLD_MS)
+            )
+
+
+async def wait_for_server_blocked(
+    probe: TGlideClient, nodes: Optional[List[NodeAddress]] = None
+) -> None:
+    """``probe`` needs a request timeout well under the server's block duration.
+
+    Two consecutive timeouts are required so one slow reply from a server that
+    is merely loaded is not mistaken for the block.
+
+    A cluster ``probe`` is pinged node by node over ``nodes``: a fan-out PING
+    fails as soon as one node times out, which would report the block before
+    the nodes that have not started sleeping yet.
+    """
+    import anyio
+
+    if isinstance(probe, GlideClusterClient):
+        if not nodes:
+            raise ValueError("a cluster probe needs the addresses of its nodes")
+        pings = [
+            partial(probe.ping, route=ByAddressRoute(node.host, node.port))
+            for node in nodes
+        ]
+    else:
+        pings = [probe.ping]
+    consecutive_timeouts = [0] * len(pings)
+
+    async def probe_node(i: int) -> None:
+        try:
+            await pings[i]()
+        except GlideTimeoutError:
+            consecutive_timeouts[i] += 1
+            return
+        consecutive_timeouts[i] = 0
+
+    async def every_node_times_out_twice() -> bool:
+        async with anyio.create_task_group() as tg:
+            for i, count in enumerate(consecutive_timeouts):
+                if count < 2:
+                    tg.start_soon(probe_node, i)
+        return all(count >= 2 for count in consecutive_timeouts)
+
+    await wait_for(every_node_times_out_twice, "server never stopped answering PING")
+
+
+def sync_wait_for_server_blocked(
+    probe: TSyncGlideClient, nodes: Optional[List[NodeAddress]] = None
+) -> None:
+    """``probe`` needs a request timeout well under the server's block duration.
+
+    Two consecutive timeouts are required so one slow reply from a server that
+    is merely loaded is not mistaken for the block.
+
+    A cluster ``probe`` is pinged node by node over ``nodes``: a fan-out PING
+    fails as soon as one node times out, which would report the block before
+    the nodes that have not started sleeping yet.
+    """
+    if isinstance(probe, SyncGlideClusterClient):
+        if not nodes:
+            raise ValueError("a cluster probe needs the addresses of its nodes")
+        pings = [
+            partial(probe.ping, route=ByAddressRoute(node.host, node.port))
+            for node in nodes
+        ]
+    else:
+        pings = [probe.ping]
+    consecutive_timeouts = [0] * len(pings)
+
+    def probe_node(i: int) -> None:
+        try:
+            pings[i]()
+        except GlideTimeoutError:
+            consecutive_timeouts[i] += 1
+            return
+        consecutive_timeouts[i] = 0
+
+    def every_node_times_out_twice() -> bool:
+        pending = [i for i, count in enumerate(consecutive_timeouts) if count < 2]
+        with ThreadPoolExecutor(max_workers=len(pending)) as pool:
+            list(pool.map(probe_node, pending))
+        return all(count >= 2 for count in consecutive_timeouts)
+
+    sync_wait_for(every_node_times_out_twice, "server never stopped answering PING")
+
+
 async def wait_for_save_not_in_progress(client: TGlideClient) -> None:
     """Waits until no save (RDB save or AOF rewrite) is in progress."""
 
@@ -379,6 +618,30 @@ def _is_save_in_progress(result: Union[bytes, Dict[bytes, bytes]]) -> bool:
 
 def check_version_lt(version_str: str, min_version: str) -> bool:
     return version.parse(version_str) < version.parse(min_version)
+
+
+# The latest expiration time accepted by the server (LLONG_MAX milliseconds, in seconds).
+MAX_EXPIRE_TIME_SEC = (2**63 - 1) // 1000
+
+
+class Matches:
+    """
+    Compares equal to any value for which `predicate` returns True.
+    Use in expected results for replies that are not deterministic.
+
+    Example:
+        >>> assert [5] == [Matches(lambda ttl: 0 < ttl <= 10)]
+    """
+
+    def __init__(self, predicate: Callable[[Any], bool]):
+        self._predicate = predicate
+
+    def __eq__(self, other: object) -> bool:
+        return self._predicate(other)
+
+    def __repr__(self) -> str:
+        code = self._predicate.__code__
+        return f"Matches({os.path.basename(code.co_filename)}:{code.co_firstlineno})"
 
 
 def assert_responses_in(
@@ -557,7 +820,6 @@ def create_lua_lib_with_long_running_function(
 ) -> str:
     """
     Create a lua lib with a (optionally) RO function which runs an endless loop up to timeout sec.
-    Execution takes at least 5 sec regardless of the timeout configured.
     """
     code = (
         f"#!lua name={lib_name}\n"
@@ -587,7 +849,6 @@ def create_lua_lib_with_long_running_function(
 def create_long_running_lua_script(timeout: int) -> str:
     """
     Create a lua script which runs an endless loop up to timeout sec.
-    Execution takes at least 5 sec regardless of the timeout configured.
     """
     script = (
         "  local started = tonumber(redis.pcall('time')[1])\n"
@@ -1137,6 +1398,10 @@ def batch_test(
     key25 = generate_key(keyslot, batch.is_atomic)  # list
     key26 = generate_key(keyslot, batch.is_atomic)  # sort
     key27 = generate_key_same_slot(key26)  # sort
+    key28 = generate_key(keyslot, batch.is_atomic)  # hash field expiration
+    key29 = generate_key(keyslot, batch.is_atomic)  # hash
+    key30 = generate_key(keyslot, batch.is_atomic)  # string
+    key31 = generate_key(keyslot, batch.is_atomic)  # string
     value = datetime.now(timezone.utc).strftime("%m/%d/%Y, %H:%M:%S")
     value_bytes = value.encode()
     value2 = get_random_string(5)
@@ -1217,7 +1482,7 @@ def batch_test(
                 }
             )
 
-    # To fix flake8's complexity analysis, we break down the argument appending into 6
+    # To fix flake8's complexity analysis, we break down the argument appending into
     # helper functions.
     helper1(
         batch,
@@ -1281,7 +1546,86 @@ def batch_test(
         args,
     )
 
+    if not check_version_lt(version, "9.0.0"):
+        helper_valkey_9_0(batch, key28, key30, args)
+
+    if not check_version_lt(version, "9.1.0"):
+        helper_valkey_9_1(batch, key29, args)
+
+    if not check_version_lt(version, "9.2.0"):
+        helper_valkey_9_2(batch, key31, args)
+
     return args
+
+
+def helper_valkey_9_0(transaction, key28, key30, args):
+    expiry = ExpirySet(ExpiryType.UNIX_SEC, MAX_EXPIRE_TIME_SEC)
+    transaction.hsetex(key28, {"f1": "v1", "f2": "v2"}, expiry=expiry)
+
+    args.append(1)
+    transaction.hexpiretime(key28, ["f1", "missing"])
+    args.append([MAX_EXPIRE_TIME_SEC, -2])
+    transaction.hpexpiretime(key28, ["f1"])
+    args.append([MAX_EXPIRE_TIME_SEC * 1000])
+    transaction.hpersist(key28, ["f1", "f2"])
+    args.append([1, 1])
+    transaction.httl(key28, ["f1", "missing"])
+    args.append([-1, -2])
+    transaction.hpttl(key28, ["f1"])
+    args.append([-1])
+    transaction.hexpireat(key28, MAX_EXPIRE_TIME_SEC, ["f1"])
+    args.append([1])
+    transaction.hpexpireat(key28, MAX_EXPIRE_TIME_SEC * 1000, ["f2"])
+    args.append([1])
+    transaction.hexpiretime(key28, ["f1", "f2"])
+    args.append([MAX_EXPIRE_TIME_SEC, MAX_EXPIRE_TIME_SEC])
+    transaction.hexpire(key28, 3600, ["f1"], option=ExpireOptions.HasExistingExpiry)
+    args.append([1])
+    transaction.hpexpire(key28, 3600000, ["f2"])
+    args.append([1])
+    transaction.httl(key28, ["f1"])
+    args.append([Matches(lambda ttl: 0 < ttl <= 3600)])
+    transaction.hgetex(key28, ["f1"], expiry=ExpiryGetEx(ExpiryTypeGetEx.PERSIST, None))
+    args.append([b"v1"])
+
+    transaction.set(key30, "value")
+    args.append(OK)
+    transaction.delifeq(key30, "other")
+    args.append(False)
+    transaction.delifeq(key30, "value")
+    args.append(True)
+
+
+def helper_valkey_9_1(transaction, key29, args):
+    transaction.hset(key29, {"f1": "v1"})
+    args.append(1)
+    transaction.hgetdel(key29, ["f1", "missing"])
+    args.append([b"v1", None])
+    transaction.hsetex(
+        key29,
+        {"f1": "v1"},
+        key_conditional_change=ConditionalChange.ONLY_IF_DOES_NOT_EXIST,
+    )
+    args.append(1)
+    transaction.hsetex(
+        key29,
+        {"f1": "v2"},
+        key_conditional_change=ConditionalChange.ONLY_IF_DOES_NOT_EXIST,
+    )
+    args.append(0)
+    transaction.hsetex(
+        key29, {"f1": "v2"}, key_conditional_change=ConditionalChange.ONLY_IF_EXISTS
+    )
+    args.append(1)
+
+
+def helper_valkey_9_2(transaction, key31, args):
+    transaction.set(key31, "value")
+    args.append(OK)
+    transaction.delex(key31, OnlyIfEqual("other"))
+    args.append(False)
+    transaction.delex(key31, OnlyIfNotEqual("other"))
+    args.append(True)
 
 
 def helper6(
@@ -1299,32 +1643,6 @@ def helper6(
     key27,
     args,
 ):
-    if not check_version_lt(version, "8.0.0"):
-        keyslot = keyslot or key26
-        transaction.hset(f"{{{keyslot}}}: 1", {"name": "Alice", "age": "30"})
-        args.append(2)
-        transaction.hset(f"{{{keyslot}}}: 2", {"name": "Bob", "age": "25"})
-        args.append(2)
-        transaction.lpush(key26, ["2", "1"])
-        args.append(2)
-        transaction.sort(
-            key26,
-            by_pattern=f"{{{keyslot}}}: *->age",
-            get_patterns=[f"{{{keyslot}}}: *->name"],
-            order=OrderBy.ASC,
-            alpha=True,
-        )
-        args.append([b"Bob", b"Alice"])
-        transaction.sort_store(
-            key26,
-            key27,
-            by_pattern=f"{{{keyslot}}}: *->age",
-            get_patterns=[f"{{{keyslot}}}: *->name"],
-            order=OrderBy.ASC,
-            alpha=True,
-        )
-        args.append(2)
-
     transaction.sadd(key7, ["one"])
     args.append(1)
     transaction.srandmember(key7)
@@ -1359,9 +1677,6 @@ def helper6(
         args.append(OK)
         transaction.flushdb(FlushMode.SYNC)
         args.append(OK)
-
-    min_version = "6.2.0"
-    if not check_version_lt(version, min_version):
         transaction.set(key22, "value")
         args.append(OK)
         transaction.getex(key22)
@@ -1391,6 +1706,32 @@ def helper6(
         transaction.lcs_idx(key23, key24, with_match_len=True)
         args.append({b"matches": [[[4, 7], [5, 8], 4], [[1, 3], [0, 2], 3]], b"len": 7})
 
+    if not check_version_lt(version, "8.0.0"):
+        keyslot = keyslot or key26
+        transaction.hset(f"{{{keyslot}}}: 1", {"name": "Alice", "age": "30"})
+        args.append(2)
+        transaction.hset(f"{{{keyslot}}}: 2", {"name": "Bob", "age": "25"})
+        args.append(2)
+        transaction.lpush(key26, ["2", "1"])
+        args.append(2)
+        transaction.sort(
+            key26,
+            by_pattern=f"{{{keyslot}}}: *->age",
+            get_patterns=[f"{{{keyslot}}}: *->name"],
+            order=OrderBy.ASC,
+            alpha=True,
+        )
+        args.append([b"Bob", b"Alice"])
+        transaction.sort_store(
+            key26,
+            key27,
+            by_pattern=f"{{{keyslot}}}: *->age",
+            get_patterns=[f"{{{keyslot}}}: *->name"],
+            order=OrderBy.ASC,
+            alpha=True,
+        )
+        args.append(2)
+
     transaction.pubsub_channels(pattern="*")
     args.append([])
     transaction.pubsub_numpat()
@@ -1400,20 +1741,6 @@ def helper6(
 
 
 def helper5(transaction, version, key11, key12, key17, key18, key20, args):
-    if not check_version_lt(version, "7.0.0"):
-        transaction.set(key20, "foobar")
-        args.append(OK)
-        transaction.bitcount(key20, OffsetOptions(5, 30, BitmapIndexType.BIT))
-        args.append(17)
-        transaction.bitpos(key20, 1, OffsetOptions(44, 50, BitmapIndexType.BIT))
-        args.append(46)
-
-    if not check_version_lt(version, "8.0.0"):
-        transaction.set(key20, "foobar")
-        args.append(OK)
-        transaction.bitcount(key20, OffsetOptions(0))
-        args.append(26)
-
     transaction.geoadd(
         key12,
         {
@@ -1550,14 +1877,6 @@ def helper5(transaction, version, key11, key12, key17, key18, key20, args):
         alpha=True,
     )
     args.append([b"2", b"3", b"4", b"a"])
-    if not check_version_lt(version, "7.0.0"):
-        transaction.sort_ro(
-            key17,
-            limit=Limit(1, 4),
-            order=OrderBy.ASC,
-            alpha=True,
-        )
-        args.append([b"2", b"3", b"4", b"a"])
     transaction.sort_store(
         key17,
         key18,
@@ -1566,6 +1885,28 @@ def helper5(transaction, version, key11, key12, key17, key18, key20, args):
         alpha=True,
     )
     args.append(4)
+
+    if not check_version_lt(version, "7.0.0"):
+        transaction.sort_ro(
+            key17,
+            limit=Limit(1, 4),
+            order=OrderBy.ASC,
+            alpha=True,
+        )
+        args.append([b"2", b"3", b"4", b"a"])
+
+        transaction.set(key20, "foobar")
+        args.append(OK)
+        transaction.bitcount(key20, OffsetOptions(5, 30, BitmapIndexType.BIT))
+        args.append(17)
+        transaction.bitpos(key20, 1, OffsetOptions(44, 50, BitmapIndexType.BIT))
+        args.append(46)
+
+    if not check_version_lt(version, "8.0.0"):
+        transaction.set(key20, "foobar")
+        args.append(OK)
+        transaction.bitcount(key20, OffsetOptions(0))
+        args.append(26)
 
 
 def helper4(transaction, version, key8, key10, key13, key14, key15, key19, key20, args):
@@ -1808,6 +2149,9 @@ def helper3(
         args.append(2)
         transaction.sintercard([key7, key7], 1)
         args.append(1)
+    if not check_version_lt(version, "9.2.0"):
+        transaction.sismember_if_exists(key7, "bar")
+        args.append(1)
     transaction.sdiff([key7, key7])
     args.append(set())
     transaction.spop_count(key7, 4)
@@ -1943,15 +2287,16 @@ def helper1(
     args.append(False)
     transaction.ttl(key)
     args.append(-1)
+
+    if not check_version_lt(version, "6.2.0"):
+        transaction.copy(key, key2, replace=True)
+        args.append(True)
+
     if not check_version_lt(version, "7.0.0"):
         transaction.expiretime(key)
         args.append(-1)
         transaction.pexpiretime(key)
         args.append(-1)
-
-    if not check_version_lt(version, "6.2.0"):
-        transaction.copy(key, key2, replace=True)
-        args.append(True)
 
     transaction.rename(key, key2)
     args.append(OK)
@@ -1991,17 +2336,18 @@ def get_ca_certificate() -> bytes:
     Load the CA certificate for TLS tests.
     Returns the certificate data in PEM format.
 
-    The certificate is expected to be at utils/tls_crts/ca.crt relative to GLIDE_HOME_DIR.
+    The certificate is at utils/tls_crts/ca.crt, relative to the repository root.
     This file is automatically generated when TLS clusters are started.
     """
     import os
 
     from glide_shared.config import load_root_certificates_from_file
 
-    glide_home = os.environ.get(
-        "GLIDE_HOME_DIR", os.path.join(os.path.dirname(__file__), "../../..")
+    file_path = os.path.dirname(__file__)
+    ca_cert_path = os.path.join(
+        file_path, "..", "..", "..", "utils", "tls_crts", "ca.crt"
     )
-    ca_cert_path = os.path.join(glide_home, "utils", "tls_crts", "ca.crt")
+
     return load_root_certificates_from_file(ca_cert_path)
 
 
@@ -2010,17 +2356,18 @@ def get_client_certificate() -> bytes:
     Load the client certificate for TLS tests.
     Returns the certificate data in PEM format.
 
-    The certificate is expected to be at utils/tls_crts/server.crt relative to GLIDE_HOME_DIR.
+    The certificate is at utils/tls_crts/server.crt, relative to the repository root.
     This file is automatically generated when TLS clusters are started.
     """
     import os
 
     from glide_shared.config import load_client_certificate_from_file
 
-    glide_home = os.environ.get(
-        "GLIDE_HOME_DIR", os.path.join(os.path.dirname(__file__), "../../..")
+    file_path = os.path.dirname(__file__)
+    ca_cert_path = os.path.join(
+        file_path, "..", "..", "..", "utils", "tls_crts", "server.crt"
     )
-    ca_cert_path = os.path.join(glide_home, "utils", "tls_crts", "server.crt")
+
     return load_client_certificate_from_file(ca_cert_path)
 
 
@@ -2029,17 +2376,18 @@ def get_client_key() -> bytes:
     Load the client private key for TLS tests.
     Returns the certificate data in PEM format.
 
-    The certificate is expected to be at utils/tls_crts/server.key relative to GLIDE_HOME_DIR.
+    The certificate is at utils/tls_crts/server.key, relative to the repository root.
     This file is automatically generated when TLS clusters are started.
     """
     import os
 
     from glide_shared.config import load_client_certificate_from_file
 
-    glide_home = os.environ.get(
-        "GLIDE_HOME_DIR", os.path.join(os.path.dirname(__file__), "../../..")
+    file_path = os.path.dirname(__file__)
+    ca_cert_path = os.path.join(
+        file_path, "..", "..", "..", "utils", "tls_crts", "server.key"
     )
-    ca_cert_path = os.path.join(glide_home, "utils", "tls_crts", "server.key")
+
     return load_client_certificate_from_file(ca_cert_path)
 
 
@@ -2172,13 +2520,24 @@ def assert_memory_stats_fields(stats: MemoryStats, server_version: str) -> None:
 
     assert stats.allocator_active > 0
     assert stats.allocator_allocated > 0
-    assert stats.allocator_fragmentation_bytes >= 0
+    # Before 8.0 this is allocator.active - allocator.allocated. Without jemalloc (macOS),
+    # active is the RAM in use, which can be less than what was allocated, so it can go negative.
+    assert isinstance(stats.allocator_fragmentation_bytes, int)
+    if check_version_lt(server_version, "8.0.0"):
+        assert (
+            stats.allocator_fragmentation_bytes
+            == stats.allocator_active - stats.allocator_allocated
+        )
+    else:
+        assert stats.allocator_fragmentation_bytes >= 0
     assert stats.allocator_resident > 0
     assert isinstance(stats.allocator_rss_bytes, int)
     assert stats.aof_buffer >= 0
     assert stats.clients_normal >= 0
     assert stats.clients_slaves >= 0
-    assert stats.dataset_bytes >= 0
+    # dataset.bytes is used memory minus overhead and is not clamped by the
+    # server, so it can be transiently negative.
+    assert isinstance(stats.dataset_bytes, int)
     assert isinstance(stats.fragmentation_bytes, int)
     assert stats.keys_bytes_per_key >= 0
     assert stats.keys_count >= 0
@@ -2229,20 +2588,33 @@ def get_standalone_address() -> NodeAddress:
     try:
         cluster = pytest.standalone_cluster  # type: ignore[attr-defined]
         addr = cluster.nodes_addr[0]
-        return NodeAddress(addr.host, addr.port)
+        return NodeAddress(addr.host, addr.port, unix_socket_path=addr.unix_socket_path)
     except (AttributeError, IndexError):
         return NodeAddress("localhost", 6379)
 
 
-def get_cluster_addresses() -> list:
-    """Get the cluster server addresses from conftest (CI) or fallback to localhost:7000.
+def require_cluster_addresses() -> list:
+    """Get the cluster server addresses, skipping the test if none are configured.
 
-    Use in tests that run both with conftest (CI) and without (--noconftest local).
+    Pairs the availability check with the lookup so a cluster-only test cannot
+    obtain addresses without it. When external endpoints are passed
+    (``--cluster-endpoints`` / ``--standalone-endpoints``), the collection hook
+    in ``conftest.py`` already skips tests parameterized on ``cluster_mode``
+    that lack a matching endpoint; on the default local run it adds nothing.
+    Use this helper for cluster-only tests that parameterize on something
+    else (or not at all), where the hook cannot help either way.
+
+    Call from inside a test body or fixture; at module scope ``pytest.skip``
+    raises rather than skips.
     """
     import pytest
 
     try:
         cluster = pytest.valkey_cluster  # type: ignore[attr-defined]
-        return [NodeAddress(addr.host, addr.port) for addr in cluster.nodes_addr]
-    except (AttributeError, IndexError):
-        return [NodeAddress("localhost", 7000)]
+    except AttributeError:
+        pytest.skip(
+            f"{CLUSTER_ENDPOINTS_UNAVAILABLE_SKIP} (pytest.valkey_cluster not set)"
+        )
+    if cluster is None or len(cluster.nodes_addr) == 0:
+        pytest.skip(CLUSTER_ENDPOINTS_UNAVAILABLE_SKIP)
+    return [NodeAddress(addr.host, addr.port) for addr in cluster.nodes_addr]

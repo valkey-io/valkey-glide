@@ -2,11 +2,11 @@
 package glide;
 
 import static glide.TestConfiguration.CLUSTER_HOSTS;
+import static glide.TestConfiguration.CLUSTER_TLS_HOSTS;
 import static glide.TestConfiguration.SERVER_VERSION;
 import static glide.TestConfiguration.STANDALONE_HOSTS;
+import static glide.TestConfiguration.STANDALONE_TLS_HOSTS;
 import static glide.TestUtilities.*;
-import static glide.TestUtilities.IAM_TEST_CLUSTER_NAME;
-import static glide.TestUtilities.IAM_TEST_REGION_US_EAST_1;
 import static glide.TestUtilities.IAM_USERNAME;
 import static glide.TestUtilities.createTestIamConfig;
 import static glide.api.BaseClient.OK;
@@ -565,6 +565,140 @@ public class ConnectionTests {
                                     })
                             .sum();
             assertEquals(nGetCalls, totalGetCalls, "Total GET calls mismatch");
+        }
+    }
+
+    @SneakyThrows
+    @Test
+    public void test_az_affinity_all_nodes_splits_between_primary_and_replica() {
+        assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("8.0.0"), "Skip for versions below 8");
+        // Windows integration tests has replicas set to zero due to resource limitations
+        // on Github Action using Windows runner with WSL
+        // TODO: Remove the skip after fixing Windows Replicas issues
+        // https://github.com/valkey-io/valkey-glide/issues/5210
+        assumeTrue(!isWindows(), "Skip on Windows");
+
+        String az = "us-east-1a";
+        String otherAz = "us-east-1b";
+        int nGetCalls = 4;
+        int nodesInSameAz = 2; // one primary + one replica
+        int perNodeCalls = nGetCalls / nodesInSameAz;
+        String perNodeGetCmdstat = String.format("cmdstat_get:calls=%d", perNodeCalls);
+
+        // Create client for setting the configs
+        GlideClusterClient configSetClient =
+                GlideClusterClient.createClient(azClusterClientConfig().requestTimeout(2000).build()).get();
+
+        // Reset stats and set all nodes to other_az
+        assertEquals(configSetClient.configResetStat().get(), OK);
+        configSetClient
+                .configSet(Collections.singletonMap("availability-zone", otherAz), ALL_NODES)
+                .get();
+
+        // Move the primary and one replica of slot 12182 into az
+        configSetClient
+                .configSet(
+                        Collections.singletonMap("availability-zone", az),
+                        new RequestRoutingConfiguration.SlotIdRoute(12182, PRIMARY))
+                .get();
+        configSetClient
+                .configSet(
+                        Collections.singletonMap("availability-zone", az),
+                        new RequestRoutingConfiguration.SlotIdRoute(12182, REPLICA))
+                .get();
+
+        // Read the AZs back, so a fixture that failed to apply is distinguishable from a routing
+        // regression - both would otherwise surface as "0 nodes handled the GET calls".
+        // The primary is addressable deterministically; a REPLICA slot route is not (it may pick a
+        // different replica than the one just tagged), so the replica is confirmed by counting how
+        // many nodes cluster-wide report the AZ.
+        ClusterValue<Map<String, String>> primaryAzResult =
+                configSetClient
+                        .configGet(
+                                new String[] {"availability-zone"},
+                                new RequestRoutingConfiguration.SlotIdRoute(12182, PRIMARY))
+                        .get();
+        assertEquals(
+                az,
+                primaryAzResult.getSingleValue().get("availability-zone"),
+                "Primary for slot 12182 is not in the expected AZ " + az);
+
+        ClusterValue<Map<String, String>> allAzResult =
+                configSetClient.configGet(new String[] {"availability-zone"}, ALL_NODES).get();
+        long nodesTaggedWithAz =
+                allAzResult.getMultiValue().values().stream()
+                        .filter(nodeConfig -> az.equals(nodeConfig.get("availability-zone")))
+                        .count();
+        assertEquals(
+                nodesInSameAz,
+                nodesTaggedWithAz,
+                "Expected exactly "
+                        + nodesInSameAz
+                        + " nodes (one primary + one replica) in AZ "
+                        + az
+                        + " after fixture setup");
+
+        configSetClient.close();
+
+        // Create test client AFTER configuration so it picks up the AZs on connect
+        GlideClusterClient azTestClient =
+                GlideClusterClient.createClient(
+                                azClusterClientConfig()
+                                        .readFrom(ReadFrom.AZ_AFFINITY_ALL_NODES)
+                                        .clientAZ(az)
+                                        .requestTimeout(2000)
+                                        .build())
+                        .get();
+
+        try {
+            // Execute GET commands
+            for (int i = 0; i < nGetCalls; i++) {
+                azTestClient.get("foo").get();
+            }
+
+            ClusterValue<String> infoResult =
+                    azTestClient.info(new InfoOptions.Section[] {InfoOptions.Section.ALL}, ALL_NODES).get();
+            Map<String, String> infoData = infoResult.getMultiValue();
+
+            // Reads must be spread evenly across every node in the AZ - primary and replica alike -
+            // rather than prioritizing the replica the way AZ_AFFINITY_REPLICAS_AND_PRIMARY would.
+            long matchingEntries =
+                    infoData.values().stream()
+                            .filter(value -> value.contains(perNodeGetCmdstat) && value.contains(az))
+                            .count();
+            assertEquals(
+                    nodesInSameAz,
+                    matchingEntries,
+                    "Each of the "
+                            + nodesInSameAz
+                            + " nodes in AZ "
+                            + az
+                            + " should have handled "
+                            + perNodeCalls
+                            + " GET calls");
+
+            // No GET should have landed on a node outside the client's AZ
+            long outOfAzEntries =
+                    infoData.values().stream()
+                            .filter(value -> value.contains("cmdstat_get:calls=") && !value.contains(az))
+                            .count();
+            assertEquals(0, outOfAzEntries, "GET calls landed on nodes outside AZ " + az);
+
+            // Verify total GET calls
+            long totalGetCalls =
+                    infoData.values().stream()
+                            .filter(value -> value.contains("cmdstat_get:calls="))
+                            .mapToInt(
+                                    value -> {
+                                        int startIndex =
+                                                value.indexOf("cmdstat_get:calls=") + "cmdstat_get:calls=".length();
+                                        int endIndex = value.indexOf(",", startIndex);
+                                        return Integer.parseInt(value.substring(startIndex, endIndex));
+                                    })
+                            .sum();
+            assertEquals(nGetCalls, totalGetCalls, "Total GET calls mismatch");
+        } finally {
+            azTestClient.close();
         }
     }
 
@@ -1241,11 +1375,12 @@ public class ConnectionTests {
         GlideCredentialProvider provider =
                 () -> {
                     invocations.incrementAndGet();
-                    return AwsCredentials.builder()
-                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
-                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
-                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
-                            .build();
+                    return CompletableFuture.completedFuture(
+                            AwsCredentials.builder()
+                                    .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
+                                    .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
+                                    .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
+                                    .build());
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1258,7 +1393,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         try (GlideClient client =
-                GlideClient.createClient(commonClientConfig().credentials(credentials).build()).get()) {
+                GlideClient.createClient(iamClientConfig().credentials(credentials).build()).get()) {
             TestUtilities.assertConnected(client);
             int afterConnect = invocations.get();
             assertTrue(afterConnect > 0, "Provider not invoked on initial connect");
@@ -1278,11 +1413,12 @@ public class ConnectionTests {
         GlideCredentialProvider provider =
                 () -> {
                     invocations.incrementAndGet();
-                    return AwsCredentials.builder()
-                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
-                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
-                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
-                            .build();
+                    return CompletableFuture.completedFuture(
+                            AwsCredentials.builder()
+                                    .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
+                                    .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
+                                    // Intentionally omit the optional session token.
+                                    .build());
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1295,7 +1431,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         try (GlideClient client =
-                GlideClient.createClient(commonClientConfig().credentials(credentials).build()).get()) {
+                GlideClient.createClient(iamClientConfig().credentials(credentials).build()).get()) {
             TestUtilities.assertConnected(client);
             assertEquals("OK", client.set("iam_custom_provider_key", "iam_custom_provider_value").get());
             assertEquals("iam_custom_provider_value", client.get("iam_custom_provider_key").get());
@@ -1315,7 +1451,10 @@ public class ConnectionTests {
         // A provider that always throws should cause client creation to fail.
         GlideCredentialProvider throwingProvider =
                 () -> {
-                    throw new RuntimeException("injected test error from credentials provider");
+                    CompletableFuture<AwsCredentials> future = new CompletableFuture<>();
+                    future.completeExceptionally(
+                            new RuntimeException("injected test error from credentials provider"));
+                    return future;
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1330,8 +1469,7 @@ public class ConnectionTests {
                 assertThrows(
                         ExecutionException.class,
                         () ->
-                                GlideClient.createClient(commonClientConfig().credentials(credentials).build())
-                                        .get());
+                                GlideClient.createClient(iamClientConfig().credentials(credentials).build()).get());
         // Verify the injected error message propagates through the exception chain.
         String fullMessage = getFullExceptionMessage(exception);
         assertTrue(
@@ -1348,12 +1486,13 @@ public class ConnectionTests {
         GlideCredentialProvider provider =
                 () -> {
                     invocations.incrementAndGet();
-                    return AwsCredentials.builder()
-                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
-                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
-                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
-                            .expiresAt(Instant.now().plusSeconds(3600))
-                            .build();
+                    return CompletableFuture.completedFuture(
+                            AwsCredentials.builder()
+                                    .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
+                                    .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
+                                    .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
+                                    .expiresAt(Instant.now().plusSeconds(3600))
+                                    .build());
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1365,7 +1504,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         try (GlideClient client =
-                GlideClient.createClient(commonClientConfig().credentials(credentials).build()).get()) {
+                GlideClient.createClient(iamClientConfig().credentials(credentials).build()).get()) {
             TestUtilities.assertConnected(client);
             assertEquals("OK", client.set("iam_expires_at_key", "iam_expires_at_value").get());
             assertEquals("iam_expires_at_value", client.get("iam_expires_at_key").get());
@@ -1382,11 +1521,12 @@ public class ConnectionTests {
         GlideCredentialProvider provider =
                 () -> {
                     invocations.incrementAndGet();
-                    return AwsCredentials.builder()
-                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
-                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
-                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
-                            .build();
+                    return CompletableFuture.completedFuture(
+                            AwsCredentials.builder()
+                                    .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
+                                    .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
+                                    .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
+                                    .build());
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1398,7 +1538,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         try (GlideClient client =
-                GlideClient.createClient(commonClientConfig().credentials(credentials).build()).get()) {
+                GlideClient.createClient(iamClientConfig().credentials(credentials).build()).get()) {
             TestUtilities.assertConnected(client);
             int afterConnect = invocations.get();
             assertTrue(afterConnect > 0, "Provider not invoked on initial connect");
@@ -1445,11 +1585,12 @@ public class ConnectionTests {
         GlideCredentialProvider provider =
                 () -> {
                     invocations.incrementAndGet();
-                    return AwsCredentials.builder()
-                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
-                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
-                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
-                            .build();
+                    return CompletableFuture.completedFuture(
+                            AwsCredentials.builder()
+                                    .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
+                                    .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
+                                    .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
+                                    .build());
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1462,8 +1603,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         try (GlideClusterClient client =
-                GlideClusterClient.createClient(
-                                commonClusterClientConfig().credentials(credentials).build())
+                GlideClusterClient.createClient(iamClusterClientConfig().credentials(credentials).build())
                         .get()) {
             TestUtilities.assertConnected(client);
             int afterConnect = invocations.get();
@@ -1484,11 +1624,13 @@ public class ConnectionTests {
         GlideCredentialProvider provider =
                 () -> {
                     invocations.incrementAndGet();
-                    return AwsCredentials.builder()
-                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
-                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
-                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
-                            .build();
+                    return CompletableFuture.supplyAsync(
+                            () ->
+                                    AwsCredentials.builder()
+                                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
+                                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
+                                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
+                                            .build());
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1501,8 +1643,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         try (GlideClusterClient client =
-                GlideClusterClient.createClient(
-                                commonClusterClientConfig().credentials(credentials).build())
+                GlideClusterClient.createClient(iamClusterClientConfig().credentials(credentials).build())
                         .get()) {
             TestUtilities.assertConnected(client);
             assertEquals("OK", client.set("iam_custom_provider_key", "iam_custom_provider_value").get());
@@ -1523,11 +1664,12 @@ public class ConnectionTests {
         GlideCredentialProvider provider =
                 () -> {
                     invocations.incrementAndGet();
-                    return AwsCredentials.builder()
-                            .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
-                            .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
-                            .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
-                            .build();
+                    return CompletableFuture.completedFuture(
+                            AwsCredentials.builder()
+                                    .accessKeyId(System.getenv("AWS_ACCESS_KEY_ID"))
+                                    .secretAccessKey(System.getenv("AWS_SECRET_ACCESS_KEY"))
+                                    .sessionToken(System.getenv("AWS_SESSION_TOKEN"))
+                                    .build());
                 };
         IamAuthConfig iamConfig =
                 IamAuthConfig.builder()
@@ -1539,8 +1681,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         try (GlideClusterClient client =
-                GlideClusterClient.createClient(
-                                commonClusterClientConfig().credentials(credentials).build())
+                GlideClusterClient.createClient(iamClusterClientConfig().credentials(credentials).build())
                         .get()) {
             TestUtilities.assertConnected(client);
             int afterConnect = invocations.get();
@@ -1551,12 +1692,52 @@ public class ConnectionTests {
         }
     }
 
+    /**
+     * Config for IAM tests: IAM auth is only valid over TLS, so these point at the TLS servers the
+     * harness always starts and trust its self-signed CA. Plaintext hosts fail at client creation.
+     */
+    private static GlideClientConfiguration.GlideClientConfigurationBuilder<?, ?> iamClientConfig() {
+        TlsAdvancedConfiguration tlsConfig =
+                TlsAdvancedConfiguration.builder().rootCertificates(getCaCertificate()).build();
+        GlideClientConfiguration.GlideClientConfigurationBuilder<?, ?> builder =
+                GlideClientConfiguration.builder();
+        for (String host : STANDALONE_TLS_HOSTS) {
+            String[] parts = host.split(":");
+            builder.address(
+                    NodeAddress.builder().host(parts[0]).port(Integer.parseInt(parts[1])).build());
+        }
+        builder.useTLS(true);
+        builder.advancedConfiguration(
+                AdvancedGlideClientConfiguration.builder().tlsAdvancedConfiguration(tlsConfig).build());
+        return builder;
+    }
+
+    /** Cluster counterpart of {@link #iamClientConfig()}. */
+    private static GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder<?, ?>
+            iamClusterClientConfig() {
+        TlsAdvancedConfiguration tlsConfig =
+                TlsAdvancedConfiguration.builder().rootCertificates(getCaCertificate()).build();
+        GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder<?, ?> builder =
+                GlideClusterClientConfiguration.builder();
+        for (String host : CLUSTER_TLS_HOSTS) {
+            String[] parts = host.split(":");
+            builder.address(
+                    NodeAddress.builder().host(parts[0]).port(Integer.parseInt(parts[1])).build());
+        }
+        builder.useTLS(true);
+        builder.advancedConfiguration(
+                AdvancedGlideClusterClientConfiguration.builder()
+                        .tlsAdvancedConfiguration(tlsConfig)
+                        .build());
+        return builder;
+    }
+
     @SneakyThrows
     private GlideClient createStandaloneClientWithIam(int refreshIntervalSeconds) {
         IamAuthConfig iamConfig = createTestIamConfig(refreshIntervalSeconds);
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
-        return GlideClient.createClient(commonClientConfig().credentials(credentials).build()).get();
+        return GlideClient.createClient(iamClientConfig().credentials(credentials).build()).get();
     }
 
     @SneakyThrows
@@ -1565,7 +1746,7 @@ public class ConnectionTests {
         ServerCredentials credentials =
                 ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
         return GlideClusterClient.createClient(
-                        commonClusterClientConfig().credentials(credentials).build())
+                        iamClusterClientConfig().credentials(credentials).build())
                 .get();
     }
 

@@ -15,7 +15,7 @@ use redis::{
 };
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs, io,
     net::{SocketAddr, TcpListener},
     ops::Deref,
@@ -43,9 +43,19 @@ pub enum ServerType {
     Unix,
 }
 
+/// The server type for standalone tests. `GLIDE_TEST_UNIX_SOCKET=1` runs the
+/// non-TLS ones over a Unix domain socket.
+pub fn standalone_server_type(tls: bool) -> ServerType {
+    if !tls && env::var("GLIDE_TEST_UNIX_SOCKET").as_deref() == Ok("1") {
+        ServerType::Unix
+    } else {
+        ServerType::Tcp { tls }
+    }
+}
+
 type SharedServer = Lazy<Mutex<Option<RedisServer>>>;
 static SHARED_SERVER: SharedServer =
-    Lazy::new(|| Mutex::new(Some(RedisServer::new(ServerType::Tcp { tls: false }))));
+    Lazy::new(|| Mutex::new(Some(RedisServer::new(standalone_server_type(false)))));
 
 static SHARED_TLS_SERVER: SharedServer =
     Lazy::new(|| Mutex::new(Some(RedisServer::new(ServerType::Tcp { tls: true }))));
@@ -96,10 +106,19 @@ pub enum Module {
     Json,
 }
 
+/// Ports already handed out in this process. Servers are spawned without waiting for them to
+/// bind, so the bind probe alone can give the same free port to two servers.
+static HANDED_OUT_PORTS: Lazy<Mutex<HashSet<u16>>> = Lazy::new(Default::default);
+
 pub fn get_available_port() -> u16 {
+    let mut handed_out = HANDED_OUT_PORTS.lock().unwrap();
     let attempts = 100;
     for _ in 0..attempts {
-        let port = rand::random::<u16>().max(6379);
+        // Below Linux's ephemeral range (32768-60999), so outgoing connections can't take it.
+        let port = rand::thread_rng().gen_range(10000..32768);
+        if handed_out.contains(&port) {
+            continue;
+        }
 
         let addr4 = format!("{}:{}", IP_ADDRESS_V4, port)
             .parse::<SocketAddr>()
@@ -122,6 +141,7 @@ pub fn get_available_port() -> u16 {
             continue;
         }
 
+        handed_out.insert(port);
         return port;
     }
 
@@ -535,6 +555,20 @@ pub fn rotate_client_cert_and_key(
     dest_crt: &std::path::Path,
     dest_key: &std::path::Path,
 ) {
+    rotate_client_cert_and_key_with_cn(tls_paths, dest_crt, dest_key, "Generic-cert");
+}
+
+/// [`rotate_client_cert_and_key`] with a caller-chosen Common Name.
+///
+/// A server running `tls-auth-clients-user CN` (Valkey 9.0+) authenticates the
+/// connection as the ACL user named by this field, so the CN is how a test tells
+/// two otherwise identical client certificates apart over the wire.
+pub fn rotate_client_cert_and_key_with_cn(
+    tls_paths: &TlsFilePaths,
+    dest_crt: &std::path::Path,
+    dest_key: &std::path::Path,
+    common_name: &str,
+) {
     let ca_crt = &tls_paths.ca_crt;
     let ca_key = ca_crt.with_file_name("ca.key");
     let ca_serial = ca_crt.with_file_name("ca.txt");
@@ -566,7 +600,7 @@ pub fn rotate_client_cert_and_key(
         .arg("-new")
         .arg("-sha256")
         .arg("-subj")
-        .arg("/O=Redis Test/CN=Generic-cert")
+        .arg(format!("/O=Redis Test/CN={common_name}"))
         .arg("-key")
         .arg(dest_key)
         .stdout(process::Stdio::piped())
@@ -667,7 +701,9 @@ pub fn get_address_info(address: &ConnectionAddr) -> NodeAddress {
             address_info.host = host.to_string().into();
             address_info.port = *port as u32;
         }
-        ConnectionAddr::Unix(_) => unreachable!("Unix connection not tested"),
+        ConnectionAddr::Unix(path) => {
+            address_info.unix_socket_path = Some(path.to_string_lossy().into_owned().into());
+        }
     }
     address_info
 }
@@ -763,7 +799,7 @@ pub async fn setup_acl(addr: &ConnectionAddr, connection_info: &RedisConnectionI
         redis: RedisConnectionInfo::default(),
     })
     .unwrap();
-    let mut connection = retry(|| async {
+    let connection = retry(|| async {
         client
             .get_multiplexed_async_connection(GlideConnectionOptions::default())
             .await
@@ -841,6 +877,12 @@ pub fn create_connection_request(
     if let Some(key_path) = &configuration.client_key_path {
         connection_request.client_key_path = Some(key_path.clone().into());
     }
+    if let Some(cert) = &configuration.client_cert {
+        connection_request.client_cert = cert.clone().into();
+    }
+    if let Some(key) = &configuration.client_key {
+        connection_request.client_key = key.clone().into();
+    }
     if !configuration.root_certs.is_empty() {
         connection_request.root_certs = configuration
             .root_certs
@@ -882,6 +924,12 @@ pub struct TestConfiguration {
     pub client_cert_path: Option<String>,
     /// Path to the mTLS client private key file (PEM) for path-based cert reload.
     pub client_key_path: Option<String>,
+    /// Inline (byte-based) mTLS client certificate (PEM). Mutually exclusive with
+    /// `client_cert_path`, and configures no reload handle — the client's static
+    /// `tls_params` are the only source of this material.
+    pub client_cert: Option<Vec<u8>>,
+    /// Inline (byte-based) mTLS client private key (PEM). See `client_cert`.
+    pub client_key: Option<Vec<u8>>,
     /// Root/CA certificate bytes for SecureTls verification.
     pub root_certs: Vec<Vec<u8>>,
     /// Cert reload interval in seconds (enables periodic re-read of client cert/key).
@@ -890,9 +938,9 @@ pub struct TestConfiguration {
 
 pub(crate) async fn setup_test_basics_internal(configuration: &TestConfiguration) -> TestBasics {
     let server = if !configuration.shared_server {
-        Some(RedisServer::new(ServerType::Tcp {
-            tls: configuration.use_tls,
-        }))
+        Some(RedisServer::new(standalone_server_type(
+            configuration.use_tls,
+        )))
     } else {
         None
     };
@@ -989,7 +1037,7 @@ pub(crate) async fn setup_test_basics(
 #[cfg(test)]
 #[ctor::ctor]
 fn init() {
-    logger_core::init(Some(logger_core::Level::Debug), None);
+    glide_logger::init(Some(glide_logger::Level::Debug), None);
 
     // This needs to be done before any TLS connections are made
     let _ = rustls::crypto::CryptoProvider::install_default(
@@ -1038,7 +1086,7 @@ pub async fn kill_connection_via_addr(addr: &ConnectionAddr, password: Option<&s
         },
     })
     .unwrap();
-    let mut conn = retry(|| async {
+    let conn = retry(|| async {
         client
             .get_multiplexed_async_connection(GlideConnectionOptions::default())
             .await
@@ -1125,6 +1173,30 @@ pub async fn version_greater_or_equal(
     let server_version = Versioning::new(format!("{major}.{minor}.{patch}")).unwrap();
     let compared_version = Versioning::new(version).unwrap();
     server_version >= compared_version
+}
+
+/// Version reported by the `redis-server` binary on PATH, without starting one.
+///
+/// [`version_greater_or_equal`] needs a running server, which is too late to gate
+/// a test on a config directive the server refuses to start with (it would fail
+/// as an opaque startup error instead of skipping). Returns `None` if the binary
+/// or its version line cannot be read.
+pub fn installed_server_version() -> Option<(u16, u16, u16)> {
+    let output = process::Command::new("redis-server")
+        .arg("--version")
+        .output()
+        .ok()?;
+    // Both Redis and Valkey print `... server v=<major>.<minor>.<patch> sha=...`.
+    let banner = String::from_utf8_lossy(&output.stdout);
+    let version = banner
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("v="))?;
+    let mut parts = version.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
 }
 
 /// Extract client ID from CLIENT INFO response string

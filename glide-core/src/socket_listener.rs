@@ -16,11 +16,13 @@ use crate::otel_db_semantics::{
 };
 use crate::response;
 use crate::response::Response;
+use crate::worker_pool::socket_listener_pool_size;
 use ClosingReason::*;
 use PipeListeningResult::*;
 use bytes::Bytes;
 use directories::BaseDirs;
-use logger_core::{log_debug, log_error, log_info, log_trace, log_warn};
+use glide_logger::{log_debug, log_error, log_info, log_trace, log_warn};
+use glide_telemetry::{GlideSpan, GlideSpanStatus};
 use once_cell::sync::Lazy;
 use protobuf::{Chars, Message};
 use redis::cluster_routing::{
@@ -39,7 +41,6 @@ use std::ptr::from_mut;
 use std::rc::Rc;
 use std::str;
 use std::sync::{Arc, RwLock};
-use telemetrylib::{GlideSpan, GlideSpanStatus};
 use thiserror::Error;
 
 use tokio::net::{UnixListener, UnixStream};
@@ -256,6 +257,7 @@ async fn write_result(
                     RequestErrorType::CircuitBreakerOpen => {
                         response::RequestErrorType::CircuitBreakerOpen
                     }
+                    RequestErrorType::Closing => response::RequestErrorType::Closing,
                 }
                 .into(),
                 message: error_message.into(),
@@ -321,12 +323,6 @@ fn get_redis_command(command: &Command) -> Result<Cmd, ClientUsageError> {
         }
     };
 
-    if cmd.args_iter().next().is_none() {
-        return Err(ClientUsageError::User(
-            "Received command without a command name or arguments".into(),
-        ));
-    }
-
     Ok(cmd)
 }
 
@@ -370,34 +366,6 @@ async fn send_command(
 }
 
 /// Process a command for compression by extracting arguments and applying compression
-/// Process batch response for decompression
-///
-/// This function processes the response from a batch operation (pipeline or transaction)
-/// and decompresses individual response values using magic header detection.
-///
-/// # Arguments
-/// * `response` - The batch response value (typically an array)
-/// * `client` - The client instance containing the compression manager
-///
-/// # Returns
-/// * `Ok(Value)` - The processed response with decompressed values
-/// * `Err(CompressionError)` - If critical decompression errors occur
-fn process_batch_response_for_decompression(
-    response: redis::Value,
-    client: &Client,
-) -> Result<redis::Value, crate::compression::CompressionError> {
-    // Get compression manager from client
-    let compression_manager = client.compression_manager();
-    let compression_manager_ref = compression_manager.as_deref();
-
-    // If no compression manager, return response as-is
-    let Some(manager) = compression_manager_ref else {
-        return Ok(response);
-    };
-
-    crate::compression::decompress_batch_response(response, manager)
-}
-
 fn process_command_for_compression(
     cmd: &mut Cmd,
     client: &Client,
@@ -431,43 +399,19 @@ fn process_command_for_compression(
 
     // Extract command name to determine request type
     let command_name = &all_args[0];
-    let command_str = String::from_utf8_lossy(command_name).to_uppercase();
-    let request_type = match command_str.as_str() {
-        "SET" => crate::request_type::RequestType::Set,
-        "MSET" => crate::request_type::RequestType::MSet,
-        "MSETNX" => crate::request_type::RequestType::MSetNX,
-        "SETEX" => crate::request_type::RequestType::SetEx,
-        "PSETEX" => crate::request_type::RequestType::PSetEx,
-        "SETNX" => crate::request_type::RequestType::SetNX,
-        // Incompatible commands - string manipulation
-        "APPEND" => crate::request_type::RequestType::Append,
-        "GETRANGE" => crate::request_type::RequestType::GetRange,
-        "SETRANGE" => crate::request_type::RequestType::SetRange,
-        "STRLEN" => crate::request_type::RequestType::Strlen,
-        "LCS" => crate::request_type::RequestType::LCS,
-        "SUBSTR" => crate::request_type::RequestType::Substr,
-        // Incompatible commands - numeric operations
-        "INCR" => crate::request_type::RequestType::Incr,
-        "INCRBY" => crate::request_type::RequestType::IncrBy,
-        "INCRBYFLOAT" => crate::request_type::RequestType::IncrByFloat,
-        "DECR" => crate::request_type::RequestType::Decr,
-        "DECRBY" => crate::request_type::RequestType::DecrBy,
-        // Incompatible commands - bit operations
-        "GETBIT" => crate::request_type::RequestType::GetBit,
-        "SETBIT" => crate::request_type::RequestType::SetBit,
-        "BITCOUNT" => crate::request_type::RequestType::BitCount,
-        "BITPOS" => crate::request_type::RequestType::BitPos,
-        "BITFIELD" => crate::request_type::RequestType::BitField,
-        "BITFIELD_RO" => crate::request_type::RequestType::BitFieldReadOnly,
-        "BITOP" => crate::request_type::RequestType::BitOp,
-        _ => return Ok(()), // Unknown command, no compression processing needed
+    let command_str = String::from_utf8_lossy(command_name);
+    let request_type = match crate::request_type::RequestType::from_command_name(&command_str) {
+        Some(request_type) => request_type,
+        None => return Ok(()), // Unknown command, no compression processing needed
     };
 
-    // Check if the command is incompatible with compression - this should error out
-    crate::compression::validate_command_compression_compatibility(
-        request_type,
-        compression_manager_ref,
-    )?;
+    // Reply-only commands need no argument processing; keep the original command.
+    if matches!(
+        request_type.compression_behavior(),
+        crate::compression::CommandCompressionBehavior::DecompressValues
+    ) {
+        return Ok(());
+    }
 
     // Get arguments excluding the command name
     let mut args: Vec<Vec<u8>> = all_args[1..].to_vec();
@@ -589,21 +533,17 @@ async fn send_batch(
         pipeline.add_command(redis_cmd);
     }
 
-    let res = match request.is_atomic {
+    let raise_on_error = request.raise_on_error.unwrap_or_default();
+    let res: ClientUsageResult<Value> = match request.is_atomic {
         true => client
-            .send_transaction(
-                &pipeline,
-                routing,
-                request.timeout,
-                request.raise_on_error.unwrap_or_default(),
-            )
+            .send_transaction(&pipeline, routing, request.timeout, raise_on_error)
             .await
             .map_err(|err| err.into()),
         false => client
             .send_pipeline(
                 &pipeline,
                 routing,
-                request.raise_on_error.unwrap_or_default(),
+                raise_on_error,
                 request.timeout,
                 PipelineRetryStrategy {
                     retry_server_error: request.retry_server_error.unwrap_or_default(),
@@ -614,23 +554,13 @@ async fn send_batch(
             .map_err(|err| err.into()),
     };
 
-    // Process response for decompression if needed
-    match res {
-        Ok(value) => {
-            match process_batch_response_for_decompression(value.clone(), client) {
-                Ok(processed_value) => Ok(processed_value),
-                Err(e) => {
-                    // Log decompression error but return original response
-                    log_warn(
-                        "batch_response_decompression",
-                        format!("Failed to decompress batch response: {}", e),
-                    );
-                    Ok(value)
-                }
-            }
-        }
-        Err(e) => Err(e),
-    }
+    let decompressed = crate::compression::try_decompress_batch_response(
+        res?,
+        client.compression_manager().as_deref(),
+        raise_on_error,
+    )
+    .map_err(RedisError::from)?;
+    Ok(decompressed)
 }
 
 fn get_slot_addr(slot_type: &protobuf::EnumOrUnknown<SlotTypes>) -> ClientUsageResult<SlotAddr> {
@@ -685,6 +615,8 @@ fn get_route(
         ))),
         Value::SlotIdRoute(slot_id_route) => Ok(Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
+                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
+                // slots.
                 slot_id_route.slot_id as u16,
                 get_slot_addr(&slot_id_route.slot_type)?,
             )),
@@ -706,8 +638,8 @@ fn get_route(
 
 fn handle_request(request: CommandRequest, mut client: Client, writer: Rc<Writer>) {
     task::spawn_local(async move {
-        // send_command() manages its own inflight tracking via InflightRequestTracker
-        // on the Cmd. All other paths (batch, pipeline, cluster_scan, script,
+        // send_command() reserves its own inflight slot (held by the request for a
+        // standalone client, by the Cmd for a cluster client). All other paths (batch, pipeline, cluster_scan, script,
         // update_password, refresh_iam) need inflight reservation at this level.
         // The tracker's Drop releases the slot automatically.
         let _inflight_guard = if !matches!(
@@ -899,32 +831,96 @@ pub fn close_socket(socket_path: &String) {
     let _ = std::fs::remove_file(socket_path);
 }
 
+struct CredentialProviderClaim {
+    key: String,
+    provider: Option<crate::iam::CredentialsProvider>,
+}
+
+impl CredentialProviderClaim {
+    fn commit(&mut self) {
+        self.provider = None;
+    }
+}
+
+impl Drop for CredentialProviderClaim {
+    fn drop(&mut self) {
+        let Some(provider) = self.provider.take() else {
+            return;
+        };
+        if crate::credential_provider_registry::register_if_absent(self.key.clone(), provider)
+            .is_err()
+        {
+            log_warn(
+                "credential_provider",
+                format!(
+                    "Did not restore credential_provider_key '{}' because a newer provider is registered",
+                    self.key
+                ),
+            );
+        }
+    }
+}
+
+fn take_credential_provider(
+    key: Option<String>,
+    request: &mut crate::client::ConnectionRequest,
+) -> Result<Option<CredentialProviderClaim>, ClientCreationError> {
+    if key.as_deref().is_some_and(|value| value.trim().is_empty()) {
+        return Err(ClientCreationError::ConfigurationError(
+            "credential_provider_key must not be empty or whitespace".to_string(),
+        ));
+    }
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let iam = request.authentication_info.as_mut()
+        .and_then(|auth| auth.iam_config.as_mut())
+        .ok_or_else(|| ClientCreationError::ConfigurationError(
+            "credential_provider_key was set but the connection request contains no IAM configuration".to_string(),
+        ))?;
+    let provider = crate::credential_provider_registry::remove(&key).ok_or_else(|| {
+        ClientCreationError::ConfigurationError(format!(
+            "credential_provider_key '{key}' was not found in the registry; it may have already been consumed"
+        ))
+    })?;
+    iam.credentials_provider = Some(provider.clone());
+    Ok(Some(CredentialProviderClaim {
+        key,
+        provider: Some(provider),
+    }))
+}
+
 async fn create_client(
     writer: &Rc<Writer>,
     request: ConnectionRequest,
     push_tx: Option<mpsc::UnboundedSender<PushInfo>>,
 ) -> Result<Client, ClientCreationError> {
-    // Extract the address resolver key before converting (protobuf field won't survive into())
+    // Extract protobuf-only registry keys before converting the request.
     let resolver_key = request
         .address_resolver_key
         .as_ref()
-        .filter(|k| !k.is_empty())
-        .map(|k| k.to_string());
-
+        .filter(|key| !key.is_empty())
+        .map(ToString::to_string);
+    let credential_provider_key = request
+        .credential_provider_key
+        .as_ref()
+        .map(ToString::to_string);
     let mut conn_request: crate::client::ConnectionRequest = request.into();
+    let mut provider_claim = take_credential_provider(credential_provider_key, &mut conn_request)?;
 
-    // Look up the address resolver from the global registry using the key
-    // provided in the connection request.
+    // Preserve ordinary address-resolver behavior from main.
     if let Some(key) = resolver_key
         && let Some(resolver) = crate::address_resolver_registry::remove(&key)
     {
         conn_request.address_resolver = Some(resolver);
     }
 
-    let client = match Client::new(conn_request, push_tx).await {
-        Ok(client) => client,
-        Err(err) => return Err(ClientCreationError::ConnectionError(err)),
-    };
+    let client = Client::new(conn_request, push_tx)
+        .await
+        .map_err(ClientCreationError::ConnectionError)?;
+    if let Some(claim) = provider_claim.as_mut() {
+        claim.commit();
+    }
     write_result(Ok(Value::Okay), 0, writer, None).await?;
     Ok(client)
 }
@@ -1036,6 +1032,7 @@ async fn listen_on_client_stream(socket: UnixStream) {
             return;
         }
         Err(e @ ClientCreationError::UnhandledError(_))
+        | Err(e @ ClientCreationError::ConfigurationError(_))
         | Err(e @ ClientCreationError::IO(_))
         | Err(e @ ClientCreationError::ConnectionError(_)) => {
             let err_message = e.to_string();
@@ -1095,6 +1092,9 @@ enum ClientCreationError {
     /// An error was returned during the client creation process.
     #[error("Unhandled error: {0}")]
     UnhandledError(String),
+    /// The request and its registered custom provider are inconsistent.
+    #[error("Configuration error: {0}")]
+    ConfigurationError(String),
     /// Socket listener was closed before receiving the server address.
     #[error("Closing error: {0:?}")]
     SocketListenerClosed(ClosingReason),
@@ -1203,6 +1203,41 @@ pub fn start_socket_listener_internal<InitCallback>(
         }
     };
 
+    // Build the worker pool on the caller's thread, before the listener task is spawned.
+    // `LocalPoolHandle::new` panics instead of returning an error when a worker thread
+    // cannot be created: a runtime `build()` failure (e.g. `EMFILE` under a low `nofile`
+    // limit) panics before any runtime exists, and a `std::thread::spawn` failure (e.g.
+    // `EAGAIN` under a `pids` limit) drops the already-built runtime during the unwind.
+    // Inside the async task below both panics would be lost: the error would land only
+    // on stderr from a task whose join handle is discarded, after the `Ok` readiness
+    // signal had already been sent — and the thread-spawn failure would additionally be
+    // masked by tokio's "Cannot drop a runtime in a context where blocking is not
+    // allowed". Here, on the caller's thread, the panic is caught and reported through
+    // the init callback before the `Ok` readiness signal is sent, so a failure is
+    // reported rather than appearing as a refused connection to a socket nobody listens
+    // on. Nothing is bound yet on this path, so there is no socket file to clean up.
+    let pool_size = socket_listener_pool_size();
+    let local_set_pool = match std::panic::catch_unwind(|| LocalPoolHandle::new(pool_size)) {
+        Ok(pool) => pool,
+        Err(panic) => {
+            let reason = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            let message = format!(
+                "Failed to create the socket listener worker pool of {pool_size} workers: {reason}"
+            );
+            log_error("listen_on_socket", message.clone());
+            init_callback(Err(message));
+            return;
+        }
+    };
+    log_debug(
+        "listen_on_socket",
+        format!("Socket listener worker pool size: {pool_size}"),
+    );
+
     glide_rt.runtime.spawn(async move {
         let listener_socket = match UnixListener::bind(socket_path_cloned.clone()) {
             Err(err) => {
@@ -1233,6 +1268,11 @@ pub fn start_socket_listener_internal<InitCallback>(
                 "listen_on_socket",
                 format!("Failed to set socket path permissions: {err:?}"),
             );
+            // Drop the listener so the path is free, remove the socket file, and report
+            // the failure. The path has not been recorded in `INITIALIZED_SOCKETS` yet,
+            // so a retry starts a fresh listener.
+            drop(listener_socket);
+            let _ = std::fs::remove_file(&socket_path_cloned);
             let _ = tx.send(Err(err));
             return;
         }
@@ -1240,7 +1280,6 @@ pub fn start_socket_listener_internal<InitCallback>(
         // Signal initialization is successful.
         let _ = tx.send(Ok(socket_path_cloned.clone()));
 
-        let local_set_pool = LocalPoolHandle::new(num_cpus::get());
         loop {
             match listener_socket.accept().await {
                 Ok((stream, _addr)) => {

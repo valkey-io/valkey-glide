@@ -20,6 +20,7 @@ import {
     BitwiseOperation,
     ClientTrackingInfo,
     ClusterBatch,
+    ConditionalChange,
     Decoder,
     FlushMode,
     FunctionListResponse,
@@ -47,8 +48,18 @@ import {
     TimeUnit,
     UnsignedEncoding,
     convertRecordToGlideRecord,
+    parseInfoResponse,
 } from "../build-ts";
 const execAsync = promisify(exec);
+
+/**
+ * Small delay between cluster close() calls to allow OS to drain socket
+ * file descriptors. Prevents socket exhaustion when multiple clusters are
+ * torn down sequentially in afterAll.
+ */
+export async function socketDrainDelay(ms = 50): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * Reads and returns the CA certificate data for TLS connections.
@@ -56,8 +67,7 @@ const execAsync = promisify(exec);
  * @returns The CA certificate data as a Buffer
  */
 export function getCaCertificateData(): Buffer {
-    const glideHomeDir = process.env.GLIDE_HOME_DIR || process.cwd() + "/..";
-    const caCertPath = `${glideHomeDir}/utils/tls_crts/ca.crt`;
+    const caCertPath = `${process.cwd()}/../utils/tls_crts/ca.crt`;
     return fs.readFileSync(caCertPath);
 }
 
@@ -522,6 +532,25 @@ export async function waitForSaveNotInProgress(
         );
     }, "Timed out waiting for save to complete");
 }
+
+/** One field from each default INFO section. */
+export const INFO_DEFAULT_FIELDS = [
+    "redis_version", // server
+    "connected_clients", // clients
+    "used_memory", // memory
+    "rdb_changes_since_last_save", // persistence
+    "total_commands_processed", // stats
+    "role", // replication
+    "used_cpu_sys", // cpu
+    "cluster_enabled", // cluster
+];
+
+/**
+ * Expected server responses for the "rdb_*_bgsave_type" INFO persistence fields.
+ *
+ * @since Valkey 9.2.0.
+ */
+export const BGSAVE_TYPES = ["fork", "forkless", "none"];
 
 /** Route to a single primary node. */
 export const PRIMARY_SLOT_ROUTE_OPTION = {
@@ -1060,7 +1089,9 @@ export async function batchTest(
         key26, // sorted set
         key27, // sorted set
         key28, // move
-    ] = Array.from({ length: 28 }, () =>
+        key29, // string
+        key30, // string
+    ] = Array.from({ length: 30 }, () =>
         decodeString("{key}" + getRandomKey(), decoder),
     );
 
@@ -1192,13 +1223,6 @@ export async function batchTest(
     baseBatch.set(key2, baz, { returnOldValue: true });
     responseData.push(['set(key2, "baz", { returnOldValue: true })', null]);
 
-    if (!cluster.checkIfServerVersionLessThan("9.0.0")) {
-        baseBatch.set(key28, foo);
-        responseData.push(['set(key1, "foo")', "OK"]);
-        baseBatch.move(key28, 1);
-        responseData.push(["move(key1, 1)", true]);
-    }
-
     baseBatch.customCommand(["MGET", key1, key2]);
     responseData.push(['customCommand(["MGET", key1, key2])', ["bar", "baz"]]);
     baseBatch.mset([{ key: key3, value }]);
@@ -1217,6 +1241,108 @@ export async function batchTest(
     responseData.push(["append(key1, value)", 3]);
     baseBatch.del([key1]);
     responseData.push(["del([key1])", 1]);
+
+    if (!cluster.checkIfServerVersionLessThan("8.1.0")) {
+        baseBatch.set(key29, foo, {
+            conditionalSet: "onlyIfEqual",
+            comparisonValue: bar,
+        });
+        responseData.push([
+            'set(key29, "foo", {conditionalSet: "onlyIfEqual", comparisonValue: "bar"}) non-existent key',
+            null,
+        ]);
+        baseBatch.set(key29, foo);
+        responseData.push(['set(key29, "foo")', "OK"]);
+        baseBatch.set(key29, bar, {
+            conditionalSet: "onlyIfEqual",
+            comparisonValue: bar,
+        });
+        responseData.push([
+            'set(key29, "bar", {conditionalSet: "onlyIfEqual", comparisonValue: "bar"}) value not equal',
+            null,
+        ]);
+        baseBatch.set(key29, bar, {
+            conditionalSet: "onlyIfEqual",
+            comparisonValue: foo,
+        });
+        responseData.push([
+            'set(key29, "bar", {conditionalSet: "onlyIfEqual", comparisonValue: "foo"}) value equal',
+            "OK",
+        ]);
+        baseBatch.get(key29);
+        responseData.push(["get(key29)", "bar"]);
+    }
+
+    if (!cluster.checkIfServerVersionLessThan("9.0.0")) {
+        baseBatch.set(key28, foo);
+        responseData.push(['set(key1, "foo")', "OK"]);
+        baseBatch.move(key28, 1);
+        responseData.push(["move(key1, 1)", true]);
+
+        const delIfEqKey = decodeString("{key}" + getRandomKey(), decoder);
+        baseBatch.set(delIfEqKey, value);
+        responseData.push(["set(delIfEqKey, value)", "OK"]);
+
+        baseBatch.delifeq(delIfEqKey, "other-value");
+        responseData.push(["delifeq(delIfEqKey, 'other-value')", false]);
+
+        baseBatch.delifeq(delIfEqKey, value);
+        responseData.push(["delifeq(delIfEqKey, value)", true]);
+    }
+
+    if (!cluster.checkIfServerVersionLessThan("9.2.0")) {
+        baseBatch.set(key30, foo, {
+            conditionalSet: "onlyIfNotEqual",
+            comparisonValue: bar,
+        });
+        responseData.push([
+            'set(key30, "foo", {conditionalSet: "onlyIfNotEqual", comparisonValue: "bar"}) non-existent key',
+            "OK",
+        ]);
+        baseBatch.set(key30, foo);
+        responseData.push(['set(key30, "foo")', "OK"]);
+        baseBatch.set(key30, bar, {
+            conditionalSet: "onlyIfNotEqual",
+            comparisonValue: foo,
+        });
+        responseData.push([
+            'set(key30, "bar", {conditionalSet: "onlyIfNotEqual", comparisonValue: "foo"}) value equal',
+            null,
+        ]);
+        baseBatch.set(key30, bar, {
+            conditionalSet: "onlyIfNotEqual",
+            comparisonValue: bar,
+        });
+        responseData.push([
+            'set(key30, "bar", {conditionalSet: "onlyIfNotEqual", comparisonValue: "bar"}) value not equal',
+            "OK",
+        ]);
+        baseBatch.get(key30);
+        responseData.push(["get(key30)", "bar"]);
+
+        const delExKey = decodeString("{key}" + getRandomKey(), decoder);
+        baseBatch.set(delExKey, "value");
+        responseData.push(['set(delExKey, "value")', "OK"]);
+
+        baseBatch.delex(delExKey, {
+            condition: "onlyIfEqual",
+            value: "other",
+        });
+        responseData.push([
+            'delex(delExKey, { condition: "onlyIfEqual", value: "other" })',
+            false,
+        ]);
+
+        baseBatch.delex(delExKey, {
+            condition: "onlyIfNotEqual",
+            value: "other",
+        });
+        responseData.push([
+            'delex(delExKey, { condition: "onlyIfNotEqual", value: "other" })',
+            true,
+        ]);
+    }
+
     baseBatch.hset(key4, [{ field, value }]);
     responseData.push(["hset(key4, { [field]: value })", 1]);
     baseBatch.hscan(key4, "0");
@@ -1373,25 +1499,62 @@ export async function batchTest(
         ]);
     }
 
-    baseBatch.lpush(key5, [field1, field2, field3, field4]);
-    responseData.push(["lpush(key5, [1, 2, 3, 4])", 4]);
+    if (!cluster.checkIfServerVersionLessThan("9.1.0")) {
+        // HGETDEL tests - only run if server version is 9.1.0 or higher
+        // Use a fresh hash key so the test is independent of earlier commands on key4.
+        const hgetdelKey = decodeString("{key}" + getRandomKey(), decoder);
+        baseBatch.hset(hgetdelKey, {
+            [field.toString()]: value.toString(),
+            [field2.toString()]: value.toString(),
+        });
+        responseData.push(["hset(hgetdelKey, {field, field2})", 2]);
 
-    if (!cluster.checkIfServerVersionLessThan("7.0.0")) {
-        baseBatch.lpush(key24, [field1.toString(), field2.toString()]);
-        responseData.push(["lpush(key22, [1, 2])", 2]);
-        baseBatch.lmpop([key24], ListDirection.LEFT);
+        baseBatch.hgetdel(hgetdelKey, [field.toString(), field2.toString()]);
         responseData.push([
-            "lmpop([key24], ListDirection.LEFT)",
-            [{ key: key24.toString(), value: [field2.toString()] }],
+            "hgetdel(hgetdelKey, [field, field2])",
+            [value.toString(), value.toString()],
         ]);
-        baseBatch.lpush(key24, [field2]);
-        responseData.push(["lpush(key24, [2])", 2]);
-        baseBatch.blmpop([key24], ListDirection.LEFT, 0.1, 1);
+
+        // Fields are now deleted (and the key removed), so a second call returns nulls
+        baseBatch.hgetdel(hgetdelKey, [field.toString(), field2.toString()]);
         responseData.push([
-            "blmpop([key24], ListDirection.LEFT, 0.1, 1)",
-            [{ key: key24.toString(), value: [field2.toString()] }],
+            "hgetdel(hgetdelKey, [field, field2])",
+            [null, null],
+        ]);
+
+        // HSETEX key conditional change tests - only run if server version is 9.1.0 or higher
+        // hgetdelKey no longer exists at this point, so it can be used to test NX.
+        baseBatch.hsetex(
+            hgetdelKey,
+            { [field.toString()]: value },
+            { keyConditionalChange: ConditionalChange.ONLY_IF_DOES_NOT_EXIST },
+        );
+        responseData.push([
+            "hsetex(hgetdelKey, { [field]: value }, { keyConditionalChange: ONLY_IF_DOES_NOT_EXIST })",
+            1,
+        ]);
+        baseBatch.hsetex(
+            hgetdelKey,
+            { [field.toString()]: "value2" },
+            { keyConditionalChange: ConditionalChange.ONLY_IF_DOES_NOT_EXIST },
+        );
+        responseData.push([
+            "hsetex(hgetdelKey, { [field]: value2 }, { keyConditionalChange: ONLY_IF_DOES_NOT_EXIST })",
+            0,
+        ]);
+        baseBatch.hsetex(
+            hgetdelKey,
+            { [field.toString()]: "value2" },
+            { keyConditionalChange: ConditionalChange.ONLY_IF_EXISTS },
+        );
+        responseData.push([
+            "hsetex(hgetdelKey, { [field]: value2 }, { keyConditionalChange: ONLY_IF_EXISTS })",
+            1,
         ]);
     }
+
+    baseBatch.lpush(key5, [field1, field2, field3, field4]);
+    responseData.push(["lpush(key5, [1, 2, 3, 4])", 4]);
 
     baseBatch.lpop(key5);
     responseData.push(["lpop(key5)", field4.toString()]);
@@ -1426,6 +1589,23 @@ export async function batchTest(
         responseData.push([
             "blmove(key20, key5, ListDirection.LEFT, ListDirection.LEFT, 3)",
             field3.toString(),
+        ]);
+    }
+
+    if (!cluster.checkIfServerVersionLessThan("7.0.0")) {
+        baseBatch.lpush(key24, [field1.toString(), field2.toString()]);
+        responseData.push(["lpush(key22, [1, 2])", 2]);
+        baseBatch.lmpop([key24], ListDirection.LEFT);
+        responseData.push([
+            "lmpop([key24], ListDirection.LEFT)",
+            [{ key: key24.toString(), value: [field2.toString()] }],
+        ]);
+        baseBatch.lpush(key24, [field2]);
+        responseData.push(["lpush(key24, [2])", 2]);
+        baseBatch.blmpop([key24], ListDirection.LEFT, 0.1, 1);
+        responseData.push([
+            "blmpop([key24], ListDirection.LEFT, 0.1, 1)",
+            [{ key: key24.toString(), value: [field2.toString()] }],
         ]);
     }
 
@@ -1499,6 +1679,7 @@ export async function batchTest(
     ]);
     baseBatch.scard(key7);
     responseData.push(["scard(key7)", 1]);
+
     baseBatch.sismember(key7, bar);
     responseData.push(['sismember(key7, "bar")', true]);
 
@@ -1508,6 +1689,11 @@ export async function batchTest(
             'smismember(key7, ["bar", "foo", "baz"])',
             [true, false, false],
         ]);
+    }
+
+    if (!cluster.checkIfServerVersionLessThan("9.2.0")) {
+        baseBatch.sismemberIfExists(key7, bar);
+        responseData.push(['sismemberIfExists(key7, "bar")', 1]);
     }
 
     baseBatch.smembers(key7);
@@ -1540,6 +1726,10 @@ export async function batchTest(
     responseData.push(['zrank(key8, "member1")', 1]);
     baseBatch.zrank(key8, "negInfMember");
     responseData.push(['zrank(key8, "negInfMember")', 0]);
+    baseBatch.zrevrank(key8, "member5");
+    responseData.push(['zrevrank(key8, "member5")', 1]);
+    baseBatch.zrevrank(key8, "infMember");
+    responseData.push(['zrevrank(key8, "infMember")', 0]);
 
     if (!cluster.checkIfServerVersionLessThan("7.2.0")) {
         baseBatch.zrankWithScore(key8, member1);
@@ -1549,14 +1739,6 @@ export async function batchTest(
             'zrankWithScore(key8, "negInfMember")',
             [0, -Infinity],
         ]);
-    }
-
-    baseBatch.zrevrank(key8, "member5");
-    responseData.push(['zrevrank(key8, "member5")', 1]);
-    baseBatch.zrevrank(key8, "infMember");
-    responseData.push(['zrevrank(key8, "infMember")', 0]);
-
-    if (!cluster.checkIfServerVersionLessThan("7.2.0")) {
         baseBatch.zrevrankWithScore(key8, "member5");
         responseData.push(['zrevrankWithScore(key8, "member5")', [1, 5]]);
         baseBatch.zrevrankWithScore(key8, "infMember");
@@ -2543,6 +2725,7 @@ export async function getServerVersion(
     addresses: [string, number][],
     clusterMode = false,
     tlsConfig?: TestTLSConfig,
+    readOnly = false,
 ): Promise<string> {
     let info: string;
 
@@ -2550,6 +2733,10 @@ export async function getServerVersion(
         const glideClusterClient = await GlideClusterClient.createClient({
             ...getClientConfigurationOption(addresses, ProtocolVersion.RESP2),
             ...tlsConfig,
+            advancedConfiguration: {
+                connectionTimeout: 10000,
+                ...(tlsConfig?.advancedConfiguration ?? {}),
+            },
         });
         info = getFirstResult(
             await glideClusterClient.info({ sections: [InfoOptions.Server] }),
@@ -2564,6 +2751,11 @@ export async function getServerVersion(
         const glideClient = await GlideClient.createClient({
             ...getClientConfigurationOption(addresses, ProtocolVersion.RESP2),
             ...tlsConfig,
+            advancedConfiguration: {
+                connectionTimeout: 10000,
+                ...(tlsConfig?.advancedConfiguration ?? {}),
+            },
+            ...(readOnly && { readFrom: "preferReplica" }),
         });
         info = await glideClient.info([InfoOptions.Server]);
         await flushAndCloseClient(
@@ -2692,13 +2884,25 @@ export function assertMemoryStatsFields(
 
     expect(stats.allocatorActive).toBeGreaterThan(0);
     expect(stats.allocatorAllocated).toBeGreaterThan(0);
-    expect(stats.allocatorFragmentationBytes).toBeGreaterThanOrEqual(0);
+    // Before 8.0 this is allocator.active - allocator.allocated. Without jemalloc (macOS), active
+    // is the RAM in use, which can be less than what was allocated, so it can go negative.
+    expect(Number.isInteger(stats.allocatorFragmentationBytes)).toBe(true);
+
+    if (serverVersion < "8.0.0") {
+        expect(stats.allocatorFragmentationBytes).toBe(
+            stats.allocatorActive - stats.allocatorAllocated,
+        );
+    } else {
+        expect(stats.allocatorFragmentationBytes).toBeGreaterThanOrEqual(0);
+    }
+
     expect(stats.allocatorResident).toBeGreaterThan(0);
     expect(typeof stats.allocatorRssBytes).toBe("number");
     expect(stats.aofBuffer).toBeGreaterThanOrEqual(0);
     expect(stats.clientsNormal).toBeGreaterThanOrEqual(0);
     expect(stats.clientsSlaves).toBeGreaterThanOrEqual(0);
-    expect(stats.datasetBytes).toBeGreaterThanOrEqual(0);
+    // dataset.bytes can be negative depending on engine memory accounting, so only check its type.
+    expect(typeof stats.datasetBytes).toBe("number");
     expect(typeof stats.fragmentationBytes).toBe("number");
     expect(stats.keysBytesPerKey).toBeGreaterThanOrEqual(0);
     expect(stats.keysCount).toBeGreaterThanOrEqual(0);
@@ -2738,4 +2942,43 @@ export function assertMemoryStatsFields(
         expect(stats.overheadDbHashtableLut).toBeUndefined();
         expect(stats.overheadDbHashtableRehashing).toBeUndefined();
     }
+}
+
+/**
+ * Returns the fields and values from the given INFO sections.
+ * For cluster clients, the command is sent to all primary nodes.
+ *
+ * @param client - A client that is connected to the server.
+ * @param sections - The INFO sections to request. Defaults to the default sections.
+ * @returns One record per node reply, mapping each INFO field name to its value.
+ */
+export async function getInfo(
+    client: BaseClient,
+    sections?: InfoOptions[],
+): Promise<Record<string, string>[]> {
+    const info =
+        client instanceof GlideClusterClient
+            ? await client.info({ sections })
+            : await (client as GlideClient).info(sections);
+    const replies = typeof info === "string" ? [info] : Object.values(info);
+
+    // TODO #7368: Inline `parseInfoResponse` here when it is removed.
+    return replies.map((reply) => parseInfoResponse(reply));
+}
+
+/**
+ * Asserts that value is an integer and returns it.
+ *
+ * @param value - The value to parse.
+ * @param name - The name that identifies the value in the failure message.
+ * @returns The integer value.
+ */
+export function parseInteger(value: string | undefined, name: string): number {
+    const result = Number(value);
+
+    if (!Number.isInteger(result) || String(result) !== value) {
+        throw new Error(`${name} is not an integer: "${value}"`);
+    }
+
+    return result;
 }

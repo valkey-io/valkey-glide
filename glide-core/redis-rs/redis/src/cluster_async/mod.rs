@@ -29,9 +29,12 @@ mod pipeline_routing;
 pub mod testing {
     pub use super::connections_container::ConnectionDetails;
     pub use super::connections_logic::*;
+    pub use crate::cluster::ReadyToDialAddress;
 }
 use crate::{
     client::GlideConnectionOptions,
+    cluster,
+    cluster::ReadyToDialAddress,
     cluster_routing::{Routable, RoutingInfo, ShardUpdateResult},
     cluster_slotmap::SlotMap,
     cluster_topology::{
@@ -51,9 +54,9 @@ use pipeline_routing::{
     route_for_pipeline, PipelineResponses, ResponsePoliciesMap,
 };
 
-use logger_core::log_info_rate_limited;
-use logger_core::log_warn_rate_limited;
-use logger_core::{log_debug_lazy, log_error_lazy, log_info_lazy, log_trace_lazy, log_warn_lazy};
+use glide_logger::log_info_rate_limited;
+use glide_logger::log_warn_rate_limited;
+use glide_logger::{log_debug_lazy, log_error_lazy, log_info_lazy, log_trace_lazy, log_warn_lazy};
 use rand::seq::IteratorRandom;
 
 use std::{
@@ -62,7 +65,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        atomic::{self, AtomicIsize, AtomicUsize, Ordering},
+        atomic::{self, AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         Arc,
     },
     task::{self, Poll},
@@ -74,11 +77,11 @@ use tokio::task::JoinHandle;
 
 #[cfg(feature = "tokio-comp")]
 use crate::aio::DisconnectNotifier;
-use telemetrylib::{GlideOpenTelemetry, GlideSpan, Telemetry};
+use glide_telemetry::{GlideOpenTelemetry, GlideSpan, Telemetry};
 
 use crate::{
     aio::{get_socket_addrs, ConnectionLike, MultiplexedConnection, Runtime},
-    cluster::slot_cmd,
+    cluster::{parse_cluster_address, slot_cmd, ClusterAddress},
     cluster_async::connections_logic::{
         get_host_and_port_from_addr, get_or_create_conn, ConnectionFuture, RefreshConnectionType,
     },
@@ -112,14 +115,15 @@ use futures::{future::BoxFuture, prelude::*, ready};
 use parking_lot::RwLock as ParkingLotRwLock;
 use pin_project_lite::pin_project;
 use tokio::sync::{
+    futures::OwnedNotified,
     mpsc,
     oneshot::{self, Receiver},
 };
-// tracing macros replaced by logger_core lazy macros
+// tracing macros replaced by glide-logger lazy macros
 
 use self::{
     connections_container::{ConnectionAndAddress, ConnectionType, ConnectionsMap},
-    connections_logic::connect_and_check,
+    connections_logic::connect_and_check_prepared,
 };
 use crate::types::RetryMethod;
 
@@ -129,6 +133,28 @@ fn parse_node_address(address: &str) -> Option<(&str, i64)> {
     let (host, port_str) = address.rsplit_once(':')?;
     let port = port_str.parse::<i64>().ok()?;
     Some((host, port))
+}
+
+// No receivers means we reached no node for this fan-out. Either a
+// concurrent remove_node drained the connection map after the outer
+// is_empty check, or the slot map lists primaries or routes that the
+// connection map does not have, which can persist outside any race.
+// Both are connectivity failures, so classify as retryable to trigger
+// RefreshSlots and a retry (#6759).
+fn no_fan_out_connections_error() -> RedisError {
+    RedisError::from((
+        ErrorKind::ConnectionNotFoundForRoute,
+        "Connection not found for route",
+        "No connections available for multi-node fan-out".to_string(),
+    ))
+}
+
+/// Whether a node's `error` means the client could not reach it: an I/O error
+/// other than a timeout, a dropped connection, or no connection to it.
+fn is_node_unreachable(error: &RedisError) -> bool {
+    (error.is_io_error() && !error.is_timeout())
+        || error.is_connection_dropped()
+        || error.kind() == ErrorKind::ConnectionNotFoundForRoute
 }
 
 /// Sets the routed node's address on the command span for OTel reporting.
@@ -151,32 +177,29 @@ fn set_routed_node_on_span(span: &GlideSpan, address: &str) {
 /// a fresh connection. Without this, the retry write may succeed (to buffer)
 /// but the read will fail with FatalReceiveError, which doesn't trigger retry.
 ///
-/// The `resolve_address` parameter allows resolving IP addresses to their canonical
-/// hostname form using the slot map's IP→address table. This handles cases where:
-/// - Connected via hostname but MOVED returns an IP
-/// - Different IP representations of the same machine
+/// The redirect target must already be resolved. The `resolve_current_address`
+/// parameter converts the current connection address to the same form without
+/// resolving the redirect target again.
 ///
 /// Returns `true` if the redirect is circular and a reconnect should be triggered.
 pub(crate) fn is_circular_moved_redirect<F>(
     redirect_node: Option<(&str, u16)>,
     current_address: &str,
-    resolve_address: F,
+    resolve_current_address: F,
 ) -> bool
 where
     F: Fn(&str) -> String,
 {
     if let Some((redirect_addr, _slot)) = redirect_node {
-        // Resolve both addresses to canonical form for comparison
-        let resolved_redirect = resolve_address(redirect_addr);
-        let resolved_current = resolve_address(current_address);
+        let resolved_current = resolve_current_address(current_address);
 
-        if resolved_redirect == resolved_current {
+        if redirect_addr == resolved_current {
             log_debug_lazy!(
                 "cluster",
                 format!(
                     "Detected circular MOVED redirect: {} -> {} (resolved: {} == {}). \
                      Reconnecting before retry to avoid potential connection issues.",
-                    current_address, redirect_addr, resolved_current, resolved_redirect
+                    current_address, redirect_addr, resolved_current, redirect_addr
                 )
             );
             return true;
@@ -187,6 +210,11 @@ where
 
 /// Default maximum number of requests to buffer during a cluster reconnect window.
 pub const DEFAULT_RECOVERY_REQUESTS_QUEUE_SIZE: u32 = 1000;
+
+/// A topology refresh holds, or is waiting for, the slot map's lock, so a
+/// lookup that must not wait could not look. Distinct from "slot not mapped".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SlotMapLocked;
 
 /// This represents an async Cluster connection. It stores the
 /// underlying connections maintained for each node in the cluster, as well
@@ -307,6 +335,7 @@ where
             .send(Message {
                 cmd: CmdArg::ClusterScan { cluster_scan_args },
                 sender,
+                first_attempt_error: None,
             })
             .await
             .map_err(|e| {
@@ -336,14 +365,125 @@ where
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
         log_trace_lazy!("cluster", "route_command");
+        // The fast path sends the caller's command as it is: only the event loop needs an `Arc`
+        // of it.
+        let first_attempt_error = match self.route_on_fast_path(cmd, &routing).await {
+            Ok(value) => return Ok(value),
+            Err(first_attempt_error) => first_attempt_error,
+        };
+        self.route_on_event_loop(Arc::new(cmd.clone()), routing, None, first_attempt_error)
+            .await
+    }
+
+    /// Same as [`Self::route_command`], and a partial-results fan-out (see
+    /// [`Cmd::set_allow_partial_results`]) stops waiting at `fan_out_deadline`:
+    /// nodes that have not answered by then are reported as timed out, and with
+    /// `None` it waits for every node. Takes the command as an `Arc`, so a caller
+    /// that already holds one does not clone it; that shared command's watchdog
+    /// fields then record its phase and retries.
+    pub async fn route_command_with_fan_out_deadline(
+        &mut self,
+        cmd: Arc<Cmd>,
+        routing: cluster_routing::RoutingInfo,
+        fan_out_deadline: Option<std::time::Instant>,
+    ) -> RedisResult<Value> {
+        log_trace_lazy!("cluster", "route_command");
+        let first_attempt_error = match self.route_on_fast_path(&cmd, &routing).await {
+            Ok(value) => return Ok(value),
+            Err(first_attempt_error) => first_attempt_error,
+        };
+        self.route_on_event_loop(cmd, routing, fan_out_deadline, first_attempt_error)
+            .await
+    }
+
+    /// Sends `cmd` from the caller's task if the fast path below applies. Returns the reply, or
+    /// else the error to hand to the event loop as the request's first attempt: `None` if the
+    /// fast path did not apply. From `route_command_with_fan_out_deadline` the event loop gets
+    /// the caller's `Arc`, so the watchdog phase it marks is the caller's too.
+    async fn route_on_fast_path(
+        &mut self,
+        cmd: &Cmd,
+        routing: &cluster_routing::RoutingInfo,
+    ) -> Result<Value, Option<(OperationTarget, RedisError)>> {
+        // Fast path: a single-node command whose node is in the connection map is sent from the
+        // caller's task, exactly as the event loop's `try_cmd_request` would send it (see
+        // `InnerCore::fast_path_connection` for when it applies). This skips two task hops per
+        // request (caller -> event loop -> node connection, and back) and the event loop's boxed
+        // request future, `FuturesUnordered` node and reply oneshot, and, from `route_command`,
+        // the per-request `Arc<Cmd>` clone. An error from this attempt is handed to the event
+        // loop as the request's first attempt (`Message::first_attempt_error`): it joins the event
+        // loop's in-flight requests as an attempt the event loop had dispatched would, so retry
+        // counting, MOVED/ASK redirects, slot refresh and reconnects handle it the same way, after
+        // any recovery in progress. Everything else, and every request while server-assisted
+        // client-side caching is on, takes the event loop as before.
+        let mut first_attempt_error = None;
+        let fast_path = if self.sender.is_closed() {
+            None
+        } else {
+            self.inner_core.fast_path_connection(routing)
+        };
+        if let Some((address, conn)) = fast_path {
+            let conn = match conn.peek() {
+                // The usual case: the connection's shared future has been polled before.
+                Some(conn) => Some(conn.clone()),
+                // Not polled yet: every connection in the map until its first use. The map holds
+                // established connections wrapped in a ready future (see
+                // `ConnectionDetails::into_future`), so this await completes at once. The gate is
+                // read again after it, which only narrows the same advisory race as the first
+                // read; if recovery began, the event loop routes the request (its lookup is
+                // primary-only, so a second lookup changes no round-robin state).
+                None => {
+                    let conn = conn.await;
+                    (!self.inner_core.is_in_recovery()).then_some(conn)
+                }
+            };
+            if let Some(mut conn) = conn {
+                if let Some(span) = cmd.span() {
+                    set_routed_node_on_span(&span, &address);
+                }
+                // Mark command as sent for watchdog diagnostics, as `try_cmd_request` does. That
+                // marks the event loop's clone of the command, which the caller never reads; this
+                // marks the caller's command, so a timeout after this point is reported as Sent.
+                // "Sent" means handed to the connection: `req_packed_command` may still wait for
+                // room in the connection's pipeline channel. glide-core's standalone
+                // `send_request` marks it at the same point (before even getting the connection).
+                cmd.watchdog_phase
+                    .store(crate::cmd::PHASE_SENT, Ordering::Release);
+                match conn.req_packed_command(cmd).await {
+                    Ok(value) => return Ok(value),
+                    Err(err) => {
+                        // The request now waits for the event loop, which may hold it until a
+                        // recovery ends and then retry it on its own clone of the command: mark
+                        // the caller's command Queued again, as it is for every event-loop
+                        // request, so a timeout while it waits is not reported as Sent.
+                        cmd.watchdog_phase
+                            .store(crate::cmd::PHASE_QUEUED, Ordering::Release);
+                        first_attempt_error = Some((address.into(), err));
+                    }
+                }
+            }
+        }
+        Err(first_attempt_error)
+    }
+
+    /// Hands the request to the event loop and waits for its reply.
+    async fn route_on_event_loop(
+        &mut self,
+        cmd: Arc<Cmd>,
+        routing: cluster_routing::RoutingInfo,
+        fan_out_deadline: Option<std::time::Instant>,
+        first_attempt_error: Option<(OperationTarget, RedisError)>,
+    ) -> RedisResult<Value> {
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
                 cmd: CmdArg::Cmd {
-                    cmd: Arc::new(cmd.clone()),
+                    cmd,
                     routing: routing.into(),
+                    fan_out_deadline,
                 },
                 sender,
+                first_attempt_error,
             })
             .await
             .map_err(|e| {
@@ -393,6 +533,7 @@ where
                     pipeline_retry_strategy: pipeline_retry_strategy.unwrap_or_default(),
                 },
                 sender,
+                first_attempt_error: None,
             })
             .await
             .map_err(|err| {
@@ -478,6 +619,8 @@ where
     /// Get the primary node address for a given hash slot.
     /// Used by isolated execution to open scoped connections to the correct node.
     /// Returns None if the slot is not mapped to any known node.
+    ///
+    /// Waits for the slot map's lock, so it can block behind a topology refresh.
     pub fn address_for_slot(&self, slot: u16) -> Option<String> {
         use crate::cluster_routing::{Route, SlotAddr};
         let route = Route::new(slot, SlotAddr::Master);
@@ -498,6 +641,13 @@ where
             .routes_share_primary_connection(routes)
     }
 
+    /// [`ClusterConnection::address_for_slot`] for a caller that must not wait:
+    /// `Err(SlotMapLocked)` when a topology refresh holds, or is waiting for, the
+    /// slot map's lock; `Ok(None)` when the slot is not mapped.
+    pub fn try_address_for_slot(&self, slot: u16) -> Result<Option<String>, SlotMapLocked> {
+        self.inner_core.try_address_for_slot(slot)
+    }
+
     /// Routes an operation request to the appropriate handler.
     async fn route_operation_request(
         &mut self,
@@ -508,6 +658,7 @@ where
             .send(Message {
                 cmd: CmdArg::OperationRequest(operation_request),
                 sender,
+                first_attempt_error: None,
             })
             .await
             .map_err(|_| RedisError::from(io::Error::from(io::ErrorKind::BrokenPipe)))?;
@@ -565,8 +716,57 @@ type ConnectionMap<C> = connections_container::ConnectionsMap<ConnectionFuture<C
 type ConnectionsContainer<C> =
     self::connections_container::ConnectionsContainer<ConnectionFuture<C>>;
 
+/// What `conn_lock` guards: the connections, and whether the client is closed. The flag is
+/// behind the lock so a refresh task can't start a reconnect after `dispose` cleared the refresh
+/// state. It isn't in the container because `refresh_slots` replaces the container.
+pub(crate) struct Connections<C> {
+    /// Set by `dispose`.
+    closed: bool,
+    /// The slot refresh a partial-results fan-out started; `dispose` aborts it.
+    background_refresh: Option<JoinHandle<RedisResult<()>>>,
+    container: ConnectionsContainer<C>,
+}
+
+impl<C> Connections<C> {
+    fn new(container: ConnectionsContainer<C>) -> Self {
+        Connections {
+            closed: false,
+            background_refresh: None,
+            container,
+        }
+    }
+}
+
+impl<C> std::ops::Deref for Connections<C> {
+    type Target = ConnectionsContainer<C>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.container
+    }
+}
+
+impl<C> std::ops::DerefMut for Connections<C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.container
+    }
+}
+
 pub(crate) struct InnerCore<C> {
-    pub(crate) conn_lock: ParkingLotRwLock<ConnectionsContainer<C>>,
+    pub(crate) conn_lock: ParkingLotRwLock<Connections<C>>,
+    /// Mirror of the event loop's `ConnectionState`, for the caller-task fast path in
+    /// [`ClusterConnection::route_on_fast_path`]: set when the event loop enters
+    /// `ConnectionState::Recover` (`ClusterConnInner::enter_recovery`, the only way in), or just
+    /// before (`InnerCore::close_fast_path`): by a request that answers its caller with the error
+    /// that makes the event loop enter it, and by `ClusterConnInner::poll_complete` as soon as a
+    /// request's result calls for one; cleared in `ClusterConnInner::poll_flush` once recovery
+    /// has ended and the requests drained from the recovery queue have been polled. While set,
+    /// every request goes through the event loop, so the recovery queue (buffering or fail-fast)
+    /// applies to it as before. A gate, not a lock: see `InnerCore::is_in_recovery`.
+    in_recovery: AtomicBool,
+    /// `ClusterParams::server_assisted_cache`, fixed for the client's life, so the fast path
+    /// reads it without taking `cluster_params`' lock. While it is set, every request goes
+    /// through the event loop (see `InnerCore::fast_path_connection`).
+    server_assisted_cache: bool,
     cluster_params: ParkingLotRwLock<ClusterParams>,
     pending_requests_tx: mpsc::UnboundedSender<PendingRequest<C>>,
     pending_requests_rx: std::sync::Mutex<mpsc::UnboundedReceiver<PendingRequest<C>>>,
@@ -586,7 +786,7 @@ impl<C> InnerCore<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
-    fn get_cluster_param<T, F>(&self, f: F) -> T
+    pub(crate) fn get_cluster_param<T, F>(&self, f: F) -> T
     where
         F: FnOnce(&ClusterParams) -> T,
         T: Clone,
@@ -599,6 +799,79 @@ where
         F: FnOnce(&mut ClusterParams),
     {
         f(&mut self.cluster_params.write());
+    }
+
+    /// Resolves a raw `"host:port"` address from a redirect into the address used
+    /// by the connection map.
+    pub(crate) fn resolve_address(&self, address: &str) -> String {
+        self.reverse_lookup_address(address).unwrap_or_else(|| {
+            self.get_cluster_param(|params| {
+                cluster::resolve_address(address, params.address_resolver.as_deref())
+            })
+        })
+    }
+
+    /// Non-blocking slot lookup; see [`ClusterConnection::try_address_for_slot`].
+    fn try_address_for_slot(&self, slot: u16) -> Result<Option<String>, SlotMapLocked> {
+        use crate::cluster_routing::{Route, SlotAddr};
+        let route = Route::new(slot, SlotAddr::Master);
+        // parking_lot's try_read also fails while a writer is queued, which is
+        // exactly when read() would block.
+        let conn_lock = self.conn_lock.try_read().ok_or(SlotMapLocked)?;
+        Ok(conn_lock.address_for_route(&route))
+    }
+
+    fn reverse_lookup_address(&self, address: &str) -> Option<String> {
+        // Valkey redirects can contain raw IPs. Prefer the exact node address
+        // already known from topology, including its port.
+        let (host, port) = parse_cluster_address(address)?;
+        let ip = host.parse::<IpAddr>().ok()?;
+        let conn_lock = self.conn_lock.read();
+        conn_lock
+            .slot_map
+            .node_address_for_ip_and_port(ip, port)
+            .map(|node_address| (*node_address).clone())
+    }
+
+    /// Parses the redirect node of a MOVED/ASK error and resolves its address.
+    fn resolve_redirect_node(&self, redirect_node: Option<(&str, u16)>) -> Option<RedirectNode> {
+        RedirectNode::from_option_tuple(redirect_node).map(|mut redirect| {
+            redirect.address = self.resolve_address(&redirect.address);
+            redirect
+        })
+    }
+
+    /// Whether a resolved MOVED redirect points back to `address`, the node that sent it.
+    fn is_circular_moved(&self, redirect: Option<&RedirectNode>, address: &str) -> bool {
+        self.is_circular_moved_redirect_prepared(
+            redirect.map(|redirect| (redirect.address.as_str(), redirect.slot)),
+            ReadyToDialAddress::new(address.to_owned()),
+        )
+    }
+
+    pub(crate) fn is_circular_moved_redirect_prepared(
+        &self,
+        resolved_redirect_node: Option<(&str, u16)>,
+        current_address: ReadyToDialAddress,
+    ) -> bool {
+        let normalized_redirect = resolved_redirect_node.map(|(address, slot)| {
+            (
+                self.reverse_lookup_address(address)
+                    .unwrap_or_else(|| address.to_owned()),
+                slot,
+            )
+        });
+        let resolved_redirect_node = normalized_redirect
+            .as_ref()
+            .map(|(address, slot)| (address.as_str(), *slot));
+        is_circular_moved_redirect(
+            resolved_redirect_node,
+            current_address.as_str(),
+            |address| {
+                self.reverse_lookup_address(address)
+                    .unwrap_or_else(|| address.to_owned())
+            },
+        )
     }
 
     // return epoch of node
@@ -647,15 +920,63 @@ where
             .get_slots_of_node(node_address)
     }
 
-    /// Get connection for address
-    pub(crate) async fn connection_for_address(
+    /// The connection the caller-task fast path in [`ClusterConnection::route_on_fast_path`] sends
+    /// `routing` on, or `None` to send it through the event loop.
+    ///
+    /// Only a [`SingleNodeRoutingInfo::SpecificNode`] route qualifies, and only when:
+    /// - server-assisted client-side caching (`CLIENT TRACKING ... BCAST`) is off
+    ///   (`server_assisted_cache`). The key's replica sends its own, later invalidation of the
+    ///   client's write, which cancels or evicts a fill that started before it; the fast path
+    ///   sends a read sooner after a write, so a key the client has just written would rarely be
+    ///   cached. With it on, the event loop sends every request, as before the fast path;
+    /// - the event loop is not in recovery (`in_recovery`);
+    /// - no writer (a slot refresh, a connection refresh, a MOVED slot update) holds the slot
+    ///   map's lock or waits for it;
+    /// - its lookup is primary-only (`route_uses_node_rotation`): read-from-replica round
+    ///   robin advances its index with one optimistic compare-exchange, exact only on the single
+    ///   event-loop task, so concurrent callers would skew the rotation;
+    /// - its node is in the connection map. This is the lookup the event loop's `get_connection`
+    ///   makes first for the same route. Everything `get_connection` does beyond it (waiting for
+    ///   a node's in-progress refresh, falling back to a random node, redirects) stays on the
+    ///   event loop.
+    fn fast_path_connection(
         &self,
-        address: &str,
-    ) -> Option<ConnectionFuture<C>> {
-        self.conn_lock
-            .read()
-            .connection_for_address(address)
-            .map(|(_, conn)| conn)
+        routing: &cluster_routing::RoutingInfo,
+    ) -> Option<(String, ConnectionFuture<C>)> {
+        let cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) =
+            routing
+        else {
+            return None;
+        };
+        if self.server_assisted_cache || self.is_in_recovery() {
+            return None;
+        }
+        // Never wait for the slot map's lock on the caller's task: while a writer (a slot
+        // refresh, a connection refresh, a MOVED slot update) holds it, or is waiting for it,
+        // `read()` would block the caller's worker thread. The event loop's `get_connection`
+        // waits for it instead, as for every request before the fast path. parking_lot's
+        // `try_read` fails only then, so an uncontended lookup is unchanged.
+        let conn_lock = self.conn_lock.try_read()?;
+        if conn_lock.route_uses_node_rotation(route) {
+            return None;
+        }
+        conn_lock.connection_for_route(route)
+    }
+
+    /// See [`InnerCore::in_recovery`]. Advisory: it orders no other memory, and a request that
+    /// read `false` just before recovery began is sent during it.
+    fn is_in_recovery(&self) -> bool {
+        self.in_recovery.load(Ordering::Relaxed)
+    }
+
+    /// Close the caller-task fast path ahead of a recovery. Called by
+    /// `ClusterConnInner::enter_recovery` and, before the event loop enters a recovery, by a
+    /// request that answers its caller with the error that triggers it and by
+    /// `ClusterConnInner::poll_complete` when a result calls for it. The caller's next command
+    /// then goes through the event loop, as before the fast path, so that recovery's queue
+    /// (buffering or fail-fast) applies to it.
+    fn close_fast_path(&self) {
+        self.in_recovery.store(true, Ordering::Relaxed);
     }
 }
 
@@ -699,6 +1020,23 @@ impl<C> Dispose for ClusterConnInner<C> {
             #[cfg(feature = "tokio-comp")]
             handle.abort()
         }
+
+        // Recovery and per-node reconnect tasks each hold the core, and with it the
+        // connection to every node. A task reconnecting a node that stays down retries
+        // forever, so stop them here or the client's connections outlive the client.
+        if let ConnectionState::Recover(recover) = &self.state {
+            recover.abort();
+        }
+        // A blocking write on purpose: skipping the clear would leak the connections.
+        let mut conn_lock = self.inner.conn_lock.write();
+        // A task that is mid-poll on another thread may still ask for a reconnect;
+        // `closed` makes that a no-op.
+        conn_lock.closed = true;
+        if let Some(refresh) = conn_lock.background_refresh.take() {
+            refresh.abort();
+        }
+        conn_lock.refresh_conn_state.clear_refresh_state();
+        drop(conn_lock);
 
         // Fail any requests buffered in the recovery queue
         fail_queued_senders(&mut self.recovery_queue, "Connection dropped");
@@ -769,6 +1107,23 @@ pub(crate) enum InternalSingleNodeRouting<C> {
     },
 }
 
+impl<C> InternalSingleNodeRouting<C> {
+    /// Whether a request on this route must be sent right after `ASKING`.
+    ///
+    /// The node honours `ASKING` only for the next command it reads from the connection,
+    /// and other requests share the connection, so the caller packs `ASKING` and the
+    /// request in one write. [`ClusterConnInner::get_connection`] does not send it.
+    pub(crate) fn requires_asking(&self) -> bool {
+        matches!(
+            self,
+            InternalSingleNodeRouting::Redirect {
+                redirect: Redirect::Ask(_, true),
+                ..
+            }
+        )
+    }
+}
+
 impl<C> From<SingleNodeRoutingInfo> for InternalSingleNodeRouting<C> {
     fn from(value: SingleNodeRoutingInfo) -> Self {
         match value {
@@ -800,6 +1155,8 @@ enum CmdArg<C> {
     Cmd {
         cmd: Arc<Cmd>,
         routing: InternalRoutingInfo<C>,
+        /// See [`ClusterConnection::route_command_with_fan_out_deadline`].
+        fan_out_deadline: Option<std::time::Instant>,
     },
     Pipeline {
         pipeline: Arc<crate::Pipeline>,
@@ -818,6 +1175,17 @@ enum CmdArg<C> {
     },
     // Operational requests which are connected to the internal state of the connection and not send as a command to the server.
     OperationRequest(Operation),
+}
+
+impl<C> CmdArg<C> {
+    fn lends_memory(&self) -> bool {
+        match self {
+            CmdArg::Cmd { cmd, .. } => cmd
+                .command()
+                .is_some_and(|name| crate::cluster_routing::lends_memory(&name)),
+            _ => false,
+        }
+    }
 }
 
 // Operation requests which are connected to the internal state of the connection and not send as a command to the server.
@@ -879,12 +1247,36 @@ impl RedirectNode {
 struct Message<C: Sized> {
     cmd: CmdArg<C>,
     sender: oneshot::Sender<RedisResult<Response>>,
+    /// The error of an attempt the caller already made on its own task (the single-node fast
+    /// path in [`ClusterConnection::route_on_fast_path`]). `start_send` puts the request into
+    /// `in_flight_requests` with this as its first attempt's result, where an attempt the event
+    /// loop had dispatched would be, so retries, redirects, slot refresh and reconnects run
+    /// exactly as if the event loop had made that attempt. The recovery queue (meant for new
+    /// requests) does not buffer, cap or fail this attempt; a retry that the event loop sends
+    /// back through `pending_requests_tx` (reconnects) meets the recovery queue like any retry.
+    /// Like any
+    /// in-flight request, it can also be the one `send_refresh_error` answers with a failed
+    /// slot refresh's error.
+    first_attempt_error: Option<(OperationTarget, RedisError)>,
 }
 
 enum RecoverFuture {
     RefreshingSlots(JoinHandle<RedisResult<()>>),
     ReconnectToInitialNodes(JoinHandle<()>),
     Reconnect(JoinHandle<()>),
+}
+
+impl RecoverFuture {
+    /// Stops the recovery task. Dropping a `JoinHandle` only detaches its task, which keeps
+    /// running and keeps the core alive.
+    fn abort(&self) {
+        match self {
+            RecoverFuture::RefreshingSlots(handle) => handle.abort(),
+            RecoverFuture::ReconnectToInitialNodes(handle) | RecoverFuture::Reconnect(handle) => {
+                handle.abort()
+            }
+        }
+    }
 }
 
 enum ConnectionState {
@@ -1036,6 +1428,31 @@ impl InflightRequestTracker {
     /// Try to reserve one inflight slot atomically. Returns `None` if
     /// no slots are available (counter <= 0).
     pub fn try_new(counter: Arc<AtomicIsize>) -> Option<Self> {
+        InflightSlot::try_new(counter).map(Self::from_slot)
+    }
+
+    /// Make a reserved [`InflightSlot`] shareable across `Cmd` clones (one
+    /// allocation: the shared guard).
+    pub fn from_slot(slot: InflightSlot) -> Self {
+        Self {
+            _guard: Arc::new(slot.0),
+        }
+    }
+}
+
+/// A reserved inflight slot with a single owner, released when dropped.
+///
+/// The same reservation as [`InflightRequestTracker`] without the shared `Arc`
+/// guard, so reserving and releasing allocate nothing (only the counter `Arc` is
+/// bumped). For a request whose slot is owned by one future and never travels
+/// with a `Cmd` clone; convert with [`InflightRequestTracker::from_slot`] when it
+/// must be shared.
+pub struct InflightSlot(InflightSlotGuard);
+
+impl InflightSlot {
+    /// Try to reserve one inflight slot atomically. Returns `None` if
+    /// no slots are available (counter <= 0).
+    pub fn try_new(counter: Arc<AtomicIsize>) -> Option<Self> {
         loop {
             let current = counter.load(Ordering::SeqCst);
             if current <= 0 {
@@ -1045,9 +1462,7 @@ impl InflightRequestTracker {
                 .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                return Some(Self {
-                    _guard: Arc::new(InflightSlotGuard(counter)),
-                });
+                return Some(Self(InflightSlotGuard(counter)));
             }
         }
     }
@@ -1075,6 +1490,29 @@ mod inflight_tracker_tests {
     }
 
     #[test]
+    fn unshared_slot_reserves_releases_and_converts() {
+        let counter = Arc::new(AtomicIsize::new(2));
+        let slot = InflightSlot::try_new(counter.clone()).unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        drop(slot);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        // Converted to a shared tracker: released once, by the last clone.
+        let tracker =
+            InflightRequestTracker::from_slot(InflightSlot::try_new(counter.clone()).unwrap());
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        let clone = tracker.clone();
+        drop(tracker);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        drop(clone);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        let _a = InflightSlot::try_new(counter.clone()).unwrap();
+        let _b = InflightSlot::try_new(counter.clone()).unwrap();
+        assert!(InflightSlot::try_new(counter.clone()).is_none());
+    }
+
+    #[test]
     fn cloned_tracker_releases_only_when_last_clone_drops() {
         let counter = Arc::new(AtomicIsize::new(5));
         let tracker = InflightRequestTracker::try_new(counter.clone()).unwrap();
@@ -1097,7 +1535,6 @@ mod inflight_tracker_tests {
 #[cfg(test)]
 mod iam_token_refresh_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Mock IAM token provider that returns a configurable token and tracks call count.
     struct MockTokenProvider {
@@ -1140,6 +1577,8 @@ mod iam_token_refresh_tests {
         provider: Option<Arc<dyn crate::client::IAMTokenProvider>>,
     ) -> GlideConnectionOptions {
         GlideConnectionOptions {
+            #[cfg(feature = "rdma")]
+            rdma_fabric: None,
             push_sender: None,
             disconnect_notifier: None,
             discover_az: false,
@@ -1164,7 +1603,9 @@ mod iam_token_refresh_tests {
 
         let (pending_requests_tx, pending_requests_rx) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(InnerCore {
-            conn_lock: ParkingLotRwLock::new(ConnectionsContainer::default()),
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::default())),
             cluster_params: ParkingLotRwLock::new(params),
             pending_requests_tx,
             pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
@@ -1253,6 +1694,46 @@ pin_project! {
     }
 }
 
+/// How a reconnect treats the existing connection to a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReconnectMode {
+    /// Keep the existing connection if it passes a health check.
+    CheckExisting,
+    /// Replace the existing connection even if it is healthy, e.g. after a circular MOVED from an
+    /// old instance kept alive behind the same endpoint.
+    Replace,
+}
+
+impl ReconnectMode {
+    /// The `(conn_type, existing_conn)` arguments for `trigger_refresh_connection_tasks`.
+    /// Replacing also replaces the management connection, which is attached to the same node.
+    pub(crate) fn refresh_args(self) -> (RefreshConnectionType, ExistingConnection) {
+        match self {
+            Self::CheckExisting => (
+                RefreshConnectionType::OnlyUserConnection,
+                ExistingConnection::HealthCheck,
+            ),
+            Self::Replace => (
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::Replace,
+            ),
+        }
+    }
+}
+
+/// What a connection refresh does with the node's existing connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExistingConnection {
+    /// Keep the existing connections if they pass a health check.
+    HealthCheck,
+    /// Don't reuse the existing connections, e.g. because there are none or they are closed;
+    /// join a refresh already in progress for the address.
+    Ignore,
+    /// Replace the existing connections even if they are healthy, superseding a refresh in
+    /// progress that may keep them.
+    Replace,
+}
+
 #[must_use]
 enum Next<C> {
     Retry {
@@ -1266,6 +1747,7 @@ enum Next<C> {
         // if not set, then a reconnect should happen without sending a request afterwards
         request: Option<PendingRequest<C>>,
         target: String,
+        mode: ReconnectMode,
     },
     RefreshSlots {
         // if not set, then a slot refresh should happen without sending a request afterwards
@@ -1340,12 +1822,30 @@ where
                         RetryMethod::MovedRedirect | RetryMethod::RefreshSlotsAndRetry
                     ) || matches!(target, OperationTarget::NotFound)
                     {
-                        Next::RefreshSlots {
-                            request: None,
-                            sleep_duration: None,
-                            moved_redirect: RedirectNode::from_option_tuple(err.redirect_node()),
+                        let core = this.core.clone();
+                        let moved_redirect = core.resolve_redirect_node(err.redirect_node());
+                        match target {
+                            // Out of retries, but still replace the connection to the node that
+                            // redirects to itself, so that later requests don't reuse it.
+                            OperationTarget::Node { address }
+                                if matches!(retry_method, RetryMethod::MovedRedirect)
+                                    && core
+                                        .is_circular_moved(moved_redirect.as_ref(), &address) =>
+                            {
+                                Next::Reconnect {
+                                    request: None,
+                                    target: address,
+                                    mode: ReconnectMode::Replace,
+                                }
+                                .into()
+                            }
+                            _ => Next::RefreshSlots {
+                                request: None,
+                                sleep_duration: None,
+                                moved_redirect,
+                            }
+                            .into(),
                         }
-                        .into()
                     } else if matches!(retry_method, RetryMethod::Reconnect)
                         || matches!(retry_method, RetryMethod::ReconnectAndRetry)
                     {
@@ -1353,6 +1853,7 @@ where
                             Next::Reconnect {
                                 request: None,
                                 target: address,
+                                mode: ReconnectMode::CheckExisting,
                             }
                             .into()
                         } else {
@@ -1361,6 +1862,14 @@ where
                     } else {
                         Next::Done.into()
                     };
+                    if !matches!(next, Poll::Ready(Next::Done)) {
+                        // `poll_flush` enters recovery for `next` when this poll of the requests
+                        // ends, but the caller can send its next command as soon as it has this
+                        // error. Close the fast path first, so that command goes through the
+                        // event loop and its recovery queue instead of a connection the
+                        // recovery may replace.
+                        this.core.close_fast_path();
+                    }
                     self.respond(Err(err));
                     return next;
                 }
@@ -1434,42 +1943,54 @@ where
                     format!("Received request error {} on node {:?}.", err, address)
                 );
 
-                match err.retry_method() {
+                let retry_method = match err.retry_method() {
+                    // The error does not say whether the server got the command. If
+                    // it did, it may still be using the client's memory, and a reply
+                    // to a second attempt would not say when the first one stops.
+                    RetryMethod::RetryImmediately if request.info.cmd.lends_memory() => {
+                        RetryMethod::NoRetry
+                    }
+                    retry_method => retry_method,
+                };
+                match retry_method {
                     RetryMethod::AskRedirect => {
                         let mut request = this.request.take().unwrap();
-                        request.info.set_redirect(
-                            err.redirect_node()
-                                .map(|(node, _slot)| Redirect::Ask(node.to_string(), true)),
-                        );
+                        request
+                            .info
+                            .set_redirect(err.redirect_node().map(|(node, _slot)| {
+                                Redirect::Ask(this.core.resolve_address(node), true)
+                            }));
                         Next::Retry { request }.into()
                     }
                     RetryMethod::MovedRedirect => {
                         let mut request = this.request.take().unwrap();
-                        let redirect_node = err.redirect_node();
                         let core = this.core.clone();
+                        let resolved_redirect_node =
+                            core.resolve_redirect_node(err.redirect_node());
 
-                        // Check for circular MOVED and trigger reconnect if detected
-                        // Use resolve_address to handle hostname vs IP mismatches
-                        if is_circular_moved_redirect(redirect_node, &address, |addr| {
-                            ClusterConnInner::resolve_address(&core, addr)
-                        }) {
+                        // Check for circular MOVED and trigger reconnect if detected.
+                        // The redirect is already resolved; normalize only the current address.
+                        if core.is_circular_moved(resolved_redirect_node.as_ref(), &address) {
                             // Reset routing and reconnect with retry
                             request.info.reset_routing();
                             return Next::Reconnect {
                                 request: Some(request),
                                 target: address,
+                                mode: ReconnectMode::Replace,
                             }
                             .into();
                         }
 
                         // Normal MOVED handling: set redirect and refresh slots
                         request.info.set_redirect(
-                            redirect_node.map(|(node, _slot)| Redirect::Moved(node.to_string())),
+                            resolved_redirect_node
+                                .as_ref()
+                                .map(|redirect| Redirect::Moved(redirect.address.clone())),
                         );
                         Next::RefreshSlots {
                             request: Some(request),
                             sleep_duration: None,
-                            moved_redirect: RedirectNode::from_option_tuple(redirect_node),
+                            moved_redirect: resolved_redirect_node,
                         }
                         .into()
                     }
@@ -1492,19 +2013,28 @@ where
                         self.poll(cx)
                     }
                     RetryMethod::Reconnect | RetryMethod::ReconnectAndRetry => {
-                        let mut request = this.request.take().unwrap();
-                        // TODO should we reset the redirect here?
-                        request.info.reset_routing();
                         log_warn_rate_limited!(
                             "cluster",
                             5,
                             format!("disconnected from {:?}", address)
                         );
-                        let should_retry =
-                            matches!(err.retry_method(), RetryMethod::ReconnectAndRetry);
+                        let request = if matches!(retry_method, RetryMethod::ReconnectAndRetry) {
+                            let mut request = this.request.take().unwrap();
+                            // TODO should we reset the redirect here?
+                            request.info.reset_routing();
+                            Some(request)
+                        } else {
+                            // Not retried, so the caller must get this error instead of a dropped
+                            // sender. The reconnect starts when this poll ends: close the fast
+                            // path first, as for an error with no retries left.
+                            this.core.close_fast_path();
+                            self.respond(Err(err));
+                            None
+                        };
                         Next::Reconnect {
-                            request: should_retry.then_some(request),
+                            request,
                             target: address,
+                            mode: ReconnectMode::CheckExisting,
                         }
                         .into()
                     }
@@ -1568,6 +2098,18 @@ fn fail_queued_senders<C>(
     failed
 }
 
+/// Clears `SlotRefreshState::in_progress` on drop, so a refresh future cancelled
+/// mid-flight (e.g. by a `cluster_scan` timeout) cannot block all later refreshes.
+struct SlotRefreshInProgressGuard<'a> {
+    in_progress: &'a AtomicBool,
+}
+
+impl Drop for SlotRefreshInProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.in_progress.store(false, Ordering::Relaxed);
+    }
+}
+
 impl<C> ClusterConnInner<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
@@ -1599,6 +2141,8 @@ where
         let connection_retry_strategy = cluster_params.reconnect_retry_strategy.unwrap_or_default();
 
         let glide_connection_options = GlideConnectionOptions {
+            #[cfg(feature = "rdma")]
+            rdma_fabric: cluster_params.rdma_fabric.clone(),
             push_sender,
             disconnect_notifier,
             discover_az,
@@ -1621,12 +2165,14 @@ where
         let slots_refresh_rate_limiter = cluster_params.slots_refresh_rate_limit;
         let (pending_tx, pending_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(InnerCore {
-            conn_lock: ParkingLotRwLock::new(ConnectionsContainer::new(
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: cluster_params.server_assisted_cache,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 Default::default(),
                 connections,
                 cluster_params.read_from_replicas.clone(),
                 0,
-            )),
+            ))),
             cluster_params: ParkingLotRwLock::new(cluster_params.clone()),
             pending_requests_tx: pending_tx,
             pending_requests_rx: std::sync::Mutex::new(pending_rx),
@@ -1723,8 +2269,9 @@ where
         params: &ClusterParams,
         glide_connection_options: GlideConnectionOptions,
     ) -> RedisResult<ConnectionMap<C>> {
-        let initial_nodes: Vec<(String, Option<SocketAddr>)> =
-            Self::try_to_expand_initial_nodes(initial_nodes).await;
+        let expanded = Self::try_to_expand_initial_nodes(initial_nodes).await;
+        let initial_nodes =
+            prepare_initial_connection_addresses(expanded, params.address_resolver.as_deref());
         let connections =
             stream::iter(initial_nodes.iter().cloned())
                 .map(|(node_addr, socket_addr)| {
@@ -1733,30 +2280,32 @@ where
                     // set subscriptions to none, they will be applied upon the topology discovery
 
                     async move {
-                        let result = connect_and_check::<C>(
-                            &node_addr,
+                        let resolver_configured = params.address_resolver.is_some();
+                        let ready_address =
+                            ClusterAddress::ReadyToDial(node_addr.clone()).prepare(None);
+                        let dial_socket_addr = if ready_address.as_str() == node_addr {
+                            socket_addr
+                        } else {
+                            None
+                        };
+                        let node_address = if resolver_configured {
+                            ready_address.as_str().to_owned()
+                        } else {
+                            socket_addr
+                                .map(|address| address.to_string())
+                                .unwrap_or_else(|| ready_address.as_str().to_owned())
+                        };
+                        let result = connect_and_check_prepared::<C>(
+                            &ready_address,
                             params,
-                            socket_addr,
+                            dial_socket_addr,
                             RefreshConnectionType::AllConnections,
                             None,
                             glide_connection_options,
                         )
                         .await
                         .get_node();
-                        // The PushManager is initialized with connection_info.addr
-                        // (the original hostname, e.g. "localhost:6379"), but the
-                        // ConnectionsMap key uses the resolved IP from socket_addr
-                        // (e.g. "127.0.0.1:6379"). When these differ, align them so
-                        // PubSub synchronization can match subscriptions to nodes.
-                        let (node_address, push_manager_needs_update) =
-                            if let Some(socket_addr) = socket_addr {
-                                let resolved = socket_addr.to_string();
-                                let differs = resolved != node_addr;
-                                (resolved, differs)
-                            } else {
-                                (node_addr, false)
-                            };
-                        if push_manager_needs_update {
+                        if node_address != ready_address.as_str() {
                             if let Ok(ref node) = result {
                                 node.user_connection
                                     .conn
@@ -1914,13 +2463,13 @@ where
         }
 
         // identify nodes with closed connection
-        let mut addrs_to_refresh = HashSet::new();
+        let mut addrs_to_refresh: HashSet<ClusterAddress> = HashSet::new();
         for (addr, con_fut) in &all_valid_conns {
             let con = con_fut.clone().await;
             // connection object might be present despite the transport being closed
             if con.is_closed() {
                 // transport is closed, need to refresh
-                addrs_to_refresh.insert(addr.clone());
+                addrs_to_refresh.insert(ClusterAddress::ReadyToDial(addr.clone()));
             }
         }
 
@@ -1929,7 +2478,7 @@ where
             all_nodes_with_slots
                 .iter()
                 .filter(|addr| !all_valid_conns.contains_key(addr.as_str()))
-                .map(|addr| addr.to_string()),
+                .map(|addr| ClusterAddress::ReadyToDial(addr.to_string())),
         );
 
         if !addrs_to_refresh.is_empty() {
@@ -1938,7 +2487,7 @@ where
                 inner.clone(),
                 addrs_to_refresh,
                 RefreshConnectionType::AllConnections,
-                false,
+                ExistingConnection::Ignore,
             )
             .await;
         }
@@ -1948,9 +2497,9 @@ where
     // Awaiting on the notifier guaranties at least one reconnect attempt on each address.
     async fn refresh_and_update_connections(
         inner: Arc<InnerCore<C>>,
-        addresses: HashSet<String>,
+        addresses: HashSet<ClusterAddress>,
         conn_type: RefreshConnectionType,
-        check_existing_conn: bool,
+        existing_conn: ExistingConnection,
     ) {
         log_trace_lazy!(
             "cluster",
@@ -1960,7 +2509,7 @@ where
             inner.clone(),
             addresses,
             conn_type,
-            check_existing_conn,
+            existing_conn,
         )
         .await;
 
@@ -1968,58 +2517,90 @@ where
             "cluster",
             "refresh_and_update_connections: Await on all tasks' refresh notifier"
         );
-        futures::future::join_all(
-            refresh_task_notifiers
-                .iter()
-                .map(|notify| notify.notified()),
-        )
-        .await;
+        futures::future::join_all(refresh_task_notifiers).await;
     }
 
     // Triggers a reconnection Tokio task for each supplied address.
     // If a refresh task is already running for an address, no new task is created;
-    // instead, the notifier from the existing task is returned.
-    // Returns a vector of notifiers for the refresh tasks (new or existing) corresponding to the supplied addresses.
+    // instead, a wait future for the existing task is returned.
+    // Wait futures are created under conn_lock before completion can notify them.
+    // Callers may safely await them after the task has finished or been superseded.
     async fn trigger_refresh_connection_tasks(
         inner: Arc<InnerCore<C>>,
-        addresses: HashSet<String>,
+        addresses: HashSet<ClusterAddress>,
         conn_type: RefreshConnectionType,
-        check_existing_conn: bool,
-    ) -> Vec<Arc<Notify>> {
+        existing_conn: ExistingConnection,
+    ) -> Vec<OwnedNotified> {
         log_debug_lazy!(
             "cluster",
             format!("Triggering refresh connections tasks to {:?} ", addresses)
         );
 
-        let mut notifiers = Vec::<Arc<Notify>>::new();
+        let mut notifiers = Vec::<OwnedNotified>::new();
 
+        let resolver = inner.get_cluster_param(|p| p.address_resolver.clone());
+        let mut prepared_addresses = HashSet::new();
         for address in addresses {
-            if let Some(existing_task) = inner
-                .conn_lock
-                .read()
+            let ready_address = address.prepare(resolver.as_deref());
+            let address = ready_address.as_str().to_owned();
+            if !prepared_addresses.insert(address.clone()) {
+                continue;
+            }
+            let mut conn_lock = inner.conn_lock.write();
+            if conn_lock.closed {
+                log_debug_lazy!(
+                    "cluster",
+                    format!("Skipping refresh for {}: the client is closed", address)
+                );
+                break;
+            }
+            // A request to replace the connection doesn't join a task that may keep the existing
+            // one; the new task supersedes it (dropping the old state aborts it and wakes waiters).
+            let existing_task = conn_lock
                 .refresh_conn_state
                 .refresh_address_in_progress
                 .get(&address)
-            {
-                if let RefreshTaskStatus::Reconnecting(ref notifier) = existing_task.status {
-                    // Store the notifier
-                    notifiers.push(notifier.get_notifier());
+                .filter(|task| {
+                    existing_conn != ExistingConnection::Replace || !task.may_keep_existing_conn
+                })
+                .map(|task| match &task.status {
+                    RefreshTaskStatus::Reconnecting(notifier) => {
+                        Some(notifier.get_notifier().notified_owned())
+                    }
+                    RefreshTaskStatus::ReconnectingTooLong => {
+                        log_debug_lazy!(
+                            "cluster",
+                            format!("Skipping refresh for {}: reconnecting too long", address)
+                        );
+                        None
+                    }
+                });
+
+            if let Some(notifier) = existing_task {
+                if let Some(notifier) = notifier {
+                    notifiers.push(notifier);
                 }
                 log_debug_lazy!(
                     "cluster",
                     format!("Skipping refresh for {}: already in progress", address)
                 );
-                continue; // Skip creating a new refresh task
+                continue;
             }
 
             let inner_clone = inner.clone();
             let address_clone_for_task = address.clone();
 
-            let mut node_option = inner.conn_lock.read().remove_node(&address);
+            let mut node_option = conn_lock.remove_node(&address);
 
-            if !check_existing_conn {
+            if existing_conn != ExistingConnection::HealthCheck {
                 node_option = None;
             }
+            let may_keep_existing_conn = node_option.is_some();
+
+            let notifier = RefreshTaskNotifier::new();
+            notifiers.push(notifier.get_notifier().notified_owned());
+            let task_identity = Arc::new(());
+            let task_identity_for_task = task_identity.clone();
 
             let handle = tokio::spawn(async move {
                 log_info_rate_limited!(
@@ -2050,13 +2631,22 @@ where
                     let cluster_params = inner_clone.get_cluster_param(|params| params.clone());
 
                     node_result = get_or_create_conn(
-                        &address_clone_for_task,
+                        &crate::cluster::ClusterAddress::ReadyToDial(
+                            address_clone_for_task.clone(),
+                        )
+                        .prepare(cluster_params.address_resolver.as_deref()),
                         node_option.clone(),
                         &cluster_params,
                         conn_type,
                         inner_clone.glide_connection_options.clone(),
                     )
                     .await;
+
+                    #[cfg(test)]
+                    refresh_task_resolution_tests::park_after_connect_for_test(
+                        Arc::as_ptr(&inner_clone) as usize,
+                        &address_clone_for_task,
+                    );
 
                     match node_result {
                         Ok(_) => {
@@ -2070,6 +2660,9 @@ where
                                     .refresh_conn_state
                                     .refresh_address_in_progress
                                     .get_mut(&address_clone_for_task)
+                                    .filter(|state| {
+                                        state.is_same_generation(&task_identity_for_task)
+                                    })
                                 {
                                     conn_state.status.flip_status_to_too_long();
                                 }
@@ -2093,10 +2686,18 @@ where
                                 address_clone_for_task
                             )
                         );
-                        inner_clone
-                            .conn_lock
-                            .read()
-                            .replace_or_add_connection_for_address(&address_clone_for_task, node);
+                        let conn_lock = inner_clone.conn_lock.read();
+                        let task_is_current = conn_lock
+                            .refresh_conn_state
+                            .refresh_address_in_progress
+                            .get(&address_clone_for_task)
+                            .is_some_and(|state| state.is_same_generation(&task_identity_for_task));
+                        if task_is_current {
+                            conn_lock.replace_or_add_connection_for_address(
+                                &address_clone_for_task,
+                                node,
+                            );
+                        }
                     }
                     Err(err) => {
                         log_warn_lazy!(
@@ -2109,12 +2710,24 @@ where
                     }
                 }
 
-                inner_clone
-                    .conn_lock
-                    .write()
+                let mut conn_lock = inner_clone.conn_lock.write();
+                let task_is_current = conn_lock
                     .refresh_conn_state
                     .refresh_address_in_progress
-                    .remove(&address_clone_for_task);
+                    .get(&address_clone_for_task)
+                    .is_some_and(|state| state.is_same_generation(&task_identity_for_task));
+                if task_is_current {
+                    conn_lock
+                        .refresh_conn_state
+                        .refresh_address_in_progress
+                        .remove(&address_clone_for_task);
+                }
+
+                #[cfg(test)]
+                refresh_task_resolution_tests::signal_old_tail_finished_for_test(
+                    Arc::as_ptr(&inner_clone) as usize,
+                    &address_clone_for_task,
+                );
 
                 log_debug_lazy!(
                     "cluster",
@@ -2125,15 +2738,11 @@ where
                 );
             });
 
-            let notifier = RefreshTaskNotifier::new();
-            notifiers.push(notifier.get_notifier());
-
             // Keep the task handle and notifier into the RefreshState of this address
-            let refresh_task_state = RefreshTaskState::new(handle, notifier);
+            let refresh_task_state =
+                RefreshTaskState::new(handle, notifier, task_identity, may_keep_existing_conn);
 
-            inner
-                .conn_lock
-                .write()
+            conn_lock
                 .refresh_conn_state
                 .refresh_address_in_progress
                 .insert(address.clone(), refresh_task_state);
@@ -2200,18 +2809,8 @@ where
             convert_result(receiver.await)
         };
 
-        // No receivers means we reached no node for this fan-out. Either a
-        // concurrent remove_node drained the connection map after the outer
-        // is_empty check, or the slot map lists primaries or routes that the
-        // connection map does not have, which can persist outside any race.
-        // Both are connectivity failures, so classify as retryable to trigger
-        // RefreshSlots and a retry (#6759).
         if receivers.is_empty() {
-            return Err(RedisError::from((
-                ErrorKind::ConnectionNotFoundForRoute,
-                "Connection not found for route",
-                "No connections available for multi-node fan-out".to_string(),
-            )));
+            return Err(no_fan_out_connections_error());
         }
 
         match response_policy {
@@ -2314,6 +2913,68 @@ where
                 Self::aggregate_resolved_results(collected, routing, response_policy)
             }
         }
+    }
+
+    /// Collects a fan-out with partial results (see [`Cmd::set_allow_partial_results`])
+    /// into a map of node address to that node's reply or error.
+    ///
+    /// Waits for every node, but no later than `deadline`. A node that has not
+    /// answered by then is reported as timed out and its receiver is dropped,
+    /// so its sub-request is not retried; a reply already in flight still ends
+    /// at the connection's response timeout. Errors are stored as
+    /// `Value::ServerError` by [`ServerError::from_error_keeping_kind`].
+    /// The map has an entry for every node even when all of them failed.
+    ///
+    /// Also returns whether any node was unreachable ([`is_node_unreachable`]).
+    async fn collect_partial_results(
+        receivers: Vec<(Option<String>, oneshot::Receiver<RedisResult<Response>>)>,
+        deadline: Option<std::time::Instant>,
+    ) -> RedisResult<(Value, bool)> {
+        let entries = future::try_join_all(receivers.into_iter().map(
+            |(address, receiver)| async move {
+                let address = address.ok_or_else(|| {
+                    RedisError::from((
+                        ErrorKind::ResponseError,
+                        "No address provided for response in partial results",
+                    ))
+                })?;
+                let result = match deadline {
+                    Some(deadline) => {
+                        tokio::time::timeout_at(deadline.into(), receiver)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Ok(Err(io::Error::from(io::ErrorKind::TimedOut).into()))
+                            })
+                    }
+                    None => receiver.await,
+                };
+                let node_unreachable = matches!(&result, Ok(Err(err)) if is_node_unreachable(err));
+                let value = match result {
+                    Ok(Ok(Response::Single(value))) => value,
+                    Ok(Ok(_)) => unreachable!(
+                        "collect_partial_results only handles `Response::Single` for multi-node commands"
+                    ),
+                    Ok(Err(err)) => Value::ServerError(ServerError::from_error_keeping_kind(err)),
+                    Err(_) => Value::ServerError(
+                        RedisError::from((
+                            ErrorKind::ResponseError,
+                            "Internal failure: receiver was dropped before delivering a response",
+                        ))
+                        .into(),
+                    ),
+                };
+                Ok::<_, RedisError>((
+                    (Value::BulkString(address.into_bytes().into()), value),
+                    node_unreachable,
+                ))
+            },
+        ))
+        .await?;
+        let any_unreachable = entries
+            .iter()
+            .any(|(_, node_unreachable)| *node_unreachable);
+        let pairs = entries.into_iter().map(|(pair, _)| pair).collect();
+        Ok((Value::Map(pairs), any_unreachable))
     }
 
     /// Synchronously folds a fully‐collected `Vec<(Option<String>, Value)>` according to `response_policy`.
@@ -2556,6 +3217,7 @@ where
             log_warn_lazy!("topology_refresh", "Concurrent slot refresh rejected by compare_exchange (another refresh is already in progress)");
             return Ok(());
         }
+        let _in_progress_guard = SlotRefreshInProgressGuard { in_progress };
         let acquire_elapsed = acquire_start.elapsed();
         if acquire_elapsed > Duration::from_millis(100) {
             log_warn_lazy!(
@@ -2622,7 +3284,6 @@ where
             })
             .await;
         }
-        in_progress.store(false, Ordering::Relaxed);
         res
     }
 
@@ -2722,7 +3383,7 @@ where
                     inner,
                     failed,
                     RefreshConnectionType::OnlyManagementConnection,
-                    true,
+                    ExistingConnection::HealthCheck,
                 )
                 .await;
             }
@@ -2826,7 +3487,8 @@ where
                     };
 
                     get_or_create_conn(
-                        &addr,
+                        &crate::cluster::ClusterAddress::ReadyToDial(addr.clone())
+                            .prepare(cluster_params.address_resolver.as_deref()),
                         node,
                         &cluster_params,
                         RefreshConnectionType::AllConnections,
@@ -2867,18 +3529,18 @@ where
         // Reset the current slot map and connection vector with the new ones
         let mut write_guard = inner.conn_lock.write();
         let old_topology_hash = write_guard.get_current_topology_hash();
-        // Clear the refresh tasks of the prev instance
-        // TODO - Maybe we can take the running refresh tasks and use them instead of running new connection creation
-        write_guard.refresh_conn_state.clear_refresh_state();
+        let reconnecting =
+            std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
         new_slots.carry_over_ips_from(&write_guard.slot_map);
         let read_from_replicas =
             inner.get_cluster_param(|params| params.read_from_replicas.clone());
-        *write_guard = ConnectionsContainer::new(
+        write_guard.container = ConnectionsContainer::new(
             new_slots,
             new_connections,
             read_from_replicas,
             topology_hash,
         );
+        write_guard.adopt_reconnect_tasks(reconnecting);
 
         // Notify the PubSub synchronizer about the new topology (using same lock)
         // Since handle_topology_refresh is sync, no other task can benefit from us
@@ -2895,35 +3557,6 @@ where
             )
         );
         Ok(())
-    }
-
-    /// Resolves a raw address (which may be a raw IP:port from a MOVED/ASK redirect)
-    /// to a canonical hostname:port usable for connection lookup.
-    ///
-    /// Resolution order:
-    /// 1. Reverse IP lookup: parse the host as an IP and look it up in the slot map's
-    ///    IP→address table (built from DNS resolution during CLUSTER SLOTS refresh).
-    ///    If found, replace only the host portion, preserving the original port.
-    /// 2. Raw address fallback: return the original address unchanged.
-    pub(crate) fn resolve_address(inner: &Arc<InnerCore<C>>, address: &str) -> String {
-        let conn_lock = inner.conn_lock.read();
-
-        // Step 1: Reverse IP lookup via slot map.
-        if let Some((host, port)) = address.rsplit_once(':') {
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                if let Some(node_addr) = conn_lock.slot_map.node_address_for_ip(ip) {
-                    // Extract just the hostname from the resolved address and combine with original port
-                    if let Some((resolved_host, _resolved_port)) = node_addr.rsplit_once(':') {
-                        return format!("{}:{}", resolved_host, port);
-                    }
-                    // Fallback: if resolved address has no port (shouldn't happen), return as-is
-                    return (*node_addr).clone();
-                }
-            }
-        }
-
-        // Step 2: Return raw address as fallback.
-        address.to_string()
     }
 
     /// Handles MOVED errors by updating the client's slot and node mappings based on the new primary's role:
@@ -3024,25 +3657,28 @@ where
         routing: &'a MultipleNodeRoutingInfo,
         core: Core<C>,
         response_policy: Option<ResponsePolicy>,
+        fan_out_deadline: Option<std::time::Instant>,
     ) -> OperationResult {
         log_trace_lazy!("cluster", "execute_on_multiple_nodes");
 
+        // An `Err` item is a target with no connection, keyed by its address when known.
         #[allow(clippy::type_complexity)]
         fn into_channels<C>(
             iterator: impl Iterator<
-                Item = Option<(Arc<Cmd>, ConnectionAndAddress<ConnectionFuture<C>>)>,
+                Item = Result<
+                    (Arc<Cmd>, ConnectionAndAddress<ConnectionFuture<C>>),
+                    Option<String>,
+                >,
             >,
         ) -> (
             Vec<(Option<String>, Receiver<Result<Response, RedisError>>)>,
             Vec<Option<PendingRequest<C>>>,
         ) {
             iterator
-                .map(|tuple_opt| {
+                .map(|item| {
                     let (sender, receiver) = oneshot::channel();
-                    if let Some((cmd, conn, address)) =
-                        tuple_opt.map(|(cmd, (address, conn))| (cmd, conn, address))
-                    {
-                        (
+                    match item {
+                        Ok((cmd, (address, conn))) => (
                             (Some(address.clone()), receiver),
                             Some(PendingRequest {
                                 retry: 0,
@@ -3055,21 +3691,25 @@ where
                                             conn,
                                         }
                                         .into(),
+                                        fan_out_deadline: None,
                                     },
                                 },
                             }),
-                        )
-                    } else {
-                        let _ = sender.send(Err((
-                            ErrorKind::ConnectionNotFoundForRoute,
-                            "Connection not found",
-                        )
-                            .into()));
-                        ((None, receiver), None)
+                        ),
+                        Err(address) => {
+                            let _ = sender.send(Err((
+                                ErrorKind::ConnectionNotFoundForRoute,
+                                "Connection not found",
+                            )
+                                .into()));
+                            ((address, receiver), None)
+                        }
                     }
                 })
                 .unzip()
         }
+        let partial_results =
+            cmd.allow_partial_results() && routing.allows_partial_results(response_policy);
         let (receivers, requests): (Vec<_>, Vec<_>);
         {
             let connections_container = core.conn_lock.read();
@@ -3085,15 +3725,38 @@ where
             }
 
             (receivers, requests) = match routing {
+                // Partial results also report the slot-map nodes that have no
+                // connection, which the default path skips.
+                MultipleNodeRoutingInfo::AllNodes | MultipleNodeRoutingInfo::AllMasters
+                    if partial_results =>
+                {
+                    let primaries_only = matches!(routing, MultipleNodeRoutingInfo::AllMasters);
+                    let (connections, unconnected) =
+                        connections_container.connections_and_unconnected_nodes(primaries_only);
+                    // With no node reachable, fail as the default path does, so
+                    // the request refreshes slots and retries.
+                    if connections.is_empty() {
+                        return OperationResult::Err((
+                            OperationTarget::FanOut,
+                            no_fan_out_connections_error(),
+                        ));
+                    }
+                    into_channels(
+                        connections
+                            .into_iter()
+                            .map(|tuple| Ok((cmd.clone(), tuple)))
+                            .chain(unconnected.into_iter().map(|address| Err(Some(address)))),
+                    )
+                }
                 MultipleNodeRoutingInfo::AllNodes => into_channels(
                     connections_container
                         .all_node_connections()
-                        .map(|tuple| Some((cmd.clone(), tuple))),
+                        .map(|tuple| Ok((cmd.clone(), tuple))),
                 ),
                 MultipleNodeRoutingInfo::AllMasters => into_channels(
                     connections_container
                         .all_primary_connections()
-                        .map(|tuple| Some((cmd.clone(), tuple))),
+                        .map(|tuple| Ok((cmd.clone(), tuple))),
                 ),
                 MultipleNodeRoutingInfo::MultiSlot((slots, _)) => {
                     // multi_shard never emits an empty slots vec, so an empty
@@ -3121,6 +3784,7 @@ where
                                     );
                                 (Arc::new(new_cmd), tuple)
                             })
+                            .ok_or(None)
                     }))
                 }
             };
@@ -3129,8 +3793,29 @@ where
             let _ = core.pending_requests_tx.send(request);
         }
 
-        Self::aggregate_results(receivers, routing, response_policy)
-            .await
+        let result = if partial_results {
+            let collected = Self::collect_partial_results(receivers, fan_out_deadline).await;
+            if matches!(collected, Ok((_, true))) {
+                // The node may have failed over, so ask for a throttled slot
+                // refresh in the background. The command is not retried.
+                let mut connections = core.conn_lock.write();
+                if !connections.closed
+                    && connections
+                        .background_refresh
+                        .as_ref()
+                        .map_or(true, JoinHandle::is_finished)
+                {
+                    connections.background_refresh = Some(Self::spawn_refresh_slots_task(
+                        core.clone(),
+                        &RefreshPolicy::Throttable,
+                    ));
+                }
+            }
+            collected.map(|(value, _)| value)
+        } else {
+            Self::aggregate_results(receivers, routing, response_policy).await
+        };
+        result
             .map(Response::Single)
             .map_err(|err| (OperationTarget::FanOut, err))
     }
@@ -3138,6 +3823,7 @@ where
     pub(crate) async fn try_cmd_request(
         cmd: Arc<Cmd>,
         routing: InternalRoutingInfo<C>,
+        fan_out_deadline: Option<std::time::Instant>,
         core: Core<C>,
     ) -> OperationResult {
         let routing = match routing {
@@ -3147,6 +3833,7 @@ where
                     &multi_node_routing,
                     core,
                     response_policy,
+                    fan_out_deadline,
                 )
                 .await;
             }
@@ -3155,9 +3842,15 @@ where
         };
         log_trace_lazy!("cluster", "route request to single node");
 
+        let asking = routing.requires_asking();
+        let asking_in_same_write = asking && C::sends_asking_with_command();
         let (address, mut conn) = Self::get_connection(routing, core, Some(cmd.clone()))
             .await
             .map_err(|err| (OperationTarget::NotFound, err))?;
+        if asking && !asking_in_same_write {
+            // A connection that has not opted in gets `ASKING` as a request of its own.
+            let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
+        }
         if let Some(span) = cmd.span() {
             set_routed_node_on_span(&span, &address);
         }
@@ -3166,8 +3859,18 @@ where
         cmd.watchdog_phase
             .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
 
-        conn.req_packed_command(&cmd)
-            .await
+        let result = if asking_in_same_write {
+            // Pack `ASKING` before the command, in the same write: a separate `ASKING` can be
+            // consumed by another request on this shared connection, and the node then
+            // answers the command with MOVED back to the slot's owner. The copy keeps the
+            // command's timeout, blocking and fencing flags.
+            let mut asking_cmd = Cmd::clone(&cmd);
+            asking_cmd.set_asking(true);
+            conn.req_packed_command(&asking_cmd).await
+        } else {
+            conn.req_packed_command(&cmd).await
+        };
+        result
             .map(Response::Single)
             .map_err(|err| (address.into(), err))
     }
@@ -3198,7 +3901,11 @@ where
 
     async fn try_request(info: RequestInfo<C>, core: Core<C>) -> OperationResult {
         match info.cmd {
-            CmdArg::Cmd { cmd, routing } => Self::try_cmd_request(cmd, routing, core).await,
+            CmdArg::Cmd {
+                cmd,
+                routing,
+                fan_out_deadline,
+            } => Self::try_cmd_request(cmd, routing, fan_out_deadline, core).await,
             CmdArg::Pipeline {
                 pipeline,
                 offset,
@@ -3208,16 +3915,34 @@ where
                 pipeline_retry_strategy,
             } => {
                 if pipeline.is_atomic() || sub_pipeline {
-                    Self::try_pipeline_request(
-                        pipeline,
-                        offset,
-                        count,
-                        Self::get_connection(
-                            route.unwrap_or(InternalSingleNodeRouting::Random),
-                            core,
-                            None,
-                        ),
-                    )
+                    let asking = route
+                        .as_ref()
+                        .is_some_and(InternalSingleNodeRouting::requires_asking);
+                    // Only an atomic pipeline gets `ASKING` in the same write (before `MULTI`), as
+                    // single commands do; the connection discards its reply, so `offset` stays
+                    // as it is. In a non-atomic sub-pipeline it would cover only the first
+                    // command, so that keeps the standalone `ASKING`.
+                    let asking_in_same_write =
+                        asking && pipeline.is_atomic() && C::sends_asking_with_command();
+                    let pipeline = if asking_in_same_write {
+                        Arc::new(pipeline.with_asking())
+                    } else {
+                        pipeline
+                    };
+                    let connection = Self::get_connection(
+                        route.unwrap_or(InternalSingleNodeRouting::Random),
+                        core,
+                        None,
+                    );
+                    Self::try_pipeline_request(pipeline, offset, count, async move {
+                        let (address, mut conn) = connection.await?;
+                        if asking && !asking_in_same_write {
+                            // A connection that has not opted in gets `ASKING` as a request
+                            // of its own.
+                            let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
+                        }
+                        Ok((address, conn))
+                    })
                     .await
                 } else {
                     // The pipeline is not atomic and not already splitted, we need to split it into sub-pipelines and send them separately.
@@ -3240,9 +3965,9 @@ where
                     Ok((scan_state_ref, values)) => {
                         Ok(Response::ClusterScanResult(scan_state_ref, values))
                     }
-                    // TODO: After routing issues with sending to random node on not-key based commands are resolved,
-                    // this error should be handled in the same way as other errors and not fan-out.
-                    Err(err) => Err((OperationTarget::FanOut, err)),
+                    // `try_scan` already retried with the client's `retries`, so don't retry
+                    // again here.
+                    Err(err) => Err((OperationTarget::FatalError, err)),
                 }
             }
             CmdArg::OperationRequest(operation_request) => match operation_request {
@@ -3417,13 +4142,11 @@ where
         final_responses
     }
 
-    async fn get_connection(
+    pub(crate) async fn get_connection(
         routing: InternalSingleNodeRouting<C>,
         core: Core<C>,
         cmd: Option<Arc<Cmd>>,
     ) -> RedisResult<(String, C)> {
-        let mut asking = false;
-
         let conn_check = match routing {
             InternalSingleNodeRouting::Redirect {
                 redirect: Redirect::Moved(moved_addr),
@@ -3437,18 +4160,16 @@ where
                     ConnectionCheck::Found,
                 ),
             InternalSingleNodeRouting::Redirect {
-                redirect: Redirect::Ask(ask_addr, should_exec_asking),
+                redirect: Redirect::Ask(ask_addr, _),
                 ..
-            } => {
-                asking = should_exec_asking;
-                core.conn_lock
-                    .read()
-                    .connection_for_address(ask_addr.as_str())
-                    .map_or(
-                        ConnectionCheck::OnlyAddress(ask_addr),
-                        ConnectionCheck::Found,
-                    )
-            }
+            } => core
+                .conn_lock
+                .read()
+                .connection_for_address(ask_addr.as_str())
+                .map_or(
+                    ConnectionCheck::OnlyAddress(ask_addr),
+                    ConnectionCheck::Found,
+                ),
             InternalSingleNodeRouting::SpecificNode(route) => {
                 // Step 1: Attempt to get the connection directly using the route.
                 let conn_check = {
@@ -3467,8 +4188,6 @@ where
                     // - For non-key-based commands, avoid attempting redirection to a random node
                     //   as it wouldn't result in MOVED hints and can lead to unwanted results
                     //   (e.g., sending management command to a different node than the user asked for); instead, raise the error.
-                    let mut conn_check = ConnectionCheck::RandomConnection;
-
                     let routable_cmd = cmd.and_then(|cmd| Routable::command(&*cmd));
                     if routable_cmd.is_some()
                         && !RoutingInfo::is_key_routing_command(&routable_cmd.unwrap())
@@ -3489,33 +4208,47 @@ where
                         )
                     );
 
-                    // Step 3: Obtain the reconnect notifier, ensuring the lock is released immediately after.
-                    let reconnect_notifier = {
-                        let conn_lock = core.conn_lock.read();
-                        conn_lock.notifier_for_route(&route).clone()
+                    // Step 3: Wait for any in-progress reconnect tasks for this route.
+                    // The node may be missing while its connection is being refreshed, e.g. replaced
+                    // after a circular MOVED or during topology reconnection. Register for each
+                    // notification under the same read guard as the lookup, so that no refresh-state
+                    // transition or superseding task can fire the notifier in between. Keep waiting
+                    // while a refresh for the route is still in progress across supersessions.
+                    let conn_option = loop {
+                        let refreshed = {
+                            let conn_lock = core.conn_lock.read();
+                            if let Some(found) = conn_lock.connection_for_route(&route) {
+                                break Some(found);
+                            }
+                            conn_lock
+                                .notifier_for_route(&route)
+                                .map(|notifier| notifier.notified_owned())
+                        };
+                        match refreshed {
+                            Some(refreshed) => {
+                                log_debug_lazy!(
+                                    "cluster",
+                                    format!("SpecificNode: Waiting on reconnect notifier for route `{route:?}`.")
+                                );
+                                refreshed.await;
+                                log_debug_lazy!(
+                                    "cluster",
+                                    format!("SpecificNode: Finished waiting on notifier for route `{route:?}`. Retrying connection lookup.")
+                                );
+                            }
+                            None => break None,
+                        }
                     };
 
-                    // Step 4: If a notifier exists, wait for it to signal completion.
-                    if let Some(notifier) = reconnect_notifier {
-                        log_debug_lazy!("cluster", format!("SpecificNode: Waiting on reconnect notifier for route `{route:?}`."));
-
-                        notifier.notified().await;
-
-                        log_debug_lazy!("cluster", format!("SpecificNode: Finished waiting on notifier for route `{route:?}`. Retrying connection lookup."));
-
-                        // Step 5: Retry the connection lookup after waiting for the reconnect task.
-                        if let Some((conn, address)) =
-                            core.conn_lock.read().connection_for_route(&route)
-                        {
-                            conn_check = ConnectionCheck::Found((conn, address));
-                        } else {
-                            log_debug_lazy!("cluster", format!("SpecificNode: No connection found for route `{route:?}` after waiting on reconnect notifier. Proceeding to random node."));
-                        }
+                    if let Some(found) = conn_option {
+                        ConnectionCheck::Found(found)
                     } else {
-                        log_debug_lazy!("cluster", format!("SpecificNode: No active reconnect task for route `{route:?}`. Proceeding to random node."));
+                        log_debug_lazy!(
+                            "cluster",
+                            format!("SpecificNode: No active reconnect task for route `{route:?}`. Proceeding to random node.")
+                        );
+                        ConnectionCheck::RandomConnection
                     }
-
-                    conn_check
                 }
             }
             InternalSingleNodeRouting::Random => ConnectionCheck::RandomConnection,
@@ -3523,7 +4256,26 @@ where
                 return Ok((address, conn.await));
             }
             InternalSingleNodeRouting::ByAddress(address) => {
-                let conn_option = core.conn_lock.read().connection_for_address(&address);
+                // The node may be missing while its connection is being refreshed, e.g. replaced
+                // after a circular MOVED. Wait for the refresh rather than failing the request,
+                // and keep waiting if a newer refresh supersedes it. Register for each
+                // notification under the same read guard as the lookup, so that no refresh-state
+                // write can fire the notifier in between.
+                let conn_option = loop {
+                    let refreshed = {
+                        let conn_lock = core.conn_lock.read();
+                        if let Some(found) = conn_lock.connection_for_address(&address) {
+                            break Some(found);
+                        }
+                        conn_lock
+                            .notifier_for_address(&address)
+                            .map(|notifier| notifier.notified_owned())
+                    };
+                    match refreshed {
+                        Some(refreshed) => refreshed.await,
+                        None => break None,
+                    }
+                };
                 if let Some((address, conn)) = conn_option {
                     return Ok((address, conn.await));
                 } else {
@@ -3537,7 +4289,7 @@ where
             }
         };
 
-        let (address, mut conn) = match conn_check {
+        let (address, conn) = match conn_check {
             ConnectionCheck::Found((address, connection)) => (address, connection.await),
             ConnectionCheck::OnlyAddress(address) => {
                 log_warn_rate_limited!("moved_error", 10, format!(
@@ -3546,9 +4298,9 @@ where
                 // Trigger refresh task and get the single notifier
                 let mut notifiers = Self::trigger_refresh_connection_tasks(
                     core.clone(),
-                    HashSet::from([address.clone()]),
+                    HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
                     RefreshConnectionType::AllConnections,
-                    false,
+                    ExistingConnection::Ignore,
                 )
                 .await;
 
@@ -3562,7 +4314,7 @@ where
                         )
                     );
                     // Wait for the refresh task to notify that it's done reconnecting (or transitioning).
-                    refresh_notifier.notified().await;
+                    refresh_notifier.await;
                     log_debug_lazy!(
                         "cluster",
                         format!(
@@ -3618,10 +4370,15 @@ where
             }
         };
 
-        if asking {
-            let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
-        }
         Ok((address, conn))
+    }
+
+    /// Switch to `ConnectionState::Recover` and stop the caller-task fast path, so requests
+    /// reach the event loop (and its recovery queue) until recovery ends. The fast path opens
+    /// again in `poll_flush`, after the requests buffered during recovery have been polled.
+    fn enter_recovery(&mut self, recover_future: RecoverFuture) {
+        self.inner.close_fast_path();
+        self.state = ConnectionState::Recover(recover_future);
     }
 
     /// Buffer incoming requests into the recovery queue while recovery is in progress.
@@ -3798,9 +4555,7 @@ where
                             let handle = tokio::spawn(async move {
                                 ClusterConnInner::reconnect_to_initial_nodes(inner).await
                             });
-                            self.state = ConnectionState::Recover(
-                                RecoverFuture::ReconnectToInitialNodes(handle),
-                            );
+                            self.enter_recovery(RecoverFuture::ReconnectToInitialNodes(handle));
                             Poll::Ready(Err(e))
                         } else {
                             // Retry refresh
@@ -3808,9 +4563,7 @@ where
                                 self.inner.clone(),
                                 &RefreshPolicy::Throttable,
                             );
-                            self.state = ConnectionState::Recover(RecoverFuture::RefreshingSlots(
-                                new_handle,
-                            ));
+                            self.enter_recovery(RecoverFuture::RefreshingSlots(new_handle));
                             cx.waker().wake_by_ref(); // ensure we are polled again to check the new handle
                             Poll::Pending // stay in recovery, do NOT drain the queue yet
                         }
@@ -3835,9 +4588,7 @@ where
                             let handle = tokio::spawn(async move {
                                 ClusterConnInner::reconnect_to_initial_nodes(inner).await
                             });
-                            self.state = ConnectionState::Recover(
-                                RecoverFuture::ReconnectToInitialNodes(handle),
-                            );
+                            self.enter_recovery(RecoverFuture::ReconnectToInitialNodes(handle));
 
                             // Report this critical error to clients
                             let err = RedisError::from((
@@ -3938,8 +4689,19 @@ where
             .pending_requests_rx
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        while let Ok(request) = rx_guard.try_recv() {
-            pending_requests.push(request);
+        // Drain with `try_recv`, which does not spend tokio's coop budget, so a burst is
+        // never left in the channel. Then `poll_recv` on the empty channel makes sure that a
+        // request queued while the in-flight requests are polled below (a multi-node command
+        // or pipeline queues one per node) wakes the driver: it registers this task's waker,
+        // or, if the coop budget is spent, schedules the task to run again.
+        loop {
+            while let Ok(request) = rx_guard.try_recv() {
+                pending_requests.push(request);
+            }
+            match rx_guard.poll_recv(cx) {
+                Poll::Ready(Some(request)) => pending_requests.push(request),
+                _ => break,
+            }
         }
         drop(rx_guard);
 
@@ -4002,6 +4764,11 @@ where
                     sleep_duration,
                     moved_redirect,
                 } => {
+                    // `poll_flush` enters recovery for this when the poll ends. Close the fast
+                    // path now: this loop goes on polling other requests (a retry sent here can
+                    // wait for its connection), and a caller whose command arrives meanwhile must
+                    // meet that recovery's queue, as it would through the event loop.
+                    self.inner.close_fast_path();
                     poll_flush_action =
                         poll_flush_action.change_state(PollFlushAction::RebuildSlots);
                     let future: Option<
@@ -4011,11 +4778,7 @@ where
                             future: Box::pin(ClusterConnInner::update_upon_moved_error(
                                 self.inner.clone(),
                                 moved_redirect.slot,
-                                ClusterConnInner::resolve_address(
-                                    &self.inner,
-                                    &moved_redirect.address,
-                                )
-                                .into(),
+                                moved_redirect.address.into(),
                             )),
                         })
                     } else if let Some(ref request) = request {
@@ -4042,14 +4805,22 @@ where
                         });
                     }
                 }
-                Next::Reconnect { request, target } => {
+                Next::Reconnect {
+                    request,
+                    target,
+                    mode,
+                } => {
+                    // As for `RefreshSlots`.
+                    self.inner.close_fast_path();
                     poll_flush_action = poll_flush_action
-                        .change_state(PollFlushAction::Reconnect(HashSet::from_iter([target])));
+                        .change_state(PollFlushAction::Reconnect(HashMap::from([(target, mode)])));
                     if let Some(request) = request {
                         let _ = self.inner.pending_requests_tx.send(request);
                     }
                 }
                 Next::ReconnectToInitialNodes { request } => {
+                    // As for `RefreshSlots`.
+                    self.inner.close_fast_path();
                     poll_flush_action = poll_flush_action
                         .change_state(PollFlushAction::ReconnectFromInitialConnections);
                     if let Some(request) = request {
@@ -4093,10 +4864,35 @@ where
     }
 }
 
+fn prepare_initial_connection_addresses(
+    initial_nodes: Vec<(String, Option<SocketAddr>)>,
+    resolver: Option<&dyn crate::types::AddressResolver>,
+) -> Vec<(String, Option<SocketAddr>)> {
+    let mut prepared = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut result = Vec::with_capacity(initial_nodes.len());
+    for (raw, socket) in initial_nodes {
+        let ready = prepared
+            .entry(raw.clone())
+            .or_insert_with(|| ClusterAddress::Raw(raw.clone()).prepare(resolver))
+            .clone();
+        let changed = ready.as_str() != raw;
+        let candidate = if changed {
+            (ready.as_str().to_owned(), None)
+        } else {
+            (ready.as_str().to_owned(), socket)
+        };
+        if seen.insert(candidate.clone()) {
+            result.push(candidate);
+        }
+    }
+    result
+}
+
 enum PollFlushAction {
     None,
     RebuildSlots,
-    Reconnect(HashSet<String>),
+    Reconnect(HashMap<String, ReconnectMode>),
     ReconnectFromInitialConnections,
 }
 
@@ -4115,7 +4911,12 @@ impl PollFlushAction {
             }
 
             (PollFlushAction::Reconnect(mut addrs), PollFlushAction::Reconnect(new_addrs)) => {
-                addrs.extend(new_addrs);
+                for (address, mode) in new_addrs {
+                    let merged = addrs.entry(address).or_insert(mode);
+                    if mode == ReconnectMode::Replace {
+                        *merged = mode;
+                    }
+                }
                 Self::Reconnect(addrs)
             }
         }
@@ -4133,15 +4934,42 @@ where
     }
 
     fn start_send(self: Pin<&mut Self>, msg: Message<C>) -> Result<(), Self::Error> {
-        let Message { cmd, sender } = msg;
+        let Message {
+            cmd,
+            sender,
+            first_attempt_error,
+        } = msg;
 
         let info = RequestInfo { cmd };
-
-        let _ = self.inner.pending_requests_tx.send(PendingRequest {
+        let request = PendingRequest {
             retry: 0,
             sender,
             info,
-        });
+        };
+
+        match first_attempt_error {
+            // The caller already made this request's first attempt on its own task (the fast
+            // path in `ClusterConnection::route_on_fast_path`). The request joins
+            // `in_flight_requests` with that attempt's result, which is where an attempt the
+            // event loop had dispatched would be: `poll_complete` handles it with the normal
+            // retry machinery, after any recovery in progress. It is not a new request, so the
+            // recovery queue does not buffer, cap or fail it.
+            Some(error) => {
+                let retry_params = self.inner.cluster_params.read().retry_params.clone();
+                let core = self.inner.clone();
+                self.in_flight_requests.push(Request {
+                    retry_params,
+                    request: Some(request),
+                    core,
+                    future: RequestState::Future {
+                        future: futures::future::ready(Err(error)).boxed(),
+                    },
+                });
+            }
+            None => {
+                let _ = self.inner.pending_requests_tx.send(request);
+            }
+        }
         Ok(())
     }
 
@@ -4156,6 +4984,8 @@ where
 
         match self.as_mut().poll_recover(cx) {
             Poll::Pending => {
+                // Only `Recover` is pending, and every way into it closes the fast path.
+                debug_assert!(self.inner.is_in_recovery());
                 // Buffer during fast reconnects (circular MOVED) and slot refresh paths.
                 // For ReconnectToInitialNodes, fail fast to preserve throughput.
                 if matches!(
@@ -4189,7 +5019,25 @@ where
             }
         }
 
-        match ready!(self.poll_complete(cx)) {
+        let flush_action = self.poll_complete(cx);
+        // Any recovery has ended and the poll above has polled the requests drained from the
+        // recovery queue: open the caller-task fast path again, unless this flush is about to
+        // enter recovery anew. Clearing only now, not when `poll_recover` leaves `Recover`, lets
+        // the drained requests reach their connections first: `FuturesUnordered` polls each of
+        // them once in that poll (tokio defers the wake of a task out of cooperative budget, so
+        // running out does not end the poll early), and a request is written into its
+        // connection's pipeline channel when first polled if the channel has room. If a channel
+        // is full, a drained request polled after the budget ran out does not queue for room in
+        // that poll, so a new fast-path request may get it first. The drained and new requests
+        // come from different callers and are concurrent; nothing orders them beyond this.
+        let entering_recovery = matches!(
+            &flush_action,
+            Poll::Ready(action) if !matches!(action, PollFlushAction::None)
+        );
+        if !entering_recovery && self.inner.is_in_recovery() {
+            self.inner.in_recovery.store(false, Ordering::Relaxed);
+        }
+        match ready!(flush_action) {
             PollFlushAction::None => {
                 // Adaptive health snapshot
                 let now_secs = SystemTime::now()
@@ -4236,7 +5084,7 @@ where
                     self.inner.clone(),
                     &RefreshPolicy::Throttable,
                 );
-                self.state = ConnectionState::Recover(RecoverFuture::RefreshingSlots(task_handle));
+                self.enter_recovery(RecoverFuture::RefreshingSlots(task_handle));
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
@@ -4249,8 +5097,7 @@ where
                 let handle = tokio::spawn(async move {
                     ClusterConnInner::reconnect_to_initial_nodes(inner).await
                 });
-                self.state =
-                    ConnectionState::Recover(RecoverFuture::ReconnectToInitialNodes(handle));
+                self.enter_recovery(RecoverFuture::ReconnectToInitialNodes(handle));
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
@@ -4263,17 +5110,27 @@ where
                     "poll_flush: transitioning to Reconnect(addresses={:?}), in_flight_requests={}",
                     addresses, in_flight)
                 );
+                let mut addresses_by_mode = HashMap::<ReconnectMode, HashSet<_>>::new();
+                for (address, mode) in addresses {
+                    addresses_by_mode
+                        .entry(mode)
+                        .or_default()
+                        .insert(ClusterAddress::ReadyToDial(address));
+                }
                 let inner = self.inner.clone();
                 let handle = tokio::spawn(async move {
-                    ClusterConnInner::trigger_refresh_connection_tasks(
-                        inner,
-                        addresses,
-                        RefreshConnectionType::OnlyUserConnection,
-                        true,
-                    )
-                    .await;
+                    for (mode, addresses) in addresses_by_mode {
+                        let (conn_type, existing_conn) = mode.refresh_args();
+                        ClusterConnInner::trigger_refresh_connection_tasks(
+                            inner.clone(),
+                            addresses,
+                            conn_type,
+                            existing_conn,
+                        )
+                        .await;
+                    }
                 });
-                self.state = ConnectionState::Recover(RecoverFuture::Reconnect(handle));
+                self.enter_recovery(RecoverFuture::Reconnect(handle));
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
@@ -4313,7 +5170,7 @@ struct InitialNodeConnectionsResult<C> {
     #[allow(clippy::type_complexity)]
     connections: Vec<(String, Shared<Pin<Box<dyn Future<Output = C> + Send>>>)>,
     /// Addresses that need connection refresh (exists in slot map but not in connection map)
-    addresses_needing_refresh: HashSet<String>,
+    addresses_needing_refresh: HashSet<ClusterAddress>,
 }
 
 /// Returns connections found for randomly selected initial nodes, along with addresses
@@ -4381,6 +5238,19 @@ where
     // Only refresh and retry if we have no connections at all
     if connections.is_empty() && !addresses_needing_refresh.is_empty() {
         let connection_timeout = inner.get_cluster_param(|p| p.connection_timeout);
+        let resolver = inner.get_cluster_param(|p| p.address_resolver.clone());
+        let prepared_addresses: HashSet<ClusterAddress> = addresses_needing_refresh
+            .iter()
+            .map(|addr| {
+                ClusterAddress::ReadyToDial(
+                    addr.clone()
+                        .prepare(resolver.as_deref())
+                        .as_str()
+                        .to_owned(),
+                )
+            })
+            .collect();
+        addresses_needing_refresh = prepared_addresses;
 
         // Wait for connection refresh to complete (with timeout)
         let _ = tokio::time::timeout(
@@ -4389,16 +5259,20 @@ where
                 inner.clone(),
                 addresses_needing_refresh.clone(),
                 RefreshConnectionType::AllConnections,
-                true,
+                ExistingConnection::HealthCheck,
             ),
         )
         .await;
 
         let mut still_need_refresh = HashSet::new();
         for addr in addresses_needing_refresh.drain() {
-            if let ConnectionLookupResult::Found(conn) =
-                lookup_management_connection(inner, &addr, None)
-            {
+            if let ConnectionLookupResult::Found(conn) = lookup_management_connection(
+                inner,
+                match &addr {
+                    ClusterAddress::Raw(a) | ClusterAddress::ReadyToDial(a) => a,
+                },
+                None,
+            ) {
                 connections.push(conn);
             } else {
                 still_need_refresh.insert(addr);
@@ -4419,7 +5293,7 @@ enum ConnectionLookupResult<C> {
     /// Connection found - returns the node address as stored in the connection map and the connection future
     Found((String, Shared<Pin<Box<dyn Future<Output = C> + Send>>>)),
     /// Connection not found - needs refresh for the given address
-    NeedsConnectionRefresh(String),
+    NeedsConnectionRefresh(ClusterAddress),
 }
 
 /// Finds a management connection for a node or indicates it needs refresh.
@@ -4444,10 +5318,13 @@ enum ConnectionLookupResult<C> {
 /// 1. **Direct match**: If `original_addr` exists in the slot map, it is treated as
 ///    the canonical address (O(1)).
 /// 2. **IP-based match**: Otherwise, if `socket_addr` is available, attempt to find
-///    a canonical address in the slot map that matches its IP (O(n)).
+///    a canonical address in the slot map that matches its IP (O(n)); the seed
+///    socket port is intentionally ignored because topology resolution may rewrite it.
 /// 3. **Default address selection**: If no canonical address is found in the slot map,
 ///    select an address to use for a potential new connection:
-///    - Prefer `socket_addr` if available
+///    - With an address resolver, preserve `original_addr` so hostname-sensitive
+///      resolution sees the configured seed and deduplicates socket candidates
+///    - Without a resolver, prefer `socket_addr` if available
 ///    - Otherwise, use `original_addr` as-is
 ///
 /// # Connection Lookup
@@ -4477,9 +5354,10 @@ where
             .slot_map
             .nodes_map()
             .contains_key(&original_addr_key)
+            || conn_lock.connection_for_address(original_addr).is_some()
         {
             // Step 1: Direct match
-            original_addr.to_string()
+            Some(original_addr.to_string())
         } else {
             socket_addr
                 // Step 2: IP-based match
@@ -4489,20 +5367,30 @@ where
                         .node_address_for_ip(addr.ip())
                         .map(|a| (*a).clone())
                 })
-                // Step 3: Use socket_addr if available
-                .or_else(|| socket_addr.map(|addr| addr.to_string()))
-                // Step 4: Last resort - use original_addr
-                .unwrap_or_else(|| original_addr.to_string())
         };
 
         // Look up management connection, fall back to user connection if not available
-        let conn_opt = conn_lock.management_connection_for_address(&canonical_addr);
+        let conn_opt = canonical_addr
+            .as_deref()
+            .and_then(|addr| conn_lock.management_connection_for_address(addr));
         (canonical_addr, conn_opt)
     };
 
     match conn_opt {
         Some(conn) => ConnectionLookupResult::Found(conn),
-        None => ConnectionLookupResult::NeedsConnectionRefresh(canonical_addr),
+        None => ConnectionLookupResult::NeedsConnectionRefresh(match canonical_addr {
+            Some(addr) => ClusterAddress::ReadyToDial(addr),
+            None => {
+                let resolver_configured = inner.get_cluster_param(|p| p.address_resolver.is_some());
+                ClusterAddress::Raw(if resolver_configured {
+                    original_addr.to_owned()
+                } else {
+                    socket_addr
+                        .map(|addr| addr.to_string())
+                        .unwrap_or_else(|| original_addr.to_owned())
+                })
+            }
+        }),
     }
 }
 /// Result of querying random cluster nodes for topology calculation.
@@ -4510,7 +5398,7 @@ struct TopologyQueryResult {
     /// The calculated topology (slot map and hash), or an error if calculation failed
     topology_result: RedisResult<(SlotMap, TopologyHash)>,
     /// Optionally addresses of connections that failed during the query and need refresh
-    failed_connections: Option<HashSet<String>>,
+    failed_connections: Option<HashSet<ClusterAddress>>,
 }
 
 /// Queries random cluster nodes to calculate the current topology.
@@ -4611,7 +5499,9 @@ where
         topology_join_results
             .iter()
             .filter_map(|(address, res)| match res {
-                Err(err) if err.is_unrecoverable_error() => Some(address.clone()),
+                Err(err) if err.is_unrecoverable_error() => {
+                    Some(ClusterAddress::ReadyToDial(address.clone()))
+                }
                 _ => None,
             }),
     );
@@ -4676,9 +5566,16 @@ where
     C: ConnectionLike + Send + Clone + Unpin + Sync + Connect + 'static,
 {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
-        let routing = cluster_routing::RoutingInfo::for_routable(cmd).unwrap_or(
-            cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-        );
+        let search_coordinator = self
+            .inner_core
+            .get_cluster_param(|params| params.search_coordinator);
+        let routing = cluster_routing::RoutingInfo::for_routable_with_search_coordinator(
+            cmd,
+            search_coordinator,
+        )
+        .unwrap_or(cluster_routing::RoutingInfo::SingleNode(
+            SingleNodeRoutingInfo::Random,
+        ));
         self.route_command(cmd, routing).boxed()
     }
 
@@ -4727,9 +5624,35 @@ pub trait Connect: Sized {
     ) -> RedisFuture<'a, (Self, Option<IpAddr>)>
     where
         T: IntoConnectionInfo + Send + 'a;
+
+    /// Whether the client may hand this connection a command that is to be sent after
+    /// `ASKING` as one command, with `ASKING` packed in front of it in the same write.
+    ///
+    /// The node honours `ASKING` only for the next command it reads from the connection, so
+    /// on a connection that other requests share, `ASKING` and the command must not be
+    /// separate requests. A connection that returns `true` must write the command's packed
+    /// bytes as they are (they start with `ASKING`) and discard the first reply, returning
+    /// the command's own reply; [`MultiplexedConnection`] does both, and a wrapper that
+    /// passes the command to it unchanged may return `true` as well. The default, `false`,
+    /// keeps sending `ASKING` as a request of its own before the command.
+    ///
+    /// The contract is the same for atomic pipelines retried after ASK: the client sends
+    /// `Pipeline::with_asking` (`ASKING` before `MULTI`, in the same write) with the same
+    /// `offset` and `count` as without `ASKING`. The connection must write the pipeline's
+    /// packed bytes as they are and discard the first reply (`ASKING`'s, also when it is an
+    /// error) before it aggregates the pipeline's replies, as
+    /// [`MultiplexedConnection::send_packed_commands`] does. Otherwise an `ASKING` error
+    /// would be reported as the pipeline's, although the transaction may have run.
+    fn sends_asking_with_command() -> bool {
+        false
+    }
 }
 
 impl Connect for MultiplexedConnection {
+    fn sends_asking_with_command() -> bool {
+        true
+    }
+
     fn connect<'a, T>(
         info: T,
         response_timeout: Duration,
@@ -4760,6 +5683,217 @@ impl Connect for MultiplexedConnection {
             }
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod partial_results_tests {
+    use super::{ClusterConnInner, Response};
+    use crate::{aio::MultiplexedConnection, ErrorKind, RedisError, RedisResult, Value};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
+    type Receivers = Vec<(Option<String>, oneshot::Receiver<RedisResult<Response>>)>;
+
+    fn ready(
+        address: &str,
+        result: RedisResult<Value>,
+    ) -> (Option<String>, oneshot::Receiver<RedisResult<Response>>) {
+        let (sender, receiver) = oneshot::channel();
+        let _ = sender.send(result.map(Response::Single));
+        (Some(address.to_string()), receiver)
+    }
+
+    async fn collect_with_flag(
+        receivers: Receivers,
+        deadline: Option<Instant>,
+    ) -> RedisResult<(Value, bool)> {
+        ClusterConnInner::<MultiplexedConnection>::collect_partial_results(receivers, deadline)
+            .await
+    }
+
+    async fn collect(receivers: Receivers, deadline: Option<Instant>) -> RedisResult<Value> {
+        collect_with_flag(receivers, deadline)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    fn entries(value: Value) -> Vec<(String, Value)> {
+        let Value::Map(pairs) = value else {
+            panic!("expected a map, got {value:?}");
+        };
+        pairs
+            .into_iter()
+            .map(|(k, v)| match k {
+                Value::BulkString(k) => (String::from_utf8(k.to_vec()).unwrap(), v),
+                other => panic!("unexpected key {other:?}"),
+            })
+            .collect()
+    }
+
+    fn error_of(value: &Value) -> RedisError {
+        match value {
+            Value::ServerError(err) => err.clone().into(),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_replies_and_errors_per_node() {
+        let receivers = vec![
+            ready("a:1", Ok(Value::BulkString(b"info a".to_vec().into()))),
+            ready(
+                "b:1",
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+            ),
+        ];
+        let entries = entries(collect(receivers, None).await.unwrap());
+
+        assert_eq!(
+            entries[0],
+            ("a:1".into(), Value::BulkString(b"info a".to_vec().into()))
+        );
+        let b = error_of(&entries[1].1);
+        assert!(b.is_timeout(), "timeout kind must survive: {b:?}");
+    }
+
+    #[tokio::test]
+    async fn reports_unanswered_nodes_as_timed_out_at_the_deadline() {
+        let (silent_sender, silent_receiver) = oneshot::channel();
+        let receivers = vec![
+            ready("a:1", Ok(Value::Okay)),
+            (Some("b:1".to_string()), silent_receiver),
+        ];
+        let start = Instant::now();
+        let entries = entries(
+            collect(receivers, Some(start + Duration::from_millis(50)))
+                .await
+                .unwrap(),
+        );
+
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(entries[0], ("a:1".into(), Value::Okay));
+        assert!(error_of(&entries[1].1).is_timeout());
+        // Dropping the receiver is what stops the node's sub-request.
+        assert!(silent_sender.is_closed());
+    }
+
+    #[tokio::test]
+    async fn flags_only_nodes_the_client_could_not_reach() {
+        let Value::ServerError(server) =
+            crate::parse_redis_value(b"-NOPERM no permissions\r\n").unwrap()
+        else {
+            panic!("expected a server error");
+        };
+        let cases: Vec<(RedisResult<Value>, bool)> = vec![
+            (
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()),
+                true,
+            ),
+            (
+                Err((
+                    ErrorKind::ConnectionNotFoundForRoute,
+                    "Connection not found",
+                )
+                    .into()),
+                true,
+            ),
+            (
+                Err((ErrorKind::FatalSendError, "Connection dropped").into()),
+                true,
+            ),
+            (
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                false,
+            ),
+            (Err(server.into()), false),
+            (Ok(Value::Okay), false),
+        ];
+        for (result, expected) in cases {
+            let label = format!("{result:?}");
+            let (_, any_unreachable) = collect_with_flag(vec![ready("a:1", result)], None)
+                .await
+                .unwrap();
+            assert_eq!(any_unreachable, expected, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_error_entries_keep_the_plain_error_kind() {
+        let plain_errors: Vec<RedisError> = vec![
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+            (
+                ErrorKind::FatalReceiveError,
+                "Failed to receive",
+                "closed".into(),
+            )
+                .into(),
+            (ErrorKind::FatalSendError, "Connection dropped").into(),
+            (ErrorKind::ProtocolDesync, "Response synchronization lost").into(),
+            (
+                ErrorKind::ConnectionNotFoundForRoute,
+                "Connection not found",
+            )
+                .into(),
+        ];
+        for plain in plain_errors {
+            let class = |e: &RedisError| {
+                (
+                    e.kind(),
+                    e.is_io_error(),
+                    e.is_connection_dropped(),
+                    e.is_unrecoverable_error(),
+                    e.is_server_reply(),
+                )
+            };
+            let expected = class(&plain);
+            let entries = entries(collect(vec![ready("a:1", Err(plain))], None).await.unwrap());
+            let entry = error_of(&entries[0].1);
+            assert_eq!(class(&entry), expected, "{entry:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_sender_becomes_an_error_entry() {
+        let (sender, receiver) = oneshot::channel::<RedisResult<Response>>();
+        drop(sender);
+        let entries = entries(
+            collect(vec![(Some("a:1".into()), receiver)], None)
+                .await
+                .unwrap(),
+        );
+        assert!(error_of(&entries[0].1)
+            .to_string()
+            .contains("receiver was dropped"));
+    }
+
+    #[test]
+    fn server_reply_coded_timeout_is_not_a_client_timeout() {
+        let Value::ServerError(err) =
+            crate::parse_redis_value(b"-Timeout limit was reached\r\n").unwrap()
+        else {
+            panic!("expected a server error");
+        };
+        let err: RedisError = err.into();
+        assert!(!err.is_timeout(), "{err:?}");
+        assert!(err.to_string().contains("Timeout"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn server_error_entry_has_the_plain_error_message() {
+        let Value::ServerError(server) = crate::parse_redis_value(
+            b"-NOPERM User rv has no permissions to run the 'info' command\r\n",
+        )
+        .unwrap() else {
+            panic!("expected a server error");
+        };
+        let plain: RedisError = server.into();
+        let expected = plain.to_string();
+        let entries = entries(collect(vec![ready("a:1", Err(plain))], None).await.unwrap());
+        let entry = error_of(&entries[0].1);
+        assert_eq!(entry.to_string(), expected);
+        assert_eq!(entry.kind(), ErrorKind::PermissionDenied);
     }
 }
 
@@ -5084,6 +6218,52 @@ mod pipeline_routing_tests {
         );
     }
 
+    fn keyless_search_pipeline() -> crate::Pipeline {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic();
+        pipeline
+            .set("{foo}bar", "baz")
+            .cmd("FT.SEARCH")
+            .arg("idx")
+            .arg("*")
+            .cmd("FT.AGGREGATE")
+            .arg("idx")
+            .arg("*")
+            .cmd("FT.PROFILE")
+            .arg("idx")
+            .arg("SEARCH")
+            .arg("QUERY")
+            .arg("*");
+        pipeline
+    }
+
+    #[test]
+    fn search_queries_constrain_atomic_pipeline_route_by_index_slot() {
+        assert_eq!(
+            route_for_pipeline(&keyless_search_pipeline()),
+            Err((
+                crate::ErrorKind::CrossSlot,
+                "Received crossed slots in pipeline"
+            )
+                .into())
+        );
+    }
+
+    #[test]
+    fn search_queries_alone_route_atomic_pipeline_by_index_slot() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic();
+        pipeline.cmd("FT.SEARCH").arg("{idx}a").arg("*");
+
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(
+                crate::cluster_topology::get_slot(b"{idx}a"),
+                SlotAddr::ReplicaOptional
+            )))
+        );
+    }
+
     // Regression for #6759. Neither path into the empty branch (a remove_node
     // race, or a slot map listing nodes the connection map lacks) is easy to
     // force in an integration test, so call aggregate_results with an empty
@@ -5286,26 +6466,26 @@ mod is_circular_moved_redirect_tests {
     }
 
     #[test]
-    fn ip_vs_hostname_should_detect_circular() {
-        // Simulate a resolver that maps 127.0.0.1:6379 to localhost:6379
-        // This is what the slot map's IP→address table would do
-        fn localhost_resolver(addr: &str) -> String {
+    fn resolved_redirect_and_raw_current_should_detect_circular() {
+        // Redirect targets are already resolved before this check. Only the
+        // current raw IP should be reverse-mapped for comparison.
+        fn current_address_resolver(addr: &str) -> String {
             if addr == "127.0.0.1:6379" {
                 "localhost:6379".to_string()
             } else {
-                addr.to_string()
+                "unexpected-second-resolution:6379".to_string()
             }
         }
 
-        // Connected via "localhost:6379" but MOVED returns "127.0.0.1:6379"
-        // With the resolver, both should resolve to "localhost:6379"
+        // The redirect is already final, while the current connection is still
+        // keyed by its raw IP. Resolving the redirect again would change it.
         assert!(
             is_circular_moved_redirect(
-                Some(("127.0.0.1:6379", 5000)),
-                "localhost:6379",
-                localhost_resolver
+                Some(("localhost:6379", 5000)),
+                "127.0.0.1:6379",
+                current_address_resolver
             ),
-            "Should detect circular redirect when MOVED returns IP but connected via hostname"
+            "Should compare the final redirect with the resolved current address"
         );
     }
 
@@ -5321,5 +6501,1793 @@ mod is_circular_moved_redirect_tests {
             ),
             "Without resolver, IP vs hostname won't be detected as circular"
         );
+    }
+}
+
+#[cfg(test)]
+mod circular_moved_address_normalization_tests {
+    use super::*;
+    use crate::cluster_async::connections_container::{
+        ClusterNode, ConnectionDetails, ConnectionsContainer, ConnectionsMap,
+    };
+    use crate::cluster_routing::Slot;
+    use crate::cluster_slotmap::{ReadFromReplicaStrategy, SlotMap};
+    use crate::types::AddressResolver;
+    use futures::FutureExt;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct CurrentAddressResolver;
+
+    impl AddressResolver for CurrentAddressResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            if host == "seed" {
+                ("node1".to_owned(), port)
+            } else {
+                (host.to_owned(), port)
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingResolver(AtomicUsize);
+
+    impl AddressResolver for CountingResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            (if host == "seed" { "node1" } else { host }.to_owned(), port)
+        }
+    }
+
+    fn core_with_ip_mapping() -> Arc<InnerCore<crate::aio::MultiplexedConnection>> {
+        let slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, "node1:6379".to_owned(), vec![])],
+            HashMap::from([("node1:6379".to_owned(), "10.0.0.1".parse().unwrap())]),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
+
+        Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                ConnectionsMap(DashMap::new()),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: Vec::new(),
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    #[test]
+    fn raw_current_address_is_normalized_before_circular_comparison() {
+        let core = core_with_ip_mapping();
+
+        assert!(core.is_circular_moved_redirect_prepared(
+            Some(("node1:6379", 5000)),
+            ReadyToDialAddress::new("10.0.0.1:6379".into())
+        ));
+    }
+
+    #[test]
+    fn raw_hostname_current_address_is_not_resolved_before_circular_comparison() {
+        let core = core_with_ip_mapping();
+        core.cluster_params.write().address_resolver = Some(Arc::new(CurrentAddressResolver));
+
+        assert!(!core.is_circular_moved_redirect_prepared(
+            Some(("node1:6379", 5000)),
+            ReadyToDialAddress::new("seed:6379".into())
+        ));
+    }
+
+    #[test]
+    fn canonical_slot_map_current_address_is_not_resolved() {
+        let core = core_with_ip_mapping();
+        let resolver = Arc::new(CountingResolver(AtomicUsize::new(0)));
+        core.cluster_params.write().address_resolver = Some(resolver.clone());
+
+        assert!(core.is_circular_moved_redirect_prepared(
+            Some(("node1:6379", 5000)),
+            ReadyToDialAddress::new("node1:6379".into())
+        ));
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn connection_map_only_current_address_is_not_resolved() {
+        let core = core_with_ip_mapping();
+        let resolver = Arc::new(CountingResolver(AtomicUsize::new(0)));
+        core.cluster_params.write().address_resolver = Some(resolver.clone());
+        let conn: ConnectionFuture<crate::aio::MultiplexedConnection> =
+            async { panic!("connection must not be polled") }
+                .boxed()
+                .shared();
+        core.conn_lock.write().connection_map().insert(
+            "connection-only:6379".to_owned(),
+            ClusterNode::new(
+                ConnectionDetails {
+                    conn,
+                    ip: None,
+                    az: None,
+                },
+                None,
+            ),
+        );
+
+        assert!(core.is_circular_moved_redirect_prepared(
+            Some(("connection-only:6379", 5000)),
+            ReadyToDialAddress::new("connection-only:6379".into())
+        ));
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reverse_lookup_matches_exact_ip_and_port() {
+        let slot_map = SlotMap::new(
+            vec![
+                Slot::new(0, 8191, "node-a:6379".to_owned(), vec![]),
+                Slot::new(8192, 16383, "node-b:6380".to_owned(), vec![]),
+            ],
+            HashMap::from([
+                ("node-a:6379".to_owned(), "10.0.0.1".parse().unwrap()),
+                ("node-b:6380".to_owned(), "10.0.0.1".parse().unwrap()),
+            ]),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let (tx, rx) =
+            mpsc::unbounded_channel::<PendingRequest<crate::aio::MultiplexedConnection>>();
+        let core = Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                ConnectionsMap(DashMap::new()),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),
+            pending_requests_tx: tx,
+            pending_requests_rx: std::sync::Mutex::new(rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: Vec::new(),
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        });
+
+        assert_eq!(
+            core.reverse_lookup_address("10.0.0.1:6380").unwrap(),
+            "node-b:6380"
+        );
+    }
+
+    #[test]
+    fn try_address_for_slot_declines_while_the_slot_map_is_write_locked() {
+        let core = core_with_ip_mapping();
+        let write_guard = core.conn_lock.write();
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = std_mpsc::channel();
+        let lookup_core = core.clone();
+        let lookup_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(lookup_core.try_address_for_slot(0)).unwrap();
+        });
+
+        started_rx.recv().unwrap();
+        let locked_result = result_rx.recv_timeout(Duration::from_secs(2));
+        drop(write_guard);
+        lookup_thread.join().unwrap();
+        assert_eq!(locked_result.unwrap(), Err(SlotMapLocked));
+        assert_eq!(
+            core.try_address_for_slot(0),
+            Ok(Some("node1:6379".to_owned()))
+        );
+    }
+
+    #[test]
+    fn reverse_lookup_hostname_does_not_acquire_connection_read_lock() {
+        let core = core_with_ip_mapping();
+        let write_guard = core.conn_lock.write();
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = std_mpsc::channel();
+        let lookup_core = core.clone();
+        let lookup_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx
+                .send(lookup_core.reverse_lookup_address("hostname:6379"))
+                .unwrap();
+        });
+
+        started_rx.recv().unwrap();
+        let lookup_result = result_rx.recv_timeout(Duration::from_secs(2));
+        drop(write_guard);
+        lookup_thread.join().unwrap();
+        assert_eq!(lookup_result.unwrap(), None);
+    }
+
+    #[test]
+    fn ready_redirect_is_not_resolved_again() {
+        let core = core_with_ip_mapping();
+        let resolver = Arc::new(CountingResolver(AtomicUsize::new(0)));
+        core.cluster_params.write().address_resolver = Some(resolver.clone());
+
+        assert!(!core.is_circular_moved_redirect_prepared(
+            Some(("node1:6379", 5000)),
+            ReadyToDialAddress::new("seed:6379".into())
+        ));
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn prepared_ip_redirect_and_current_are_normalized_symmetrically() {
+        let core = core_with_ip_mapping();
+        let resolver = Arc::new(CountingResolver(AtomicUsize::new(0)));
+        core.cluster_params.write().address_resolver = Some(resolver.clone());
+
+        assert!(core.is_circular_moved_redirect_prepared(
+            Some(("10.0.0.1:6379", 5000)),
+            ReadyToDialAddress::new("10.0.0.1:6379".into())
+        ));
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod refresh_task_resolution_tests {
+    use super::*;
+    use crate::cluster::ClusterAddress;
+    use crate::cluster_async::connections_container::{
+        ClusterNode, ConnectionDetails, ConnectionsContainer, ConnectionsMap,
+    };
+    use crate::cluster_routing::Slot;
+    use crate::cluster_slotmap::{ReadFromReplicaStrategy, SlotMap};
+    use crate::types::AddressResolver;
+    use crate::ConnectionAddr;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore};
+
+    static POISON_CONNECT_STARTED: Notify = Notify::const_new();
+    static RELEASE_POISON_CONNECT: Semaphore = Semaphore::const_new(0);
+    pub(super) static RESOLVER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug)]
+    struct CountingSeedResolver(AtomicUsize);
+
+    impl AddressResolver for CountingSeedResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            match port {
+                6379 => (host.to_owned(), 6382),
+                6382 => (host.to_owned(), 6383),
+                _ => (host.to_owned(), port),
+            }
+        }
+    }
+
+    #[test]
+    fn initial_seed_with_multiple_socket_candidates_is_prepared_once() {
+        let resolver = CountingSeedResolver(AtomicUsize::new(0));
+        let candidates = prepare_initial_connection_addresses(
+            vec![
+                (
+                    "127.0.0.1:6379".to_owned(),
+                    Some("127.0.0.1:6379".parse().unwrap()),
+                ),
+                (
+                    "127.0.0.1:6379".to_owned(),
+                    Some("127.0.0.2:6379".parse().unwrap()),
+                ),
+            ],
+            Some(&resolver),
+        );
+        assert_eq!(candidates, vec![("127.0.0.1:6382".to_owned(), None)]);
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
+    }
+    // RecordingConnection uses process-wide gates because Connect has no test
+    // context. Serialize the tests which exercise those gates and remove
+    // permits left by a previous test before starting.
+    static GATED_TEST_LOCK: TokioMutex<()> = TokioMutex::const_new(());
+    static POST_CONNECT_GATE: Mutex<Option<Arc<PostConnectGate>>> = Mutex::new(None);
+
+    struct PostConnectGate {
+        core_id: usize,
+        address: String,
+        entered: Notify,
+        generation: AtomicUsize,
+        tail_generation: AtomicUsize,
+        old_tail_finished: Notify,
+        release_old: GateRelease,
+        release_new: GateRelease,
+    }
+
+    struct GateRelease {
+        released: Mutex<bool>,
+        condvar: Condvar,
+    }
+    impl GateRelease {
+        fn new() -> Self {
+            Self {
+                released: Mutex::new(false),
+                condvar: Condvar::new(),
+            }
+        }
+        fn wait(&self) {
+            let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                released = self
+                    .condvar
+                    .wait(released)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        fn release(&self) {
+            *self.released.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.condvar.notify_all();
+        }
+    }
+    struct PostConnectGateRegistration(Arc<PostConnectGate>);
+    impl Drop for PostConnectGateRegistration {
+        fn drop(&mut self) {
+            self.0.release_old.release();
+            self.0.release_new.release();
+            let mut current = POST_CONNECT_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            if current
+                .as_ref()
+                .is_some_and(|gate| Arc::ptr_eq(gate, &self.0))
+            {
+                *current = None;
+            }
+        }
+    }
+
+    pub(super) fn park_after_connect_for_test(core_id: usize, address: &str) {
+        let gate = POST_CONNECT_GATE
+            .lock()
+            .expect("post-connect gate is healthy")
+            .clone();
+        let Some(gate) = gate else { return };
+        if gate.core_id != core_id || gate.address != address {
+            return;
+        }
+        let generation = gate.generation.fetch_add(1, Ordering::SeqCst);
+        gate.entered.notify_one();
+        if generation == 0 {
+            gate.release_old.wait();
+        } else {
+            gate.release_new.wait();
+        }
+    }
+
+    pub(super) fn signal_old_tail_finished_for_test(core_id: usize, address: &str) {
+        let gate = POST_CONNECT_GATE
+            .lock()
+            .expect("post-connect gate is healthy")
+            .clone();
+        if let Some(gate) = gate {
+            if gate.core_id != core_id || gate.address != address {
+                return;
+            }
+            if gate.tail_generation.fetch_add(1, Ordering::SeqCst) == 0 {
+                gate.old_tail_finished.notify_one();
+            }
+        }
+    }
+
+    async fn gated_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = GATED_TEST_LOCK.lock().await;
+        while let Ok(permit) = RELEASE_POISON_CONNECT.try_acquire() {
+            permit.forget();
+        }
+        guard
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct RecordingConnection {
+        port: u16,
+    }
+
+    #[tokio::test]
+    async fn initial_connection_key_is_prepared_for_circular_moved() {
+        let resolver = Arc::new(CountingSeedResolver(AtomicUsize::new(0)));
+        let mut params = ClusterParams::default_for_test(None);
+        params.address_resolver = Some(resolver.clone());
+        let initial = "redis://127.0.0.1:6379".into_connection_info().unwrap();
+
+        let connection_map = ClusterConnInner::<RecordingConnection>::create_initial_connections(
+            &[initial],
+            &params,
+            GlideConnectionOptions::default(),
+        )
+        .await
+        .expect("initial connection should succeed");
+        let current_address = connection_map
+            .0
+            .iter()
+            .next()
+            .expect("one initial connection")
+            .key()
+            .clone();
+        assert_eq!(current_address, "127.0.0.1:6382");
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
+
+        let slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, "127.0.0.1:6382".to_owned(), vec![])],
+            HashMap::from([("127.0.0.1:6382".to_owned(), "127.0.0.1".parse().unwrap())]),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
+        let core = Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                connection_map,
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(params),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: Vec::new(),
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        });
+        resolver.0.store(0, Ordering::SeqCst);
+        assert!(core.is_circular_moved_redirect_prepared(
+            Some(("127.0.0.1:6382", 5000)),
+            ReadyToDialAddress::new(current_address.clone())
+        ));
+        assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn initial_connection_map_key_uses_resolved_hostname_when_resolver_is_configured() {
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let resolver = Arc::new(CountingHostnameResolver(resolver_calls.clone()));
+        let mut params = ClusterParams::default_for_test(None);
+        params.address_resolver = Some(resolver);
+        let initial = "redis://localhost:6379".into_connection_info().unwrap();
+
+        let connection_map = ClusterConnInner::<RecordingConnection>::create_initial_connections(
+            &[initial],
+            &params,
+            GlideConnectionOptions::default(),
+        )
+        .await
+        .expect("initial connection should succeed");
+
+        let keys: Vec<_> = connection_map
+            .0
+            .iter()
+            .map(|node| node.key().clone())
+            .collect();
+        assert_eq!(keys, vec!["localhost:6379"]);
+        assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+    }
+
+    impl ConnectionLike for RecordingConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            Box::pin(async { Ok(Value::Okay) })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a crate::Pipeline,
+            _offset: usize,
+            count: usize,
+            _pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            Box::pin(async move { Ok(vec![Value::Okay; count]) })
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    impl Connect for RecordingConnection {
+        fn connect<'a, T>(
+            info: T,
+            _response_timeout: Duration,
+            _connection_timeout: Duration,
+            _socket_addr: Option<SocketAddr>,
+            _glide_connection_options: GlideConnectionOptions,
+        ) -> RedisFuture<'a, (Self, Option<IpAddr>)>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            Box::pin(async move {
+                let info = info.into_connection_info()?;
+                let port = match info.addr {
+                    ConnectionAddr::Tcp(_, port) | ConnectionAddr::TcpTls { port, .. } => port,
+                    ConnectionAddr::Unix(_) => unreachable!("cluster test uses TCP addresses"),
+                };
+
+                if port == 6381 {
+                    POISON_CONNECT_STARTED.notify_one();
+                    RELEASE_POISON_CONNECT
+                        .acquire()
+                        .await
+                        .expect("test semaphore remains open")
+                        .forget();
+                }
+
+                Ok((Self { port }, None))
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct NonIdempotentResolver;
+
+    impl AddressResolver for NonIdempotentResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            RESOLVER_CALLS.fetch_add(1, Ordering::SeqCst);
+            if port == 6380 {
+                (host.to_owned(), 6381)
+            } else {
+                (host.to_owned(), port)
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct CountingNonIdempotentResolver(pub(super) Arc<AtomicUsize>);
+    impl AddressResolver for CountingNonIdempotentResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            if port == 6380 {
+                (host.into(), 6381)
+            } else {
+                (host.into(), port)
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct SeedAddressResolver;
+
+    impl AddressResolver for SeedAddressResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            if port == 6379 {
+                (host.to_owned(), 6382)
+            } else {
+                (host.to_owned(), port)
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingHostnameResolver(Arc<AtomicUsize>);
+
+    impl AddressResolver for CountingHostnameResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            if host == "seed.example" && port == 6379 {
+                ("reachable.example".into(), 6382)
+            } else {
+                (host.into(), port)
+            }
+        }
+    }
+
+    pub(super) fn core_with_resolver(
+        resolver: Arc<dyn AddressResolver>,
+    ) -> Arc<InnerCore<RecordingConnection>> {
+        let slot_map = SlotMap::new(
+            vec![],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
+        let mut cluster_params = ClusterParams::default_for_test(None);
+        cluster_params.address_resolver = Some(resolver);
+
+        Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                ConnectionsMap(DashMap::new()),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(cluster_params),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: Vec::new(),
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub(super) fn core_with_counting_non_idempotent_resolver(
+    ) -> (Arc<InnerCore<RecordingConnection>>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            core_with_resolver(Arc::new(CountingNonIdempotentResolver(calls.clone()))),
+            calls,
+        )
+    }
+
+    pub(crate) fn core_with_non_idempotent_resolver() -> Arc<InnerCore<RecordingConnection>> {
+        core_with_resolver(Arc::new(NonIdempotentResolver))
+    }
+
+    #[test]
+    fn prepared_current_address_stays_prepared_after_map_removal() {
+        let (core, calls) = core_with_counting_non_idempotent_resolver();
+        assert!(core.is_circular_moved_redirect_prepared(
+            Some(("resolved-node:6381", 5000)),
+            ReadyToDialAddress::new("resolved-node:6381".to_owned()),
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn core_with_seed_resolver() -> Arc<InnerCore<RecordingConnection>> {
+        let address = "seed-node:6379".to_owned();
+        let slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, address, vec![])],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
+        let mut cluster_params = ClusterParams::default_for_test(None);
+        cluster_params.address_resolver = Some(Arc::new(SeedAddressResolver));
+
+        Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                ConnectionsMap(DashMap::new()),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(cluster_params),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: Vec::new(),
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn core_with_counting_hostname_resolver(
+    ) -> (Arc<InnerCore<RecordingConnection>>, Arc<AtomicUsize>) {
+        let core = core_with_seed_resolver();
+        let calls = Arc::new(AtomicUsize::new(0));
+        core.cluster_params.write().address_resolver =
+            Some(Arc::new(CountingHostnameResolver(calls.clone())));
+        (core, calls)
+    }
+
+    #[test]
+    fn resolver_recovery_deduplicates_multi_socket_hostname_fallback() {
+        let (core, resolver_calls) = core_with_counting_hostname_resolver();
+        let first = lookup_management_connection(
+            &core,
+            "seed.example:6379",
+            Some("192.0.2.10:6379".parse().unwrap()),
+        );
+        let second = lookup_management_connection(
+            &core,
+            "seed.example:6379",
+            Some("192.0.2.11:6379".parse().unwrap()),
+        );
+        let values = [first, second]
+            .into_iter()
+            .map(|result| match result {
+                ConnectionLookupResult::NeedsConnectionRefresh(address) => address,
+                _ => unreachable!(),
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            values,
+            HashSet::from([ClusterAddress::Raw("seed.example:6379".into())])
+        );
+        let resolver = core
+            .get_cluster_param(|p| p.address_resolver.clone())
+            .unwrap();
+        let prepared = values
+            .iter()
+            .cloned()
+            .map(|address| address.prepare(Some(resolver.as_ref())))
+            .collect::<HashSet<_>>();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(
+            prepared.into_iter().next().unwrap().as_str(),
+            "reachable.example:6382"
+        );
+        assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+
+        let no_resolver = core_with_seed_resolver();
+        no_resolver.cluster_params.write().address_resolver = None;
+        let a = lookup_management_connection(
+            &no_resolver,
+            "seed.example:6379",
+            Some("192.0.2.10:6379".parse().unwrap()),
+        );
+        let b = lookup_management_connection(
+            &no_resolver,
+            "seed.example:6379",
+            Some("192.0.2.11:6379".parse().unwrap()),
+        );
+        let socket_addresses = [a, b]
+            .into_iter()
+            .map(|result| match result {
+                ConnectionLookupResult::NeedsConnectionRefresh(ClusterAddress::Raw(address)) => {
+                    address
+                }
+                _ => unreachable!(),
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            socket_addresses,
+            HashSet::from(["192.0.2.10:6379".to_owned(), "192.0.2.11:6379".to_owned(),])
+        );
+    }
+
+    fn recording_node(port: u16) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+        let connection = ConnectionDetails {
+            conn: async move { RecordingConnection { port } }.boxed().shared(),
+            ip: None,
+            az: None,
+        };
+        ClusterNode::new(connection.clone(), Some(connection))
+    }
+
+    fn core_with_mixed_initial_recovery() -> Arc<InnerCore<RecordingConnection>> {
+        let canonical = "127.0.0.1:6382".to_owned();
+        let slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, canonical.clone(), vec![])],
+            HashMap::from([(canonical.clone(), "127.0.0.1".parse().unwrap())]),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let connections = ConnectionsMap(DashMap::new());
+        connections.0.insert(canonical, recording_node(6382));
+        for (address, port) in [
+            ("dummy-1:7001", 7001),
+            ("dummy-2:7002", 7002),
+            ("dummy-3:7003", 7003),
+        ] {
+            connections
+                .0
+                .insert(address.to_owned(), recording_node(port));
+        }
+        let mut params = ClusterParams::default_for_test(None);
+        params.refresh_topology_from_initial_nodes = true;
+        params.address_resolver = Some(Arc::new(SeedAddressResolver));
+        let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
+        Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                connections,
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(params),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: vec![
+                "redis://127.0.0.1:6379".into_connection_info().unwrap(),
+                "redis://127.0.0.2:6379".into_connection_info().unwrap(),
+            ],
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    #[tokio::test]
+    async fn mixed_initial_node_recovery_resolves_raw_failure_before_installing() {
+        let core = core_with_mixed_initial_recovery();
+        assert!(!ClusterConnInner::check_for_topology_diff(core.clone()).await);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let (raw_exists, ready_exists) = {
+                    let connections = core.conn_lock.read();
+                    (
+                        connections
+                            .connection_for_address("127.0.0.2:6379")
+                            .is_some(),
+                        connections
+                            .connection_for_address("127.0.0.2:6382")
+                            .is_some(),
+                    )
+                };
+                assert!(
+                    !raw_exists,
+                    "raw initial seed was installed without resolution"
+                );
+                if ready_exists {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("resolved recovery connection should be installed");
+    }
+
+    #[tokio::test]
+    async fn raw_seed_refresh_tasks_apply_address_resolution() {
+        let core = core_with_seed_resolver();
+        let address = "seed-node:6379".to_owned();
+
+        let notifiers = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::Raw(address.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            notifiers.into_iter().next().expect("one refresh waiter"),
+        )
+        .await
+        .expect("raw seed refresh should complete");
+
+        let connection = core
+            .conn_lock
+            .read()
+            .connection_for_address("seed-node:6382")
+            .map(|(_, connection)| connection);
+        let connected_port = connection
+            .expect("raw seed refresh should install a connection")
+            .await
+            .port;
+        assert_eq!(connected_port, 6382);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_requests_share_one_task_and_both_complete() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381".to_owned();
+
+        let first = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(1), POISON_CONNECT_STARTED.notified())
+            .await
+            .expect("canonical refresh should start the connection without re-resolution");
+
+        let second = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+
+        let first_done = first.into_iter().next().expect("first refresh waiter");
+        let second_done = second.into_iter().next().expect("second refresh waiter");
+        RELEASE_POISON_CONNECT.add_permits(2);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(first_done, second_done);
+        })
+        .await
+        .expect("both refresh callers should observe completion");
+
+        let connected_port = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let connection = core
+                    .conn_lock
+                    .read()
+                    .connection_for_address(&address)
+                    .map(|(_, connection)| connection);
+                if let Some(connection) = connection {
+                    break connection.await.port;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("already-resolved refresh should install a connection");
+
+        assert_eq!(connected_port, 6381);
+    }
+
+    #[tokio::test]
+    async fn dispose_stops_recovery_and_refresh_tasks_and_releases_the_core() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+
+        // The connect to port 6381 parks until the test releases it, like a node that
+        // stays down.
+        ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial("resolved-node:6381".to_owned())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), POISON_CONNECT_STARTED.notified())
+            .await
+            .expect("the refresh task should start connecting");
+
+        // A recovery task that never finishes on its own.
+        let recovery = tokio::spawn({
+            let core = core.clone();
+            async move {
+                std::future::pending::<()>().await;
+                drop(core);
+            }
+        });
+
+        let weak_core = Arc::downgrade(&core);
+        let connection = Disposable::new(ClusterConnInner {
+            inner: core,
+            in_flight_requests: Default::default(),
+            refresh_error: None,
+            state: ConnectionState::Recover(RecoverFuture::Reconnect(recovery)),
+            periodic_checks_handler: None,
+            connections_validation_handler: None,
+            recovery_queue: std::collections::VecDeque::new(),
+        });
+        drop(connection);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak_core.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disposing the connection must release the core and its connections");
+    }
+
+    #[tokio::test]
+    async fn dispose_aborts_the_partial_results_refresh() {
+        let core = core_with_non_idempotent_resolver();
+        let refresh = tokio::spawn({
+            let core = core.clone();
+            async move {
+                std::future::pending::<()>().await;
+                drop(core);
+                Ok(())
+            }
+        });
+        core.conn_lock.write().background_refresh = Some(refresh);
+        let weak_core = Arc::downgrade(&core);
+        drop(Disposable::new(ClusterConnInner {
+            inner: core,
+            in_flight_requests: Default::default(),
+            refresh_error: None,
+            state: ConnectionState::PollComplete,
+            periodic_checks_handler: None,
+            connections_validation_handler: None,
+            recovery_queue: std::collections::VecDeque::new(),
+        }));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak_core.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disposing the connection must stop the partial results refresh");
+    }
+
+    #[tokio::test]
+    async fn no_reconnect_starts_after_dispose() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        drop(Disposable::new(ClusterConnInner {
+            inner: core.clone(),
+            in_flight_requests: Default::default(),
+            refresh_error: None,
+            state: ConnectionState::PollComplete,
+            periodic_checks_handler: None,
+            connections_validation_handler: None,
+            recovery_queue: std::collections::VecDeque::new(),
+        }));
+
+        // A task that was mid-poll on another thread when the client went away asks
+        // for a reconnect to a node that stays down.
+        let notifiers = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial("resolved-node:6381".to_owned())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+
+        assert!(notifiers.is_empty());
+        assert!(core
+            .conn_lock
+            .read()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .is_empty());
+        assert_eq!(Arc::strong_count(&core), 1, "no task may hold the core");
+    }
+
+    async fn refresh_completion_before_wait(join_existing: bool) {
+        use futures::FutureExt;
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381".to_owned();
+        let first = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), POISON_CONNECT_STARTED.notified())
+            .await
+            .expect("refresh should enter connection creation");
+        let identity = core
+            .conn_lock
+            .read()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .get(&address)
+            .unwrap()
+            .identity
+            .clone();
+        let completion = if join_existing {
+            let joined = ClusterConnInner::trigger_refresh_connection_tasks(
+                core.clone(),
+                HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::Ignore,
+            )
+            .await;
+            assert!(refresh_is_same_generation(&core, &address, &identity));
+            joined
+        } else {
+            first
+        };
+        assert_eq!(completion.len(), 1);
+        RELEASE_POISON_CONNECT.add_permits(2);
+        // Observing removal under the lock guarantees the state's Drop has
+        // already sent its notifications. Do not poll completion until then.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !core
+                    .conn_lock
+                    .read()
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .contains_key(&address)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("refresh task should finish before the caller waits");
+        assert!(core
+            .conn_lock
+            .read()
+            .connection_for_address(&address)
+            .is_some());
+        assert!(
+            completion
+                .into_iter()
+                .next()
+                .unwrap()
+                .now_or_never()
+                .is_some(),
+            "completion must remain observable after the refresh task finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn started_refresh_completion_before_wait_is_observable() {
+        refresh_completion_before_wait(false).await;
+    }
+
+    #[tokio::test]
+    async fn joined_refresh_completion_before_wait_is_observable() {
+        refresh_completion_before_wait(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn refresh_generation_is_replaced_through_production_path() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381".to_owned();
+        let gate = Arc::new(PostConnectGate {
+            core_id: Arc::as_ptr(&core) as usize,
+            address: address.clone(),
+            entered: Notify::new(),
+            generation: AtomicUsize::new(0),
+            tail_generation: AtomicUsize::new(0),
+            old_tail_finished: Notify::new(),
+            release_old: GateRelease::new(),
+            release_new: GateRelease::new(),
+        });
+        let _gate_registration = PostConnectGateRegistration(gate.clone());
+        *POST_CONNECT_GATE
+            .lock()
+            .expect("post-connect gate is healthy") = Some(gate.clone());
+
+        let old = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), POISON_CONNECT_STARTED.notified())
+            .await
+            .expect("old generation should enter connection creation");
+        RELEASE_POISON_CONNECT.add_permits(2);
+        tokio::time::timeout(Duration::from_secs(1), gate.entered.notified())
+            .await
+            .expect("old generation should park after connecting");
+
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .clear_refresh_state();
+
+        let new = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        assert_eq!(old.len(), 1);
+        assert_eq!(new.len(), 1);
+
+        tokio::time::timeout(Duration::from_secs(1), POISON_CONNECT_STARTED.notified())
+            .await
+            .expect("new generation should enter connection creation");
+        RELEASE_POISON_CONNECT.add_permits(2);
+        tokio::time::timeout(Duration::from_secs(1), gate.entered.notified())
+            .await
+            .expect("new generation should park after connecting");
+
+        gate.release_old.release();
+        tokio::time::timeout(Duration::from_secs(1), gate.old_tail_finished.notified())
+            .await
+            .expect("old generation should finish its guarded tail");
+        assert!(
+            core.conn_lock
+                .read()
+                .connection_for_address(&address)
+                .is_none(),
+            "old generation must not install its connection"
+        );
+        assert!(
+            core.conn_lock
+                .read()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .contains_key(&address),
+            "old generation must not remove new state"
+        );
+
+        let completed = new.into_iter().next().expect("new refresh waiter");
+        gate.release_new.release();
+
+        tokio::time::timeout(Duration::from_secs(1), completed)
+            .await
+            .expect("new generation should complete");
+
+        let connection_future = {
+            core.conn_lock
+                .read()
+                .connection_for_address(&address)
+                .expect("new generation should install its connection")
+                .1
+        };
+        let connection = connection_future.await;
+        assert_eq!(connection.port, 6381);
+        assert!(
+            !core
+                .conn_lock
+                .read()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .contains_key(&address),
+            "completed generation should remove only itself"
+        );
+        *POST_CONNECT_GATE
+            .lock()
+            .expect("post-connect gate is healthy") = None;
+    }
+
+    #[tokio::test]
+    async fn reconnecting_too_long_refresh_is_skipped() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381".to_owned();
+        insert_in_progress_refresh(&core, &address, false);
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .get_mut(&address)
+            .expect("refresh state inserted")
+            .status
+            .flip_status_to_too_long();
+
+        let notifiers = ClusterConnInner::trigger_refresh_connection_tasks(
+            core,
+            HashSet::from([ClusterAddress::ReadyToDial(address)]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        assert!(notifiers.is_empty());
+    }
+
+    /// Inserts an in-progress refresh task for `address` and returns its identity.
+    pub(crate) fn insert_in_progress_refresh(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        address: &str,
+        may_keep_existing_conn: bool,
+    ) -> Arc<()> {
+        let identity = Arc::new(());
+        let state = RefreshTaskState::new(
+            tokio::spawn(futures::future::pending()),
+            RefreshTaskNotifier::new(),
+            identity.clone(),
+            may_keep_existing_conn,
+        );
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .insert(address.to_owned(), state);
+        identity
+    }
+
+    fn refresh_is_same_generation(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        address: &str,
+        identity: &Arc<()>,
+    ) -> bool {
+        core.conn_lock
+            .read()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .get(address)
+            .expect("refresh state exists")
+            .is_same_generation(identity)
+    }
+
+    #[tokio::test]
+    async fn only_replace_supersedes_refresh_that_may_keep_existing_connection() {
+        let _guard = gated_test_guard().await;
+        let address = "resolved-node:6381";
+        for may_keep_existing_conn in [true, false] {
+            for existing_conn in [
+                ExistingConnection::HealthCheck,
+                ExistingConnection::Ignore,
+                ExistingConnection::Replace,
+            ] {
+                let core = core_with_non_idempotent_resolver();
+                let identity = insert_in_progress_refresh(&core, address, may_keep_existing_conn);
+
+                let notifiers = ClusterConnInner::trigger_refresh_connection_tasks(
+                    core.clone(),
+                    HashSet::from([ClusterAddress::ReadyToDial(address.to_owned())]),
+                    RefreshConnectionType::AllConnections,
+                    existing_conn,
+                )
+                .await;
+
+                let superseded =
+                    existing_conn == ExistingConnection::Replace && may_keep_existing_conn;
+                assert_eq!(notifiers.len(), 1);
+                assert_eq!(
+                    !refresh_is_same_generation(&core, address, &identity),
+                    superseded,
+                    "{existing_conn:?} with may_keep_existing_conn={may_keep_existing_conn}"
+                );
+            }
+        }
+    }
+
+    /// Completes an in-progress refresh: installs the connection, then drops the task state,
+    /// which wakes the waiters.
+    pub(crate) fn complete_refresh(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        address: &str,
+        port: u16,
+    ) {
+        core.conn_lock
+            .read()
+            .replace_or_add_connection_for_address(address, recording_node(port));
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .remove(address);
+    }
+
+    fn get_connection_by_address(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        address: &str,
+    ) -> Pin<Box<impl Future<Output = RedisResult<(String, RecordingConnection)>>>> {
+        Box::pin(ClusterConnInner::get_connection(
+            InternalSingleNodeRouting::ByAddress(address.to_owned()),
+            core.clone(),
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn by_address_routing_waits_for_in_progress_refresh() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381";
+
+        // Without a refresh in progress, a missing node fails right away.
+        let Some(Err(err)) = get_connection_by_address(&core, address).now_or_never() else {
+            panic!("expected no connection for the address");
+        };
+        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute);
+
+        // With a refresh in progress, e.g. replacing the connection after a circular MOVED,
+        // the lookup waits for it instead of failing.
+        insert_in_progress_refresh(&core, address, false);
+        let mut lookup = get_connection_by_address(&core, address);
+        assert!(
+            (&mut lookup).now_or_never().is_none(),
+            "lookup should wait for the refresh"
+        );
+
+        complete_refresh(&core, address, 6381);
+        let (found_address, connection) = lookup.await.expect("connection found after the refresh");
+        assert_eq!(found_address, address);
+        assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn by_address_routing_waits_across_superseded_refresh() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381";
+        insert_in_progress_refresh(&core, address, true);
+        let mut lookup = get_connection_by_address(&core, address);
+        assert!((&mut lookup).now_or_never().is_none());
+
+        // A newer refresh supersedes the first one, which wakes the waiters before the new
+        // connection exists. The lookup keeps waiting for the newer refresh.
+        insert_in_progress_refresh(&core, address, false);
+        assert!(
+            (&mut lookup).now_or_never().is_none(),
+            "lookup should wait for the superseding refresh"
+        );
+
+        complete_refresh(&core, address, 6381);
+        let (_, connection) = lookup.await.expect("connection found after the refresh");
+        assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn replace_request_supersedes_reconnecting_too_long_refresh_that_holds_node() {
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381";
+        let identity = insert_in_progress_refresh(&core, address, true);
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .get_mut(address)
+            .expect("refresh state inserted")
+            .status
+            .flip_status_to_too_long();
+
+        let notifiers = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.to_owned())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Replace,
+        )
+        .await;
+        assert_eq!(notifiers.len(), 1);
+        assert!(
+            !refresh_is_same_generation(&core, address, &identity),
+            "a replace request must not keep a task that may reuse the stale node"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_raw_and_ready_refresh_prepares_once_and_deduplicates() {
+        let _guard = gated_test_guard().await;
+        RESOLVER_CALLS.store(0, Ordering::SeqCst);
+        let core = core_with_non_idempotent_resolver();
+        let addresses = HashSet::from([
+            ClusterAddress::Raw("resolved-node:6380".into()),
+            ClusterAddress::ReadyToDial("resolved-node:6381".into()),
+        ]);
+
+        let notifiers = ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            addresses,
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        assert_eq!(
+            notifiers.len(),
+            1,
+            "equivalent raw/ready addresses share a task"
+        );
+        assert_eq!(RESOLVER_CALLS.load(Ordering::SeqCst), 1);
+        let done = notifiers.into_iter().next().expect("one refresh waiter");
+        RELEASE_POISON_CONNECT.add_permits(2);
+        tokio::time::timeout(Duration::from_secs(1), done)
+            .await
+            .expect("refresh should complete");
+        let connection_future = {
+            core.conn_lock
+                .read()
+                .connection_for_address("resolved-node:6381")
+                .expect("final ready address should be installed")
+                .1
+        };
+        let connection = connection_future.await;
+        assert_eq!(connection.port, 6381);
+    }
+
+    #[derive(Debug)]
+    struct InitialRecoveryResolver;
+
+    impl AddressResolver for InitialRecoveryResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            RESOLVER_CALLS.fetch_add(1, Ordering::SeqCst);
+            (host.to_owned(), if port == 6379 { 6390 } else { port })
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_recovery_resolves_ambiguous_socket_fallback_once() {
+        let _guard = gated_test_guard().await;
+        RESOLVER_CALLS.store(0, Ordering::SeqCst);
+        let slot_map = SlotMap::new(
+            vec![
+                Slot::new(0, 8191, "127.0.0.1:6380".into(), vec![]),
+                Slot::new(8192, 16383, "127.0.0.1:6381".into(), vec![]),
+            ],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        assert!(slot_map
+            .node_address_for_ip("127.0.0.1".parse().unwrap())
+            .is_none());
+        let (pending_requests_tx, pending_requests_rx) =
+            mpsc::unbounded_channel::<PendingRequest<RecordingConnection>>();
+        let mut cluster_params = ClusterParams::default_for_test(None);
+        cluster_params.address_resolver = Some(Arc::new(InitialRecoveryResolver));
+        let core = Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                ConnectionsMap(DashMap::new()),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(cluster_params),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: vec!["redis://127.0.0.1:6379".parse().unwrap()],
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        });
+
+        let result = get_random_connections_from_initial_nodes(&core, 1)
+            .await
+            .expect("initial recovery should succeed");
+        assert_eq!(RESOLVER_CALLS.load(Ordering::SeqCst), 1);
+        assert!(!result.connections.is_empty());
+        let node = core
+            .conn_lock
+            .read()
+            .node_for_address("127.0.0.1:6390")
+            .expect("resolved final address should be the connection-map key");
+        assert!(core
+            .conn_lock
+            .read()
+            .node_for_address("127.0.0.1:6379")
+            .is_none());
+        assert_eq!(node.user_connection.conn.await.port, 6390);
+        assert_eq!(
+            node.management_connection
+                .as_ref()
+                .expect("management connection should be installed")
+                .conn
+                .clone()
+                .await
+                .port,
+            6390
+        );
+    }
+
+    fn get_connection_by_specific_route(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        route: Route,
+    ) -> Pin<Box<impl Future<Output = RedisResult<(String, RecordingConnection)>>>> {
+        Box::pin(ClusterConnInner::get_connection(
+            InternalSingleNodeRouting::SpecificNode(route),
+            core.clone(),
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn specific_node_routing_waits_for_in_progress_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381";
+        core.conn_lock.write().slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let route = Route::new(0, SlotAddr::Master);
+
+        // Without a refresh in progress, a missing node fails right away.
+        let Some(Err(err)) = get_connection_by_specific_route(&core, route).now_or_never() else {
+            panic!("expected no connection for the route");
+        };
+        assert_eq!(err.kind(), ErrorKind::AllConnectionsUnavailable);
+
+        // With a refresh in progress for the route's address, the lookup waits for it.
+        insert_in_progress_refresh(&core, address, false);
+        let mut lookup = get_connection_by_specific_route(&core, route);
+        assert!(
+            (&mut lookup).now_or_never().is_none(),
+            "lookup should wait for the in-progress refresh"
+        );
+
+        complete_refresh(&core, address, 6381);
+        let (found_address, connection) = lookup.await.expect("connection found after refresh");
+        assert_eq!(found_address, address);
+        assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn specific_node_routing_waits_across_superseded_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381";
+        core.conn_lock.write().slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let route = Route::new(0, SlotAddr::Master);
+
+        // Insert first in-progress refresh
+        insert_in_progress_refresh(&core, address, true);
+        let mut lookup = get_connection_by_specific_route(&core, route);
+        assert!((&mut lookup).now_or_never().is_none());
+
+        // A newer refresh supersedes the old one, which wakes the waiters before the new
+        // connection exists. The lookup keeps waiting for the newer refresh.
+        insert_in_progress_refresh(&core, address, false);
+        assert!(
+            (&mut lookup).now_or_never().is_none(),
+            "lookup should continue waiting for the superseding refresh"
+        );
+
+        // Complete the new refresh
+        complete_refresh(&core, address, 6381);
+        let (found_address, connection) = lookup
+            .await
+            .expect("connection found after superseding refresh");
+        assert_eq!(found_address, address);
+        assert_eq!(connection.port, 6381);
+    }
+
+    /// A core whose single slot range is served by `address`, with no connection installed.
+    fn core_with_single_node_slot_map(address: &str) -> Arc<InnerCore<RecordingConnection>> {
+        let core = core_with_non_idempotent_resolver();
+        core.conn_lock.write().slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        core
+    }
+
+    fn specific_node_routing(slot: u16) -> cluster_routing::RoutingInfo {
+        use crate::cluster_routing::{Route, SlotAddr};
+        cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+            slot,
+            SlotAddr::Master,
+        )))
+    }
+
+    #[tokio::test]
+    async fn fast_path_connection_takes_ready_specific_node_route() {
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+
+        let (found_address, connection) = core
+            .fast_path_connection(&specific_node_routing(100))
+            .expect("a ready single-node route takes the fast path");
+        assert_eq!(found_address, address);
+        assert_eq!(connection.await.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn fast_path_connection_stands_down_during_recovery() {
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+        let routing = specific_node_routing(100);
+
+        // While the event loop is in recovery, requests must reach it (and its recovery
+        // queue) even though the route's connection is in the map.
+        core.in_recovery.store(true, Ordering::SeqCst);
+        assert!(core.fast_path_connection(&routing).is_none());
+
+        core.in_recovery.store(false, Ordering::SeqCst);
+        assert!(core.fast_path_connection(&routing).is_some());
+    }
+
+    /// While a writer holds the slot map's write lock, the fast path declines at once
+    /// instead of blocking the caller's thread; the request goes to the event loop.
+    #[tokio::test]
+    async fn fast_path_connection_declines_while_the_slot_map_is_write_locked() {
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+        let routing = specific_node_routing(100);
+
+        let write_guard = core.conn_lock.write();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let lookup_core = core.clone();
+        let lookup_routing = routing.clone();
+        let lookup_thread = std::thread::spawn(move || {
+            let found = lookup_core
+                .fast_path_connection(&lookup_routing)
+                .map(|(address, _)| address);
+            result_tx.send(found).unwrap();
+        });
+        let locked_result = result_rx.recv_timeout(Duration::from_secs(2));
+        drop(write_guard);
+        lookup_thread.join().unwrap();
+        assert_eq!(
+            locked_result,
+            Ok(None),
+            "the lookup must not wait for the write lock"
+        );
+
+        let (found_address, _) = core
+            .fast_path_connection(&routing)
+            .expect("an uncontended lookup takes the fast path");
+        assert_eq!(found_address, address);
+    }
+
+    #[tokio::test]
+    async fn fast_path_connection_leaves_other_routes_to_the_event_loop() {
+        use crate::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo};
+
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+
+        // No connection for the route yet: the event loop's `get_connection` waits for the
+        // node's refresh or picks a random node, so the fast path must not take it.
+        assert!(core
+            .fast_path_connection(&specific_node_routing(100))
+            .is_none());
+
+        complete_refresh(&core, address, 6381);
+        for routing in [
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                host: "resolved-node".to_owned(),
+                port: 6381,
+            }),
+            RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None)),
+        ] {
+            assert!(
+                core.fast_path_connection(&routing).is_none(),
+                "{routing:?} must take the event loop"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_path_connection_leaves_replica_rotation_to_the_event_loop() {
+        use crate::cluster_routing::{Route, SlotAddr};
+
+        let primary = "resolved-node:6381";
+        let replica = "resolved-node:6382";
+        let core = core_with_non_idempotent_resolver();
+        core.conn_lock.write().container = ConnectionsContainer::new(
+            SlotMap::new(
+                vec![Slot::new(
+                    0,
+                    16383,
+                    primary.to_owned(),
+                    vec![replica.to_owned()],
+                )],
+                HashMap::new(),
+                ReadFromReplicaStrategy::RoundRobin,
+            ),
+            ConnectionsMap(DashMap::new()),
+            ReadFromReplicaStrategy::RoundRobin,
+            0,
+        );
+        complete_refresh(&core, primary, 6381);
+        complete_refresh(&core, replica, 6382);
+        let routing = |slot_addr| {
+            cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                Route::new(100, slot_addr),
+            ))
+        };
+
+        // Writes go to the primary: no rotation, fast path.
+        let (address, _) = core
+            .fast_path_connection(&routing(SlotAddr::Master))
+            .expect("a primary route takes the fast path");
+        assert_eq!(address, primary);
+        // Reads rotate over the replicas: the event loop keeps the rotation exact.
+        assert!(core
+            .fast_path_connection(&routing(SlotAddr::ReplicaOptional))
+            .is_none());
+        assert!(core
+            .fast_path_connection(&routing(SlotAddr::ReplicaRequired))
+            .is_none());
     }
 }

@@ -83,6 +83,9 @@ impl Client {
 /// Glide-specific connection options
 #[derive(Clone, Default)]
 pub struct GlideConnectionOptions {
+    /// The fabric a connection advertises when it handshakes for RDMA.
+    #[cfg(feature = "rdma")]
+    pub rdma_fabric: Option<glide_rdma::RdmaFabric>,
     /// Queue for RESP3 notifications
     pub push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
     #[cfg(feature = "aio")]
@@ -515,7 +518,7 @@ impl Client {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    /// ```rust,no_run
     /// use std::{fs::File, io::{BufReader, Read}};
     ///
     /// use redis::{Client, AsyncCommands as _, TlsCertificates, ClientTlsConfig};

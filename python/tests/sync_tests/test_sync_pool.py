@@ -8,42 +8,42 @@ Parameterized over cluster_mode (True/False) to ensure both standalone and
 cluster deployments behave identically.
 """
 
+import gc
+import os
+import signal
 import threading
 import time
+import traceback
 import uuid
 
 import pytest
 from glide_shared.config import (
+    AwsCredentials,
     GlideClientConfiguration,
     GlideClusterClientConfiguration,
+    IamAuthConfig,
+    NodeAddress,
+    RdmaConfiguration,
+    RdmaProvider,
+    ServerCredentials,
+    ServiceType,
 )
+from glide_shared.exceptions import ClosingError
 from glide_shared.routes import AllNodes
 from glide_sync.client_pool import ClientPool, PoolConfig
-from glide_sync.glide_client import GlideClusterClient
+from glide_sync.glide_client import GlideClient, GlideClusterClient
 
-from tests.utils.utils import get_cluster_addresses as _get_cluster_addresses
 from tests.utils.utils import get_standalone_address as _get_standalone_address
-from tests.utils.utils import sync_check_if_server_version_lt
+from tests.utils.utils import require_cluster_addresses, sync_check_if_server_version_lt
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
-
-
-def _skip_cluster_if_unavailable():
-    """Skip test if no cluster endpoints are configured."""
-    try:
-        cluster = pytest.valkey_cluster  # type: ignore[attr-defined]
-        if cluster is None or len(cluster.nodes_addr) == 0:
-            pytest.skip("No cluster endpoints available")
-    except AttributeError:
-        pytest.skip("No cluster endpoints available (pytest.valkey_cluster not set)")
 
 
 def _get_pool_client_config(cluster_mode: bool):
     """Build a client configuration for standalone or cluster mode."""
     if cluster_mode:
-        _skip_cluster_if_unavailable()
         return GlideClusterClientConfiguration(
-            addresses=_get_cluster_addresses(),
+            addresses=require_cluster_addresses(),
             request_timeout=5000,
         )
     else:
@@ -61,9 +61,8 @@ def _get_lib_name_config(cluster_mode: bool, lib_name, client_info_tag, client_n
     if client_info_tag is not None:
         kwargs["client_info_tag"] = client_info_tag
     if cluster_mode:
-        _skip_cluster_if_unavailable()
         return GlideClusterClientConfiguration(
-            addresses=_get_cluster_addresses(), **kwargs
+            addresses=require_cluster_addresses(), **kwargs
         )
     return GlideClientConfiguration(addresses=[_get_standalone_address()], **kwargs)
 
@@ -81,6 +80,15 @@ def _wait_for_pool_ready(pool, min_idle=1, timeout_s=30):
     deadline = time.monotonic() + timeout_s
     while pool.metrics().get("idle", 0) < min_idle and time.monotonic() < deadline:
         time.sleep(0.05)
+
+
+def _pooled_id(pool, lease_id: int) -> int:
+    """The pooled client a current borrow uses; its lease id changes per borrow."""
+    out = pool._ffi.new("uint64_t *")
+    ref = pool._lib.glide_pool_lease_client(pool.pool_id, lease_id, out)
+    assert ref != 0, "the borrow is current"
+    pool._lib.glide_pool_release_client_ref(ref)
+    return out[0]
 
 
 class TestClientPool:
@@ -124,7 +132,7 @@ class TestClientPool:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     def test_pool_reuse(self, cluster_mode):
-        """LIFO reuse: same client_id returned after release."""
+        """LIFO reuse: same pooled client returned after release, under a new lease."""
         config = _get_pool_client_config(cluster_mode)
         pool = ClientPool(
             config, PoolConfig(max_size=5, min_idle=1, acquire_timeout_s=10.0)
@@ -133,11 +141,102 @@ class TestClientPool:
 
         try:
             id1 = pool.acquire()
+            conn1 = _pooled_id(pool, id1)
             pool.release(id1)
             time.sleep(0.05)
             id2 = pool.acquire()
+            conn2 = _pooled_id(pool, id2)
             pool.release(id2)
-            assert id1 == id2, f"Expected LIFO reuse: {id1} != {id2}"
+            assert conn1 == conn2, f"Expected LIFO reuse: {conn1} != {conn2}"
+            assert id1 != id2, "each borrow gets its own lease"
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_stale_release_leaves_the_next_borrow_alone(self, cluster_mode):
+        """Releasing an ended borrow again, after its connection was lent on,
+        must not free the new borrow."""
+        config = _get_pool_client_config(cluster_mode)
+        pool = ClientPool(config, PoolConfig(max_size=1, min_idle=1))
+        _wait_for_pool_ready(pool, 1)
+        try:
+            first = pool.acquire()
+            pool.release(first)
+            second = pool.acquire()
+            client = pool._get_or_create_client(second)
+
+            pool.release(first)
+
+            with pytest.raises(TimeoutError):
+                pool.acquire(timeout=0.5)
+            assert client.ping() == b"PONG"
+            pool.release(second)
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_close_on_borrowed_client_ends_only_the_borrow(self, cluster_mode):
+        """close() on a borrowed client returns it to the pool; it must not
+        close or free the connection the next borrower gets."""
+        config = _get_pool_client_config(cluster_mode)
+        pool = ClientPool(config, PoolConfig(max_size=1, min_idle=1))
+        _wait_for_pool_ready(pool, 1)
+        try:
+            with pool.borrow() as client:
+                client.close()
+                with pytest.raises(ClosingError):
+                    client.ping()
+            # Run the wrapper's finalizer now, so an extra adapter release
+            # would free the connection before the next borrow uses it.
+            del client
+            gc.collect()
+            for _ in range(3):
+                with pool.borrow() as client:
+                    assert client.ping() == b"PONG"
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_released_client_raises_closing_error(self, cluster_mode):
+        """A client kept past its borrow fails instead of using the connection's
+        next borrow."""
+        config = _get_pool_client_config(cluster_mode)
+        pool = ClientPool(config, PoolConfig(max_size=1, min_idle=1))
+        _wait_for_pool_ready(pool, 1)
+        try:
+            with pool.borrow() as client:
+                kept = client
+            lease = pool.acquire()
+            with pytest.raises(ClosingError):
+                kept.custom_command(["CLIENT", "SETNAME", "stale-writer"])
+            pool.release(lease)
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    def test_abandon_reclaim_fences_the_borrower(self, cluster_mode):
+        """A reclaimed borrow's client fails, also after the pool frees the
+        connection's adapter (once a use-after-free)."""
+        config = _get_pool_client_config(cluster_mode)
+        pool = ClientPool(
+            config, PoolConfig(max_size=1, min_idle=1, abandon_timeout_ms=300)
+        )
+        _wait_for_pool_ready(pool, 1)
+        try:
+            lease = pool.acquire()
+            client = pool._get_or_create_client(lease)
+            deadline = time.monotonic() + 5
+            while pool.total_count > 0 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert pool.total_count == 0, "the abandon monitor reclaimed the borrow"
+
+            with pytest.raises(ClosingError):
+                client.ping()
+            # The next acquire drains the discard and frees the pool's adapter reference.
+            pool.release(pool.acquire())
+            with pytest.raises(ClosingError):
+                client.ping()
+            pool.release(lease)
         finally:
             pool.close()
 
@@ -206,6 +305,32 @@ class TestClientPool:
             # Second acquire should time out
             with pytest.raises(TimeoutError):
                 p.acquire(timeout=0.5)
+
+            p.release(client_id)
+        finally:
+            p.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_sync_pool_acquire_timeout_zero_fails_immediately(self, cluster_mode):
+        """acquire(timeout=0) must fail immediately on an exhausted pool.
+
+        A falsy-check (`timeout or default`) would replace 0 with the pool's
+        acquire_timeout_s and block for that long instead.
+        """
+        config = _get_pool_client_config(cluster_mode)
+        # A long default makes the difference between "0" and "fell back to the default" obvious.
+        p = ClientPool.create(
+            config, PoolConfig(max_size=1, min_idle=1, acquire_timeout_s=30.0)
+        )
+        _wait_for_pool_ready(p, 1)
+
+        try:
+            client_id = p.acquire()
+
+            start = time.monotonic()
+            with pytest.raises(TimeoutError):
+                p.acquire(timeout=0)
+            assert time.monotonic() - start < 5.0
 
             p.release(client_id)
         finally:
@@ -315,6 +440,51 @@ class TestClientPool:
         finally:
             pool.close()
 
+    @pytest.mark.parametrize("cluster_mode", [False])
+    def test_scope_stops_executing_after_pool_close(self, cluster_mode):
+        """A scope must not outlive the pool its client was borrowed from.
+
+        Closing the pool has to invalidate outstanding scopes before it returns;
+        otherwise the scope keeps reading and mutating keyspace on a connection
+        whose owner is gone.
+        """
+        config = _get_pool_client_config(cluster_mode)
+        pool = ClientPool.create(config, PoolConfig(max_size=3, min_idle=1))
+        _wait_for_pool_ready(pool, 1)
+        key = _make_key(cluster_mode, "scope-after-pool-close")
+        scope = None
+        try:
+            with pool.borrow() as client:
+                scope = client.scoped_connection()
+
+                # Prove the scope works first, so a later failure cannot be a
+                # false positive.
+                scope.set(key, "before")
+                assert scope.get(key) == "before"
+                client.delete([key])
+
+                # Tear the pool down with the scope still outstanding and the
+                # client still borrowed — how #6889 was reported.
+                pool.close()
+
+                # No polling: invalidation happens before glide_pool_destroy
+                # returns, so the very next command must fail. A write, so a
+                # regression is the actual harm — mutating keyspace through a
+                # scope whose owner is gone.
+                with pytest.raises(RuntimeError, match="invalid scope"):
+                    scope.set(key, "after")
+        finally:
+            if scope is not None and not scope.is_released:
+                scope.close()
+            pool.close()
+            # This test builds its own pool, so no fixture FLUSHALL runs. If the
+            # scope got one write in before invalidation, drop the key.
+            cleanup = GlideClient.create(config)
+            try:
+                cleanup.delete([key])
+            finally:
+                cleanup.close()
+
 
 def _has_client_info_field(client_info: str, field: str, expected: str) -> bool:
     """Return True if a whitespace-delimited ``field=expected`` token is present."""
@@ -365,7 +535,7 @@ class TestSyncPoolLibName:
         """Inspect CLIENT LIST across all nodes for the pooled connection."""
         observer = GlideClusterClient.create(
             GlideClusterClientConfiguration(
-                addresses=_get_cluster_addresses(), request_timeout=5000
+                addresses=require_cluster_addresses(), request_timeout=5000
             )
         )
         try:
@@ -443,9 +613,8 @@ class TestPoolPubsubRejection:
 
     def test_pool_rejects_cluster_pubsub_config(self):
         """Pool creation with cluster pubsub subscriptions raises ValueError."""
-        _skip_cluster_if_unavailable()
         config = GlideClusterClientConfiguration(
-            addresses=_get_cluster_addresses(),
+            addresses=require_cluster_addresses(),
             request_timeout=5000,
             pubsub_subscriptions=GlideClusterClientConfiguration.PubSubSubscriptions(
                 callback=None,
@@ -460,10 +629,49 @@ class TestPoolPubsubRejection:
         with pytest.raises(ValueError, match="pubsub"):
             ClientPool(config, PoolConfig(max_size=2, min_idle=1))
 
+    def test_pool_rejects_custom_credential_provider_before_native_call(
+        self, monkeypatch
+    ):
+        """Custom providers are direct-client-only in this release."""
+        import glide_sync.client_pool as pool_module
+
+        monkeypatch.setattr(pool_module, "_GlideFFI", None)
+        config = GlideClientConfiguration(
+            addresses=[NodeAddress()],
+            credentials=ServerCredentials(
+                username="user",
+                iam_config=IamAuthConfig(
+                    cluster_name="cluster",
+                    service=ServiceType.ELASTICACHE,
+                    region="us-east-1",
+                    credential_provider=lambda: AwsCredentials("access", "secret"),
+                ),
+            ),
+        )
+        with pytest.raises(ValueError, match="cannot use a custom IAM"):
+            ClientPool(config, PoolConfig(max_size=1, min_idle=0))
+
+
+class TestPoolRdmaRejection:
+    """Pool creation should reject configs with RDMA."""
+
+    @pytest.mark.parametrize(
+        "config_class", [GlideClientConfiguration, GlideClusterClientConfiguration]
+    )
+    def test_pool_rejects_rdma_config(self, config_class):
+        """Refused before any client is created, so no server is needed."""
+        config = config_class(
+            addresses=[_get_standalone_address()],
+            rdma=RdmaConfiguration(provider=RdmaProvider.Tcp()),
+        )
+        with pytest.raises(ValueError, match="RDMA"):
+            ClientPool(config, PoolConfig(max_size=2, min_idle=1))
+
 
 class TestPoolErrorHandling:
     """Negative tests — pool creation surfaces connectivity errors."""
 
+    @pytest.mark.requires_tcp
     def test_pool_bad_address_create_fails(self, request):
         """Pool with unreachable address: create should raise immediately."""
         from glide_shared.config import GlideClientConfiguration, NodeAddress
@@ -474,3 +682,145 @@ class TestPoolErrorHandling:
         )
         with pytest.raises(Exception):
             ClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
+
+
+# ─── Fork safety ──────────────────────────────────────────────────────────────
+
+
+def _run_in_forked_child(child, timeout_s: int = 30) -> None:
+    """Run `child` in a forked child and fail unless it returns normally.
+
+    The alarm turns a hang in the child into a failure.
+    """
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            # Drop pytest-timeout's inherited handler: it can't run while the
+            # child is stuck in native code, so the alarm would not stop it.
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.alarm(timeout_s)
+            child()
+            code = 0
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert (
+        os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    ), f"forked child failed (wait status {status})"
+
+
+@pytest.mark.parametrize("cluster_mode", [True, False])
+class TestPoolFork:
+    def test_new_pool_in_child_after_parent_used_pool(self, cluster_mode):
+        config = _get_pool_client_config(cluster_mode)
+        pool_config = PoolConfig(max_size=2, min_idle=1)
+        pool = ClientPool.create(config, pool_config)
+        try:
+            with pool.borrow(timeout=5) as client:
+                client.get("fork-pool")
+
+            def child():
+                child_pool = ClientPool.create(config, pool_config)
+                try:
+                    for _ in range(5):
+                        with child_pool.borrow(timeout=5) as client:
+                            client.get("fork-pool")
+                finally:
+                    child_pool.close()
+
+            _run_in_forked_child(child)
+        finally:
+            pool.close()
+
+    def test_inherited_pool_raises_in_child(self, cluster_mode):
+        pool = ClientPool.create(
+            _get_pool_client_config(cluster_mode), PoolConfig(max_size=2, min_idle=1)
+        )
+        try:
+            with pool.borrow(timeout=5) as client:
+                client.get("fork-pool")
+
+            def child():
+                with pytest.raises(ClosingError, match="before fork"):
+                    pool.acquire(timeout=1)
+                with pytest.raises(ClosingError, match="before fork"):
+                    pool.release(1)
+
+            _run_in_forked_child(child)
+        finally:
+            pool.close()
+
+    def test_scope_in_child_after_parent_used_scope(self, cluster_mode):
+        config = _get_pool_client_config(cluster_mode)
+        client = (GlideClusterClient if cluster_mode else GlideClient).create(config)
+        try:
+            with client.scoped_connection(timeout=5, routing_key="fork-scope") as scope:
+                scope.get("fork-scope")
+
+            def child():
+                child_client = (
+                    GlideClusterClient if cluster_mode else GlideClient
+                ).create(config)
+                try:
+                    with child_client.scoped_connection(
+                        timeout=5, routing_key="fork-scope"
+                    ) as scope:
+                        scope.get("fork-scope")
+                finally:
+                    child_client.close()
+
+            _run_in_forked_child(child)
+        finally:
+            client.close()
+
+    def test_borrow_exit_in_child_does_not_mask_the_error(self, cluster_mode):
+        pool = ClientPool.create(
+            _get_pool_client_config(cluster_mode), PoolConfig(max_size=2, min_idle=1)
+        )
+        try:
+            borrow = pool.borrow(timeout=5)
+            borrow.__enter__()
+
+            def child():
+                suppressed = borrow.__exit__(ValueError, ValueError("user error"), None)
+                assert suppressed is False
+
+            _run_in_forked_child(child)
+            borrow.__exit__(None, None, None)
+        finally:
+            pool.close()
+
+    def test_scope_on_inherited_client_in_child(self, cluster_mode):
+        # Sync clients rebuild their native client in the child.
+        config = _get_pool_client_config(cluster_mode)
+        client = (GlideClusterClient if cluster_mode else GlideClient).create(config)
+        try:
+            with client.scoped_connection(timeout=5, routing_key="fork-scope") as scope:
+                scope.get("fork-scope")
+
+            def child():
+                with client.scoped_connection(
+                    timeout=5, routing_key="fork-scope"
+                ) as scope:
+                    scope.get("fork-scope")
+
+            _run_in_forked_child(child)
+        finally:
+            client.close()
+
+    def test_inherited_open_scope_fails_in_child(self, cluster_mode):
+        config = _get_pool_client_config(cluster_mode)
+        client = (GlideClusterClient if cluster_mode else GlideClient).create(config)
+        try:
+            with client.scoped_connection(timeout=5, routing_key="fork-scope") as scope:
+
+                def child():
+                    with pytest.raises(RuntimeError, match="invalid scope"):
+                        scope.get("fork-scope")
+
+                _run_in_forked_child(child, timeout_s=10)
+        finally:
+            client.close()

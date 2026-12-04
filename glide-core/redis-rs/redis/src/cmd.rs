@@ -12,7 +12,7 @@ use std::{borrow::Borrow, fmt, io};
 use crate::pipeline::Pipeline;
 use crate::types::{from_owned_redis_value, FromRedisValue, RedisResult, RedisWrite, ToRedisArgs};
 use crate::{cache::glide_cache::CachedKeyType, connection::ConnectionLike};
-use telemetrylib::GlideSpan;
+use glide_telemetry::GlideSpan;
 
 /// An argument to a redis command
 #[derive(Clone)]
@@ -29,8 +29,8 @@ pub enum Arg<D> {
 /// buffer (send-side zero-copy).
 #[derive(Clone)]
 enum StoredArg {
-    /// End offset of an inline argument in `Cmd::data`.
-    Inline(usize),
+    /// Start and end offsets of an inline argument in `Cmd::data`.
+    Inline { start: usize, end: usize },
     /// Refcounted shared payload stored out-of-line.
     Shared(bytes::Bytes),
     /// A cursor placeholder created from `cursor_arg()`.
@@ -53,6 +53,12 @@ pub struct Cmd {
     span: Option<GlideSpan>,
     //  A flag indicating whether this is a fenced command  (will have PING appended to ensure ordering)
     is_fenced: bool,
+    /// Whether `ASKING` is packed before the command, in the same write. The node honours
+    /// `ASKING` only for the next command it reads from the connection, so on a shared
+    /// connection it must not be a request of its own. Only `MultiplexedConnection` reads
+    /// (and discards) the extra reply; set it only for commands sent there, never in a
+    /// pipeline.
+    asking: bool,
     /// Whether this is a blocking command (e.g. XREAD BLOCK, BLPOP). When true,
     /// the response-wait warning in the multiplexed connection is suppressed for
     /// waits that are within the blocking window, because long waits are expected
@@ -62,6 +68,8 @@ pub struct Cmd {
     /// response_timeout for this specific command. Used to propagate the
     /// caller's request_timeout into the multiplexed connection layer.
     response_timeout: Option<std::time::Duration>,
+    /// See [`Cmd::set_allow_partial_results`].
+    allow_partial_results: bool,
     /// Inflight slot tracker. When set, the slot is released when the last
     /// clone of this Cmd (or its Arc) is dropped. Used to decouple user-facing
     /// timeout from internal pipeline cleanup.
@@ -86,8 +94,10 @@ impl Clone for Cmd {
             no_response: self.no_response,
             span: self.span.clone(),
             is_fenced: self.is_fenced,
+            asking: self.asking,
             is_blocking: self.is_blocking,
             response_timeout: self.response_timeout,
+            allow_partial_results: self.allow_partial_results,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: self.inflight_tracker.clone(),
             // Reset watchdog fields — each clone is a fresh command attempt
@@ -99,6 +109,9 @@ impl Clone for Cmd {
 
 /// The PING command used to fence other commands for ordering guarantees
 const FENCE_COMMAND: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+/// The `ASKING` command packed before a command that has the `asking` flag.
+const ASKING_COMMAND: &[u8] = b"*1\r\n$6\r\nASKING\r\n";
 
 /// Represents a redis iterator.
 pub struct Iter<'a, T: FromRedisValue> {
@@ -285,6 +298,11 @@ where
 pub(crate) fn cmd_len(cmd: &impl Borrow<Cmd>) -> usize {
     let cmd_ref: &Cmd = cmd.borrow();
     args_len(cmd_ref.args_iter(), cmd_ref.cursor.unwrap_or(0))
+        + if cmd_ref.asking {
+            ASKING_COMMAND.len()
+        } else {
+            0
+        }
 }
 
 /// Returns the key type if the command is a cacheable full-key-retrieval command.
@@ -479,15 +497,23 @@ impl RedisWrite for Cmd {
                     arg,
                 )));
         } else {
+            let start = self.data.len();
             self.data.extend_from_slice(arg);
-            self.args.push(StoredArg::Inline(self.data.len()));
+            self.args.push(StoredArg::Inline {
+                start,
+                end: self.data.len(),
+            });
         }
     }
 
     fn write_arg_fmt(&mut self, arg: impl fmt::Display) {
         use std::io::Write;
+        let start = self.data.len();
         write!(self.data, "{arg}").unwrap();
-        self.args.push(StoredArg::Inline(self.data.len()));
+        self.args.push(StoredArg::Inline {
+            start,
+            end: self.data.len(),
+        });
     }
 }
 
@@ -534,8 +560,10 @@ impl Cmd {
             no_response: false,
             span: None,
             is_fenced: false,
+            asking: false,
             is_blocking: false,
             response_timeout: None,
+            allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
@@ -552,8 +580,10 @@ impl Cmd {
             no_response: false,
             span: None,
             is_fenced: false,
+            asking: false,
             is_blocking: false,
             response_timeout: None,
+            allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
@@ -656,9 +686,10 @@ impl Cmd {
         let mut out = SegmentedBytes::default();
         let mut scratch = Vec::new();
         self.write_packed_segments(&mut out, &mut scratch);
-        // from_owner: Bytes::from(Vec) shrinks-to-fit when capacity > len
-        // (the framing reserve over-estimates), which reallocs + copies the
-        // whole packed command. from_owner keeps the Vec as-is.
+        // from_owner: the framing reserve over-estimates, so `scratch`
+        // usually has spare capacity. For such a Vec, `Bytes::from` on the
+        // locked bytes 1.12 allocates a `Shared` header, and from_owner
+        // allocates one owner box; both keep the Vec's buffer as-is.
         out.push(bytes::Bytes::from_owner(scratch));
         out
     }
@@ -671,6 +702,10 @@ impl Cmd {
     /// share one contiguous segment.
     pub(crate) fn write_packed_segments(&self, out: &mut SegmentedBytes, scratch: &mut Vec<u8>) {
         let mut int_buf = ::itoa::Buffer::new();
+
+        if self.asking {
+            scratch.extend_from_slice(ASKING_COMMAND);
+        }
 
         // Reserve for everything that lands in scratch: all inline payloads
         // (self.data) plus per-arg framing. Without this, large inline args
@@ -690,12 +725,10 @@ impl Cmd {
         scratch.extend_from_slice(int_buf.format(self.args.len()).as_bytes());
         scratch.extend_from_slice(b"\r\n");
 
-        let mut prev = 0;
         for arg in &self.args {
             match arg {
-                StoredArg::Inline(i) => {
-                    let payload = &self.data[prev..*i];
-                    prev = *i;
+                StoredArg::Inline { start, end } => {
+                    let payload = &self.data[*start..*end];
                     scratch.push(b'$');
                     scratch.extend_from_slice(int_buf.format(payload.len()).as_bytes());
                     scratch.extend_from_slice(b"\r\n");
@@ -731,6 +764,9 @@ impl Cmd {
     }
 
     pub(crate) fn write_packed_command(&self, cmd: &mut Vec<u8>) {
+        if self.asking {
+            cmd.extend_from_slice(ASKING_COMMAND);
+        }
         write_command_to_vec(
             cmd,
             self.args_iter(),
@@ -740,6 +776,9 @@ impl Cmd {
     }
 
     pub(crate) fn write_packed_command_preallocated(&self, cmd: &mut Vec<u8>) {
+        if self.asking {
+            cmd.extend_from_slice(ASKING_COMMAND);
+        }
         write_command(
             cmd,
             self.args_iter(),
@@ -893,13 +932,8 @@ impl Cmd {
 
     /// Iterate over the command arguments as byte slices (framing excluded).
     pub fn args_iter(&self) -> impl Clone + ExactSizeIterator<Item = Arg<&[u8]>> {
-        let mut prev = 0;
         self.args.iter().map(move |arg| match arg {
-            StoredArg::Inline(i) => {
-                let arg = Arg::Simple(&self.data[prev..*i]);
-                prev = *i;
-                arg
-            }
+            StoredArg::Inline { start, end } => Arg::Simple(&self.data[*start..*end]),
             StoredArg::Shared(bytes) => Arg::Simple(&bytes[..]),
             StoredArg::Cursor => Arg::Cursor,
         })
@@ -912,9 +946,10 @@ impl Cmd {
         // string (`b""`) is a present argument and must be distinguished from
         // a missing one, so cluster routing of a `Cmd` matches routing of its
         // packed RESP form (see `Routable for Value`).
-        match self.args_iter().nth(idx)? {
-            Arg::Simple(s) => Some(s),
-            Arg::Cursor => None,
+        match self.args.get(idx)? {
+            StoredArg::Inline { start, end } => Some(&self.data[*start..*end]),
+            StoredArg::Shared(bytes) => Some(&bytes[..]),
+            StoredArg::Cursor => None,
         }
     }
 
@@ -951,6 +986,22 @@ impl Cmd {
         self.is_fenced
     }
 
+    /// Pack `ASKING` before this command, in the same write. The reply to `ASKING` comes
+    /// first, and `MultiplexedConnection` discards it; see the `asking` field.
+    #[cfg(feature = "aio")]
+    #[inline]
+    pub(crate) fn set_asking(&mut self, asking: bool) -> &mut Cmd {
+        self.asking = asking;
+        self
+    }
+
+    /// Whether `ASKING` is packed before this command.
+    #[cfg(feature = "aio")]
+    #[inline]
+    pub(crate) fn is_asking(&self) -> bool {
+        self.asking
+    }
+
     /// Mark this command as blocking (e.g. XREAD BLOCK, BLPOP). Blocking
     /// commands intentionally wait for a server event and thus have long
     /// response times; the pipeline layer suppresses its response-wait warning
@@ -979,12 +1030,37 @@ impl Cmd {
         self.response_timeout
     }
 
+    /// Return one entry per target node instead of failing on the first node
+    /// error. Applies only to commands sent to all nodes or all primaries whose
+    /// reply is a map keyed by node address (`ResponsePolicy::Special` or no
+    /// policy), such as `INFO`. Failed nodes hold a `Value::ServerError`.
+    #[inline]
+    pub fn set_allow_partial_results(&mut self, allow: bool) -> &mut Cmd {
+        self.allow_partial_results = allow;
+        self
+    }
+
+    /// Check whether this command returns partial results. See
+    /// [`Cmd::set_allow_partial_results`].
+    #[inline]
+    pub fn allow_partial_results(&self) -> bool {
+        self.allow_partial_results
+    }
+
     /// Attach an inflight slot tracker. The slot is released when the last
     /// clone of this Cmd (or its `Arc<Cmd>`) is dropped.
     #[cfg(feature = "cluster-async")]
     #[inline]
     pub fn set_inflight_tracker(&mut self, tracker: crate::cluster_async::InflightRequestTracker) {
         self.inflight_tracker = Some(tracker);
+    }
+
+    /// Drop the inflight tracker, if any, releasing its slot once no other clone
+    /// of this command holds it. For a sender that holds the slot itself rather
+    /// than on the command, so a reused command does not keep a stale slot.
+    #[cfg(feature = "cluster-async")]
+    pub fn clear_inflight_tracker(&mut self) {
+        self.inflight_tracker = None;
     }
 
     /// Mark the command as sent and record the resolved node address.
@@ -1092,6 +1168,75 @@ mod tests {
         e.arg("GET").arg(b"");
         assert_eq!(e.arg_idx(1), Some(&b""[..]));
         assert_eq!(e.arg_idx(2), None);
+
+        // Verify random-access indexing without sequential dependency
+        let mut multi = Cmd::new();
+        multi.arg("MSET").arg("k1").arg("v1").arg("k2").arg("v2");
+        assert_eq!(multi.arg_idx(3), Some(&b"k2"[..]));
+        assert_eq!(multi.arg_idx(1), Some(&b"k1"[..]));
+        assert_eq!(multi.arg_idx(4), Some(&b"v2"[..]));
+        assert_eq!(multi.arg_idx(0), Some(&b"MSET"[..]));
+        assert_eq!(multi.arg_idx(2), Some(&b"v1"[..]));
+        assert_eq!(multi.arg_idx(5), None);
+    }
+
+    #[test]
+    fn test_cmd_arg_idx_is_constant_time() {
+        let mut cmd = Cmd::new();
+        for i in 0..50_000 {
+            cmd.arg(i);
+        }
+
+        // Time lookup only. Repeated scans from the first argument make this
+        // quadratic; direct indexing has ample headroom under this limit.
+        let start = std::time::Instant::now();
+        for i in 0..50_000 {
+            assert!(std::hint::black_box(&cmd)
+                .arg_idx(std::hint::black_box(i))
+                .is_some());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "50,000 indexed argument lookups took {elapsed:?}; expected under 250 ms"
+        );
+    }
+
+    /// The multiplexed connection's write sink queues a packed command as
+    /// `Bytes::from(Vec)` without allocating only when the Vec has no spare
+    /// capacity (otherwise it falls back to `Bytes::from_owner`). This pins
+    /// down that `get_packed_command` reserves the exact packed length.
+    #[test]
+    fn test_packed_command_has_exact_capacity() {
+        // The >SHARED_ARG_INLINE_MAX arg below goes through buf_pool's
+        // shared shards.
+        let _g = crate::buf_pool::TEST_POOL_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut get = Cmd::new();
+        get.arg("GET").arg("key");
+        let mut set = Cmd::new();
+        set.arg("SET").arg("key").arg(vec![b'v'; 1000]);
+        let mut set_large = Cmd::new();
+        set_large
+            .arg("SET")
+            .arg("key")
+            .arg(&vec![b'w'; 2 * super::SHARED_ARG_INLINE_MAX][..]);
+        let mut scan = Cmd::new();
+        scan.arg("SCAN").cursor_arg(1234567).arg("COUNT").arg(10);
+        let mut fenced = super::fenced_cmd("MULTI");
+        fenced.arg("x");
+        let mut empty_arg = Cmd::new();
+        empty_arg.arg("GET").arg(b"");
+        for cmd in [get, set, set_large, scan, fenced, empty_arg] {
+            let packed = cmd.get_packed_command();
+            assert_eq!(
+                packed.len(),
+                packed.capacity(),
+                "packed command {:?} has spare capacity",
+                String::from_utf8_lossy(&packed)
+            );
+        }
     }
 
     #[test]
@@ -1132,6 +1277,24 @@ mod tests {
 
         cmd.set_is_blocking(false);
         assert!(!cmd.is_blocking());
+    }
+
+    #[test]
+    fn test_allow_partial_results_defaults_and_clone() {
+        let mut cmd = Cmd::new();
+        assert!(!cmd.allow_partial_results());
+
+        cmd.set_allow_partial_results(true);
+        assert!(cmd.clone().allow_partial_results());
+    }
+
+    #[test]
+    #[cfg(all(feature = "cluster-async", target_pointer_width = "64"))]
+    fn test_cmd_stays_within_104_bytes() {
+        // Every command is cloned into an `Arc`. Past 104 bytes that allocation moves to
+        // a larger size class, and 64-task SET/GET throughput drops by about 5%.
+        let size = std::mem::size_of::<Cmd>();
+        assert!(size <= 104, "Cmd is {size} bytes");
     }
 
     #[test]
@@ -1252,6 +1415,63 @@ mod tests {
                     pl.get_packed_pipeline_segments().to_contiguous(),
                     pl.get_packed_pipeline(),
                     "segmented pipeline packing must be byte-identical (transaction={transaction})"
+                );
+            }
+        }
+
+        /// A command with the `asking` flag packs `ASKING` first, then the command, then the
+        /// fence's `PING` when fenced, in every packing.
+        #[cfg(feature = "aio")]
+        #[test]
+        fn asking_command_packs_asking_first() {
+            let payload = bytes::Bytes::from(vec![b'v'; SHARED_ARG_INLINE_MAX + 1]);
+            for fenced in [false, true] {
+                for shared in [false, true] {
+                    let mut plain = crate::cmd("SET");
+                    plain.arg("k");
+                    if shared {
+                        plain.arg_shared(payload.clone());
+                    } else {
+                        plain.arg("v");
+                    }
+                    plain.set_fenced(fenced);
+                    let mut asking = plain.clone();
+                    asking.set_asking(true);
+
+                    let mut expected = b"*1\r\n$6\r\nASKING\r\n".to_vec();
+                    expected.extend(plain.get_packed_command());
+                    assert_eq!(asking.get_packed_command(), expected);
+                    assert_eq!(asking.get_packed_segments().to_contiguous(), expected);
+                    let mut preallocated = Vec::new();
+                    asking.write_packed_command_preallocated(&mut preallocated);
+                    assert_eq!(preallocated, expected);
+                    assert!(expected.starts_with(b"*1\r\n$6\r\nASKING\r\n*3\r\n$3\r\nSET\r\n"));
+                    assert_eq!(expected.ends_with(b"*1\r\n$4\r\nPING\r\n"), fenced);
+                    assert_eq!(
+                        cmd_len(&asking),
+                        cmd_len(&plain) + b"*1\r\n$6\r\nASKING\r\n".len()
+                    );
+                }
+            }
+        }
+
+        /// `ASKING` goes first, before `MULTI` in atomic mode, in both packings.
+        #[cfg(feature = "cluster-async")]
+        #[test]
+        fn pipeline_with_asking_packs_asking_first() {
+            for transaction in [false, true] {
+                let mut pl = crate::pipe();
+                if transaction {
+                    pl.atomic();
+                }
+                pl.cmd("GET").arg("k");
+                let asking = pl.with_asking();
+                let mut expected = crate::cmd("ASKING").get_packed_command();
+                expected.extend(pl.get_packed_pipeline());
+                assert_eq!(asking.get_packed_pipeline(), expected);
+                assert_eq!(
+                    asking.get_packed_pipeline_segments().to_contiguous(),
+                    expected
                 );
             }
         }

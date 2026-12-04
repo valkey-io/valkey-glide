@@ -10,10 +10,16 @@ import { BufferReader, BufferWriter } from "protobufjs/minimal";
 import {
     BaseClient,
     BaseClientConfiguration,
+    AZ_AFFINITY_READ_FROM_STRATEGIES,
+    ConditionalChange,
     ConfigurationError,
+    GlideClusterClient,
     GlideClusterClientConfiguration,
+    HashFieldConditionalChange,
+    HSetExOptions,
     Logger,
     MAX_REQUEST_ARGS_LEN,
+    ReadFrom,
     applyTlsAdvancedConfiguration,
     loadClientCertificateAndKeyFromFile,
     loadRootCertificatesFromFile,
@@ -28,7 +34,15 @@ import {
     command_request,
     connection_request,
 } from "../build-ts/ProtobufMessage";
-import { createMigrate } from "../build-ts/Commands";
+import {
+    createDelEx,
+    createHSetEx,
+    createMigrate,
+    createSet,
+    DelexOptions,
+    SetOptions,
+    TimeUnit,
+} from "../build-ts/Commands";
 import { convertStringArrayToBuffer } from "./TestUtilities";
 const { RequestType } = command_request;
 
@@ -185,19 +199,19 @@ describe("GlideClusterClientConfiguration", () => {
     });
 });
 
-describe("Client library identification requests", () => {
-    class TestBaseClient extends BaseClient {
-        public constructor() {
-            super();
-        }
-
-        public buildRequest(
-            options: BaseClientConfiguration,
-        ): connection_request.IConnectionRequest {
-            return this.createClientRequest(options);
-        }
+class RequestClient extends BaseClient {
+    public constructor() {
+        super();
     }
 
+    public buildRequest(
+        options: BaseClientConfiguration,
+    ): connection_request.IConnectionRequest {
+        return this.createClientRequest(options);
+    }
+}
+
+describe("Client library identification requests", () => {
     it.each([
         [undefined, undefined, "GlideJS"],
         ["custom-client", undefined, "custom-client"],
@@ -218,11 +232,211 @@ describe("Client library identification requests", () => {
                 clientInfoTag,
             };
 
-            expect(new TestBaseClient().buildRequest(config).libName).toBe(
+            expect(new RequestClient().buildRequest(config).libName).toBe(
                 expected,
             );
         },
     );
+});
+
+describe("Search coordinator configuration", () => {
+    const addresses = [{ host: "localhost", port: 6379 }];
+
+    const decodeClusterRequest = (
+        options: GlideClusterClientConfiguration,
+    ): connection_request.ConnectionRequest =>
+        connection_request.ConnectionRequest.decode(
+            GlideClusterClient.serializeConfig(options).bytes,
+        );
+
+    it("defaults searchCoordinator to false in the cluster connection request", () => {
+        expect(decodeClusterRequest({ addresses }).searchCoordinator).toBe(
+            false,
+        );
+    });
+
+    it("maps searchCoordinator=true into the cluster connection request", () => {
+        expect(
+            decodeClusterRequest({ addresses, searchCoordinator: true })
+                .searchCoordinator,
+        ).toBe(true);
+    });
+});
+
+describe("ReadFrom strategy configuration", () => {
+    it.each([
+        ["primary", connection_request.ReadFrom.Primary],
+        ["preferReplica", connection_request.ReadFrom.PreferReplica],
+        ["AZAffinity", connection_request.ReadFrom.AZAffinity],
+        [
+            "AZAffinityReplicasAndPrimary",
+            connection_request.ReadFrom.AZAffinityReplicasAndPrimary,
+        ],
+        ["allNodes", connection_request.ReadFrom.AllNodes],
+        ["AZAffinityAllNodes", connection_request.ReadFrom.AZAffinityAllNodes],
+    ])(
+        "maps readFrom=%p to the correct protobuf ReadFrom value",
+        (readFrom, expected) => {
+            const config: BaseClientConfiguration = {
+                addresses: [{ host: "localhost", port: 6379 }],
+                readFrom: readFrom as ReadFrom,
+                // clientAz is required for the AZ affinity strategies
+                clientAz: "us-east-1a",
+            };
+
+            expect(new RequestClient().buildRequest(config).readFrom).toBe(
+                expected,
+            );
+        },
+    );
+
+    it.each([
+        "AZAffinity",
+        "AZAffinityReplicasAndPrimary",
+        "AZAffinityAllNodes",
+    ])(
+        "throws ConfigurationError when clientAz is unset for readFrom=%p",
+        (readFrom) => {
+            const config: BaseClientConfiguration = {
+                addresses: [{ host: "localhost", port: 6379 }],
+                readFrom: readFrom as ReadFrom,
+            };
+
+            expect(() => new RequestClient().buildRequest(config)).toThrow(
+                ConfigurationError,
+            );
+        },
+    );
+
+    it.each([
+        ["", "AZAffinity"],
+        [" ", "AZAffinityReplicasAndPrimary"],
+        ["   ", "AZAffinityAllNodes"],
+        ["\t", "AZAffinityAllNodes"],
+        ["\n", "AZAffinityAllNodes"],
+        [" \t\n ", "AZAffinityAllNodes"],
+    ])(
+        "throws ConfigurationError for whitespace-only clientAz=%j with readFrom=%p",
+        (clientAz, readFrom) => {
+            const config: BaseClientConfiguration = {
+                addresses: [{ host: "localhost", port: 6379 }],
+                readFrom: readFrom as ReadFrom,
+                clientAz,
+            };
+
+            expect(() => new RequestClient().buildRequest(config)).toThrow(
+                ConfigurationError,
+            );
+        },
+    );
+
+    it("trims surrounding whitespace from clientAz before forwarding", () => {
+        const config: BaseClientConfiguration = {
+            addresses: [{ host: "localhost", port: 6379 }],
+            readFrom: "AZAffinityAllNodes",
+            clientAz: "  us-east-1a  ",
+        };
+
+        expect(new RequestClient().buildRequest(config).clientAz).toBe(
+            "us-east-1a",
+        );
+    });
+
+    // Guard against a future AZ-scoped ReadFrom strategy being added to the union
+    // and the protobuf mapping while silently skipping the clientAz validation set.
+    // Every strategy that maps to an AZ-affinity protobuf value must be declared in
+    // AZ_AFFINITY_READ_FROM_STRATEGIES; this test fails loudly if one is missing.
+    it("keeps AZ_AFFINITY_READ_FROM_STRATEGIES in sync with the ReadFrom mapping", () => {
+        // The set of protobuf ReadFrom enum names that are scoped to the client's AZ.
+        const azProtoNames = Object.keys(connection_request.ReadFrom).filter(
+            (name) => isNaN(Number(name)) && name.startsWith("AZAffinity"),
+        );
+
+        // Reconstruct the string ReadFrom values that map to each AZ-affinity proto
+        // value by reading the client's own strategy mapping. This mirrors the single
+        // source of truth used at runtime and avoids hardcoding the list twice.
+        const mapping = (
+            new RequestClient() as unknown as {
+                MAP_READ_FROM_STRATEGY: Record<
+                    ReadFrom,
+                    connection_request.ReadFrom
+                >;
+            }
+        ).MAP_READ_FROM_STRATEGY;
+
+        const azReadFromValues = (
+            Object.entries(mapping) as [ReadFrom, connection_request.ReadFrom][]
+        )
+            .filter(([, protoValue]) =>
+                azProtoNames.includes(connection_request.ReadFrom[protoValue]),
+            )
+            .map(([readFrom]) => readFrom);
+
+        // Sanity check: we actually discovered the AZ strategies.
+        expect(azReadFromValues.length).toBe(azProtoNames.length);
+        expect(azReadFromValues.length).toBeGreaterThan(0);
+
+        // Every AZ-scoped strategy must be part of the validation set, and the
+        // validation set must not contain anything that is not AZ-scoped.
+        expect([...azReadFromValues].sort()).toEqual(
+            [...AZ_AFFINITY_READ_FROM_STRATEGIES].sort(),
+        );
+    });
+});
+
+describe("Reconnect strategy validation", () => {
+    const withBackoff = (
+        connectionBackoff: BaseClientConfiguration["connectionBackoff"],
+    ): BaseClientConfiguration => ({
+        addresses: [{ host: "localhost", port: 6379 }],
+        connectionBackoff,
+    });
+
+    const maxUint32 = 2 ** 32 - 1;
+
+    it.each([
+        ["numberOfRetries", -1, maxUint32],
+        ["numberOfRetries", 2 ** 32, maxUint32],
+        ["numberOfRetries", 1.5, maxUint32],
+        ["factor", -1, maxUint32],
+        ["factor", 2 ** 32, maxUint32],
+        ["exponentBase", -1, maxUint32],
+        ["exponentBase", 2 ** 32, maxUint32],
+        ["jitterPercent", -1, 100],
+        ["jitterPercent", 101, 100],
+        ["jitterPercent", 2 ** 32 + 50, 100],
+    ])("rejects %s=%p with a ConfigurationError", (field, value, max) => {
+        const config = withBackoff({
+            numberOfRetries: 3,
+            factor: 100,
+            exponentBase: 2,
+            [field]: value,
+        });
+
+        expect(() => new RequestClient().buildRequest(config)).toThrow(
+            new ConfigurationError(
+                `invalid reconnect strategy: ${field} must be an integer between 0 and ${max}, got ${value}`,
+            ),
+        );
+    });
+
+    it.each([
+        [{ numberOfRetries: 0, factor: 0, exponentBase: 0, jitterPercent: 0 }],
+        [
+            {
+                numberOfRetries: maxUint32,
+                factor: maxUint32,
+                exponentBase: maxUint32,
+                jitterPercent: 100,
+            },
+        ],
+        [{ numberOfRetries: 3, factor: 100, exponentBase: 2 }],
+    ])("forwards in-range values unchanged: %j", (connectionBackoff) => {
+        expect(
+            new RequestClient().buildRequest(withBackoff(connectionBackoff))
+                .connectionRetryStrategy,
+        ).toEqual(connectionBackoff);
+    });
 });
 
 describe("BaseClient response handling", () => {
@@ -424,6 +638,173 @@ describe("createMigrate (multi-key) validation", () => {
                 "KEYS",
                 "k",
             ]),
+        );
+    });
+});
+
+describe("createHSetEx option arguments", () => {
+    const fields = [{ field: "field1", value: "value1" }];
+    const keyConditions: [ConditionalChange | undefined, string[]][] = [
+        [undefined, []],
+        [ConditionalChange.ONLY_IF_DOES_NOT_EXIST, ["NX"]],
+        [ConditionalChange.ONLY_IF_EXISTS, ["XX"]],
+    ];
+    const fieldConditions: [
+        HashFieldConditionalChange | undefined,
+        string[],
+    ][] = [
+        [undefined, []],
+        [HashFieldConditionalChange.ONLY_IF_NONE_EXIST, ["FNX"]],
+        [HashFieldConditionalChange.ONLY_IF_ALL_EXIST, ["FXX"]],
+    ];
+    const expiries: [HSetExOptions["expiry"], string[]][] = [
+        [undefined, []],
+        [{ type: TimeUnit.Seconds, count: 60 }, ["EX", "60"]],
+    ];
+    const fieldsArgs = ["FIELDS", "1", "field1", "value1"];
+
+    // Arguments follow the HSETEX order: [NX | XX] [FNX | FXX] [expiry].
+    const cases = keyConditions.flatMap(([keyCondition, keyArgs]) =>
+        fieldConditions.flatMap(([fieldCondition, fieldArgs]) =>
+            expiries.map(
+                ([expiry, expiryArgs]) =>
+                    [
+                        {
+                            keyConditionalChange: keyCondition,
+                            fieldConditionalChange: fieldCondition,
+                            expiry,
+                        },
+                        ["key", ...keyArgs, ...fieldArgs, ...expiryArgs],
+                    ] as [HSetExOptions, string[]],
+            ),
+        ),
+    );
+
+    it.each(cases)("builds arguments for %j", (options, expectedArgs) => {
+        const cmd = createHSetEx("key", fields, options);
+        expect(cmd.requestType).toEqual(RequestType.HSetEx);
+        expect(cmd.argsArray?.args).toEqual(
+            convertStringArrayToBuffer([...expectedArgs, ...fieldsArgs]),
+        );
+    });
+
+    it("builds KEEPTTL expiry", () => {
+        expect(
+            createHSetEx("key", fields, { expiry: "KEEPTTL" }).argsArray?.args,
+        ).toEqual(
+            convertStringArrayToBuffer(["key", "KEEPTTL", ...fieldsArgs]),
+        );
+    });
+});
+
+describe("createDelEx", () => {
+    it("builds command with IFEQ and IFNE", () => {
+        for (const [condition, keyword] of [
+            ["onlyIfEqual", "IFEQ"],
+            ["onlyIfNotEqual", "IFNE"],
+        ] as const) {
+            const cmd = createDelEx("key", { condition, value: "value" });
+            expect(cmd.requestType).toEqual(RequestType.DelEx);
+            expect(cmd.argsArray?.args).toEqual(
+                convertStringArrayToBuffer(["key", keyword, "value"]),
+            );
+        }
+    });
+
+    it("throws when the condition is invalid", () => {
+        expect(() =>
+            createDelEx("key", {
+                condition: "onlyIfEquals",
+                value: "value",
+            } as unknown as DelexOptions),
+        ).toThrow("Received invalid DELEX condition 'onlyIfEquals'");
+    });
+
+    it("throws when the value is missing", () => {
+        for (const condition of ["onlyIfEqual", "onlyIfNotEqual"]) {
+            for (const value of [null, undefined]) {
+                expect(() =>
+                    createDelEx("key", {
+                        condition,
+                        value,
+                    } as unknown as DelexOptions),
+                ).toThrow(
+                    `Received DELEX condition '${condition}' without a value`,
+                );
+            }
+        }
+    });
+});
+
+describe("createSet", () => {
+    function expectArgs(options: SetOptions | undefined, expected: string[]) {
+        const cmd = createSet("key", "value", options);
+        expect(cmd.requestType).toEqual(RequestType.Set);
+        expect(cmd.argsArray?.args).toEqual(
+            convertStringArrayToBuffer(["key", "value", ...expected]),
+        );
+    }
+
+    it("builds command without options", () => {
+        expectArgs(undefined, []);
+    });
+
+    it("builds command with XX and NX", () => {
+        expectArgs({ conditionalSet: "onlyIfExists" }, ["XX"]);
+        expectArgs({ conditionalSet: "onlyIfDoesNotExist" }, ["NX"]);
+    });
+
+    it("builds command with IFEQ and IFNE", () => {
+        expectArgs(
+            { conditionalSet: "onlyIfEqual", comparisonValue: "other" },
+            ["IFEQ", "other"],
+        );
+        expectArgs(
+            { conditionalSet: "onlyIfNotEqual", comparisonValue: "other" },
+            ["IFNE", "other"],
+        );
+    });
+
+    it("throws when IFEQ or IFNE has no comparison value", () => {
+        for (const conditionalSet of ["onlyIfEqual", "onlyIfNotEqual"]) {
+            for (const comparisonValue of [null, undefined]) {
+                expect(() =>
+                    createSet("key", "value", {
+                        conditionalSet,
+                        comparisonValue,
+                    } as unknown as SetOptions),
+                ).toThrow(
+                    `Received conditionalSet '${conditionalSet}' without a comparisonValue`,
+                );
+            }
+        }
+    });
+
+    it("builds command with KEEPTTL and expiry", () => {
+        expectArgs({ expiry: "keepExisting" }, ["KEEPTTL"]);
+        expectArgs({ expiry: { type: TimeUnit.Seconds, count: 10 } }, [
+            "EX",
+            "10",
+        ]);
+    });
+
+    it("throws when expiry is not an integer", () => {
+        expect(() =>
+            createSet("key", "value", {
+                expiry: { type: TimeUnit.Seconds, count: 1.5 },
+            }),
+        ).toThrow("Count must be an integer");
+    });
+
+    it("builds command with all options", () => {
+        expectArgs(
+            {
+                conditionalSet: "onlyIfNotEqual",
+                comparisonValue: "other",
+                returnOldValue: true,
+                expiry: { type: TimeUnit.Seconds, count: 10 },
+            },
+            ["IFNE", "other", "GET", "EX", "10"],
         );
     });
 });

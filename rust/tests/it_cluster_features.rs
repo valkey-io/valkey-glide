@@ -7,14 +7,16 @@ mod common;
 
 use glide::commands::pubsub::PubSubCommands;
 use glide::{
-    AsyncCommands, CustomCommand, GlideClusterClient, GlideClusterClientConfiguration,
-    PipelineOptions, PubSubMessageKind, Route, ScriptingCommands, SortedSetCommands, pipe,
+    AsyncTypedCommands, CustomCommand, FromValkeyValue, GlideClusterClient,
+    GlideClusterClientConfiguration, PipelineOptions, PubSubMessageKind, Route, ScriptingCommands,
+    SortedSetCommands, pipe,
 };
 use std::time::Duration;
 
+// TODO #7673: Update for the single-node route type, and cover a routed batch.
 timed_tokio_test!(
     async fn cluster_exec_with_options() {
-        let cluster = common::ClusterHarness::start();
+        let cluster = common::ClusterHarness::start().await;
         let c = cluster.client().await;
 
         // Same-slot keys (hash tag) so the pipeline routes to one shard; options
@@ -22,34 +24,35 @@ timed_tokio_test!(
         let k = common::tkey("cbo", "k");
         let mut pipeline = pipe();
         pipeline.set(&k, "1").incr(&k, 1i64).get(&k);
+
         let opts = PipelineOptions::new()
             .with_timeout(Duration::from_secs(5))
             .with_retry_server_error(true);
-        let results = c
-            .execute_pipeline(&pipeline, true, None, &opts)
-            .await
-            .unwrap();
+        let results = c.exec(&pipeline, true, None, &opts).await.unwrap();
+
         assert_eq!(results.len(), 3);
         // results[0] = SET reply (OK), results[1] = INCR reply (2), results[2] = GET reply ("2")
-        assert_eq!(glide::value::to_i64(results[1].clone()).unwrap(), 2);
-        assert_eq!(glide::value::to_string(results[2].clone()).unwrap(), "2");
+        assert_eq!(i64::from_valkey_value(&results[1]).unwrap(), 2);
+        assert_eq!(String::from_valkey_value(&results[2]).unwrap(), "2");
 
         // Atomic transaction with options routed to the key's slot.
         let k2 = common::tkey("cbo", "tx");
         let mut tx = pipe();
         tx.atomic().set(&k2, "5").incr(&k2, 1i64);
+
         let res2 = c
-            .execute_pipeline(&tx, true, None, &PipelineOptions::new())
+            .exec(&tx, true, None, &PipelineOptions::new())
             .await
             .unwrap();
+
         // res2[0] = SET reply (OK), res2[1] = INCR reply (6)
-        assert_eq!(glide::value::to_i64(res2[1].clone()).unwrap(), 6);
+        assert_eq!(i64::from_valkey_value(&res2[1]).unwrap(), 6);
     }
 );
 
 timed_tokio_test!(
     async fn cluster_fcall_route() {
-        let cluster = common::ClusterHarness::start();
+        let cluster = common::ClusterHarness::start().await;
         let client = cluster.client().await;
 
         skip_if_version_below!(client, 7, 0, 0);
@@ -68,13 +71,13 @@ timed_tokio_test!(
             .fcall_route("gc_echo", &[] as &[&str], &["hi"], Route::RandomNode)
             .await
             .unwrap();
-        assert_eq!(glide::value::to_string(r).unwrap(), "hi");
+        assert_eq!(String::from_owned_valkey_value(r).unwrap(), "hi");
 
         let r = client
             .fcall_ro_route("gc_echo", &[] as &[&str], &["ro"], Route::RandomNode)
             .await
             .unwrap();
-        assert_eq!(glide::value::to_string(r).unwrap(), "ro");
+        assert_eq!(String::from_owned_valkey_value(r).unwrap(), "ro");
 
         // Broadcast to all primaries -> one reply per node (map/array), all echo.
         let all = client
@@ -88,7 +91,7 @@ timed_tokio_test!(
 
 timed_tokio_test!(
     async fn cluster_runtime_subscribe_receive() {
-        let cluster = common::ClusterHarness::start();
+        let cluster = common::ClusterHarness::start().await;
         let publisher = cluster.client().await;
         let subscriber = GlideClusterClient::connect(
             GlideClusterClientConfiguration::with_address("127.0.0.1", cluster.seed_port())
@@ -101,7 +104,7 @@ timed_tokio_test!(
         subscriber.subscribe(&[chan.as_str()]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let n: i64 = publisher.publish(&chan, "hello").await.unwrap();
+        let n: usize = publisher.publish(&chan, "hello").await.unwrap();
         assert!(n >= 1, "expected >=1 subscriber, got {n}");
 
         let msg = tokio::time::timeout(Duration::from_secs(3), subscriber.get_pubsub_message())
@@ -115,7 +118,7 @@ timed_tokio_test!(
 
 timed_tokio_test!(
     async fn cluster_ssubscribe_sharded_receive() {
-        let cluster = common::ClusterHarness::start();
+        let cluster = common::ClusterHarness::start().await;
         let publisher = cluster.client().await;
 
         // Sharded pub/sub is Valkey 7.0+
@@ -147,13 +150,13 @@ timed_tokio_test!(
 
 timed_tokio_test!(
     async fn cluster_zrangestore_by_score_same_slot() {
-        let cluster = common::ClusterHarness::start();
+        let cluster = common::ClusterHarness::start().await;
         let client = cluster.client().await;
 
         // src + dst must share a slot in cluster mode (multi-key command).
         let src = common::tkey("czr", "src");
         let dst = common::tkey("czr", "dst");
-        let _: i64 = client
+        let _: usize = client
             .zadd_multiple(&src, &[(1.0, "a"), (2.0, "b"), (3.0, "c")])
             .await
             .unwrap();
@@ -169,7 +172,7 @@ timed_tokio_test!(
             .await
             .unwrap();
         assert_eq!(n, 2);
-        let card: i64 = client.zcard(&dst).await.unwrap();
+        let card: usize = client.zcard(&dst).await.unwrap();
         assert_eq!(card, 2);
     }
 );

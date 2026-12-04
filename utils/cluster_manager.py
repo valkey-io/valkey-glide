@@ -3,6 +3,11 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 import argparse
+import ipaddress
+try:
+    import fcntl  # POSIX only — not available on Windows
+except ImportError:
+    fcntl = None  # type: ignore[assignment]  # Windows — flock is skipped, see issue #7066
 import json
 import logging
 import os
@@ -12,8 +17,11 @@ import signal
 import socket
 import string
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
+from enum import Enum
+from functools import cached_property
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -26,7 +34,7 @@ LOG_LEVELS = {
     "debug": logging.DEBUG,
 }
 
-GLIDE_HOME_DIR = os.getenv("GLIDE_HOME_DIR") or f"{__file__}/.."
+UTILS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Use /tmp/clusters for Windows WSL, otherwise use the default path
 def _get_clusters_folder():
@@ -41,13 +49,22 @@ def _get_clusters_folder():
     except (FileNotFoundError, PermissionError):
         pass
 
-    return os.path.abspath(f"{GLIDE_HOME_DIR}/clusters")
+    return os.path.join(UTILS_DIR, "clusters")
 
+# TLS and mTLS certificates.
 CLUSTERS_FOLDER = _get_clusters_folder()
-TLS_FOLDER = os.path.abspath(f"{GLIDE_HOME_DIR}/tls_crts")
-CA_CRT = f"{TLS_FOLDER}/ca.crt"
-SERVER_CRT = f"{TLS_FOLDER}/server.crt"
-SERVER_KEY = f"{TLS_FOLDER}/server.key"
+TLS_FOLDER = os.path.join(UTILS_DIR, "tls_crts")
+
+CA_CERTIFICATE_PATH = f"{TLS_FOLDER}/ca.crt"
+CA_KEY_PATH = f"{TLS_FOLDER}/ca.key"
+CA_SERIAL_PATH = f"{TLS_FOLDER}/ca.txt"
+OPENSSL_CONFIG_PATH = f"{TLS_FOLDER}/openssl.cnf"
+SERVER_CERTIFICATE_PATH = f"{TLS_FOLDER}/server.crt"
+SERVER_CSR_PATH = f"{TLS_FOLDER}/server.csr"
+SERVER_KEY_PATH = f"{TLS_FOLDER}/server.key"
+
+# Timeout for calls to `openssl`.
+OPENSSL_TIMEOUT_SECONDS = 30
 
 # Allowed hostname for TLS certificate.
 HOSTNAME_TLS: str = "valkey.glide.test.tls.com"
@@ -55,6 +72,18 @@ HOSTNAME_TLS: str = "valkey.glide.test.tls.com"
 # Default hosts (loopback addresses for IPv4 and IPv6)
 DEFAULT_HOST_IPV4: str = "127.0.0.1"
 DEFAULT_HOST_IPV6: str = "::1"
+
+# The `openssl` configuration for generating certificates. Defined after the
+# host constants above because it interpolates them.
+OPENSSL_CONFIG_CONTENTS = f"""\
+keyUsage = digitalSignature, keyEncipherment
+subjectAltName = IP:{DEFAULT_HOST_IPV4}, IP:{DEFAULT_HOST_IPV6}, DNS:localhost, DNS:{HOSTNAME_TLS}
+"""
+
+# Matches a cluster node ID in a CLUSTER SLOTS response.
+# A Valkey/Redis node ID is composed of 40 lowercase hex characters.
+CLUSTER_SLOTS_NODE_ID_REGEX = re.compile(r"^[0-9a-f]{40}$", re.MULTILINE)
+
 
 def get_command(commands: List[str]) -> str:
     for command in commands:
@@ -100,168 +129,150 @@ def init_logger(logfile: str):
     root_logger.addHandler(handler)
 
 
-def check_if_tls_cert_exist(tls_file: str, timeout: int = 15):
-    timeout_start = time.time()
-    while time.time() < timeout_start + timeout:
-        if os.path.exists(tls_file):
-            return True
-        else:
-            time.sleep(0.005)
-    logging.warn(f"Timed out waiting for certificate file {tls_file}")
-    return False
+def _verify_tls_certs() -> bool:
+    """Whether a complete, valid TLS certificate set exists."""
+    for cert in [CA_CERTIFICATE_PATH, SERVER_CERTIFICATE_PATH, SERVER_KEY_PATH]:
+        if not os.path.exists(cert):
+            return False
 
+    # Verify the server certificate parses, was signed by
+    # the CA certificate, and is within its validity dates.
+    verify_certs = _run_openssl(
+        ["verify", "-CAfile", CA_CERTIFICATE_PATH, SERVER_CERTIFICATE_PATH],
+        raise_on_error=False,
+    )
+    if verify_certs.returncode != 0:
+        return False
 
-def check_if_tls_cert_is_valid(tls_file: str):
-    file_creation_unix_time = os.path.getmtime(tls_file)
-    file_creation_utc = datetime.fromtimestamp(file_creation_unix_time)
-    current_time_utc = datetime.utcnow()
-    time_since_created = current_time_utc - file_creation_utc
-    return time_since_created.days < 3650
+    # Verify the server key parses.
+    key_public_key = _run_openssl(
+        ["pkey", "-in", SERVER_KEY_PATH, "-pubout"], raise_on_error=False
+    )
+    if key_public_key.returncode != 0:
+        return False
 
+    # Verify that the server key matches the server certificate.
+    cert_public_key = _run_openssl(
+        ["x509", "-in", SERVER_CERTIFICATE_PATH, "-noout", "-pubkey"],
+        raise_on_error=False,
+    )
+    if (
+        cert_public_key.returncode != 0
+        or cert_public_key.stdout != key_public_key.stdout
+    ):
+        return False
 
-def should_generate_new_tls_certs() -> bool:
-    # Returns False if we already have existing and valid TLS files, otherwise True
-    try:
-        Path(TLS_FOLDER).mkdir(exist_ok=False)
-    except FileExistsError:
-        files_list = [CA_CRT, SERVER_KEY, SERVER_CRT]
-        for file in files_list:
-            if check_if_tls_cert_exist(file) and check_if_tls_cert_is_valid(file):
-                return False
     return True
 
 
+def _run_openssl(
+    args: List[str], raise_on_error: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """
+    Runs `openssl <args>` and returns the completed process.
+    If `raise_on_error` is true, raises an exception on nonzero exit.
+    """
+    result = subprocess.run(
+        ["openssl", *args],
+        capture_output=True,
+        text=True,
+        timeout=OPENSSL_TIMEOUT_SECONDS,
+    )
+
+    if raise_on_error and result.returncode != 0:
+        raise Exception(f"openssl {' '.join(args)} failed:\n{result.stderr}")
+
+    return result
+
+
 def generate_tls_certs():
-    # Based on shell script in valkey's server tests
-    # https://github.com/valkey-io/valkey/blob/0d2ba9b94d28d4022ea475a2b83157830982c941/utils/gen-test-certs.sh
-    logging.debug("## Generating TLS certificates")
-    tic = time.perf_counter()
-    ca_key = f"{TLS_FOLDER}/ca.key"
-    ca_serial = f"{TLS_FOLDER}/ca.txt"
-    ext_file = f"{TLS_FOLDER}/openssl.cnf"
+    """Generate the shared TLS certificates if needed."""
+    Path(TLS_FOLDER).mkdir(exist_ok=True)
 
-    f = open(ext_file, "w")
-    f.write(
-        f"keyUsage = digitalSignature, keyEncipherment\nsubjectAltName = IP:{DEFAULT_HOST_IPV4},IP:{DEFAULT_HOST_IPV6},DNS:localhost,DNS:{HOSTNAME_TLS}"
-    )
-    f.close()
+    # Blocks until any concurrent process releases the lock.
+    with open(f"{TLS_FOLDER}/.certs-lock", "w") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        # TODO(#7066): add Windows-compatible file locking for concurrent TLS cert generation
+        #              (e.g. msvcrt.locking or a cross-platform library like `filelock`)
+        #              https://github.com/valkey-io/valkey-glide/issues/7066
 
-    def make_key(name: str, size: int):
-        p = subprocess.Popen(
+        if _verify_tls_certs():
+            return
+
+        # Based on shell script in valkey's server tests
+        # https://github.com/valkey-io/valkey/blob/0d2ba9b94d28d4022ea475a2b83157830982c941/utils/gen-test-certs.sh
+        logging.debug("## Generating TLS certificates")
+        tic = time.perf_counter()
+
+        with open(OPENSSL_CONFIG_PATH, "w") as f:
+            f.write(OPENSSL_CONFIG_CONTENTS)
+
+        # Build CA and server keys.
+        _run_openssl(["genrsa", "-out", CA_KEY_PATH, "2048"])
+        _run_openssl(["genrsa", "-out", SERVER_KEY_PATH, "2048"])
+
+        # Build CA certificate.
+        _run_openssl(
             [
-                "openssl",
-                "genrsa",
+                "req",
+                "-x509",
+                "-new",
+                "-nodes",
+                "-sha256",
+                "-key",
+                CA_KEY_PATH,
+                "-days",
+                "3650",
+                "-subj",
+                "/O=Valkey GLIDE Test/CN=Certificate Authority",
                 "-out",
-                name,
-                str(size),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        # openssl genrsa can stall on low-entropy aarch64 runners. Time out here
-        # (inside cluster.py's 80s budget) and kill the child so it stops
-        # writing to the shared ca.key.
-        try:
-            output, err = p.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.communicate()
-            raise
-        if p.returncode != 0:
-            raise Exception(
-                f"Failed to make key for {name}. Executed: {str(p.args)}:\n{err}"
-            )
-
-    # Build CA key
-    # 2048-bit is enough for test certs and faster on low-entropy runners.
-    make_key(ca_key, 2048)
-
-    # Build server key
-    make_key(SERVER_KEY, 2048)
-
-    # Build CA Cert
-    p = subprocess.Popen(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-new",
-            "-nodes",
-            "-sha256",
-            "-key",
-            ca_key,
-            "-days",
-            "3650",
-            "-subj",
-            "/O=Valkey GLIDE Test/CN=Certificate Authority",
-            "-out",
-            CA_CRT,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    output, err = p.communicate(timeout=10)
-    if p.returncode != 0:
-        raise Exception(
-            f"Failed to make create CA cert. Executed: {str(p.args)}:\n{err}"
+                CA_CERTIFICATE_PATH,
+            ]
         )
 
-    # Read server key
-    p1 = subprocess.Popen(
-        [
-            "openssl",
-            "req",
-            "-new",
-            "-sha256",
-            "-subj",
-            "/O=Valkey GLIDE Test/CN=Generic-cert",
-            "-key",
-            SERVER_KEY,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    _key_output, err = p.communicate(timeout=10)
-    if p.returncode != 0:
-        raise Exception(f"Failed to read server key. Executed: {str(p.args)}:\n{err}")
-
-    # Build server cert
-    p = subprocess.Popen(
-        [
-            "openssl",
-            "x509",
-            "-req",
-            "-sha256",
-            "-CA",
-            CA_CRT,
-            "-CAkey",
-            ca_key,
-            "-CAserial",
-            ca_serial,
-            "-CAcreateserial",
-            "-days",
-            "3650",
-            "-extfile",
-            ext_file,
-            "-out",
-            SERVER_CRT,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=p1.stdout,
-        text=True,
-    )
-    output, err = p.communicate(timeout=10)
-    if p.returncode != 0:
-        raise Exception(
-            f"Failed to create server cert. Executed: {str(p.args)}:\n{err}"
+        # Build server certificate signing request (CSR).
+        _run_openssl(
+            [
+                "req",
+                "-new",
+                "-sha256",
+                "-subj",
+                "/O=Valkey GLIDE Test/CN=Generic-cert",
+                "-key",
+                SERVER_KEY_PATH,
+                "-out",
+                SERVER_CSR_PATH,
+            ]
         )
-    toc = time.perf_counter()
-    logging.debug(f"generate_tls_certs() Elapsed time: {toc - tic:0.4f}")
-    logging.debug(f"TLS files= {SERVER_CRT}, {SERVER_KEY}, {CA_CRT}")
+
+        # Sign the CSR with the CA to produce the server certificate.
+        _run_openssl(
+            [
+                "x509",
+                "-req",
+                "-sha256",
+                "-in",
+                SERVER_CSR_PATH,
+                "-CA",
+                CA_CERTIFICATE_PATH,
+                "-CAkey",
+                CA_KEY_PATH,
+                "-CAserial",
+                CA_SERIAL_PATH,
+                "-CAcreateserial",
+                "-days",
+                "3650",
+                "-extfile",
+                OPENSSL_CONFIG_PATH,
+                "-out",
+                SERVER_CERTIFICATE_PATH,
+            ]
+        )
+
+        toc = time.perf_counter()
+        logging.debug(f"generate_tls_certs() Elapsed time: {toc - tic:0.4f}")
+        logging.debug(f"TLS files= {SERVER_CERTIFICATE_PATH}, {SERVER_KEY_PATH}, {CA_CERTIFICATE_PATH}")
 
 
 def get_cli_option_args(
@@ -274,11 +285,11 @@ def get_cli_option_args(
         [
             "--tls",
             "--cert",
-            tls_cert_file or SERVER_CRT,
+            tls_cert_file or SERVER_CERTIFICATE_PATH,
             "--key",
-            tls_key_file or SERVER_KEY,
+            tls_key_file or SERVER_KEY_PATH,
             "--cacert",
-            tls_ca_cert_file or CA_CRT,
+            tls_ca_cert_file or CA_CERTIFICATE_PATH,
         ]
         if use_tls
         else []
@@ -292,6 +303,12 @@ def get_random_string(length):
     letters = string.ascii_letters + string.digits
     result_str = "".join(random.choice(letters) for i in range(length))
     return result_str
+
+
+class NodeCheck(Enum):
+    READY = "ready"
+    PORT_TAKEN = "port taken"
+    NO_VERDICT = "no verdict"
 
 
 class Server:
@@ -321,6 +338,48 @@ class Server:
     def set_primary(self, is_primary: bool):
         self.is_primary = is_primary
 
+    @cached_property
+    def is_dns_name(self) -> bool:
+        """Whether the server's host is a DNS name rather than an IP address."""
+        try:
+            ipaddress.ip_address(self.host)
+            return False
+        except ValueError:
+            return True
+
+    @cached_property
+    def bind_addresses(self) -> List[str]:
+        """The IP addresses to pass for the server to `--bind`."""
+        # Loopback hosts bind to both the IPv4 and IPv6 loopback addresses.
+        if self.host in (DEFAULT_HOST_IPV4, DEFAULT_HOST_IPV6, "localhost"):
+            return [DEFAULT_HOST_IPV4, DEFAULT_HOST_IPV6]
+
+        # Any other host binds to its IP addresses plus the IPv4 loopback, so that
+        # local and remote clients can connect. Remove duplicates because binding
+        # the same address twice makes the server fail with "Address already in use".
+        return list(dict.fromkeys(self._ip_addresses + [DEFAULT_HOST_IPV4]))
+
+    @cached_property
+    def cluster_create_address(self) -> str:
+        """The IP address to pass for the server to `--cluster create`."""
+        # Send the resolved IP address instead of the host name:
+        # `CLUSTER MEET` only accepts IP addresses, and `redis-cli`
+        # before Redis 7.0 did not resolve host names.
+        return self._ip_addresses[0]
+
+    @cached_property
+    def _ip_addresses(self) -> List[str]:
+        """The server's IP addresses."""
+        if not self.is_dns_name:
+            return [self.host]
+
+        try:
+            addr_infos = socket.getaddrinfo(self.host, None, proto=socket.IPPROTO_TCP)
+        except socket.gaierror as e:
+            raise ValueError(f"Could not resolve host {self.host}: {e}") from e
+
+        return list(dict.fromkeys(str(addr_info[4][0]) for addr_info in addr_infos))
+
 
 def print_servers_json(servers: List[Server]):
     """
@@ -333,35 +392,62 @@ def print_servers_json(servers: List[Server]):
     print("SERVERS_JSON={}".format(json.dumps(arr)))
 
 
+# valkey's default cluster-port is the client port plus this offset.
+CLUSTER_BUS_PORT_OFFSET = 10000
+
+
+def listening_ports(port: int, cluster_mode: bool) -> List[int]:
+    """Every port a node started with `--port port` binds."""
+    if cluster_mode:
+        return [port, port + CLUSTER_BUS_PORT_OFFSET]
+    return [port]
+
+
+def is_port_free(port: int) -> bool:
+    """Whether a plain bind of `port` succeeds on both loopback addresses."""
+    for family, host in (
+        (socket.AF_INET, DEFAULT_HOST_IPV4),
+        (socket.AF_INET6, DEFAULT_HOST_IPV6),
+    ):
+        sock = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind((host, port))
+        except OSError as e:
+            logging.warning(f"next_free_port error for port {port}: {e}")
+            return False
+        finally:
+            if sock is not None:
+                sock.close()
+    return True
+
+
 def next_free_port(
-    min_port: int = 6379, max_port: int = 55535, timeout: int = 60
+    min_port: int = 6379,
+    max_port: int = 55535,
+    timeout: float = 60,
+    *,
+    cluster_mode: bool,
 ) -> int:
+    """A random client port in [min_port, max_port] whose `listening_ports`
+    are all free, or raise once `timeout` seconds pass without one."""
     tic = time.perf_counter()
 
     timeout_start = time.time()
     while time.time() < timeout_start + timeout:
-        try:
-            port = random.randint(min_port, max_port)
-
-            # Check IPv4 address.
-            sock4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock4.bind((DEFAULT_HOST_IPV4, port))
-            sock4.close()
-
-            # Check IPv6 address.
-            sock6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-            sock6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            sock6.bind((DEFAULT_HOST_IPV6, port))
-            sock6.close()
-
+        port = random.randint(min_port, max_port)
+        # A collision on a port the probe skipped surfaces only as the node
+        # exiting with "Address already in use". Without SO_REUSEADDR the probe
+        # also rejects server-side TIME_WAIT the server could bind over; that
+        # costs one retry.
+        if all(is_port_free(p) for p in listening_ports(port, cluster_mode)):
             toc = time.perf_counter()
             logging.debug(f"next_free_port() is {port} Elapsed time: {toc - tic:0.4f}")
             return port
-        except OSError as e:
-            logging.warning(f"next_free_port error for port {port}: {e}")
-            # Sleep so we won't spam the system with sockets
-            time.sleep(random.randint(0, 9) / 10000 + 0.01)
-            continue
+        # Sleep so we won't spam the system with sockets
+        time.sleep(random.randint(0, 9) / 10000 + 0.01)
 
     logging.error("Timeout Expired: No free port found")
     raise Exception("Timeout Expired: No free port found")
@@ -385,6 +471,28 @@ def create_cluster_folder(path: str, prefix: str) -> str:
     return cluster_folder
 
 
+def unix_socket_path(cluster_folder: str, port: int) -> str:
+    # Socket paths are limited to 104-108 bytes and CI cluster folders are deep, so use /tmp.
+    # The folder's random suffix and the port keep the path unique.
+    cluster_id = os.path.basename(os.path.abspath(cluster_folder))[-6:]
+    return f"/tmp/glide-{cluster_id}-{port}.sock"
+
+
+def node_unix_socket(cluster_folder: str, port: int) -> Optional[str]:
+    """The Unix socket a node was started with, recorded in its folder so `stop` can find it."""
+    record = Path(cluster_folder, str(port), "unix_socket")
+    return record.read_text().strip() if record.exists() else None
+
+
+def cli_target_args(server: Server, cluster_folder: str) -> List[str]:
+    # Use the socket whenever the node has one: it doesn't listen on its port, and another
+    # server may have taken that port.
+    socket_path = node_unix_socket(cluster_folder, server.port)
+    if socket_path:
+        return ["-s", socket_path]
+    return ["-h", server.host, "-p", str(server.port)]
+
+
 def start_server(
     host: str,
     port: Optional[int],
@@ -393,8 +501,10 @@ def start_server(
     tls_args: List[str],
     cluster_mode: bool,
     load_module: Optional[List[str]] = None,
+    cluster_node_timeout: Optional[int] = None,
+    unix_socket: bool = False,
 ) -> Tuple[Server, str]:
-    port = port if port else next_free_port()
+    port = port if port else next_free_port(cluster_mode=cluster_mode)
     logging.debug(f"Creating server {host}:{port}")
 
     # Create sub-folder for each node
@@ -422,7 +532,7 @@ def start_server(
     cmd_args = [
         get_server_command(),
         f"{'--tls-port' if tls else '--port'}",
-        str(port),
+        str(0 if unix_socket else port),
         "--cluster-enabled",
         f"{'yes' if cluster_mode else 'no'}",
         "--dir",
@@ -437,25 +547,32 @@ def start_server(
         "no",
         "--save",
         "",
+        # Start a replica's full sync as soon as it asks. The default 5s delay
+        # batches replicas to save forks on large datasets; test clusters have
+        # one replica per shard and an empty dataset, so the delay is pure wait.
+        "--repl-diskless-sync-delay",
+        "0",
     ]
 
-    # Bind server to both IPv4 and IPv6 loopback addresses.
-    cmd_args.extend(["--bind", DEFAULT_HOST_IPV4, DEFAULT_HOST_IPV6])
+    server = Server(host, port)
+    cmd_args.extend(["--bind", *server.bind_addresses])
 
-    # If host is a DNS hostname, set cluster-announce-hostname so
-    # the cluster topology reports DNS names instead of IP addresses.
     if cluster_mode:
-        try:
-            import ipaddress
-            ipaddress.ip_address(host)
-        except ValueError:
+        if cluster_node_timeout is not None:
+            cmd_args.extend(["--cluster-node-timeout", str(cluster_node_timeout)])
+
+        # Enable cluster-announce-hostname if host is a DNS hostname so that
+        # cluster topology reports hostnames instead of IP addresses (Redis 7.0+).
+        if server_version >= (7, 0, 0) and server.is_dns_name:
             cmd_args.extend(["--cluster-announce-hostname", host])
+
+        # Enable multi-database support (Valkey 9.0+).
+        if server_version >= (9, 0, 0):
+            cmd_args.extend(["--cluster-databases", "16"])
 
     if server_version >= (7, 0, 0):
         cmd_args.extend(["--enable-debug-command", "yes"])
-    # Enable multi-database support in cluster mode for Valkey 9.0+
-    if cluster_mode and server_version >= (9, 0, 0):
-        cmd_args.extend(["--cluster-databases", "16"])
+
     if load_module:
         if len(load_module) == 0:
             raise ValueError(
@@ -463,6 +580,10 @@ def start_server(
             )
         for module_path in load_module:
             cmd_args.extend(["--loadmodule", module_path])
+    if unix_socket:
+        socket_path = unix_socket_path(cluster_folder, port)
+        Path(node_folder, "unix_socket").write_text(socket_path)
+        cmd_args.extend(["--unixsocket", socket_path, "--unixsocketperm", "700"])
     cmd_args += tls_args
     p = subprocess.Popen(
         cmd_args,
@@ -475,8 +596,6 @@ def start_server(
         raise Exception(
             f"Failed to execute command: {str(p.args)}\n Return code: {p.returncode}\n Error: {err}"
         )
-
-    server = Server(host, port)
 
     # Read the process ID from the log file
     # Note that `p.pid` is not good here since we daemonize the process
@@ -503,21 +622,30 @@ def create_servers(
     tls_key_file: Optional[str] = None,
     tls_ca_cert_file: Optional[str] = None,
     tls_auth_clients: bool = False,
+    cluster_node_timeout: Optional[int] = None,
+    unix_socket: bool = False,
 ) -> List[Server]:
     tic = time.perf_counter()
     logging.debug("## Creating servers")
     ready_servers: List[Server] = []
     nodes_count = shard_count * (1 + replica_count)
     tls_args = []
-    if tls is True:
-        # Use custom TLS files if provided, otherwise use default ones
-        cert_file = tls_cert_file or SERVER_CRT
-        key_file = tls_key_file or SERVER_KEY
-        ca_file = tls_ca_cert_file or CA_CRT
 
-        # Only generate default certs if using default paths and they don't exist
-        if not tls_cert_file and should_generate_new_tls_certs():
+    if tls is True:
+        custom_tls_files = (tls_cert_file, tls_key_file, tls_ca_cert_file)
+
+        # Generate default TLS files if not provided.
+        if not any(custom_tls_files):
             generate_tls_certs()
+
+        # Otherwise, verify that all of the TLS files are provided.
+        # We do not support mixing custom and default TLS files.
+        elif not all(custom_tls_files):
+            raise ValueError("TLS certificate, key, and CA certificate must be provided together")
+
+        cert_file = tls_cert_file or SERVER_CERTIFICATE_PATH
+        key_file = tls_key_file or SERVER_KEY_PATH
+        ca_file = tls_ca_cert_file or CA_CERTIFICATE_PATH
 
         tls_args = [
             "--tls-cluster",
@@ -543,21 +671,68 @@ def create_servers(
         port = ports[i] if ports else None
         servers_to_check.add(
             start_server(
-                host, port, cluster_folder, tls, tls_args, cluster_mode, load_module
+                host,
+                port,
+                cluster_folder,
+                tls,
+                tls_args,
+                cluster_mode,
+                load_module,
+                cluster_node_timeout,
+                unix_socket,
             )
         )
     # Check all servers
+    replacements_left = nodes_count
     while len(servers_to_check) > 0:
         server, node_folder = servers_to_check.pop()
         logging.debug(f"Checking server {server.host}:{server.port}")
-        if is_address_already_in_use(server, f"{node_folder}/server.log"):
-            remove_folder(node_folder)
-            if ports is not None:
-                # The user passed a taken port, exit with an error
+        verdict = check_node_startup(server, f"{node_folder}/server.log")
+        # Only a node that reported Ready goes to --cluster create: a PING answer
+        # from the port does not prove it is this node's.
+        if verdict is not NodeCheck.READY:
+            if verdict is NodeCheck.NO_VERDICT:
+                # Still running, and would keep going with its data directory
+                # deleted underneath it.
+                if server.process_id() > 0:
+                    try:
+                        os.kill(server.process_id(), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    logging.warning(
+                        f"Server {server} never logged its pid; keeping {node_folder} for cleanup"
+                    )
+                failure = "it never reported Ready"
+            else:
+                failure = "address already in use"
+                # The node folder is removed below; this is the only record of
+                # which address (client or cluster bus port, v4 or v6) collided.
+                for line in bind_failures(f"{node_folder}/server.log"):
+                    logging.warning(f"Server {server}: {line}")
+            # A failure a new port cannot fix (a bad --load-module path, a config
+            # the engine rejects) would otherwise be replaced forever, with the
+            # log that explains it deleted on every round.
+            if (
+                ports is not None
+                or replacements_left == 0
+                or (verdict is NodeCheck.NO_VERDICT and server.process_id() <= 0)
+            ):
+                if verdict is NodeCheck.PORT_TAKEN:
+                    # The port belongs to another server now, and the failure
+                    # cleanup sends SHUTDOWN to every port it finds a node folder for.
+                    remove_folder(node_folder)
+                    detail = ""
+                else:
+                    detail = f".\nSee {node_folder}/server.log for more information"
                 raise Exception(
-                    f"Couldn't start server on {server.host}:{server.port}, address already in use"
+                    f"Couldn't start server on {server.host}:{server.port}, {failure}{detail}"
                 )
-            # The port was already taken, try to find a new free one
+            replacements_left -= 1
+            socket_path = node_unix_socket(cluster_folder, server.port)
+            if socket_path:
+                Path(socket_path).unlink(missing_ok=True)
+            remove_folder(node_folder)
             servers_to_check.add(
                 start_server(
                     server.host,
@@ -567,6 +742,8 @@ def create_servers(
                     tls_args,
                     cluster_mode,
                     load_module,
+                    cluster_node_timeout,
+                    unix_socket,
                 )
             )
             continue
@@ -592,16 +769,18 @@ def create_cluster(
     tls_key_file: Optional[str] = None,
     tls_ca_cert_file: Optional[str] = None,
 ):
+    endpoints = [f"{server.cluster_create_address}:{server.port}" for server in servers]
+
     tic = time.perf_counter()
-    servers_tuple = (str(server) for server in servers)
     logging.debug("## Starting cluster creation...")
+
     p = subprocess.Popen(
         [
             get_cli_command(),
             *get_cli_option_args(cluster_folder, use_tls, None, tls_cert_file, tls_key_file, tls_ca_cert_file),
             "--cluster",
             "create",
-            *servers_tuple,
+            *endpoints,
             "--cluster-replicas",
             str(replica_count),
             "--cluster-yes",
@@ -692,40 +871,6 @@ def wait_for_a_message_in_logs(
             )
 
 
-def parse_cluster_nodes(command_output: Optional[str]) -> Optional[dict]:
-    """
-    Parameters
-    ----------
-    command_output: str :
-        The output returned from valkey for the command 'CLUSTER NODES'
-
-    Returns
-    -------
-        A dictionary for the current node's details
-    """
-    if command_output is None:
-        return None
-
-    lines = command_output.splitlines(keepends=False)
-    for line in lines:
-        tokens = line.split(" ")
-        if len(tokens) < 3:
-            continue
-
-        node_id = tokens[0].strip()
-        network = tokens[1].strip()
-        flags = tokens[2].strip()
-
-        if "myself" in flags:
-            # This is us
-            return {
-                "node_id": node_id,
-                "network": network,
-                "is_primary": "master" in flags,
-            }
-    return None
-
-
 def redis_cli_run_command(cmd_args: List[str]) -> Optional[str]:
     try:
         p = subprocess.Popen(
@@ -757,7 +902,13 @@ def wait_for_all_topology_views(
     Only when a replica finished syncing and loading, it will be included in the CLUSTER SLOTS output.
     """
     for server in servers:
-        cmd_args = [
+
+        # [1] Wait for server to be ready
+        # -------------------------------
+
+        # Server is ready when CLUSTER SLOTS returns
+        # node IDs for the expected number of nodes.
+        cluster_slots_cmd_args = [
             get_cli_command(),
             "-h",
             server.host,
@@ -767,38 +918,56 @@ def wait_for_all_topology_views(
             "cluster",
             "slots",
         ]
-        logging.debug(f"Executing: {cmd_args}")
-        retries = 80
-        while retries >= 0:
-            output = redis_cli_run_command(cmd_args)
-            if output is not None and output.count(f"{server.host}") == len(servers):
-                # Server is ready, get the node's role
-                cmd_args = [
-                    get_cli_command(),
-                    "-h",
-                    server.host,
-                    "-p",
-                    str(server.port),
-                    *get_cli_option_args(cluster_folder, use_tls, None, tls_cert_file, tls_key_file, tls_ca_cert_file),
-                    "cluster",
-                    "nodes",
-                ]
-                cluster_slots_output = redis_cli_run_command(cmd_args)
-                node_info = parse_cluster_nodes(cluster_slots_output)
-                if node_info:
-                    server.set_primary(node_info["is_primary"])
-                logging.debug(f"Server {server} is ready!")
-                break
-            else:
-                retries -= 1
-                time.sleep(1)
-                continue
 
-        if retries < 0:
+        logging.debug(f"Executing: {cluster_slots_cmd_args}")
+
+        for _ in range(81):
+            cluster_slots_output = redis_cli_run_command(cluster_slots_cmd_args)
+            if cluster_slots_output is not None and (
+                len(set(CLUSTER_SLOTS_NODE_ID_REGEX.findall(cluster_slots_output))) == len(servers)
+            ):
+                break
+            time.sleep(1)
+        else:
             raise Exception(
                 f"Timeout exceeded trying to wait for server {server} to know all hosts.\n"
-                f"Current CLUSTER SLOTS output:\n{output}"
+                f"Current CLUSTER SLOTS output:\n{cluster_slots_output}"
             )
+
+        # [2] Determine if server is primary
+        # ----------------------------------
+
+        # Server is a primary when CLUSTER NODES returns
+        # a line with both "myself" and "master" flags.
+        cluster_nodes_cmd_args = [
+            get_cli_command(),
+            "-h",
+            server.host,
+            "-p",
+            str(server.port),
+            *get_cli_option_args(cluster_folder, use_tls, None, tls_cert_file, tls_key_file, tls_ca_cert_file),
+            "cluster",
+            "nodes",
+        ]
+
+        cluster_nodes_output = redis_cli_run_command(cluster_nodes_cmd_args)
+        if cluster_nodes_output is None:
+            raise Exception(f"Timed out getting CLUSTER NODES from server {server}")
+
+        # Each line is `<id> <ip:port@cport> <flags> ...`.
+        # Flags is a comma-separated list (e.g. `myself,master` or `slave`).
+        is_primary = False
+        for line in cluster_nodes_output.splitlines():
+            fields = line.split(" ")
+            if len(fields) < 3:
+                continue
+            flags = set(fields[2].split(","))
+            if {"myself", "master"} <= flags:
+                is_primary = True
+                break
+        server.set_primary(is_primary)
+
+        logging.debug(f"Server {server} is ready!")
 
 
 def wait_for_server(
@@ -816,10 +985,7 @@ def wait_for_server(
         p = subprocess.Popen(
             [
                 get_cli_command(),
-                "-h",
-                server.host,
-                "-p",
-                str(server.port),
+                *cli_target_args(server, cluster_folder),
                 *get_cli_option_args(cluster_folder, use_tls, None, tls_cert_file, tls_key_file, tls_ca_cert_file),
                 "PING",
             ],
@@ -889,12 +1055,12 @@ def wait_for_regex_in_log(
     return None
 
 
-def is_address_already_in_use(
+def check_node_startup(
     server: Server,
     log_file: str,
-    timeout: int = 10,
-):
-    logging.debug(f"checking is address already bind for: {server}")
+    timeout: float = 10,
+) -> NodeCheck:
+    logging.debug(f"reading startup log of {server}")
     timeout_start = time.time()
     address_in_use_errors = [
         "Address already in use",
@@ -911,17 +1077,24 @@ def is_address_already_in_use(
             # Check for known error message variants because different C libraries
             if any(error_msg in server_log for error_msg in address_in_use_errors):
                 logging.debug(f"Address is already bind for server {server}")
-                return True
-            elif "Ready" in server_log:
+                return NodeCheck.PORT_TAKEN
+            # Redis 6.2 and 7.0 with only a Unix socket log "ready to accept connections at <path>".
+            elif "Ready" in server_log or "ready to accept connections" in server_log:
                 logging.debug(f"Address is free for server {server}!")
-                return False
+                return NodeCheck.READY
             else:
                 time.sleep(0.1)
                 continue
-    logging.warn(
-        f"Timeout exceeded trying to check if address already in use for server {server}!"
+    logging.warning(
+        f"Server {server} reported neither Ready nor a bind error within {timeout}s"
     )
-    return False
+    return NodeCheck.NO_VERDICT
+
+
+def bind_failures(log_file: str) -> List[str]:
+    """The server's own report of each address it could not bind."""
+    with open(log_file, "r") as f:
+        return [line.rstrip("\n") for line in f if "listening socket" in line]
 
 
 def dir_path(path: str):
@@ -940,21 +1113,23 @@ def stop_server(server: Server, cluster_folder: str, use_tls: bool, auth: str):
     logging.debug(f"Stopping server {server}")
     try:
         ping = subprocess.run(
-            [get_cli_command(), "-h", server.host, "-p", str(server.port),
+            [get_cli_command(), *cli_target_args(server, cluster_folder),
              *get_cli_option_args(cluster_folder, use_tls, auth), "PING"],
             capture_output=True, text=True, timeout=2,
         )
         if ping.returncode != 0:
+            # A socket node is down only if its socket is gone or refuses connections. On any
+            # other failure it may still run, and the kept socket is the only way to reach it.
+            down_errors = ("Connection refused", "No such file or directory")
+            if node_unix_socket(cluster_folder, server.port) and not any(e in ping.stderr for e in down_errors):
+                raise Exception(f"Could not tell if {server} is down: {ping.stderr.strip()}")
             logging.info(f"Server {server} is already down, skipping shutdown")
             return
     except subprocess.TimeoutExpired:
         logging.debug(f"Ping to {server} timed out, attempting shutdown anyway")
     cmd_args = [
         get_cli_command(),
-        "-h",
-        server.host,
-        "-p",
-        str(server.port),
+        *cli_target_args(server, cluster_folder),
         *get_cli_option_args(cluster_folder, use_tls, auth),
         "shutdown",
         "nosave",
@@ -1009,10 +1184,7 @@ def wait_for_server_shutdown(
         p = subprocess.Popen(
             [
                 get_cli_command(),
-                "-h",
-                server.host,
-                "-p",
-                str(server.port),
+                *cli_target_args(server, cluster_folder),
                 *get_cli_option_args(cluster_folder, use_tls, auth),
                 "PING",
             ],
@@ -1105,18 +1277,182 @@ def stop_cluster(
     init_logger(logfile)
     logging.debug(f"## Stopping cluster in path {cluster_folder}")
     all_stopped = True
+    preserve_socket_record = False
     for it in os.scandir(cluster_folder):
         if it.is_dir() and it.name.isdigit():
             port = it.name
+            socket_path = node_unix_socket(cluster_folder, int(port))
             try:
                 stop_server(Server(host, int(port)), cluster_folder, use_tls, auth)
             except Exception:
+                # The socket is the only way to reach a socket node that is still running.
                 all_stopped = False
+                preserve_socket_record |= socket_path is not None
+                continue
+            # The server removes its socket on shutdown, but not when it was killed.
+            if socket_path:
+                try:
+                    Path(socket_path).unlink(missing_ok=True)
+                except OSError as e:
+                    logging.debug(f"Could not remove the Unix socket for port {port}: {e}")
     if all_stopped:
         logging.debug("All hosts were stopped gracefully")
 
-    if not keep_folder:
+    if not keep_folder and not preserve_socket_record:
         remove_folder(cluster_folder)
+
+
+# ---------------------------------------------------------------------------
+# EC2 remote execution helpers
+# ---------------------------------------------------------------------------
+
+
+def provision_ec2(
+    ami_id: str,
+    instance_type: str,
+    subnet_id: str,
+    security_group_id: str,
+    instance_profile: str,
+    region: str,
+    name_tag: str = "glide-ci-valkey",
+) -> Tuple[str, str]:
+    """
+    Launch an EC2 instance and wait for SSM to become ready.
+    Returns (instance_id, private_ip).
+    """
+    import boto3  # type: ignore[import-not-found]
+
+    ec2 = boto3.client("ec2", region_name=region)
+    ssm = boto3.client("ssm", region_name=region)
+
+    logging.info(f"[ec2] Launching EC2 instance (ami={ami_id}, type={instance_type})")
+    resp = ec2.run_instances(
+        ImageId=ami_id,
+        InstanceType=instance_type,
+        MinCount=1,
+        MaxCount=1,
+        SubnetId=subnet_id,
+        SecurityGroupIds=[security_group_id],
+        IamInstanceProfile={"Name": instance_profile},
+        MetadataOptions={
+            "HttpTokens": "required",
+            "HttpPutResponseHopLimit": 1,
+            "HttpEndpoint": "enabled",
+        },
+        TagSpecifications=[
+            {
+                "ResourceType": "instance",
+                "Tags": [
+                    {"Key": "Name", "Value": name_tag},
+                    {"Key": "Project", "Value": "glide-ci"},
+                ],
+            }
+        ],
+    )
+    instance_id = resp["Instances"][0]["InstanceId"]
+    logging.info(
+        f"[ec2] Launched {instance_id}, waiting for running state..."
+    )
+
+    # Wait until running before reading PrivateIpAddress — it may not be
+    # available in the run_instances response for pending instances.
+    waiter = ec2.get_waiter("instance_running")
+    waiter.wait(InstanceIds=[instance_id])
+    resp2 = ec2.describe_instances(InstanceIds=[instance_id])
+    private_ip = resp2["Reservations"][0]["Instances"][0]["PrivateIpAddress"]
+    logging.info(f"[ec2] {instance_id} is running ({private_ip}), waiting for SSM agent...")
+
+    # Wait for SSM agent to register (up to 5 minutes)
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        info = ssm.describe_instance_information(
+            Filters=[{"Key": "InstanceIds", "Values": [instance_id]}]
+        )
+        if info.get("InstanceInformationList"):
+            logging.info(f"[ec2] SSM agent ready on {instance_id}")
+            break
+        time.sleep(10)
+    else:
+        raise TimeoutError(
+            f"[ec2] SSM agent did not become ready on {instance_id} within 5 minutes"
+        )
+
+    print(f"EC2_INSTANCE_ID={instance_id}")
+    print(f"EC2_PRIVATE_IP={private_ip}")
+    return instance_id, private_ip
+
+
+def teardown_ec2(instance_id: str, region: str) -> None:
+    """Terminate an EC2 instance."""
+    import boto3  # type: ignore[import-not-found]
+
+    ec2 = boto3.client("ec2", region_name=region)
+    logging.info(f"[ec2] Terminating instance {instance_id}")
+    try:
+        ec2.terminate_instances(InstanceIds=[instance_id])
+        logging.info(f"[ec2] Termination request sent for {instance_id}")
+    except Exception as e:
+        logging.error(f"[ec2] Failed to terminate {instance_id}: {e}")
+        raise
+
+
+def run_remote_command(
+    instance_id: str,
+    command: str,
+    region: str,
+    timeout_seconds: int = 600,
+) -> str:
+    """
+    Run a shell command on an EC2 instance via SSM Run Command.
+    Returns the combined stdout+stderr output.
+    Raises on non-zero exit code.
+    """
+    import boto3  # type: ignore[import-not-found]
+
+    ssm = boto3.client("ssm", region_name=region)
+    logging.info(
+        f"[ec2] Running remote command on {instance_id}: {command[:120]}"
+    )
+
+    resp = ssm.send_command(
+        InstanceIds=[instance_id],
+        DocumentName="AWS-RunShellScript",
+        Parameters={"commands": [command]},
+        TimeoutSeconds=timeout_seconds,
+    )
+    command_id = resp["Command"]["CommandId"]
+
+    # Poll until done
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        try:
+            result = ssm.get_command_invocation(
+                CommandId=command_id,
+                InstanceId=instance_id,
+            )
+        except ssm.exceptions.InvocationDoesNotExist:
+            # Invocation record not yet visible (AWS SSM eventual consistency).
+            # Poll at 1s until it appears.
+            time.sleep(1)
+            continue
+        status = result["Status"]
+        if status in ("Success", "Failed", "Cancelled", "TimedOut"):
+            stdout = result.get("StandardOutputContent", "")
+            stderr = result.get("StandardErrorContent", "")
+            output = stdout + stderr
+            if status != "Success":
+                raise RuntimeError(
+                    f"[ec2] Remote command failed with status={status}\n"
+                    f"stdout: {stdout}\nstderr: {stderr}"
+                )
+            logging.debug(f"[ec2] Remote command output: {output[:500]}")
+            return output
+        time.sleep(1)
+
+    raise TimeoutError(
+        f"[ec2] Remote command timed out after {timeout_seconds}s"
+    )
+
 
 
 def main():
@@ -1225,6 +1561,16 @@ def main():
     )
 
     parser_start.add_argument(
+        "--cluster-node-timeout",
+        type=int,
+        help="cluster-node-timeout (ms) for cluster-mode nodes. Defaults to the "
+        "server default (15000). Must exceed the longest Lua script a test suite "
+        "runs: a node busy in a script cannot answer cluster-bus pings, and its "
+        "replica is promoted once the timeout elapses.",
+        required=False,
+    )
+
+    parser_start.add_argument(
         "--tls-cert-file",
         type=str,
         help="Path to TLS certificate file (default: uses generated certificates)",
@@ -1252,6 +1598,36 @@ def main():
         help="Require a client certificate on every TLS connection, i.e. "
         "--tls-auth-clients yes (default: %(default)s)",
         required=False,
+    )
+
+    parser_start.add_argument(
+        "--unix-socket",
+        action="store_true",
+        help="Standalone only, with --replica-count 0 and without --tls or --remote. The server starts with "
+        "--port 0 and listens only on a Unix domain socket at /tmp/glide-<id>-<port>.sock. "
+        "CLUSTER_NODES contains a host and port identifier; UNIX_SOCKETS lists the socket paths.",
+        required=False,
+    )
+
+    parser_start.add_argument(
+        "--remote",
+        type=str,
+        default=None,
+        metavar="INSTANCE_ID",
+        help="Run cluster_manager.py on a remote EC2 instance via SSM. "
+        "Pass the EC2 instance ID. Also requires --remote-ip.",
+    )
+    parser_start.add_argument(
+        "--remote-ip",
+        type=str,
+        default=None,
+        help="Private IP of the remote EC2 instance (used as host for Valkey servers).",
+    )
+    parser_start.add_argument(
+        "--remote-region",
+        type=str,
+        default=os.environ.get("AWS_REGION", "us-east-1"),
+        help="AWS region for SSM (default: us-east-1)",
     )
 
     # Stop parser
@@ -1293,6 +1669,76 @@ def main():
         default="",
     )
 
+    parser_stop.add_argument(
+        "--remote",
+        type=str,
+        default=None,
+        metavar="INSTANCE_ID",
+        help="Run stop on a remote EC2 instance via SSM.",
+    )
+    parser_stop.add_argument(
+        "--remote-region",
+        type=str,
+        default=os.environ.get("AWS_REGION", "us-east-1"),
+        help="AWS region for SSM (default: us-east-1)",
+    )
+    parser_stop.add_argument(
+        "--remote-ip",
+        type=str,
+        default=None,
+        help="Private IP of the remote EC2 instance (not used by stop, accepted for CLI compatibility).",
+    )
+
+    # provision-ec2 parser
+    parser_provision = subparsers.add_parser(
+        "provision-ec2", help="Launch an EC2 instance for remote Valkey hosting"
+    )
+    parser_provision.add_argument(
+        "--ami-id",
+        default=os.environ.get("EC2_AMI_ID"),
+        help="AMI ID for the Linux EC2 instance (default: EC2_AMI_ID env var)",
+    )
+    parser_provision.add_argument(
+        "--instance-type",
+        default=os.environ.get("EC2_INSTANCE_TYPE", "t3.small"),
+        help="EC2 instance type (default: t3.small)",
+    )
+    parser_provision.add_argument(
+        "--subnet-id",
+        default=os.environ.get("EC2_SUBNET_ID"),
+        help="Subnet ID (default: EC2_SUBNET_ID env var)",
+    )
+    parser_provision.add_argument(
+        "--security-group-id",
+        default=os.environ.get("EC2_SECURITY_GROUP"),
+        help="Security group ID (default: EC2_SECURITY_GROUP env var)",
+    )
+    parser_provision.add_argument(
+        "--instance-profile",
+        default=os.environ.get("EC2_INSTANCE_PROFILE"),
+        help="IAM instance profile name (default: EC2_INSTANCE_PROFILE env var)",
+    )
+    parser_provision.add_argument(
+        "--region",
+        default=os.environ.get("AWS_REGION", "us-east-1"),
+        help="AWS region (default: us-east-1)",
+    )
+
+    # teardown-ec2 parser
+    parser_teardown = subparsers.add_parser(
+        "teardown-ec2", help="Terminate an EC2 instance"
+    )
+    parser_teardown.add_argument(
+        "--instance-id",
+        required=True,
+        help="EC2 instance ID to terminate",
+    )
+    parser_teardown.add_argument(
+        "--region",
+        default=os.environ.get("AWS_REGION", "us-east-1"),
+        help="AWS region (default: us-east-1)",
+    )
+
     args = parser.parse_args()
     # Check logging level
 
@@ -1306,6 +1752,56 @@ def main():
     logging.info(f"## Executing cluster_manager.py with the following args:\n  {args}")
 
     if args.action == "start":
+        if args.unix_socket and (args.tls or args.cluster_mode or args.remote or args.replica_count):
+            parser.error("--unix-socket is not supported with --tls, --cluster-mode, --remote or replicas")
+        if getattr(args, "remote", None):
+            # Build the equivalent local command to run on the remote EC2
+            remote_ip = args.remote_ip
+            if not remote_ip:
+                parser.error("--remote-ip is required when using --remote")
+            import re as _re
+            if not _re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', remote_ip):
+                parser.error(f"--remote-ip must be a valid IPv4 address, got: {remote_ip!r}")
+
+            # Build cluster_manager.py args for the remote side.
+            # Do NOT pass -p — let cluster_manager.py on the remote side pick
+            # free ports using next_free_port() which does actual socket binding,
+            # same as local Mac/Linux runs. This avoids TIME_WAIT port conflicts.
+            cm_args = [
+                "python3",
+                "/home/ssm-user/glide/cluster_manager.py",
+                "--loglevel", args.log,
+                "-H", remote_ip,
+            ]
+            if args.tls:
+                cm_args.append("--tls")
+            cm_args += [
+                "start",
+                "-n", str(args.shard_count if args.cluster_mode else 1),
+                "-r", str(args.replica_count),
+            ]
+            if args.cluster_mode:
+                cm_args.append("--cluster-mode")
+            if args.cluster_node_timeout is not None:
+                cm_args += ["--cluster-node-timeout", str(args.cluster_node_timeout)]
+            if args.ports:
+                # Explicit ports requested - pass them through
+                cm_args += ["-p"] + [str(p) for p in args.ports]
+            cm_args_str = " ".join(cm_args)
+
+            # Run the start command.
+            # cluster_manager.py is copied to the Linux EC2 once by the orchestrator
+            # before tests start (see ec2_orchestrator.py setup_linux_ec2).
+            run_cmd = ";".join([
+                "sudo sysctl vm.overcommit_memory=1 2>/dev/null || true",
+                f"GLIDE_HOME_DIR=/home/ssm-user/glide CLUSTERS_FOLDER=/home/ssm-user/glide/clusters {cm_args_str}",
+            ])
+            logging.info(f"[remote] Starting Valkey on {args.remote} ({remote_ip})")
+            output = run_remote_command(
+                args.remote, run_cmd, args.remote_region, timeout_seconds=300
+            )
+            print(output)
+            sys.exit(0)
         if not args.cluster_mode:
             args.shard_count = 1
         if args.ports and len(args.ports) != args.shard_count * (
@@ -1328,40 +1824,56 @@ def main():
             else args.logfile
         )
         init_logger(logfile)
-        servers = create_servers(
-            args.host,
-            args.shard_count,
-            args.replica_count,
-            args.ports,
-            cluster_folder,
-            args.tls,
-            args.cluster_mode,
-            args.load_module,
-            False,
-            getattr(args, 'tls_cert_file', None),
-            getattr(args, 'tls_key_file', None),
-            getattr(args, 'tls_ca_cert_file', None),
-            getattr(args, 'tls_auth_clients', False),
-        )
-        if args.cluster_mode:
-            # Create a cluster
-            create_cluster(
-                servers,
+        try:
+            servers = create_servers(
+                args.host,
                 args.shard_count,
                 args.replica_count,
+                args.ports,
                 cluster_folder,
                 args.tls,
+                args.cluster_mode,
+                args.load_module,
+                False,
                 getattr(args, 'tls_cert_file', None),
                 getattr(args, 'tls_key_file', None),
                 getattr(args, 'tls_ca_cert_file', None),
+                getattr(args, 'tls_auth_clients', False),
+                args.cluster_node_timeout,
+                args.unix_socket,
             )
-        elif args.replica_count > 0:
-            # Create a standalone replication group
-            create_standalone_replication(
-                servers,
+            if args.cluster_mode:
+                # Create a cluster
+                create_cluster(
+                    servers,
+                    args.shard_count,
+                    args.replica_count,
+                    cluster_folder,
+                    args.tls,
+                    getattr(args, 'tls_cert_file', None),
+                    getattr(args, 'tls_key_file', None),
+                    getattr(args, 'tls_ca_cert_file', None),
+                )
+            elif args.replica_count > 0:
+                # Create a standalone replication group
+                create_standalone_replication(
+                    servers,
+                    cluster_folder,
+                    args.tls,
+                )
+        except BaseException:
+            # Cleanup on failure.
+            stop_cluster(
+                args.host,
                 cluster_folder,
                 args.tls,
+                args.auth,
+                args.logfile,
+                keep_folder=True,
             )
+            logging.exception("Cluster creation failed.")
+            raise
+
         servers_str = ",".join(str(server) for server in servers)
         toc = time.perf_counter()
         logging.info(
@@ -1369,8 +1881,48 @@ def main():
         )
         print(f"CLUSTER_FOLDER={cluster_folder}")
         print(f"CLUSTER_NODES={servers_str}")
+        if args.unix_socket:
+            sockets = (node_unix_socket(cluster_folder, server.port) for server in servers)
+            print(f"UNIX_SOCKETS={','.join(sockets)}")
 
     elif args.action == "stop":
+        if getattr(args, "remote", None):
+            import re as _re
+            remote_ip = getattr(args, "remote_ip", None)
+            if remote_ip:
+                if not _re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', remote_ip):
+                    parser.error(f"--remote-ip must be a valid IPv4 address, got: {remote_ip!r}")
+            # Validate cluster_folder and prefix to prevent shell injection
+            # in the SSM command string (runs as root on the Linux EC2).
+            _path_safe = _re.compile(r'^[a-zA-Z0-9/_.-]+$')
+            if args.cluster_folder and not _path_safe.fullmatch(args.cluster_folder):
+                parser.error(f"--cluster-folder contains invalid characters: {args.cluster_folder!r}")
+            if getattr(args, 'prefix', None) and not _path_safe.fullmatch(args.prefix):
+                parser.error(f"--prefix contains invalid characters: {args.prefix!r}")
+            cmd_parts = [
+                "python3",
+                "/home/ssm-user/glide/cluster_manager.py",
+                "--loglevel",
+                args.log,
+                "stop",
+            ]
+            if args.cluster_folder:
+                cmd_parts += ["--cluster-folder", args.cluster_folder]
+            if getattr(args, "prefix", None):
+                cmd_parts += ["--prefix", args.prefix]
+            if getattr(args, "keep_folder", False):
+                cmd_parts.append("--keep-folder")
+            if getattr(args, "tls", False):
+                cmd_parts.append("--tls")
+            if getattr(args, "auth", None):
+                import shlex as _shlex
+                cmd_parts += ["--auth", _shlex.quote(str(args.auth))]
+            remote_cmd = "GLIDE_HOME_DIR=/home/ssm-user/glide CLUSTERS_FOLDER=/home/ssm-user/glide/clusters " + " ".join(cmd_parts)
+            output = run_remote_command(
+                args.remote, remote_cmd, args.remote_region, timeout_seconds=120
+            )
+            print(output)
+            sys.exit(0)
         if args.cluster_folder and args.prefix:
             raise parser.error(
                 "--cluster-folder cannot be passed together with --prefix"
@@ -1398,6 +1950,32 @@ def main():
         )
         toc = time.perf_counter()
         logging.info(f"Cluster stopped in {toc - tic:0.4f} seconds")
+
+    elif args.action == "provision-ec2":
+        if not args.ami_id:
+            parser.error("--ami-id or EC2_AMI_ID env var is required")
+        if not args.subnet_id:
+            parser.error("--subnet-id or EC2_SUBNET_ID env var is required")
+        if not args.security_group_id:
+            parser.error("--security-group-id or EC2_SECURITY_GROUP env var is required")
+        if not args.instance_profile:
+            parser.error(
+                "--instance-profile or EC2_INSTANCE_PROFILE env var is required"
+            )
+        provision_ec2(
+            ami_id=args.ami_id,
+            instance_type=args.instance_type,
+            subnet_id=args.subnet_id,
+            security_group_id=args.security_group_id,
+            instance_profile=args.instance_profile,
+            region=args.region,
+        )
+
+    elif args.action == "teardown-ec2":
+        teardown_ec2(
+            instance_id=args.instance_id,
+            region=args.region,
+        )
 
 
 if __name__ == "__main__":

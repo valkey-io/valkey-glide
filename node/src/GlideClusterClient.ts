@@ -19,6 +19,7 @@ import {
     PubSubMsg,
     convertGlideRecordToRecord,
     isGlideRecord,
+    restoreErrorPrototype,
 } from "./BaseClient";
 import { RequestError } from "./Errors";
 import { ClusterBatch } from "./Batch";
@@ -94,6 +95,7 @@ import {
     createUnWatch,
     parseClientTrackingInfoResponse,
 } from "./Commands";
+import { setScopeConnectionRequest } from "./ScopeInternal";
 
 /**
  * Constant representing all sharded channels.
@@ -160,7 +162,7 @@ export namespace GlideClusterClientConfiguration {
         Pattern = 1,
 
         /**
-         * Use sharded pubsub. Available since Valkey version 7.0.
+         * Use sharded pubsub. Available since Valkey 7.0.0.
          */
         Sharded = 2,
     }
@@ -198,7 +200,7 @@ export namespace GlideClusterClientConfiguration {
  * The subscriptions are organized by channel mode:
  * - {@link GlideClusterClientConfiguration.PubSubChannelModes.Exact | Exact}: Exact channel names
  * - {@link GlideClusterClientConfiguration.PubSubChannelModes.Pattern | Pattern}: Channel patterns using glob-style matching
- * - {@link GlideClusterClientConfiguration.PubSubChannelModes.Sharded | Sharded}: Sharded channels (available since Valkey 7.0)
+ * - {@link GlideClusterClientConfiguration.PubSubChannelModes.Sharded | Sharded}: Sharded channels (available since Valkey 7.0.0)
  *
  * @example
  * ```typescript
@@ -246,7 +248,7 @@ export interface ClusterPubSubState {
  *   - `{ duration_in_sec: number }`: Manually configure the interval for periodic checks.
  * - **Client-Side Caching**: Use `clientSideCache` (inherited from BaseClientConfiguration) to enable local caching for improved performance.
  * - **Pub/Sub Subscriptions**: Predefine Pub/Sub channels and patterns to subscribe to upon connection establishment.
- *   - Supports exact channels, patterns, and sharded channels (available since Valkey version 7.0).
+ *   - Supports exact channels, patterns, and sharded channels (available since Valkey 7.0.0).
  *
  * @example
  * ```typescript
@@ -288,6 +290,34 @@ export type GlideClusterClientConfiguration = BaseClientConfiguration & {
      * Set to 0 to disable the recovery queue and use fail-fast behavior.
      */
     recoveryRequestsQueueSize?: number;
+
+    /**
+     * Routes `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot so that queries are
+     * spread across the shards of a cluster, instead of always going to the shard that owns the
+     * index slot.
+     *
+     * - **Default**: `false` – search commands use the default index-slot routing.
+     *
+     * @remarks
+     * Queries sent with `WITHCURSOR` or `LOCALONLY` are not affected and keep their default
+     * routing. Only the slot changes; the configured `readFrom` strategy still picks the node
+     * within that shard.
+     *
+     * Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be
+     * running on **every** shard. Without it, queries fail with an `Index not found` error on
+     * shards that do not hold the index, or, when the index exists on every primary, return only
+     * the documents of the shard they reach.
+     *
+     * @example
+     * ```typescript
+     * const client = await GlideClusterClient.createClient({
+     *   addresses: [{ host: "localhost", port: 6379 }],
+     *   searchCoordinator: true
+     * });
+     * client.close();
+     * ```
+     */
+    searchCoordinator?: boolean;
 
     /**
      * PubSub subscriptions to be used for the client.
@@ -669,6 +699,7 @@ export class GlideClusterClient extends BaseClient {
     ): connection_request.IConnectionRequest {
         const configuration = super.createClientRequest(options);
         configuration.clusterModeEnabled = true;
+        configuration.searchCoordinator = options.searchCoordinator ?? false;
 
         // "enabledDefaultConfigs" is the default configuration and doesn't need setting
         if (
@@ -754,7 +785,7 @@ export class GlideClusterClient extends BaseClient {
      *     numberOfRetries: 5,
      *     factor: 1000,
      *     exponentBase: 2,
-     *     jitter: 20,
+     *     jitterPercent: 20,
      *   },
      * });
      * ```
@@ -774,8 +805,58 @@ export class GlideClusterClient extends BaseClient {
     ): Promise<GlideClusterClient> {
         return await super.createClientInternal(
             options,
-            (options?: GlideClusterClientConfiguration) =>
+            (options: GlideClusterClientConfiguration) =>
                 new GlideClusterClient(options),
+        );
+    }
+
+    /**
+     * Acquire a pool client by ID and wrap it as a GlideClusterClient.
+     *
+     * Called by {@link ClientPool} after a successful `poolTryAcquire` or
+     * `poolAcquireBlocking`. Spins up a fresh worker thread for the
+     * already-connected pool client and returns a fully operational instance.
+     *
+     * @internal - intended for use by ClientPool only.
+     */
+    public static async fromPoolClientId(
+        clientId: number,
+        options: GlideClusterClientConfiguration,
+        connectionRequestBytes: Uint8Array,
+    ): Promise<GlideClusterClient> {
+        const { poolBuildHandle } = await import("../build-ts/native");
+        // Create the client instance whose handleResponsesAvailable will be stored
+        // as the Rust TSFN wake callback. The same instance must be the one that
+        // receives the handle — arrow functions bind `this` at construction, so
+        // the callback and the client handle MUST live on the same object.
+        const client = new GlideClusterClient(options);
+        const handle = await poolBuildHandle(
+            clientId,
+            (client as unknown as { handleResponsesAvailable: () => void })
+                .handleResponsesAvailable,
+        );
+        // Inject the handle into the SAME instance whose callback was registered.
+        (client as unknown as { clientHandle: typeof handle }).clientHandle =
+            handle;
+        // The client never runs connectToServer, so give it the pool's
+        // connection request for scopedConnection().
+        setScopeConnectionRequest(client, connectionRequestBytes);
+        return client;
+    }
+
+    /**
+     * @internal
+     * Serialise a {@link GlideClusterClientConfiguration} into the protobuf
+     * bytes used by the pool Rust APIs.  Does not open a network connection.
+     */
+    public static serializeConfig(options: GlideClusterClientConfiguration): {
+        bytes: Uint8Array;
+        resolverKey: string | undefined;
+    } {
+        return super.serializeConnectionRequest(
+            options,
+            (opts: GlideClusterClientConfiguration) =>
+                new GlideClusterClient(opts),
         );
     }
 
@@ -863,6 +944,10 @@ export class GlideClusterClient extends BaseClient {
      * The same key may be returned in multiple scan iterations.
      * The API does not accept `route` as it go through all slots in the cluster.
      *
+     * Each iteration is bounded by the client's `requestTimeout`. After a timeout, retry with the
+     * same cursor to resume. If an iteration keeps timing out, use a smaller `count` or a longer
+     * `requestTimeout`.
+     *
      * @see {@link https://valkey.io/commands/scan/ | valkey.io} for more details.
      *
      * @param cursor - The cursor object that wraps the scan state.
@@ -912,6 +997,19 @@ export class GlideClusterClient extends BaseClient {
         cursor: ClusterScanCursor,
         options?: ClusterScanOptions & DecoderOption,
     ): Promise<[ClusterScanCursor, GlideString[]]> {
+        if (typeof cursor?.getCursor !== "function") {
+            const cursorType =
+                cursor === null
+                    ? "null"
+                    : Array.isArray(cursor)
+                      ? "array"
+                      : typeof cursor;
+            throw new RequestError(
+                `Invalid cursor parameter: expected instance of ClusterScanCursor, received ${cursorType}. ` +
+                    `Use 'new ClusterScanCursor()' to start a cluster scan.`,
+            );
+        }
+
         return this.createClusterScanPromise(cursor, options);
     }
 
@@ -1065,6 +1163,7 @@ export class GlideClusterClient extends BaseClient {
      * Starting from server version 7, command supports multiple section arguments.
      *
      * @see {@link https://valkey.io/commands/info/|valkey.io} for details.
+     * @see {@link infoWithPartialResults} for each node's reply or error.
      *
      * @param options - (Optional) Additional parameters:
      * - (Optional) `sections`: a list of {@link InfoOptions} values specifying which sections of information to retrieve.
@@ -1088,6 +1187,49 @@ export class GlideClusterClient extends BaseClient {
             createInfo(options?.sections),
             { decoder: Decoder.String, ...options },
         ).then((res) => convertClusterGlideRecord(res, false, options?.route));
+    }
+
+    /**
+     * Gets information and statistics about the server from all primaries (the default) or all nodes.
+     * Any other route rejects with a {@link RequestError}.
+     *
+     * @see {@link https://valkey.io/commands/info/|valkey.io} for details.
+     *
+     * @param options - (Optional) `sections` to retrieve and `route`: `"allPrimaries"` or `"allNodes"`.
+     * @returns A map from each node address to its reply, or to its error. Each target node maps to its reply, or to
+     *     its error if it fails or does not answer before the request timeout. If every connected node fails, you still
+     *     get the map, with an error in every entry. The call itself fails when the client has no connection to any
+     *     target node, or when the client is too busy to return the map within the request timeout plus a small margin.
+     */
+    public async infoWithPartialResults(options?: {
+        sections?: InfoOptions[];
+        route?: "allPrimaries" | "allNodes";
+    }): Promise<Record<string, string | RequestError>> {
+        const route: unknown = options?.route;
+
+        // Plain JavaScript can pass any route.
+        if (
+            route !== undefined &&
+            route !== "allPrimaries" &&
+            route !== "allNodes"
+        ) {
+            throw new RequestError(
+                'infoWithPartialResults needs a multi-node route: "allPrimaries" or "allNodes"',
+            );
+        }
+
+        const res = await this.createWritePromise<
+            GlideRecord<string | RequestError>
+        >(
+            createInfo(options?.sections),
+            { decoder: Decoder.String, route: options?.route },
+            false,
+            false,
+            true,
+        );
+        const result = convertGlideRecordToRecord(res);
+        Object.values(result).forEach(restoreErrorPrototype);
+        return result;
     }
 
     /**
@@ -1423,7 +1565,7 @@ export class GlideClusterClient extends BaseClient {
      * The command will be routed to a random node, unless `route` is provided.
      *
      * @see {@link https://valkey.io/commands/fcall/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param func - The function name.
      * @param args - A list of `function` arguments and it should not represent names of keys.
@@ -1453,7 +1595,7 @@ export class GlideClusterClient extends BaseClient {
      * The command will be routed to a random node, unless `route` is provided.
      *
      * @see {@link https://valkey.io/commands/fcall/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param func - The function name.
      * @param args - A list of `function` arguments and it should not represent names of keys.
@@ -1482,7 +1624,7 @@ export class GlideClusterClient extends BaseClient {
      * Deletes a library and all its functions.
      *
      * @see {@link https://valkey.io/commands/function-delete/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param libraryCode - The library name to delete.
      * @param route - (Optional) The command will be routed to all primary node, unless `route` is provided, in which
@@ -1509,7 +1651,7 @@ export class GlideClusterClient extends BaseClient {
      * Loads a library to Valkey.
      *
      * @see {@link https://valkey.io/commands/function-load/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param libraryCode - The source code that implements the library.
      * @param options - (Optional) Additional parameters:
@@ -1543,7 +1685,7 @@ export class GlideClusterClient extends BaseClient {
      * Deletes all function libraries.
      *
      * @see {@link https://valkey.io/commands/function-flush/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param options - (Optional) Additional parameters:
      * - (Optional) `mode`: the flushing mode, could be either {@link FlushMode.SYNC} or {@link FlushMode.ASYNC}.
@@ -1573,7 +1715,7 @@ export class GlideClusterClient extends BaseClient {
      * The command will be routed to a random node, unless `route` is provided.
      *
      * @see {@link https://valkey.io/commands/function-list/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param options - (Optional) See {@link FunctionListOptions}, {@link DecoderOption}, and {@link RouteOption}.
      * @returns Info about all or selected libraries and their functions in {@link FunctionListResponse} format.
@@ -1624,7 +1766,7 @@ export class GlideClusterClient extends BaseClient {
      * The command will be routed to all nodes, unless `route` is provided.
      *
      * @see {@link https://valkey.io/commands/function-stats/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param options - (Optional) See {@link DecoderOption} and {@link RouteOption}.
      * @returns A `Record` with two keys:
@@ -1684,7 +1826,7 @@ export class GlideClusterClient extends BaseClient {
      * `FUNCTION KILL` terminates read-only functions only.
      *
      * @see {@link https://valkey.io/commands/function-kill/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param options - (Optional) See {@link RouteOption}.
      * @returns `"OK"` if function is terminated. Otherwise, throws an error.
@@ -1705,7 +1847,7 @@ export class GlideClusterClient extends BaseClient {
      * Returns the serialized payload of all loaded libraries.
      *
      * @see {@link https://valkey.io/commands/function-dump/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param options - (Optional) See {@link RouteOption}.
      * @returns The serialized payload of all loaded libraries.
@@ -1729,7 +1871,7 @@ export class GlideClusterClient extends BaseClient {
      * Restores libraries from the serialized payload returned by {@link functionDump}.
      *
      * @see {@link https://valkey.io/commands/function-restore/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param payload - The serialized data from {@link functionDump}.
      * @param options - (Optional) Additional parameters:
@@ -1841,7 +1983,7 @@ export class GlideClusterClient extends BaseClient {
      *
      * @param message - Message to publish.
      * @param channel - Channel to publish the message on.
-     * @param sharded - Use sharded pubsub mode. Available since Valkey version 7.0.
+     * @param sharded - Use sharded pubsub mode. Available since Valkey 7.0.0.
      * @returns -  Number of subscriptions in primary node that received the message.
      *
      * @example
@@ -2136,7 +2278,7 @@ export class GlideClusterClient extends BaseClient {
      *
      * @see {@link https://valkey.io/commands/bgsave/|valkey.io} for more details.
      *
-     * @since Valkey 8.1
+     * @since Valkey 8.1.0.
      *
      * @param options - (Optional) See {@link RouteOption}.
      * @returns A non-empty status string.
@@ -2417,7 +2559,7 @@ export class GlideClusterClient extends BaseClient {
     /**
      * Subscribes the client to the specified sharded channels (non-blocking).
      * Returns immediately without waiting for subscription confirmation.
-     * Available since Valkey 7.0.
+     * Available since Valkey 7.0.0.
      *
      * @see {@link https://valkey.io/commands/ssubscribe/|valkey.io} for details.
      *
@@ -2444,7 +2586,7 @@ export class GlideClusterClient extends BaseClient {
     /**
      * Subscribes the client to the specified sharded channels (blocking).
      * Waits for subscription confirmation or until timeout.
-     * Available since Valkey 7.0.
+     * Available since Valkey 7.0.0.
      *
      * @see {@link https://valkey.io/commands/ssubscribe/|valkey.io} for details.
      *
@@ -2476,7 +2618,7 @@ export class GlideClusterClient extends BaseClient {
     /**
      * Unsubscribes the client from the specified sharded channels (non-blocking).
      * Pass null or ALL_CHANNELS to unsubscribe from all sharded channels.
-     * Available since Valkey 7.0.
+     * Available since Valkey 7.0.0.
      *
      * @see {@link https://valkey.io/commands/sunsubscribe/|valkey.io} for details.
      *
@@ -2505,7 +2647,7 @@ export class GlideClusterClient extends BaseClient {
     /**
      * Unsubscribes the client from the specified sharded channels (blocking).
      * Pass null or ALL_CHANNELS to unsubscribe from all sharded channels.
-     * Available since Valkey 7.0.
+     * Available since Valkey 7.0.0.
      *
      * @see {@link https://valkey.io/commands/sunsubscribe/|valkey.io} for details.
      *

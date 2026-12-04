@@ -1,21 +1,27 @@
 [package]
-name = "redis"
-version = "0.25.2"
-keywords = ["redis", "database"]
-description = "Redis driver for Rust."
-homepage = "https://github.com/redis-rs/redis-rs"
-repository = "https://github.com/redis-rs/redis-rs"
-documentation = "https://docs.rs/redis"
+name = "glide-core-engine"
+version = "0.2.0"
+
+# About
+description = "Core engine for Valkey GLIDE. This crate isn't intended to be used directly."
+authors = ["Valkey GLIDE Maintainers"]
 license = "BSD-3-Clause"
-edition = "2021"
+
+# References
+homepage = "https://valkey.io/valkey-glide/"
+repository = "https://github.com/valkey-io/valkey-glide"
+
+# Build
+# TODO #7175: Align rust-version and edition with the Rust client.
 rust-version = "1.71"
-readme = "../README.md"
+edition = "2021"
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
+name = "redis"
 bench = false
 
 [lints.clippy]
@@ -25,6 +31,11 @@ await_holding_lock = "deny"
 mutex_atomic = "warn"
 
 [dependencies]
+
+# GLIDE dependencies
+glide-logger = { path = "../../../glide-logger", version = "0.1.1" }
+glide-telemetry = { path = "../../../glide-telemetry", version = "0.1.1" }
+
 # These two are generally really common simple dependencies so it does not seem
 # much of a point to optimize these, but these could in theory be removed for
 # an indirection through std::Formatter.
@@ -80,12 +91,11 @@ num-bigint = "0.4"
 
 tracing = "0.1"
 
-telemetrylib = { path = "../../telemetry" }
-
-logger_core = { path = "../../../logger_core" }
-
 lazy_static = "1"
 lru = "0.18.0"
+
+# Only needed for RDMA
+glide-rdma = { path = "../../../glide-rdma", version = "0.2.0", optional = true }
 
 [features]
 default = [
@@ -111,6 +121,7 @@ aio = [
     "dispose",
 ]
 cluster = ["crc16", "rand"]
+rdma = ["dep:glide-rdma", "glide-rdma/libfabric"]
 tls-rustls-insecure = []
 tokio-comp = ["aio", "tokio/net", "tokio-retry2"]
 tokio-rustls-comp = ["tokio-comp"]

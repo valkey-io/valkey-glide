@@ -1,56 +1,69 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 //! String commands. Mirrors Python's string command surface.
 
-use crate::error::Result;
+use crate::ValkeyResult;
+use crate::cmd::cmd;
 use crate::executor::CommandExecutor;
+use crate::value::FromValkeyValue;
+use crate::value::ValkeyValue;
+use crate::write::ToValkeyArgs;
 use async_trait::async_trait;
 use bytes::Bytes;
-use redis::{Cmd, ToRedisArgs};
 
 /// String commands (`GET`, `SET`, `APPEND`, `INCR`, ...).
 #[async_trait]
 pub trait StringCommands: CommandExecutor {
     /// Longest common subsequence length between two keys (`LCS ... LEN`).
-    async fn lcs_len<K1: ToRedisArgs + Send, K2: ToRedisArgs + Send>(
+    async fn lcs_len<K1: ToValkeyArgs + Send, K2: ToValkeyArgs + Send>(
         &self,
         key1: K1,
         key2: K2,
-    ) -> Result<i64> {
-        let mut cmd = Cmd::new();
-        cmd.arg("LCS").arg(key1).arg(key2).arg("LEN");
-        crate::value::to_i64(self.execute_command(cmd, None).await?)
+    ) -> ValkeyResult<i64> {
+        let cmd = cmd("LCS").with_arg(key1).with_arg(key2).with_arg("LEN");
+        i64::from_owned_valkey_value(self.execute_command(cmd, None).await?)
     }
 
     /// Get the longest common subsequence of two keys (`LCS`).
-    async fn lcs<K1: ToRedisArgs + Send, K2: ToRedisArgs + Send>(
+    async fn lcs<K1: ToValkeyArgs + Send, K2: ToValkeyArgs + Send>(
         &self,
         key1: K1,
         key2: K2,
-    ) -> Result<Bytes> {
-        let mut cmd = Cmd::new();
-        cmd.arg("LCS").arg(key1).arg(key2);
-        crate::value::to_bytes(self.execute_command(cmd, None).await?)
+    ) -> ValkeyResult<Bytes> {
+        let cmd = cmd("LCS").with_arg(key1).with_arg(key2);
+        Bytes::from_owned_valkey_value(self.execute_command(cmd, None).await?)
     }
 
     /// Get the LCS match positions between two keys (`LCS ... IDX`). Returns the
     /// raw structured reply (a map of `matches`/`len`). Pass `min_match_len` to
     /// filter short matches, and `with_match_len` to include per-match lengths.
-    async fn lcs_idx<K1: ToRedisArgs + Send, K2: ToRedisArgs + Send>(
+    async fn lcs_idx<K1: ToValkeyArgs + Send, K2: ToValkeyArgs + Send>(
         &self,
         key1: K1,
         key2: K2,
         min_match_len: Option<i64>,
         with_match_len: bool,
-    ) -> Result<redis::Value> {
-        let mut cmd = Cmd::new();
-        cmd.arg("LCS").arg(key1).arg(key2).arg("IDX");
-        if let Some(m) = min_match_len {
-            cmd.arg("MINMATCHLEN").arg(m);
-        }
-        if with_match_len {
-            cmd.arg("WITHMATCHLEN");
-        }
+    ) -> ValkeyResult<ValkeyValue> {
+        let cmd = cmd("LCS")
+            .with_arg(key1)
+            .with_arg(key2)
+            .with_arg("IDX")
+            .with_arg(min_match_len.map(|m| ("MINMATCHLEN", m)))
+            .with_arg(with_match_len.then_some("WITHMATCHLEN"));
         self.execute_command(cmd, None).await
+    }
+
+    /// Deletes `key` if its value equals `value` (`DELIFEQ`).
+    ///
+    /// Since Valkey 9.0.0.
+    ///
+    /// Returns `true` if `key` was deleted, `false` otherwise.
+    async fn del_if_eq<K: ToValkeyArgs + Send, V: ToValkeyArgs + Send>(
+        &self,
+        key: K,
+        value: V,
+    ) -> ValkeyResult<bool> {
+        let cmd = cmd("DELIFEQ").with_arg(key).with_arg(value);
+        bool::from_owned_valkey_value(self.execute_command(cmd, None).await?)
     }
 }
 

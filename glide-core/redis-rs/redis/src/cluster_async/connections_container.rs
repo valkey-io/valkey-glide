@@ -4,12 +4,12 @@ use crate::cluster_slotmap::{ReadFromReplicaStrategy, SlotMap, SlotMapValue};
 use crate::cluster_topology::TopologyHash;
 use dashmap::DashMap;
 use futures::FutureExt;
+use glide_telemetry::Telemetry;
 use rand::seq::IteratorRandom;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use telemetrylib::Telemetry;
 
 use tracing::debug;
 
@@ -125,6 +125,9 @@ pub(crate) enum ConnectionType {
     PreferManagement,
 }
 
+/// Keys are logical addresses that are ready to dial. Raw configured seeds
+/// must be prepared before insertion; OS socket keys are used only when no
+/// AddressResolver is configured.
 pub(crate) struct ConnectionsMap<Connection>(pub(crate) DashMap<String, ClusterNode<Connection>>);
 
 impl<Connection> std::fmt::Display for ConnectionsMap<Connection> {
@@ -230,20 +233,35 @@ impl RefreshTaskStatus {
 // - `status`: The current state of the refresh task.
 #[derive(Debug)]
 pub(crate) struct RefreshTaskState {
+    // Unique identity for this refresh task generation.
+    pub identity: Arc<()>,
     // Handle to the background reconnection task.
     pub handle: JoinHandle<()>,
     // Current status of the refresh task.
     pub status: RefreshTaskStatus,
+    // Whether the task holds the existing connection and may keep it if it passes a health check.
+    pub may_keep_existing_conn: bool,
 }
 
 impl RefreshTaskState {
     // Creates a new `RefreshTaskState` with a `Reconnecting` status.
-    pub fn new(handle: JoinHandle<()>, notifier: RefreshTaskNotifier) -> Self {
+    pub fn new(
+        handle: JoinHandle<()>,
+        notifier: RefreshTaskNotifier,
+        identity: Arc<()>,
+        may_keep_existing_conn: bool,
+    ) -> Self {
         debug!("RefreshTaskState: Creating a new instance with a Reconnecting state.");
         RefreshTaskState {
+            identity,
             handle,
             status: RefreshTaskStatus::with_notifier(notifier),
+            may_keep_existing_conn,
         }
+    }
+
+    pub fn is_same_generation(&self, identity: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.identity, identity)
     }
 }
 
@@ -621,6 +639,25 @@ where
         }
     }
 
+    /// Whether looking `route` up may read and advance a slot's round-robin node index
+    /// (`last_used_node_index`), i.e. whether `lookup_route` may pick one of several nodes.
+    /// Only primary-only lookups return `false`. Conservative: a slot without replicas returns
+    /// `true` here although its lookup never rotates.
+    ///
+    /// The round-robin index is advanced with a single optimistic compare-exchange, which is
+    /// exact only while one task makes all lookups (the cluster event loop). Callers that look
+    /// routes up concurrently from many tasks use this to leave rotating lookups to that task.
+    pub(crate) fn route_uses_node_rotation(&self, route: &Route) -> bool {
+        match route.slot_addr() {
+            SlotAddr::Master => false,
+            SlotAddr::ReplicaOptional => !matches!(
+                self.read_from_replica_strategy,
+                ReadFromReplicaStrategy::AlwaysFromPrimary
+            ),
+            SlotAddr::ReplicaRequired => true,
+        }
+    }
+
     pub(crate) fn connection_for_route(
         &self,
         route: &Route,
@@ -685,23 +722,27 @@ where
     // - The reconnect task is in `ReconnectingTooLong` state, with a debug log for clarity.
     pub(crate) fn notifier_for_route(&self, route: &Route) -> Option<Arc<Notify>> {
         let address = self.address_for_route(route)?;
+        self.notifier_for_address(&address)
+    }
 
+    // Returns the notifier of the refresh task in progress for `address`, if any.
+    pub(crate) fn notifier_for_address(&self, address: &str) -> Option<Arc<Notify>> {
         if let Some(task_state) = self
             .refresh_conn_state
             .refresh_address_in_progress
-            .get(&address)
+            .get(address)
         {
             match &task_state.status {
                 RefreshTaskStatus::Reconnecting(notifier) => {
                     debug!(
-                        "notifier_for_route: Found reconnect notifier for address: {}",
+                        "notifier_for_address: Found reconnect notifier for address: {}",
                         address
                     );
                     Some(notifier.get_notifier())
                 }
                 RefreshTaskStatus::ReconnectingTooLong => {
                     debug!(
-                        "notifier_for_route: Address {} is in ReconnectingTooLong state. No notifier will be returned.",
+                        "notifier_for_address: Address {} is in ReconnectingTooLong state. No notifier will be returned.",
                         address
                     );
                     None
@@ -709,7 +750,7 @@ where
             }
         } else {
             debug!(
-                "notifier_for_route: No refresh task exists for address: {}. No notifier will be returned.",
+                "notifier_for_address: No refresh task exists for address: {}. No notifier will be returned.",
                 address
             );
             None
@@ -732,6 +773,49 @@ where
             .addresses_for_all_primaries()
             .into_iter()
             .flat_map(|addr| self.connection_for_address(&addr))
+    }
+
+    /// The connections of all nodes (only primaries if `primaries_only`), and
+    /// the slot-map nodes among them with no connection, which
+    /// `all_node_connections` and `all_primary_connections` skip. Each address
+    /// is in exactly one of the two, even while nodes connect or leave.
+    pub(crate) fn connections_and_unconnected_nodes(
+        &self,
+        primaries_only: bool,
+    ) -> (Vec<ConnectionAndAddress<Connection>>, Vec<String>) {
+        // All nodes also covers connected nodes the slot map does not list.
+        let (connections, nodes): (Vec<_>, _) = if primaries_only {
+            let nodes = self.slot_map.addresses_for_all_primaries();
+            let connections = nodes
+                .iter()
+                .filter_map(|address| self.connection_for_address(address))
+                .collect();
+            (connections, nodes)
+        } else {
+            let connections = self.all_node_connections().collect();
+            (connections, self.slot_map.all_node_addresses())
+        };
+        let connected: HashSet<&str> = connections
+            .iter()
+            .map(|(address, _)| address.as_str())
+            .collect();
+        let unconnected = nodes
+            .into_iter()
+            .filter(|address| !connected.contains(address.as_str()))
+            .map(|address| address.to_string())
+            .collect();
+        (connections, unconnected)
+    }
+
+    /// Takes over the reconnect tasks of slot-map nodes that have no connection here, so a
+    /// node that is still down is reconnected when it comes back. The other tasks are
+    /// dropped, which aborts them.
+    pub(crate) fn adopt_reconnect_tasks(&mut self, mut tasks: HashMap<String, RefreshTaskState>) {
+        let slot_map_nodes = self.slot_map.all_node_addresses();
+        tasks.retain(|address, _| {
+            slot_map_nodes.contains(address) && !self.connection_map.contains_key(address)
+        });
+        self.refresh_conn_state.refresh_address_in_progress = tasks;
     }
 
     pub(crate) fn node_for_address(&self, address: &str) -> Option<ClusterNode<Connection>> {
@@ -846,6 +930,36 @@ mod tests {
     use crate::cluster_routing::Slot;
 
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_task_generation_identity_does_not_survive_clear_and_reinsert() {
+        let address = "node:6379".to_owned();
+        let old_token = Arc::new(());
+        let old_state = RefreshTaskState::new(
+            tokio::spawn(async {}),
+            RefreshTaskNotifier::new(),
+            old_token.clone(),
+            true,
+        );
+        let mut states = HashMap::new();
+        states.insert(address.clone(), old_state);
+
+        let new_token = Arc::new(());
+        states.clear();
+        states.insert(
+            address,
+            RefreshTaskState::new(
+                tokio::spawn(async {}),
+                RefreshTaskNotifier::new(),
+                new_token.clone(),
+                true,
+            ),
+        );
+
+        let current = states.values().next().unwrap();
+        assert!(!current.is_same_generation(&old_token));
+        assert!(current.is_same_generation(&new_token));
+    }
     impl<Connection> ClusterNode<Connection>
     where
         Connection: Clone,
@@ -1029,6 +1143,39 @@ mod tests {
 
     fn create_container() -> ConnectionsContainer<usize> {
         create_container_with_strategy(ReadFromReplicaStrategy::RoundRobin, false)
+    }
+
+    #[test]
+    fn route_uses_node_rotation_only_for_lookups_that_may_pick_a_replica() {
+        let route = |slot_addr| Route::new(1500, slot_addr);
+        let primary_only =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+        assert!(!primary_only.route_uses_node_rotation(&route(SlotAddr::Master)));
+        assert!(!primary_only.route_uses_node_rotation(&route(SlotAddr::ReplicaOptional)));
+        // An explicit replica route rotates over replicas even with AlwaysFromPrimary.
+        assert!(primary_only.route_uses_node_rotation(&route(SlotAddr::ReplicaRequired)));
+
+        for strategy in [
+            ReadFromReplicaStrategy::RoundRobin,
+            ReadFromReplicaStrategy::AllNodes,
+            ReadFromReplicaStrategy::AZAffinity("use-1a".to_owned()),
+            ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary("use-1a".to_owned()),
+            ReadFromReplicaStrategy::AZAffinityAllNodes("use-1a".to_owned()),
+        ] {
+            let container = create_container_with_strategy(strategy.clone(), false);
+            assert!(
+                !container.route_uses_node_rotation(&route(SlotAddr::Master)),
+                "{strategy:?}"
+            );
+            assert!(
+                container.route_uses_node_rotation(&route(SlotAddr::ReplicaOptional)),
+                "{strategy:?}"
+            );
+            assert!(
+                container.route_uses_node_rotation(&route(SlotAddr::ReplicaRequired)),
+                "{strategy:?}"
+            );
+        }
     }
 
     #[test]
@@ -1725,6 +1872,60 @@ mod tests {
         connections.sort();
 
         assert_eq!(vec![2, 3], connections);
+    }
+
+    #[tokio::test]
+    async fn adopt_reconnect_tasks_keeps_only_unconnected_slot_map_nodes() {
+        let mut container = create_container();
+        remove_nodes(&container, &["primary1"]);
+        let task = || {
+            RefreshTaskState::new(
+                tokio::spawn(futures::future::pending()),
+                RefreshTaskNotifier::new(),
+                Arc::new(()),
+                false,
+            )
+        };
+
+        container.adopt_reconnect_tasks(HashMap::from([
+            // In the slot map with no connection: kept.
+            ("primary1".to_owned(), task()),
+            // Connected: dropped.
+            ("primary2".to_owned(), task()),
+            // Not in the slot map: dropped.
+            ("removed".to_owned(), task()),
+        ]));
+
+        let kept: Vec<_> = container
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .keys()
+            .collect();
+        assert_eq!(kept, vec!["primary1"]);
+    }
+
+    #[test]
+    fn connections_and_unconnected_nodes_split_slot_map_nodes() {
+        let container = create_container();
+        let (connections, unconnected) = container.connections_and_unconnected_nodes(true);
+        assert_eq!(connections.len(), 3);
+        assert!(unconnected.is_empty());
+
+        remove_nodes(&container, &["primary1", "replica3-1"]);
+
+        let (connections, unconnected) = container.connections_and_unconnected_nodes(true);
+        let mut connected: Vec<_> = connections
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        connected.sort();
+        assert_eq!(connected, vec!["primary2", "primary3"]);
+        assert_eq!(unconnected, vec!["primary1"]);
+
+        let (connections, mut unconnected) = container.connections_and_unconnected_nodes(false);
+        unconnected.sort();
+        assert_eq!(connections.len(), 4);
+        assert_eq!(unconnected, vec!["primary1", "replica3-1"]);
     }
 
     #[test]

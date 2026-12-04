@@ -46,7 +46,8 @@ Installs platform-specific dependencies for valkey-glide builds. This is the pri
 | Name | Required | Default | Description |
 |------|----------|---------|-------------|
 | `os` | Yes | - | The current operating system (e.g., `ubuntu`, `macos`, `windows`, `amazon-linux`) |
-| `target` | No | `x86_64-unknown-linux-gnu` | Rust target toolchain (e.g., `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) |
+| `rust-toolchain` | No | `stable` | Rust toolchain to install (e.g., `1.88.0`, `stable`) |
+| `target` | No | `x86_64-unknown-linux-gnu` | Build target (e.g., `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) |
 | `engine-version` | No | `''` | Valkey engine version to install (optional) |
 | `language` | No | - | The language being built (optional, for language-specific setup) |
 | `github-token` | Yes | - | GitHub token for API access (typically `${{ secrets.GITHUB_TOKEN }}`) |
@@ -54,9 +55,8 @@ Installs platform-specific dependencies for valkey-glide builds. This is the pri
 #### Behavior
 
 - **Ubuntu/Debian:** Installs `git`, `gcc`, `pkg-config`, `openssl`, `libssl-dev` via `apt`
-- **macOS:** Installs `openssl`, `coreutils` via `brew`
 - **Amazon Linux:** Installs `gcc`, `pkgconfig`, `openssl`, `openssl-devel`, and other build tools via `yum`
-- **Alpine/MUSL:** Installs `protobuf-dev`, `musl-dev`, `make`, `gcc`, and Rust via `apk`
+- **Alpine/MUSL:** Installs `protobuf-dev`, `musl-dev`, `make`, `gcc`, `openssl`, `openssl-dev`, and Rust via `apk`
 - **Windows:** Sets up WSL with Ubuntu 22.04 and Python
 - **Windows ARM64:** Skips Valkey server installation (platform limitation)
 
@@ -64,7 +64,7 @@ Installs platform-specific dependencies for valkey-glide builds. This is the pri
 
 ### install-engine
 
-Installs and caches a specific Valkey server version for testing. Uses intelligent caching based on version, git SHA, and target platform.
+Installs and caches a specific Valkey server version for testing. Caching is based on the source version, the target platform, and the runner image.
 
 **Location:** `.github/actions/install-engine/action.yml`
 
@@ -77,8 +77,10 @@ Installs and caches a specific Valkey server version for testing. Uses intellige
 
 #### Behavior
 
-- Computes a cache key from version, git SHA, and target
+- Computes a cache key from the source version, the target, the runner image, and (on macOS and Alpine) the TLS library
 - Restores from cache if available, otherwise builds from source
+- On macOS, builds against Homebrew `openssl@3` (installing it if missing)
+- Rebuilds from source when a restored binary cannot run on the current image
 - Creates backward-compatible symlinks (`redis-*` → `valkey-*`)
 - Adds binaries to `PATH`
 - Uses WSL shell on Windows, bash on other platforms
@@ -86,10 +88,12 @@ Installs and caches a specific Valkey server version for testing. Uses intellige
 #### Cache Key Format
 
 ```
-valkey-{version}-{target}
+valkey-{version}-{target}-{image}[-{tls}]
 ```
 
-Example: `valkey-9.0-x86_64-unknown-linux-gnu`
+`{tls}` is `openssl3` on macOS and `openssl` on Alpine; other platforms have no suffix.
+
+Examples: `valkey-9.0.6-x86_64-unknown-linux-gnu-ubuntu24.04-x86_64`, `valkey-9.0.7-aarch64-apple-darwin-macos15-arm64-openssl3`
 
 #### Example Usage
 
@@ -128,6 +132,13 @@ Starts standalone and cluster Valkey servers with modules (Search, JSON, Bloom, 
 |------|----------|---------|-------------|
 | `engine-version` | Yes | - | Valkey engine version (e.g., `9.1`) |
 | `cluster-port-start` | No | `8001` | Starting port for cluster nodes (uses 6 consecutive ports) |
+| `image` | No | pinned `valkey/valkey-bundle` tag | Override the Docker image tag; leave unset unless reproducing against a different module version |
+
+#### Environment Variables Read
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SEARCH_MODULE_ARGS` | empty | Extra arguments appended to the Search module's `loadmodule` line on the standalone server and every cluster node, for example `--emulate-release 1.3.0`. Use the bare config name (`emulate-release`), not `search.emulate-release`. Set it in the `env:` of the step that uses this action. |
 
 #### Outputs
 
@@ -146,9 +157,10 @@ Starts standalone and cluster Valkey servers with modules (Search, JSON, Bloom, 
 #### Behavior
 
 - Pulls `valkey/valkey-bundle:9.1.3` Docker image
-- Starts a standalone Valkey server with modules on the configured port
+- Starts a standalone Valkey server with modules on port 6389, bound to loopback
 - Starts a 6-node Valkey cluster (3 primaries, 3 replicas) on consecutive ports
 - Waits for all servers to be ready (PING returns PONG)
+- Fails if any node is missing the `search`, `json`, `bf` or `ldap` module
 - Fails with container logs if servers don't start within 15 seconds
 
 #### Example Usage
@@ -201,7 +213,7 @@ jobs:
 
 ### install-rust
 
-Installs the Rust stable toolchain with rustfmt and clippy components.
+Installs a Rust toolchain with rustfmt and clippy components.
 
 **Location:** `.github/actions/install-rust/action.yml`
 
@@ -209,7 +221,8 @@ Installs the Rust stable toolchain with rustfmt and clippy components.
 
 | Name | Required | Default | Description |
 |------|----------|---------|-------------|
-| `target` | No | `x86_64-unknown-linux-gnu` | Rust target triple (e.g., `aarch64-apple-darwin`) |
+| `toolchain` | No | `stable` | Rust toolchain to install (e.g., `1.88.0`, `stable`) |
+| `target` | No | `x86_64-unknown-linux-gnu` | Build target (e.g., `aarch64-apple-darwin`) |
 
 #### Example Usage
 
@@ -544,13 +557,6 @@ runs:
     using: "composite"
     steps:
         # Platform-specific OS dependencies (inline - these are simple shell commands)
-        - name: Install software dependencies for macOS
-          shell: bash
-          if: "${{ inputs.os == 'macos' }}"
-          run: |
-              brew update
-              brew install openssl coreutils
-
         - name: Install software dependencies for Ubuntu GNU
           shell: bash
           if: "${{ inputs.os == 'ubuntu' }}"

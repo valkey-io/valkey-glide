@@ -8,30 +8,50 @@
 use crate::jni_client::{JVM, complete_callback, get_runtime};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
-use jni::sys::{jint, jlong};
+use jni::sys::{jboolean, jint, jlong};
 
-/// Acquire a scope from the client's internal connection pool.
-/// Returns scope_id >= 0, -1 if exhausted, -2 if invalid.
+/// Acquire a scope from the client's scope pool, completing the Java future for
+/// `callback_id` with the scope id as a `Long`, or exceptionally with the message
+/// and error type from `ScopeAcquireError::request_error_type`.
+///
+/// Returns 0 once the acquire is queued; -2 if the byte array cannot be read, in
+/// which case the future is not touched.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_glide_ffi_resolvers_GlideScopeResolver_glideScopeTryAcquire(
+pub extern "system" fn Java_glide_ffi_resolvers_GlideScopeResolver_glideScopeAcquire(
     env: JNIEnv,
     _class: JClass,
     client_id: jlong,
     connection_request_bytes: JByteArray,
+    has_routing_slot: jboolean,
     routing_slot: jint,
-) -> jlong {
+    timeout_ms: jlong,
+    callback_id: jlong,
+) -> jint {
     let bytes = match env.convert_byte_array(&connection_request_bytes) {
         Ok(b) => b,
         Err(_) => return -2,
     };
 
     let runtime = get_runtime();
-    glide_core::scope::try_acquire_scope(
-        client_id as u64,
-        bytes,
-        runtime.handle(),
-        routing_slot as u16,
-    )
+    let handle = runtime.handle().clone();
+    let jvm = JVM.get().unwrap().clone();
+
+    runtime.spawn(async move {
+        let result = glide_core::scope::acquire_scope_with_watchdog(
+            client_id as u64,
+            bytes,
+            &handle,
+            (has_routing_slot != 0).then_some(routing_slot as u16),
+            std::time::Duration::from_millis(timeout_ms.max(0) as u64),
+        )
+        .await
+        .map(|scope_id| redis::Value::Int(scope_id as i64))
+        .map_err(redis::RedisError::from);
+
+        complete_callback(jvm, callback_id, result, false);
+    });
+
+    0
 }
 
 /// Release a scope back to the pool. Fire-and-forget.
@@ -65,36 +85,26 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlideScopeResolver_glideScopeExe
         None => return -2,
     };
 
-    // Verify scope exists
-    let registry = glide_core::pool::get_scope_registry();
-    if registry.get(&(scope_id as u64)).is_none() {
-        return -1;
-    }
+    let sid = scope_id as u64;
+
+    let client = match glide_core::scope::resolve_scope_parent(sid) {
+        Some(c) => c,
+        None => return -1,
+    };
 
     let runtime = get_runtime();
     let jvm = JVM.get().unwrap().clone();
-    let sid = scope_id as u64;
+    // The scope's parent id is its pooled client_id; marked before spawning so the
+    // abandon monitor never sees the gap.
+    let blocking_guard = glide_core::scope::scope_parent_id(sid).and_then(|parent| {
+        glide_core::pool::track_scope_command_by_client(parent, &cmd_name, &args)
+    });
 
     runtime.spawn(async move {
-        let client_registry = glide_core::scope::get_client_registry();
-        let client = {
-            let pools = glide_core::pool::get_client_scope_pools();
-            let parent_id = pools
-                .iter()
-                .find(|e| {
-                    e.value()
-                        .try_lock()
-                        .map(|p| p.in_use.contains_key(&sid))
-                        .unwrap_or(false)
-                })
-                .map(|e| *e.key());
-
-            parent_id.and_then(|pid| client_registry.get(&pid).map(|e| e.value().clone()))
-        };
-
+        let _blocking_guard = blocking_guard;
         let mut args = args;
         let result =
-            glide_core::scope::send_scope_command(sid, &cmd_name, &mut args, client.as_ref()).await;
+            glide_core::scope::send_scope_command(sid, &cmd_name, &mut args, &client).await;
 
         complete_callback(jvm, callback_id, result, false);
     });

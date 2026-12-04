@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"sort"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/valkey-io/valkey-glide/go/v2/constants"
@@ -75,34 +77,19 @@ func (suite *GlideTestSuite) TestClusterCustomCommandConfigGet() {
 }
 
 func (suite *GlideTestSuite) TestInfoCluster() {
-	DEFAULT_INFO_SECTIONS := []string{
-		"Server",
-		"Clients",
-		"Memory",
-		"Persistence",
-		"Stats",
-		"Replication",
-		"CPU",
-		"Modules",
-		"Errorstats",
-		"Cluster",
-		"Keyspace",
-	}
-
 	client := suite.defaultClusterClient()
 	t := suite.T()
 
 	// info without options
-	data, err := client.Info(context.Background())
-	assert.NoError(t, err)
-	for _, info := range data {
-		for _, section := range DEFAULT_INFO_SECTIONS {
-			assert.Contains(t, info, "# "+section, "Section "+section+" is missing")
+	for _, fields := range getInfo(t, client) {
+		for _, field := range infoDefaultFields {
+			assert.Contains(t, fields, field)
 		}
 	}
 
 	// info with option or with multiple options without route
 	sections := []constants.Section{constants.Cpu}
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion >= "7.0.0" {
 		sections = append(sections, constants.Memory)
 	}
@@ -136,19 +123,196 @@ func (suite *GlideTestSuite) TestInfoCluster() {
 		)
 	}
 
-	// default sections, multi node route
-	opts = options.ClusterInfoOptions{
-		InfoOptions: nil,
-		RouteOption: &options.RouteOption{Route: config.AllPrimaries},
+	// Valkey 9.2+ fields
+	// ------------------
+
+	// TODO #5368: Compare versions semantically, not as strings.
+	if suite.serverVersion < "9.2.0" {
+		return
 	}
-	response, err = client.InfoWithOptions(context.Background(), opts)
-	assert.NoError(t, err)
-	assert.True(t, response.IsMultiValue())
-	for _, info := range response.MultiValue() {
-		for _, section := range DEFAULT_INFO_SECTIONS {
-			assert.Contains(t, info, "# "+section, "Section "+section+" is missing")
-		}
+
+	// Persistence fields
+	for _, persistence := range getInfo(t, client, constants.Persistence) {
+		assert.Contains(t, bgsaveTypes, persistence["rdb_current_bgsave_type"])
+		assert.Contains(t, bgsaveTypes, persistence["rdb_last_bgsave_type"])
+
+		remaining_name := "forkless_estimated_seconds_remaining"
+		remaining_value := AssertInt(t, persistence[remaining_name], remaining_name)
+		assert.GreaterOrEqual(t, remaining_value, int64(-1))
 	}
+
+	// Cluster info fields
+	for _, cluster_info := range getInfo(t, client, constants.ClusterInfo) {
+		fallbacks_name := "cluster_io_main_thread_fallbacks"
+		fallbacks_value := AssertInt(t, cluster_info[fallbacks_name], fallbacks_name)
+		assert.GreaterOrEqual(t, fallbacks_value, int64(0))
+	}
+}
+
+// sortedPrimaries returns the addresses of an INFO reply in order and a route to the first one.
+func sortedPrimaries(t *testing.T, infos map[string]string) ([]string, config.Route) {
+	primaries := make([]string, 0, len(infos))
+	for address := range infos {
+		primaries = append(primaries, address)
+	}
+	sort.Strings(primaries)
+	route, err := config.NewByAddressRouteWithHost(primaries[0])
+	require.NoError(t, err)
+	return primaries, route
+}
+
+func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsRepliesWhenAPrimaryIsSlow() {
+	t := suite.T()
+	ctx := context.Background()
+	client, err := suite.clusterClient(suite.defaultClusterClientConfig().WithRequestTimeout(time.Second))
+	require.NoError(t, err)
+	// A second client pauses the primary, so the pause is not queued behind the client under test.
+	pauser, err := suite.clusterClient(suite.defaultClusterClientConfig())
+	require.NoError(t, err)
+
+	infos, err := client.Info(ctx)
+	require.NoError(t, err)
+	primaries, route := sortedPrimaries(t, infos)
+
+	// Long enough for both calls below to see the node as slow.
+	_, err = pauser.CustomCommandWithRoute(ctx, []string{"CLIENT", "PAUSE", "4500", "ALL"}, route)
+	require.NoError(t, err)
+	defer func() {
+		// CLIENT UNPAUSE would wait for the pause too; wait for it to end.
+		assert.Eventually(t, func() bool {
+			_, err := pauser.CustomCommandWithRoute(ctx, []string{"PING"}, route)
+			return err == nil
+		}, 10*time.Second, 100*time.Millisecond, "paused primary did not recover")
+	}()
+
+	// Without partial results, one slow primary fails the whole call.
+	_, err = client.Info(ctx)
+	var timeoutErr *glide.TimeoutError
+	assert.ErrorAs(t, err, &timeoutErr)
+
+	replies, err := client.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
+	require.NoError(t, err)
+	assert.Len(t, replies, len(primaries))
+	assert.ErrorAs(t, replies[primaries[0]].Err, &timeoutErr)
+	assert.Empty(t, replies[primaries[0]].Reply)
+	for _, address := range primaries[1:] {
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
+	}
+}
+
+func (suite *GlideTestSuite) TestInfoWithPartialResultsRejectsAnOutOfRangeRoute() {
+	_, err := suite.defaultClusterClient().InfoWithPartialResults(
+		context.Background(),
+		options.InfoOptions{},
+		config.SimpleMultiNodeRoute(config.RandomRoute),
+	)
+	assert.ErrorContains(suite.T(), err, "multi-node route")
+}
+
+func (suite *GlideTestSuite) TestInfoWithPartialResultsQueriesAllNodes() {
+	t := suite.T()
+	ctx := context.Background()
+	client := suite.defaultClusterClient()
+	nodes, err := client.InfoWithOptions(
+		ctx,
+		options.ClusterInfoOptions{RouteOption: &options.RouteOption{Route: config.AllNodes}},
+	)
+	require.NoError(t, err)
+
+	replies, err := client.InfoWithPartialResults(ctx, options.InfoOptions{}, config.AllNodes)
+	require.NoError(t, err)
+	assert.Len(t, replies, len(nodes.MultiValue()))
+	for address := range nodes.MultiValue() {
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
+	}
+}
+
+func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeniedPrimary() {
+	t := suite.T()
+	ctx := context.Background()
+	admin := suite.defaultClusterClient()
+	username := "partial-" + uuid.NewString()
+	password := "password"
+	_, err := admin.CustomCommandWithRoute(
+		ctx,
+		[]string{"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+		config.AllNodes,
+	)
+	require.NoError(t, err)
+	defer func() {
+		_, err := admin.CustomCommandWithRoute(ctx, []string{"ACL", "DELUSER", username}, config.AllNodes)
+		assert.NoError(t, err)
+	}()
+	denied, err := suite.clusterClient(
+		suite.defaultClusterClientConfig().WithCredentials(config.NewServerCredentials(username, password)),
+	)
+	require.NoError(t, err)
+	// Runs before the deferred ACL DELUSER, so the client never reconnects as a deleted user.
+	defer denied.Close()
+
+	infos, err := denied.Info(ctx)
+	require.NoError(t, err)
+	primaries, route := sortedPrimaries(t, infos)
+	_, err = admin.CustomCommandWithRoute(ctx, []string{"ACL", "SETUSER", username, "-info"}, route)
+	require.NoError(t, err)
+
+	// Without partial results, the denied primary fails the whole call.
+	_, plainErr := denied.Info(ctx)
+	require.Error(t, plainErr)
+
+	replies, err := denied.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
+	require.NoError(t, err)
+	assert.Len(t, replies, len(primaries))
+	nodeErr := replies[primaries[0]].Err
+	require.Error(t, nodeErr)
+	assert.IsType(t, plainErr, nodeErr)
+	assert.Equal(t, plainErr.Error(), nodeErr.Error())
+	assert.Empty(t, replies[primaries[0]].Reply)
+	for _, address := range primaries[1:] {
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
+	}
+}
+
+func (suite *GlideTestSuite) TestInfoWithPartialResultsReturnsADisconnectErrorForAPrimaryItCannotReach() {
+	t := suite.T()
+	ctx := context.Background()
+	admin := suite.defaultClusterClient()
+	username := "partial-" + uuid.NewString()
+	password := "password"
+	_, err := admin.CustomCommandWithRoute(
+		ctx,
+		[]string{"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+		config.AllNodes,
+	)
+	require.NoError(t, err)
+	defer func() {
+		_, err := admin.CustomCommandWithRoute(ctx, []string{"ACL", "DELUSER", username}, config.AllNodes)
+		assert.NoError(t, err)
+	}()
+	cutOff, err := suite.clusterClient(
+		suite.defaultClusterClientConfig().WithCredentials(config.NewServerCredentials(username, password)),
+	)
+	require.NoError(t, err)
+	defer cutOff.Close()
+
+	infos, err := cutOff.Info(ctx)
+	require.NoError(t, err)
+	primaries, route := sortedPrimaries(t, infos)
+
+	// Drop the client's connection to one primary and keep it from reconnecting.
+	_, err = admin.CustomCommandWithRoute(ctx, []string{"ACL", "SETUSER", username, "off"}, route)
+	require.NoError(t, err)
+	_, err = admin.CustomCommandWithRoute(ctx, []string{"CLIENT", "KILL", "USER", username}, route)
+	require.NoError(t, err)
+
+	replies, err := cutOff.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
+	require.NoError(t, err)
+	var disconnectErr *glide.DisconnectError
+	assert.ErrorAs(t, replies[primaries[0]].Err, &disconnectErr)
+	assert.Empty(t, replies[primaries[0]].Reply)
 }
 
 func (suite *GlideTestSuite) TestClusterRegisterCustomClientInfoTag() {
@@ -1268,6 +1432,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_WithRandomRoute() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_AllNodes() {
 	client := suite.defaultClusterClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion >= "9.0.0" {
 		options := options.ClusterLolwutOptions{
 			LolwutOptions: &options.LolwutOptions{
@@ -1292,6 +1457,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_AllNodes() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_RandomNode() {
 	client := suite.defaultClusterClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion >= "9.0.0" {
 		options := options.ClusterLolwutOptions{
 			LolwutOptions: &options.LolwutOptions{
@@ -2302,7 +2468,7 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	} else {
 		_, err = client.FunctionKill(context.Background())
 	}
-	assert.Error(suite.T(), err)
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
 
 	// Load the lib
@@ -2319,16 +2485,22 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	require.NoError(suite.T(), err)
 	defer testClient.Close()
 
-	// Channel to signal when function is killed
-	killed := make(chan bool)
+	// Valkey holds the FUNCTION KILL reply until busy-reply-threshold (5 s by default),
+	// so the kill client needs a request timeout above it too.
+	killClient, err := suite.clusterClient(testConfig)
+	require.NoError(suite.T(), err)
+	defer killClient.Close()
 
-	// Start a goroutine to kill the function
+	// Start a goroutine to kill the function; read its last kill result only after killDone closes.
 	checkInterval := 100 * time.Millisecond
 	if withRoute {
 		checkInterval = 500 * time.Millisecond
 	}
+	var killResult string
+	var killErr error
+	killDone := make(chan struct{})
 	go func() {
-		defer close(killed)
+		defer close(killDone)
 		timeout := time.After(4 * time.Second)
 		killTicker := time.NewTicker(checkInterval)
 		defer killTicker.Stop()
@@ -2336,15 +2508,14 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 		for {
 			select {
 			case <-timeout:
-				killed <- false
 				return
 			case <-killTicker.C:
 				if withRoute {
-					result, err = client.FunctionKillWithRoute(context.Background(), route)
+					killResult, killErr = killClient.FunctionKillWithRoute(context.Background(), route)
 				} else {
-					result, err = client.FunctionKill(context.Background())
+					killResult, killErr = killClient.FunctionKill(context.Background())
 				}
-				if err == nil {
+				if killErr == nil {
 					// successful kill
 					return
 				}
@@ -2358,8 +2529,11 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	} else {
 		_, err = testClient.FCall(context.Background(), funcName)
 	}
-	assert.Error(suite.T(), err)
+	<-killDone
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "script killed"))
+	assert.NoError(suite.T(), killErr)
+	assert.Equal(suite.T(), "OK", killResult)
 
 	// Wait for function kill to return not busy
 	notBusyTimeout := time.After(2 * time.Second)
@@ -2540,7 +2714,7 @@ func (suite *GlideTestSuite) TestFunctionDumpAndRestoreCluster() {
 	_, err = client.FunctionRestoreWithPolicy(context.Background(), dump, constants.ReplacePolicy)
 	assert.NotNil(suite.T(), err)
 	errMsg := err.Error()
-	// valkey checks names in random order and blames on first collision
+	// Valkey checks names in random order and blames on first collision
 	assert.True(suite.T(),
 		strings.Contains(errMsg, "Function "+name1+" already exists") ||
 			strings.Contains(errMsg, "Function "+name2+" already exists"))
@@ -3236,6 +3410,7 @@ func (suite *GlideTestSuite) TestClusterShards() {
 	t := suite.T()
 
 	// CLUSTER SHARDS requires Valkey 7.0+
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion < "7.0.0" {
 		t.Skip("CLUSTER SHARDS requires Valkey 7.0 or above")
 	}
@@ -3261,6 +3436,7 @@ func (suite *GlideTestSuite) TestClusterShardsWithRoute() {
 	t := suite.T()
 
 	// CLUSTER SHARDS requires Valkey 7.0+
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion < "7.0.0" {
 		t.Skip("CLUSTER SHARDS requires Valkey 7.0 or above")
 	}
@@ -3345,6 +3521,7 @@ func (suite *GlideTestSuite) TestClusterMyShardId() {
 	t := suite.T()
 
 	// CLUSTER MYSHARDID requires Valkey 7.2+
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion < "7.2.0" {
 		t.Skip("CLUSTER MYSHARDID requires Valkey 7.2 or above")
 	}
@@ -3423,6 +3600,7 @@ func (suite *GlideTestSuite) TestClusterLinks() {
 	t := suite.T()
 
 	// CLUSTER LINKS requires Valkey 7.0+
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion < "7.0.0" {
 		t.Skip("CLUSTER LINKS requires Valkey 7.0 or above")
 	}

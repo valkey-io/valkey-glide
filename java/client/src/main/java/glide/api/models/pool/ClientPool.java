@@ -1,19 +1,16 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package glide.api.models.pool;
 
-import static connection_request.ConnectionRequestOuterClass.*;
-
 import glide.api.GlideClient;
 import glide.api.GlideClusterClient;
-import glide.api.models.configuration.BackoffStrategy;
 import glide.api.models.configuration.BaseClientConfiguration;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ClosingException;
 import glide.ffi.resolvers.GlidePoolResolver;
-import glide.internal.ClientLibraryNameResolver;
 import glide.internal.GlideNativeBridge;
+import glide.managers.ConnectionManager;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -38,10 +35,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  *     .build();
  *
  * ClientPool pool = ClientPool.create(config);
- * long clientId = pool.acquire().get();
- * GlideClient client = pool.getClient(clientId);
- * client.set("key", "value").get();
- * pool.release(clientId);
+ * try (PooledGlideClient client = pool.acquire().get()) {
+ *     client.set("key", "value").get();
+ * }
  * pool.close();
  * }</pre>
  */
@@ -54,7 +50,9 @@ public class ClientPool implements AutoCloseable {
     private final ClientPoolConfig config;
     private final byte[] connectionRequestBytes;
     private final AtomicInteger state = new AtomicInteger(RUNNING);
-    private final java.util.concurrent.ConcurrentHashMap<Long, GlideClient> clientCache =
+
+    /** The client of each current borrow, by lease id. A borrow's client is never reused. */
+    private final java.util.concurrent.ConcurrentHashMap<Long, GlideClient> borrows =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     private ClientPool(long poolId, ClientPoolConfig config, byte[] connectionRequestBytes) {
@@ -78,6 +76,35 @@ public class ClientPool implements AutoCloseable {
                     "Pool clients cannot have pubsub subscriptions configured. "
                             + "Use the main client's pubsub API instead.");
         }
+
+        // Reject a custom IAM credentials provider — it is a Java callback handed to native per
+        // client, and glidePoolCreate takes only the request bytes with no way to forward it. Failing
+        // here beats silently falling back to the core's default AWS credential chain (a different
+        // principal).
+        ServerCredentials credentials = config.getClientConfig().getCredentials();
+        if (credentials != null
+                && credentials.getIamConfig() != null
+                && credentials.getIamConfig().getCredentialsProvider() != null) {
+            throw new IllegalArgumentException(
+                    "Pool clients cannot use a custom IAM credentials provider. "
+                            + "Configure IAM without a provider to use the default credential chain.");
+        }
+
+        // Reject a custom address resolver for the same reason: it is a Java callback forwarded to
+        // native per client, and glidePoolCreate cannot receive it. The connectivity probe below runs
+        // the resolver and could pass, but pooled connections would then use the untranslated address
+        // and fail at runtime — so fail fast here instead.
+        if (config.getClientConfig().getAddressResolver().isPresent()) {
+            throw new IllegalArgumentException(
+                    "Pool clients cannot use a custom address resolver. "
+                            + "Resolve addresses before configuring the pool.");
+        }
+
+        // Ahead of the connectivity probe below, so a static-config mistake surfaces as a
+        // ConfigurationError naming the real reason instead of a probe failure. The serializer below
+        // delegates to ConnectionManager's shared builder, so a pooled request carries the same fields
+        // a directly-created client's does.
+        ConnectionManager.validateClientAz(config.getClientConfig());
 
         byte[] connectionRequestBytes = serializeConnectionRequest(config.getClientConfig());
 
@@ -138,77 +165,138 @@ public class ClientPool implements AutoCloseable {
      * client to the pool instead of destroying the native connection.
      */
     public CompletableFuture<PooledGlideClient> acquire(Duration timeout) {
+        CompletableFuture<PooledGlideClient> result = new CompletableFuture<>();
         if (state.get() != RUNNING) {
-            CompletableFuture<PooledGlideClient> f = new CompletableFuture<>();
-            f.completeExceptionally(new ClosingException("Pool is closed"));
-            return f;
+            result.completeExceptionally(new ClosingException("Pool is closed"));
+            return result;
         }
 
-        return CompletableFuture.supplyAsync(
-                () -> {
-                    long deadlineNanos = System.nanoTime() + timeout.toNanos();
-                    long backoffMs = 1;
+        // cancel() on a supplyAsync future does not stop the supplier, so the caller gets its own
+        // future and a client won after a cancel goes straight back.
+        CompletableFuture.supplyAsync(
+                        () -> {
+                            long deadlineNanos = System.nanoTime() + timeout.toNanos();
+                            long backoffMs = 1;
 
-                    while (System.nanoTime() < deadlineNanos) {
-                        if (state.get() != RUNNING) {
-                            throw new RuntimeException(new ClosingException("Pool is closed"));
-                        }
-
-                        long clientId = GlidePoolResolver.glidePoolTryAcquire(poolId);
-                        if (clientId >= 0) {
-                            // test_on_borrow: PING to verify connection health
-                            if (config.isTestOnBorrow()) {
-                                try {
-                                    GlideClient client = getClient(clientId);
-                                    client.ping().get(2, java.util.concurrent.TimeUnit.SECONDS);
-                                } catch (Exception e) {
-                                    // Dead connection — release and retry
-                                    release(clientId);
-                                    continue;
+                            while (System.nanoTime() < deadlineNanos) {
+                                if (result.isDone()) return null;
+                                if (state.get() != RUNNING) {
+                                    throw new RuntimeException(new ClosingException("Pool is closed"));
                                 }
+
+                                long leaseId = GlidePoolResolver.glidePoolTryAcquire(poolId);
+                                if (leaseId >= 0) {
+                                    // test_on_borrow: PING to verify connection health
+                                    if (config.isTestOnBorrow()) {
+                                        try {
+                                            GlideClient client = getClient(leaseId);
+                                            client.ping().get(2, java.util.concurrent.TimeUnit.SECONDS);
+                                        } catch (Exception e) {
+                                            // Dead connection — release and retry
+                                            release(leaseId);
+                                            continue;
+                                        }
+                                    }
+                                    return new PooledGlideClient(getClient(leaseId), ClientPool.this, leaseId);
+                                }
+                                if (leaseId == -2) throw new RuntimeException("Pool was destroyed");
+
+                                long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000;
+                                long sleepMs = Math.min(backoffMs, Math.max(remainingMs, 0));
+                                if (sleepMs <= 0) break;
+                                try {
+                                    Thread.sleep(sleepMs);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new RuntimeException("Acquire interrupted", e);
+                                }
+                                backoffMs = Math.min(backoffMs * 2, 50);
                             }
-                            return new PooledGlideClient(getClient(clientId), ClientPool.this, clientId);
-                        }
-                        if (clientId == -2) throw new RuntimeException("Pool was destroyed");
 
-                        long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000;
-                        long sleepMs = Math.min(backoffMs, Math.max(remainingMs, 0));
-                        if (sleepMs <= 0) break;
-                        try {
-                            Thread.sleep(sleepMs);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new RuntimeException("Acquire interrupted", e);
-                        }
-                        backoffMs = Math.min(backoffMs * 2, 50);
-                    }
-
-                    throw new RuntimeException(
-                            new java.util.concurrent.TimeoutException(
-                                    "Pool exhausted: could not acquire within " + timeout));
-                });
+                            throw new RuntimeException(
+                                    new java.util.concurrent.TimeoutException(
+                                            "Pool exhausted: could not acquire within " + timeout));
+                        })
+                .whenComplete(
+                        (client, error) -> {
+                            if (error != null) {
+                                result.completeExceptionally(error);
+                            } else if (client != null && !result.complete(client)) {
+                                client.close();
+                            }
+                        });
+        return result;
     }
 
     /**
-     * Get a usable GlideClient for the given client_id. Cached — no allocation on subsequent calls
-     * for the same client_id.
+     * Get the GlideClient of a current borrow, by the lease id from {@link
+     * PooledGlideClient#getClientId()}. Each borrow has its own client, which fails with {@link
+     * ClosingException} once the borrow is released or the pool reclaims it.
      *
      * <p><b>Important:</b> Do NOT call {@code close()} on the returned client. The pool manages the
      * client's lifecycle. Call {@link #release(long)} instead to return the client to the pool.
+     *
+     * @throws ClosingException if the borrow was released or the pool is closed
      */
-    public GlideClient getClient(long clientId) {
-        GlideClient cached = clientCache.get(clientId);
-        if (cached != null) return cached;
-        return clientCache.computeIfAbsent(
-                clientId,
-                id ->
-                        GlideClient.fromPoolHandle(
-                                id, 0, config.getRequestTimeout().toMillis(), connectionRequestBytes));
+    public GlideClient getClient(long leaseId) {
+        GlideClient borrowed = borrows.get(leaseId);
+        if (borrowed != null) return borrowed;
+        // Resolve the Java-side inflight limiter and request timeout the same way ConnectionManager
+        // does for direct clients, so a pooled client fast-fails excess requests and times out
+        // commands per its own config instead of the pool's defaults. The wire ConnectionRequest
+        // already carries both values; these govern the host-side AsyncRegistry enforcement.
+        //
+        // The borrowed client keys its AsyncRegistry inflight counter on a value disjoint from the
+        // native handle (see GlideClient.fromPoolHandle), so a pooled id sharing the native id space
+        // with a directly-created client's handle no longer shares its inflight counter.
+        Integer configuredLimit = config.getClientConfig().getInflightRequestsLimit();
+        int maxInflight =
+                configuredLimit != null
+                        ? configuredLimit
+                        : GlideNativeBridge.getGlideCoreDefaultMaxInflightRequests();
+        Integer configuredTimeout = config.getClientConfig().getRequestTimeout();
+        long requestTimeoutMs =
+                configuredTimeout != null
+                        ? configuredTimeout
+                        : GlideNativeBridge.getGlideCoreDefaultRequestTimeoutMs();
+        // Carry the config's credentials so the borrowed client's IAM guards (refreshIamToken,
+        // updateConnectionPassword) see them, as they do on a directly-created client.
+        ServerCredentials credentials = config.getClientConfig().getCredentials();
+        // Keyed on the lease, so this and release() run one at a time per borrow: the lookup
+        // either sees the lease current and the release detaches the client, or sees it ended.
+        GlideClient client =
+                borrows.computeIfAbsent(
+                        leaseId,
+                        id -> {
+                            long clientId = GlidePoolResolver.glidePoolLeaseClient(poolId, id);
+                            if (clientId < 0) {
+                                throw new ClosingException("Pooled client was returned to the pool");
+                            }
+                            return GlideClient.fromPoolHandle(
+                                    clientId, maxInflight, requestTimeoutMs, credentials, connectionRequestBytes);
+                        });
+        // close() may have swept borrows before this one was published, and may
+        // clear it before the remove below, so detach either way (idempotent).
+        if (state.get() != RUNNING) {
+            borrows.remove(leaseId, client);
+            client.detachFromPool();
+            throw new ClosingException("Pool is closed");
+        }
+        return client;
     }
 
-    /** Release a client back to the pool. */
-    public void release(long clientId) {
-        GlidePoolResolver.glidePoolRelease(poolId, clientId);
+    /**
+     * Release a borrow back to the pool by its lease id. Its client fails from then on. Releasing a
+     * borrow that has already ended does nothing.
+     */
+    public void release(long leaseId) {
+        borrows.compute(
+                leaseId,
+                (id, client) -> {
+                    if (client != null) client.detachFromPool();
+                    GlidePoolResolver.glidePoolRelease(poolId, id);
+                    return null;
+                });
     }
 
     /** Get pool metrics. */
@@ -235,70 +323,18 @@ public class ClientPool implements AutoCloseable {
     public void close() {
         if (state.compareAndSet(RUNNING, CLOSED)) {
             GlidePoolResolver.glidePoolDestroy(poolId);
-            clientCache.clear();
+            borrows.values().forEach(GlideClient::detachFromPool);
+            borrows.clear();
         }
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // Internal: protobuf serialization (same as previous prototype)
+    // Internal: protobuf serialization
     // ═══════════════════════════════════════════════════════════════════
 
     private static byte[] serializeConnectionRequest(BaseClientConfiguration config) {
-        ConnectionRequest.Builder b = ConnectionRequest.newBuilder();
-        b.setLibName(ClientLibraryNameResolver.resolve(config.getLibName(), config.getClientInfoTag()));
-
-        for (glide.api.models.configuration.NodeAddress addr : config.getAddresses()) {
-            b.addAddresses(
-                    NodeAddress.newBuilder().setHost(addr.getHost()).setPort(addr.getPort()).build());
-        }
-
-        b.setTlsMode(config.isUseTLS() ? TlsMode.SecureTls : TlsMode.NoTls);
-        b.setClusterModeEnabled(config instanceof GlideClusterClientConfiguration);
-
-        int reqTimeout =
-                config.getRequestTimeout() != null
-                        ? config.getRequestTimeout()
-                        : (int) GlideNativeBridge.getGlideCoreDefaultRequestTimeoutMs();
-        b.setRequestTimeout(reqTimeout);
-        b.setConnectionTimeout(reqTimeout);
-
-        int inflight =
-                config.getInflightRequestsLimit() != null
-                        ? config.getInflightRequestsLimit()
-                        : GlideNativeBridge.getGlideCoreDefaultMaxInflightRequests();
-        b.setInflightRequestsLimit(inflight);
-
-        ServerCredentials creds = config.getCredentials();
-        if (creds != null) {
-            AuthenticationInfo.Builder auth = AuthenticationInfo.newBuilder();
-            if (creds.getUsername() != null) auth.setUsername(creds.getUsername());
-            if (creds.getPassword() != null) auth.setPassword(creds.getPassword());
-            b.setAuthenticationInfo(auth.build());
-        }
-
-        if (config.getReadFrom() != null) {
-            String rf = config.getReadFrom().name();
-            if ("PRIMARY".equals(rf)) b.setReadFrom(ReadFrom.Primary);
-            else if ("PREFER_REPLICA".equals(rf)) b.setReadFrom(ReadFrom.PreferReplica);
-        }
-
-        if (config.getClientName() != null) b.setClientName(config.getClientName());
-        if (config.getDatabaseId() != null) b.setDatabaseId(config.getDatabaseId());
-
-        if (config.getProtocol() != null) {
-            if ("RESP2".equals(config.getProtocol().name())) b.setProtocol(ProtocolVersion.RESP2);
-            else if ("RESP3".equals(config.getProtocol().name())) b.setProtocol(ProtocolVersion.RESP3);
-        }
-
-        BackoffStrategy rs = config.getReconnectStrategy();
-        if (rs != null) {
-            ConnectionRetryStrategy.Builder r = ConnectionRetryStrategy.newBuilder();
-            if (rs.getNumOfRetries() != null) r.setNumberOfRetries(rs.getNumOfRetries());
-            if (rs.getFactor() != null) r.setFactor(rs.getFactor());
-            if (rs.getExponentBase() != null) r.setExponentBase(rs.getExponentBase());
-            b.setConnectionRetryStrategy(r.build());
-        }
-
-        return b.build().toByteArray();
+        // Delegate to the one shared builder so a pooled client's request cannot drift from a
+        // directly-created one.
+        return ConnectionManager.buildConnectionRequest(config).toByteArray();
     }
 }
