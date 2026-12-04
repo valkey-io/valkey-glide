@@ -8033,7 +8033,10 @@ mod tests {
         ];
         for (name, request) in cases {
             match Client::new(request, None).await {
-                Err(ConnectionError::Configuration(_)) => {}
+                Err(ConnectionError::Configuration(message)) => assert!(
+                    message.starts_with("IAM authentication requires"),
+                    "{name}: {message}"
+                ),
                 Err(error) => panic!("{name}: expected a configuration error, got {error:?}"),
                 Ok(_) => panic!("{name}: expected a configuration error, got a client"),
             }
