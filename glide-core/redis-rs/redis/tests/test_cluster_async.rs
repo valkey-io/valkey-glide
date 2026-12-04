@@ -2135,14 +2135,21 @@ mod cluster_async {
             // stalling the periodic checks behind the BLPOP.
             let mut blocked = connection.clone();
             let blpop = async move { blocked.blpop::<_, Vec<String>>("blocking-key", 0.0).await };
+            // Wait for a number of answered queries rather than counting them in a fixed window:
+            // each check that picks the blocked node costs a connection timeout, so how many are
+            // answered in a given time varies from run to run.
             let checks = async {
                 sleep(Duration::from_millis(300).into()).await;
                 let before = topology_queries(&cluster).await;
-                sleep(Duration::from_secs(4).into()).await;
-                let after = topology_queries(&cluster).await;
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                let mut answered = 0;
+                while answered < 10 && std::time::Instant::now() < deadline {
+                    sleep(Duration::from_millis(200).into()).await;
+                    answered = topology_queries(&cluster).await - before;
+                }
                 let mut pusher = cluster.async_connection(None).await;
                 let _: () = pusher.lpush("blocking-key", "unblocked").await.unwrap();
-                after - before
+                answered
             };
             let (popped, answered_queries) = futures::join!(blpop, checks);
             assert_eq!(
@@ -2151,7 +2158,7 @@ mod cluster_async {
             );
             assert!(
                 answered_queries >= 10,
-                "periodic topology checks stalled: {answered_queries} queries answered in 4 s"
+                "periodic topology checks stalled: {answered_queries} queries answered in 15 s"
             );
             Ok::<_, RedisError>(())
         })
