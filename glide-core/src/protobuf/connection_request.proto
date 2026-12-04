@@ -163,6 +163,10 @@ message ConnectionRequest {
     bytes client_cert = 22;
     bytes client_key = 23;
     optional bool tcp_nodelay = 24;
+    // Async clients only: start the client's commands in the order they were submitted, for
+    // callers that submit commands without waiting for earlier replies. When unset, the
+    // GLIDE_SUBMISSION_ORDER environment variable decides ("1" turns it on); default off.
+    optional bool submission_order = 39;
     optional uint32 pubsub_reconciliation_interval_ms = 25;
     optional bool read_only = 26;
     optional ClientSideCache client_side_cache = 27;
