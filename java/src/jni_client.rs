@@ -186,7 +186,10 @@ fn spawn_in_submission_order(
     runtime: &Runtime,
     command: impl Future<Output = ()> + Send + 'static,
 ) {
-    QUEUED_COMMANDS.lock().push_back(Box::pin(command));
+    // Boxed before locking: a method call evaluates its receiver, here the lock, before its
+    // argument, so boxing inline would allocate inside the section every caller shares.
+    let command: QueuedCommand = Box::pin(command);
+    QUEUED_COMMANDS.lock().push_back(command);
     runtime.spawn(async {
         // Every task is spawned after its own command was queued, so one is waiting.
         let oldest = QUEUED_COMMANDS.lock().pop_front();
