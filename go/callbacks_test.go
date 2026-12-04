@@ -498,3 +498,33 @@ func BenchmarkReleaseWithOtherClientsPending(b *testing.B) {
 		takeRequest(id)
 	}
 }
+
+// TestRequestRegistryRejectsStaleIDAfterSlotReuse verifies that the ID of a claimed request does not claim the next
+// request that reuses its slot.
+func TestRequestRegistryRejectsStaleIDAfterSlotReuse(t *testing.T) {
+	staleID := registerRequest(make(chan payload, 1))
+	staleShard, staleIndex, _ := splitRequestID(staleID)
+	if _, ok := takeRequest(staleID); !ok {
+		t.Fatal("expected registered request to be claimed")
+	}
+
+	for range 100 * requestRegistryShardCount {
+		requestID := registerRequest(make(chan payload, 1))
+		shard, index, _ := splitRequestID(requestID)
+		if shard != staleShard || index != staleIndex {
+			takeRequest(requestID)
+			continue
+		}
+		if requestID == staleID {
+			t.Fatal("a reused slot must get a new request ID")
+		}
+		if _, ok := takeRequest(staleID); ok {
+			t.Fatal("a stale request ID must not claim the request that reuses its slot")
+		}
+		if _, ok := takeRequest(requestID); !ok {
+			t.Fatal("expected the request that reuses the slot to be claimed")
+		}
+		return
+	}
+	t.Fatal("the slot was never reused")
+}
