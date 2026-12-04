@@ -91,8 +91,9 @@ type ClientSideCache struct {
 	ServerAssisted bool
 
 	// TrackingPrefix restricts server-assisted tracking to keys that start with this prefix.
-	// An empty string (the default) means no prefix is set and every key is tracked.
-	// Setting it without ServerAssisted makes client creation fail.
+	// nil (the default) means no prefix is set and every key is tracked; use WithTrackingPrefix
+	// to set it and assign nil to remove it. An empty prefix, or a prefix without ServerAssisted,
+	// makes client creation fail.
 	//
 	// When set, GLIDE sends CLIENT TRACKING ON BCAST PREFIX <prefix> on every connection
 	// (including reconnections and every cluster node), so the server only broadcasts
@@ -108,7 +109,7 @@ type ClientSideCache struct {
 	// Requires ServerAssisted to be enabled (and therefore RESP3). The prefix is fixed for
 	// the lifetime of the client and cannot be changed after connecting; clients sharing
 	// the same ClientSideCache instance must use the same prefix.
-	TrackingPrefix string
+	TrackingPrefix *string
 }
 
 // NewClientSideCache creates a new ClientSideCache configuration with an auto-generated unique ID.
@@ -169,6 +170,7 @@ func NewClientSideCache(maxCacheKb uint64, entryTtlMs uint64) (*ClientSideCache,
 		EvictionPolicy: nil,
 		EnableMetrics:  false,
 		ServerAssisted: false,
+		TrackingPrefix: nil,
 	}, nil
 }
 
@@ -201,13 +203,13 @@ func (c *ClientSideCache) WithServerAssisted(enable bool) *ClientSideCache {
 // can never be stale. The prefix is fixed for the lifetime of the client, and clients sharing
 // the same ClientSideCache instance must use the same prefix.
 //
-// Requires ServerAssisted to be enabled (RESP3). Setting a non-empty prefix without
-// ServerAssisted makes client creation fail. Pass an empty string to clear the prefix and
-// track all keys again.
+// Requires ServerAssisted to be enabled (RESP3). A prefix without ServerAssisted, or an
+// empty prefix, makes client creation fail. To track all keys, do not call WithTrackingPrefix;
+// to remove a prefix that was already set, assign nil to TrackingPrefix.
 //
 // Returns the same ClientSideCache instance for method chaining.
 func (c *ClientSideCache) WithTrackingPrefix(prefix string) *ClientSideCache {
-	c.TrackingPrefix = prefix
+	c.TrackingPrefix = &prefix
 	return c
 }
 
@@ -215,9 +217,10 @@ func (c *ClientSideCache) WithTrackingPrefix(prefix string) *ClientSideCache {
 // This method is used internally to serialize the cache configuration for
 // communication with the Rust core.
 //
-// It only translates Go types: the prefix string is sent as its raw bytes and an empty
-// string leaves the optional field unset. The configuration rules (for example that a
-// prefix requires ServerAssisted) are enforced by the Rust core when the client is created.
+// It only translates Go types: a prefix that was set is sent as its raw bytes, an empty one
+// included, and a nil prefix leaves the optional field unset. The configuration rules (a
+// prefix requires ServerAssisted and must not be empty) are enforced by the Rust core when
+// the client is created.
 func (c *ClientSideCache) toProtobuf() *protobuf.ClientSideCache {
 	protoCache := &protobuf.ClientSideCache{
 		CacheId:        c.cacheId,
@@ -227,8 +230,10 @@ func (c *ClientSideCache) toProtobuf() *protobuf.ClientSideCache {
 		ServerAssisted: c.ServerAssisted,
 	}
 
-	if c.TrackingPrefix != "" {
-		protoCache.TrackingPrefix = []byte(c.TrackingPrefix)
+	if c.TrackingPrefix != nil {
+		// A non-nil slice keeps an empty prefix present in the request, so the core rejects it.
+		// Not []byte(s): the spec does not guarantee a non-nil slice for an empty string.
+		protoCache.TrackingPrefix = append([]byte{}, *c.TrackingPrefix...)
 	}
 
 	if c.EvictionPolicy != nil {

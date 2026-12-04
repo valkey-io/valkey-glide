@@ -848,21 +848,44 @@ func (suite *GlideTestSuite) TestClientSideCache_ServerAssisted_Invalidation() {
 // suite only checks what Go owns: that a core configuration error reaches the caller of the public API,
 // and one end-to-end smoke test. Serialization of the prefix is covered by the config unit tests.
 
-// A configuration that the core rejects (a prefix without server-assisted caching) is not validated by Go:
-// the request crosses FFI and the core's error is returned to the caller as a ConnectionError.
+// A configuration that the core rejects (a prefix without server-assisted caching, or an empty prefix) is not
+// validated by Go: the request crosses FFI and the core's error is returned to the caller as a ConnectionError.
 func (suite *GlideTestSuite) TestClientSideCache_TrackingPrefix_CoreValidationErrorReachesCaller() {
-	cache, err := config.NewClientSideCache(defaultTestCacheKb, defaultTestTtlMs)
-	require.NoError(suite.T(), err)
-	cache.WithTrackingPrefix("xxx:")
-
-	client, err := glide.NewClient(suite.defaultClientConfig().WithClientSideCache(cache))
-	if client != nil {
-		client.Close()
+	tests := []struct {
+		name           string
+		serverAssisted bool
+		prefix         string
+		coreError      string
+	}{
+		{
+			name:      "prefix without server-assisted caching",
+			prefix:    "xxx:",
+			coreError: "tracking_prefix requires server_assisted",
+		},
+		{
+			name:           "empty prefix",
+			serverAssisted: true,
+			prefix:         "",
+			coreError:      "tracking_prefix must not be empty",
+		},
 	}
-	require.Error(suite.T(), err)
-	var connErr *glide.ConnectionError
-	require.ErrorAs(suite.T(), err, &connErr)
-	assert.Contains(suite.T(), err.Error(), "tracking_prefix requires server_assisted")
+
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			cache, err := config.NewClientSideCache(defaultTestCacheKb, defaultTestTtlMs)
+			require.NoError(suite.T(), err)
+			cache.WithServerAssisted(tt.serverAssisted).WithTrackingPrefix(tt.prefix)
+
+			client, err := glide.NewClient(suite.defaultClientConfig().WithClientSideCache(cache))
+			if client != nil {
+				client.Close()
+			}
+			require.Error(suite.T(), err)
+			var connErr *glide.ConnectionError
+			require.ErrorAs(suite.T(), err, &connErr)
+			assert.Contains(suite.T(), err.Error(), tt.coreError)
+		})
+	}
 }
 
 // Smoke test of the public API: a client created with WithTrackingPrefix registers the prefix with the
