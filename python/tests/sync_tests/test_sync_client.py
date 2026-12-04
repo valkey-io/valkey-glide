@@ -8997,7 +8997,7 @@ class TestCommands:
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_function_list(self, glide_sync_client: TGlideClient):
         # Other tests can leave libraries on only some primaries, and an unrouted
-        # FUNCTION LIST reads one random primary, so start from no libraries.
+        # FUNCTION LIST reads one random node, so start from no libraries.
         assert glide_sync_client.function_flush() == OK
 
         lib_name = f"mylib1C{get_random_string(5)}"
