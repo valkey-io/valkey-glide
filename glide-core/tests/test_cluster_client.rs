@@ -1554,4 +1554,58 @@ mod cluster_client_tests {
             }
         });
     }
+
+    // Unix only: `count_named_connections` is.
+    #[cfg(unix)]
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_disable_management_connections_from_connection_request() {
+        // The connection request field must reach the cluster client: one connection per node,
+        // and no management connection.
+        block_on_all(async {
+            const CLIENT_NAME: &str = "disable-management-connections";
+            let management = redis::cluster_async::testing::MANAGEMENT_CONN_NAME;
+
+            let cluster = RedisCluster::new(false, &None, Some(3), Some(1));
+            let addresses = cluster.get_server_addresses();
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                client_name: Some(CLIENT_NAME.to_string()),
+                request_timeout: Some(10000),
+                ..Default::default()
+            };
+            let mut request = create_connection_request(&addresses, &configuration);
+            request.disable_management_connections = true;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+
+            let mut ping = redis::cmd("PING");
+            client
+                .send_command(
+                    &mut ping,
+                    Some(RoutingInfo::MultiNode((
+                        MultipleNodeRoutingInfo::AllNodes,
+                        None,
+                    ))),
+                )
+                .await
+                .unwrap();
+
+            // (user, management) connections per node; they open and close asynchronously.
+            let mut counts = Vec::new();
+            for _ in 0..30 {
+                counts.clear();
+                for addr in &addresses {
+                    counts.push((
+                        count_named_connections(addr, &[CLIENT_NAME]).await,
+                        count_named_connections(addr, &[management]).await,
+                    ));
+                }
+                if counts.iter().all(|count| *count == (1, 0)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(counts, vec![(1, 0); addresses.len()]);
+        });
+    }
 }
