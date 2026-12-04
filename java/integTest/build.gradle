@@ -422,5 +422,14 @@ if (project.hasProperty('testJava8') && project.testJava8 == 'true') {
             }
         }
     }
+
+    tasks.named('submissionOrderTest', Test).configure {
+        javaLauncher = javaToolchains.launcherFor {
+            languageVersion = JavaLanguageVersion.of(8)
+            if (project.hasProperty('java8Vendor')) {
+                vendor = JvmVendorSpec.matching(project.java8Vendor)
+            }
+        }
+    }
 }
 
