@@ -219,6 +219,13 @@ jobs:
               with:
                   os: ${{ matrix.host.OS }}
 
+            - name: DIAG7720 raw-socket stress (no glide)
+              timeout-minutes: 25
+              run: |
+                  for v in "--replicas 2" "--replicas 0" "--replicas 2 --chunk-kib 64"; do
+                      python3 utils/diag7720_stress.py --cells 4 --trials 10 $v || true
+                  done
+
             - name: DIAG7720 kernel network state (before) and sampler
               if: ${{ matrix.host.OS == 'macos' }}
               run: |
