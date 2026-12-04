@@ -2312,6 +2312,11 @@ mod release_disposition_tests {
         pool.idle.push_back(conn);
         pool.total_count.store(1, Ordering::Release);
 
+        // Registered before the call, as the acquirer that asked for the resync is.
+        let wakeup = pool.wakeup.clone();
+        let mut notified = std::pin::pin!(wakeup.notified());
+        notified.as_mut().enable();
+
         let taken = pool.take_idle_for_resync(ScopeTarget::Standalone, 0);
 
         assert!(
@@ -2321,6 +2326,10 @@ mod release_disposition_tests {
         assert!(pool.idle.is_empty());
         assert_eq!(pool.total_count.load(Ordering::Acquire), 0);
         assert_eq!(pool.drain_dropped_closed().len(), 1);
+        assert!(
+            futures::FutureExt::now_or_never(notified).is_some(),
+            "the acquirer waiting on the resync must be woken"
+        );
     }
 
     #[tokio::test]
