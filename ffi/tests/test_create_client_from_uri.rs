@@ -1523,6 +1523,8 @@ fn registered_tracking_info(options_json: &str) -> (Vec<String>, Vec<Vec<u8>>) {
             options.as_ptr(),
             client_type,
             null_pubsub_callback(),
+            0,
+            None,
         )
     };
     assert!(!response.is_null());
@@ -1642,6 +1644,8 @@ fn client_side_cache_error(options_json: &str) -> String {
             options.as_ptr(),
             client_type,
             null_pubsub_callback(),
+            0,
+            None,
         )
     };
 
