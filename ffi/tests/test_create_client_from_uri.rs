@@ -1,7 +1,6 @@
 use glide_ffi::*;
 use rstest::rstest;
 use std::ffi::{CStr, CString, c_char};
-use std::net::TcpListener;
 use std::process::{Child, Command};
 use std::ptr;
 use std::time::Duration;
@@ -24,11 +23,25 @@ impl Server {
     }
 
     fn get_available_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .ok()
-            .and_then(|listener| listener.local_addr().ok())
-            .map(|addr| addr.port())
-            .expect("Failed to find an available port")
+        use std::hash::{BuildHasher, Hasher};
+        // Each port is handed out once per process, from below Linux's ephemeral range
+        // (32768-60999). The check connects instead of binding: a test spawning a server at
+        // the same time inherits any socket this process has open until its exec, and the
+        // server on this port then fails to bind.
+        static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let mut handed_out = HANDED_OUT.lock().unwrap();
+        for _ in 0..100 {
+            let random = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let port = 10000 + (random % 22768) as u16;
+            if handed_out.insert(port) && std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+            {
+                return port;
+            }
+        }
+        panic!("Failed to find an available port after 100 attempts");
     }
 
     fn start_server(port: u16, requirepass: Option<&str>) -> Child {
