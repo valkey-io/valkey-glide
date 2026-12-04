@@ -31,9 +31,7 @@
 ### Fixes
 
 * Go: initialize pubsub handlers before client registration ([#7822](https://github.com/valkey-io/valkey-glide/pull/7822))
-* Core: the scope pool discards a scoped connection whose socket closed, on release and on acquire, instead of handing it to the next borrower until the idle timeout ([#7680](https://github.com/valkey-io/valkey-glide/issues/7680))
-* Core, Go, Java, Node, Python: a scope command that fails because the scope's connection closed says "Scope connection closed ... Release the scope and acquire a new one" instead of "Will attempt to reconnect" ([#7652](https://github.com/valkey-io/valkey-glide/issues/7652))
-* Core: a connection whose writer failed is reported closed, so the standalone connection checker and the cluster topology refresh replace it instead of waiting for the next request to fail ([#7680](https://github.com/valkey-io/valkey-glide/issues/7680))
+* Core, Go, Java, Node, Python: discard closed scoped connections and say so in the scope error ([#7958](https://github.com/valkey-io/valkey-glide/pull/7958))
 * Core: reject empty commands, including inside batches, so they no longer shift later replies to the wrong request ([#7666](https://github.com/valkey-io/valkey-glide/issues/7666))
 * Core: handle groups named consumers in XINFO STREAM FULL ([#7781](https://github.com/valkey-io/valkey-glide/pull/7781))
 * Core: respect command option boundaries in reply conversion ([#7748](https://github.com/valkey-io/valkey-glide/pull/7748))
