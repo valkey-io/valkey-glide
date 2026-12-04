@@ -100,7 +100,8 @@ Both are read when a client is created:
 - `GLIDE_TOKIO_WORKER_THREADS`: number of worker threads of the client's runtime (default 1).
 - `GLIDE_SUBMISSION_ORDER`: `1` makes the client start its commands in the order they were submitted, for callers
   that submit commands without waiting for earlier replies. Unset or any other value (the default) lets the runtime
-  start them in any order. With more than one worker thread the order is not kept either way.
+  start them in any order. With more than one worker thread the order is not kept either way. On a cluster client,
+  a single-node command can still be sent ahead of a batch or multi-node command submitted before it.
 
 ## Generating the C Header File
 
