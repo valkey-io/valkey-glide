@@ -3387,6 +3387,8 @@ async fn create_cluster_client(
 
     builder = builder.search_coordinator(request.search_coordinator);
 
+    builder = builder.disable_management_connections(request.disable_management_connections);
+
     // Pass the address resolver to the builder for use during topology refresh
     if let Some(resolver) = address_resolver.clone() {
         builder = builder.address_resolver(resolver);

@@ -54,6 +54,7 @@ struct BuilderParams {
     cache: Option<Arc<dyn GlideCache>>,
     server_assisted_cache: bool,
     search_coordinator: bool,
+    disable_management_connections: bool,
     #[cfg(feature = "rdma")]
     rdma_fabric: Option<glide_rdma::RdmaFabric>,
     address_resolver: Option<Arc<dyn AddressResolver>>,
@@ -165,6 +166,7 @@ pub struct ClusterParams {
     pub(crate) cache: Option<Arc<dyn GlideCache>>,
     pub(crate) server_assisted_cache: bool,
     pub(crate) search_coordinator: bool,
+    pub(crate) disable_management_connections: bool,
     #[cfg(feature = "rdma")]
     pub(crate) rdma_fabric: Option<glide_rdma::RdmaFabric>,
     /// Optional callback for resolving addresses before connection.
@@ -213,6 +215,7 @@ impl ClusterParams {
             cache: value.cache,
             server_assisted_cache: value.server_assisted_cache,
             search_coordinator: value.search_coordinator,
+            disable_management_connections: value.disable_management_connections,
             #[cfg(feature = "rdma")]
             rdma_fabric: value.rdma_fabric,
             address_resolver: value.address_resolver,
@@ -251,6 +254,7 @@ impl ClusterParams {
             cache: None,
             server_assisted_cache: false,
             search_coordinator: false,
+            disable_management_connections: false,
             #[cfg(feature = "rdma")]
             rdma_fabric: None,
             address_resolver: None,
@@ -665,6 +669,13 @@ impl ClusterClientBuilder {
     /// queries are routed to a random shard instead of the shard owning the index name.
     pub fn search_coordinator(mut self, present: bool) -> ClusterClientBuilder {
         self.builder_params.search_coordinator = present;
+        self
+    }
+
+    /// Keeps one connection per node: no separate management connection is opened, and
+    /// topology queries use the node's user connection, bounded by the connection timeout.
+    pub fn disable_management_connections(mut self, disabled: bool) -> ClusterClientBuilder {
+        self.builder_params.disable_management_connections = disabled;
         self
     }
 

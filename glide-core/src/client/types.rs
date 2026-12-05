@@ -66,6 +66,7 @@ pub struct ConnectionRequest {
     pub address_resolver: Option<Arc<dyn AddressResolver>>,
     pub client_circuit_breaker: Option<ClientCircuitBreakerConfig>,
     pub search_coordinator: bool,
+    pub disable_management_connections: bool,
 }
 
 /// Default connection timeout used when not specified in the request.
@@ -669,6 +670,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             pubsub_reconciliation_interval_ms,
             read_only,
             search_coordinator: value.search_coordinator,
+            disable_management_connections: value.disable_management_connections,
             node_discovery_mode,
             // Address resolver is not set from protobuf - it's set programmatically
             address_resolver: None,
@@ -736,6 +738,14 @@ mod tests {
                     "device_memory = {asked:?}"
                 );
             }
+        }
+
+        #[test]
+        fn disable_management_connections_is_off_unless_requested() {
+            let mut proto_request = protobuf::ConnectionRequest::new();
+            assert!(!ConnectionRequest::from(proto_request.clone()).disable_management_connections);
+            proto_request.disable_management_connections = true;
+            assert!(ConnectionRequest::from(proto_request).disable_management_connections);
         }
 
         #[test]
