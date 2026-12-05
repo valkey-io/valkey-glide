@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -517,4 +518,85 @@ func (suite *GlideTestSuite) TestInflightRequestsLimit_Cluster() {
 		_, err := cleanupClient.LPush(context.Background(), keyName, []string{"val"})
 		require.NoError(suite.T(), err)
 	}
+}
+
+// The server closing every connection while commands are in flight must not end the process. A
+// write to a connection the server has closed raises SIGPIPE on the writing thread, and Go lets the
+// default action end the program when that thread is not one the Go runtime created. The test
+// process dying with "signal: broken pipe" (exit status 141) is the failure this guards against.
+func (suite *GlideTestSuite) TestServerClosesConnectionsUnderLoad() {
+	standalone, err := glide.NewClient(suite.defaultClientConfig())
+	require.NoError(suite.T(), err)
+	defer standalone.Close()
+	cluster, err := glide.NewClusterClient(suite.defaultClusterClientConfig())
+	require.NoError(suite.T(), err)
+	defer cluster.Close()
+	// CLIENT KILL skips the connection it arrives on, so another client sends it.
+	standaloneKiller, err := glide.NewClient(suite.defaultClientConfig())
+	require.NoError(suite.T(), err)
+	defer standaloneKiller.Close()
+	clusterKiller, err := glide.NewClusterClient(suite.defaultClusterClientConfig())
+	require.NoError(suite.T(), err)
+	defer clusterKiller.Close()
+
+	suite.runWithClients([]interfaces.BaseClientCommands{standalone, cluster}, func(client interfaces.BaseClientCommands) {
+		ctx := context.Background()
+		keys := make([]string, 64)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("server-closes-%d-%d", time.Now().UnixNano(), i)
+			suite.verifyOK(client.Set(ctx, keys[i], keys[i]))
+		}
+		killAll := func() {
+			args := []string{"CLIENT", "KILL", "TYPE", "NORMAL"}
+			switch client.(type) {
+			case *glide.ClusterClient:
+				_, err := clusterKiller.CustomCommandWithRoute(ctx, args, config.AllNodes)
+				assert.NoError(suite.T(), err)
+			case *glide.Client:
+				_, err := standaloneKiller.CustomCommand(ctx, args)
+				assert.NoError(suite.T(), err)
+			}
+		}
+		// A write lands on a closed connection in most rounds, not all: several rounds make the
+		// failure, when present, all but certain.
+		const rounds, workers = 5, 32
+		for round := 0; round < rounds; round++ {
+			var served atomic.Int64
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					for i := w; ; i++ {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						if _, err := client.Get(ctx, keys[i%len(keys)]); err == nil {
+							served.Add(1)
+						}
+					}
+				}(w)
+			}
+			time.Sleep(200 * time.Millisecond)
+			killAll()
+			time.Sleep(300 * time.Millisecond)
+			close(stop)
+			wg.Wait()
+			assert.Positive(suite.T(), served.Load(), "round %d served no command", round)
+
+			// the client reconnects and serves every key again
+			assert.Eventually(suite.T(), func() bool {
+				for _, key := range keys {
+					value, err := client.Get(ctx, key)
+					if err != nil || value.Value() != key {
+						return false
+					}
+				}
+				return true
+			}, 10*time.Second, 50*time.Millisecond, "round %d did not recover", round)
+		}
+	})
 }
