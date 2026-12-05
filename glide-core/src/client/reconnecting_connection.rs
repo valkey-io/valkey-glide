@@ -497,6 +497,11 @@ impl ReconnectingConnection {
     /// cloning the `GlideConnection` or taking the `state` mutex. While
     /// (re)connecting it falls back to [`Self::get_connection`]'s wait for the
     /// connection-available signal, so waiting during a reconnect is unchanged.
+    /// The live connection, without waiting: `None` while it is (re)connecting.
+    pub(super) fn live_connection(&self) -> Option<Arc<GlideConnection>> {
+        self.inner.live.load_full()
+    }
+
     pub(super) async fn get_shared_connection(&self) -> Result<Arc<GlideConnection>, RedisError> {
         if let Some(connection) = self.inner.live.load_full() {
             return Ok(connection);

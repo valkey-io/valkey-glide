@@ -542,6 +542,7 @@ type ClientConfiguration struct {
 	// and will reject write commands. This is useful for connecting to replica-only deployments.
 	readOnly          bool
 	nodeDiscoveryMode NodeDiscoveryMode
+	directCompletion  bool
 }
 
 // NewClientConfiguration returns a [ClientConfiguration] with default configuration settings. For further
@@ -620,6 +621,10 @@ func (config *ClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequest, er
 			return nil, errors.New("read-only mode is not compatible with AZAffinity strategies")
 		}
 		request.ReadOnly = proto.Bool(config.readOnly)
+	}
+
+	if config.directCompletion {
+		request.DirectCompletion = config.directCompletion
 	}
 
 	if config.nodeDiscoveryMode != NodeDiscoveryModeStandard {
@@ -804,6 +809,16 @@ func (config *ClientConfiguration) WithSubscriptionConfig(
 // error during client creation.
 func (config *ClientConfiguration) WithReadOnly(readOnly bool) *ClientConfiguration {
 	config.readOnly = readOnly
+	return config
+}
+
+// WithDirectCompletion configures whether the client sends a command that goes to the primary alone from the calling
+// goroutine straight to the primary's connection, and completes it on that connection's task, instead of through a task per
+// command. Commands keep their semantics (request timeout, reconnects, circuit breaker), and the commands one goroutine
+// sends without waiting are written in the order it sent them. Reads that the read-from strategy may send to a replica,
+// batches, scripts, blocking, pubsub and connection-state commands take the usual path. Defaults to false.
+func (config *ClientConfiguration) WithDirectCompletion(directCompletion bool) *ClientConfiguration {
+	config.directCompletion = directCompletion
 	return config
 }
 

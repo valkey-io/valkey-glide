@@ -957,6 +957,8 @@ fn partial_results_failure(entries: &[(Value, Value)]) -> (bool, Option<RedisErr
 enum DirectTarget {
     Single(redis::cluster_async::DirectConnection<GlideConnection>),
     Multi(ClusterConnection<GlideConnection>),
+    /// A standalone client's primary connection.
+    Standalone(Arc<GlideConnection>),
 }
 
 struct DirectRequest {
@@ -968,6 +970,9 @@ struct DirectRequest {
     /// A multi-slot command: its error is final, since every part's error already went
     /// through the event loop.
     multi: bool,
+    /// A standalone client's primary: an error is final (standalone has no redirects); an
+    /// unrecoverable one reconnects the connection, as standalone `send_request` does.
+    standalone: Option<reconnecting_connection::ReconnectingConnection>,
     duration: Duration,
     start: Instant,
     inflight_at_register: usize,
@@ -1016,6 +1021,18 @@ impl DirectRequest {
                     self.finish(Err(error), None);
                     return;
                 }
+                if let Some(primary) = &self.standalone {
+                    if error.is_unrecoverable_error() {
+                        log_warn(
+                            "send request",
+                            format!("received disconnect error `{error}`"),
+                        );
+                        primary
+                            .reconnect(reconnecting_connection::ReconnectReason::ConnectionDropped);
+                    }
+                    self.finish(Err(error), None);
+                    return;
+                }
                 // Hand the attempt to the event loop, as the caller-task fast path does.
                 match Handle::try_current() {
                     Ok(handle) => {
@@ -1041,11 +1058,22 @@ impl DirectRequest {
     /// attempt (`Some(error)`) through the event loop, else from the start.
     async fn route_again(&self, first_attempt_error: Option<RedisError>) -> RedisResult<Value> {
         let wrapper = self.client.internal_client.read().await.clone();
-        let ClientWrapper::Cluster { mut client, .. } = wrapper else {
-            return Err(RedisError::from((
-                ErrorKind::ClientError,
-                "the cluster client was replaced while a command was in flight",
-            )));
+        let mut client = match wrapper {
+            ClientWrapper::Cluster { client, .. } => client,
+            ClientWrapper::Standalone(mut client) => {
+                return client
+                    .send_command_with_name(
+                        &self.cmd,
+                        self.cmd_name.as_ref().map(CmdName::as_bytes),
+                    )
+                    .await;
+            }
+            ClientWrapper::Lazy(_) => {
+                return Err(RedisError::from((
+                    ErrorKind::ClientError,
+                    "the client was replaced while a command was in flight",
+                )));
+            }
         };
         match first_attempt_error {
             Some(error) => {
@@ -3033,7 +3061,6 @@ impl Client {
             };
         }
         if !self.shared.direct_completion
-            || !self.is_cluster
             || self.is_compression_enabled()
             || self.iam_token_manager.is_some()
             || self.pool_discarded.load(Ordering::Acquire)
@@ -3057,26 +3084,55 @@ impl Client {
         let Ok(Some(duration)) = get_request_timeout_named(&cmd, name, self.request_timeout) else {
             decline!();
         };
-        let route = match routing.clone().or_else(|| {
-            RoutingInfo::for_routable_with_search_coordinator(&cmd, self.shared.search_coordinator)
-        }) {
-            Some(r @ RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(_))) => r,
-            // A multi-slot command (cross-slot MGET, DEL, ...): its per-node parts go direct.
-            Some(r @ RoutingInfo::MultiNode((MultipleNodeRoutingInfo::MultiSlot(_), _))) => r,
-            _ => decline!(),
-        };
-        let multi = matches!(route, RoutingInfo::MultiNode(_));
-        let direct = match self.internal_client.try_read() {
-            Ok(guard) => match &*guard {
-                ClientWrapper::Cluster { client, .. } if multi => {
-                    Some(DirectTarget::Multi(client.clone()))
-                }
-                ClientWrapper::Cluster { client, .. } => {
-                    client.direct_connection(&route).map(DirectTarget::Single)
-                }
+        let standalone_target = if self.is_cluster {
+            None
+        } else {
+            // Standalone: no routing (the client picks the node); only the primary goes direct.
+            let target = match (&routing, name.is_empty(), self.internal_client.try_read()) {
+                (None, false, Ok(guard)) => match &*guard {
+                    ClientWrapper::Standalone(client) => client.direct_primary_connection(name),
+                    _ => None,
+                },
                 _ => None,
+            };
+            match target {
+                Some(target) => Some(target),
+                None => decline!(),
+            }
+        };
+        let route = match standalone_target {
+            Some(_) => RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+            None => match routing.clone().or_else(|| {
+                RoutingInfo::for_routable_with_search_coordinator(
+                    &cmd,
+                    self.shared.search_coordinator,
+                )
+            }) {
+                Some(r @ RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(_))) => r,
+                // A multi-slot command (cross-slot MGET, DEL, ...): its per-node parts go direct.
+                Some(r @ RoutingInfo::MultiNode((MultipleNodeRoutingInfo::MultiSlot(_), _))) => r,
+                _ => decline!(),
             },
-            Err(_) => None,
+        };
+        let standalone_primary = standalone_target
+            .as_ref()
+            .map(|(_, primary)| primary.clone());
+        let multi = matches!(route, RoutingInfo::MultiNode(_));
+        let direct = if let Some((conn, _)) = standalone_target {
+            Some(DirectTarget::Standalone(conn))
+        } else {
+            match self.internal_client.try_read() {
+                Ok(guard) => match &*guard {
+                    ClientWrapper::Cluster { client, .. } if multi => {
+                        Some(DirectTarget::Multi(client.clone()))
+                    }
+                    ClientWrapper::Cluster { client, .. } => {
+                        client.direct_connection(&route).map(DirectTarget::Single)
+                    }
+                    _ => None,
+                },
+                Err(_) => None,
+            }
         };
         let Some(mut direct) = direct else {
             decline!();
@@ -3102,9 +3158,10 @@ impl Client {
             route,
             address: match &mut direct {
                 DirectTarget::Single(d) => std::mem::take(&mut d.address),
-                DirectTarget::Multi(_) => String::new(),
+                DirectTarget::Multi(_) | DirectTarget::Standalone(_) => String::new(),
             },
             multi,
+            standalone: standalone_primary,
             duration,
             start,
             inflight_at_register,
@@ -3131,6 +3188,12 @@ impl Client {
             DirectTarget::Single(d) => d.send(&req.cmd, completion),
             DirectTarget::Multi(cluster) => {
                 cluster.try_route_multi_slot_direct(&req.cmd, &req.route, completion)
+            }
+            DirectTarget::Standalone(conn) => {
+                req.cmd
+                    .watchdog_phase
+                    .store(redis::PHASE_SENT, Ordering::Release);
+                conn.try_send_packed_direct(&req.cmd, completion)
             }
         };
         if let Err(completion) = sent {
@@ -4273,7 +4336,7 @@ impl Client {
                     is_cluster: request.cluster_mode_enabled,
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
-                    direct_completion: request.direct_completion && request.cluster_mode_enabled,
+                    direct_completion: request.direct_completion,
                     cert_material: cert_material_cell.clone(),
                     address_resolver: request.address_resolver.clone(),
                     configures_cert_material: request_configures_cert_material(&request),

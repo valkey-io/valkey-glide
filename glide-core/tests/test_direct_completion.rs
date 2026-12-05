@@ -416,4 +416,70 @@ mod direct_completion_tests {
             }
         });
     }
+
+    #[rstest]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_standalone() {
+        block_on_all(async {
+            let server = RedisServer::new(standalone_server_type(false));
+            let addr = server.get_client_addr();
+            wait_for_server_to_become_ready(&addr).await;
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Disabled,
+                request_timeout: Some(5000),
+                ..Default::default()
+            };
+            let mut request = create_connection_request(&[addr], &configuration);
+            request.direct_completion = true;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            usual(&mut client, &["SET", "dc:warm", "x"]).await.unwrap();
+            let r = direct(&client, cmd(&["SET", "dc:k", "v1"]))
+                .await
+                .expect("goes direct");
+            assert_eq!(r.unwrap(), Value::Okay);
+            let r = direct(&client, cmd(&["GET", "dc:k"]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(text(&r).as_deref(), Some("v1"));
+            direct(&client, cmd(&["LPUSH", "dc:l", "a"]))
+                .await
+                .unwrap()
+                .unwrap();
+            let e = direct(&client, cmd(&["GET", "dc:l"]))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(e.to_string().contains("WRONGTYPE"), "{e}");
+            for args in [&["SELECT", "0"][..], &["BLPOP", "dc:x", "0.01"][..]] {
+                assert!(
+                    direct(&client, cmd(args)).await.is_none(),
+                    "{args:?} went direct"
+                );
+            }
+            // 896 unawaited RPUSH from one thread, applied in submission order.
+            let mut answers = Vec::new();
+            for i in 0..896usize {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let sent = client.try_send_direct(
+                    cmd(&["RPUSH", "dc:order", &i.to_string()]),
+                    None,
+                    &tokio::runtime::Handle::current(),
+                    Box::new(move |r| {
+                        let _ = tx.send(r);
+                    }),
+                );
+                assert!(sent.is_ok(), "RPUSH {i} was declined");
+                answers.push(rx);
+            }
+            for rx in answers {
+                rx.await.unwrap().unwrap();
+            }
+            let v = usual(&mut client, &["LRANGE", "dc:order", "0", "-1"])
+                .await
+                .unwrap();
+            let v = redis::from_redis_value::<Vec<usize>>(&v).unwrap();
+            assert_eq!(v, (0..896).collect::<Vec<_>>());
+        });
+    }
 }
