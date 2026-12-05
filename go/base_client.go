@@ -40,7 +40,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -71,9 +70,10 @@ type clientConfiguration interface {
 }
 
 type baseClient struct {
-	pending        map[uintptr]struct{}
-	coreClient     unsafe.Pointer
-	mu             *sync.Mutex
+	coreClient unsafe.Pointer
+	// mu guards coreClient. Sending a request holds it shared, so goroutines send concurrently; Close holds it
+	// exclusively, so the core client is not freed under a send.
+	mu             *clientLock
 	messageHandler *MessageHandler
 	// resolverID is the shared callback ID used for both the address-resolver and the
 	// credential-provider callbacks. Both are registered under the same clientID, so a
@@ -171,7 +171,7 @@ func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient
 		return nil, NewClosingError(err.Error())
 	}
 	// Registry readers must see a fully initialized handler on the first push.
-	client := &baseClient{pending: make(map[uintptr]struct{}), mu: &sync.Mutex{}, messageHandler: handler}
+	client := &baseClient{mu: &clientLock{}, messageHandler: handler}
 
 	// Determine resolver callback, credential provider callback, and shared client ID.
 	// A single clientID is passed to create_client and forwarded to both callbacks.
@@ -262,31 +262,17 @@ func (client *baseClient) Close() {
 	client.failPendingRequests(NewClosingError("ExecuteCommand failed: the client is closed"))
 }
 
-// failPendingRequests must be called while client.mu is held.
+// failPendingRequests must be called while client.mu is held exclusively, so no request is begun meanwhile.
 func (client *baseClient) failPendingRequests(err error) {
-	for requestID := range client.pending {
-		if resultChannel, ok := takeRequest(requestID); ok {
-			resultChannel <- payload{value: nil, error: err}
-		}
+	for _, resultChannel := range takeRequestsOwnedBy(client.mu) {
+		resultChannel <- payload{value: nil, error: err}
 	}
-	client.pending = nil
 }
 
-// beginRequest registers resultChannel and tracks the request for Close. The caller must hold client.mu and verify
-// that client.coreClient is non-nil.
+// beginRequest registers resultChannel as a request of this client, so Close fails it if it is still pending. The
+// caller must hold client.mu (shared is enough) and verify that client.coreClient is non-nil.
 func (client *baseClient) beginRequest(resultChannel chan payload) uintptr {
-	requestID := registerRequest(resultChannel)
-	client.pending[requestID] = struct{}{}
-	return requestID
-}
-
-// removePendingRequest removes a completed request from the client's pending set.
-func (client *baseClient) removePendingRequest(requestID uintptr) {
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, requestID)
-	}
-	client.mu.Unlock()
+	return registerOwnedRequest(resultChannel, client.mu)
 }
 
 // discardResponse waits for and releases a response that its original caller no longer needs.
@@ -304,13 +290,11 @@ func (client *baseClient) waitForResponse(
 ) (payload, error) {
 	select {
 	case <-ctx.Done():
-		client.removePendingRequest(requestID)
 		if _, claimed := takeRequest(requestID); !claimed {
 			go discardResponse(resultChannel)
 		}
 		return payload{}, ctx.Err()
 	case result := <-resultChannel:
-		client.removePendingRequest(requestID)
 		return result, nil
 	}
 }
@@ -448,9 +432,9 @@ func (client *baseClient) executeCommandWithOptions(
 	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
 	resultChannel := make(chan payload, 1)
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return nil, NewClosingError("executeCommand failed: the client is closed")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -479,7 +463,7 @@ func (client *baseClient) executeCommandWithOptions(
 			C.uint64_t(spanPtr),
 		)
 	}
-	client.mu.Unlock()
+	client.mu.RUnlock()
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
 		return nil, err
@@ -538,9 +522,9 @@ func (client *baseClient) executeBatch(
 	pinner := pinner{}
 	defer pinner.Unpin()
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return nil, NewClosingError("ExecuteBatch failed. The client is closed.")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -560,7 +544,7 @@ func (client *baseClient) executeBatch(
 		optionsPtr,
 		C.uint64_t(spanPtr),
 	)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
@@ -696,9 +680,9 @@ func (client *baseClient) submitConnectionPasswordUpdate(
 	// Create a channel to receive the result
 	resultChannel := make(chan payload, 1)
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return models.DefaultStringResponse, NewClosingError("UpdatePassword failed. The client is closed.")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -711,7 +695,7 @@ func (client *baseClient) submitConnectionPasswordUpdate(
 		password_cstring,
 		C._Bool(immediateAuth),
 	)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
@@ -804,9 +788,9 @@ func (client *baseClient) submitRefreshIamToken(ctx context.Context) (string, er
 	// Create a channel to receive the result
 	resultChannel := make(chan payload, 1)
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return models.DefaultStringResponse, NewClosingError("RefreshIamToken failed. The client is closed.")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -815,7 +799,7 @@ func (client *baseClient) submitRefreshIamToken(ctx context.Context) (string, er
 		client.coreClient,
 		C.uintptr_t(requestID),
 	)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
@@ -907,9 +891,9 @@ func (client *baseClient) submitGetCacheMetrics(
 	// Create a channel to receive the result
 	resultChannel := make(chan payload, 1)
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return nil, NewClosingError("GetCacheMetrics failed. The client is closed.")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -919,7 +903,7 @@ func (client *baseClient) submitGetCacheMetrics(
 		C.uintptr_t(requestID),
 		C.int(metricsType),
 	)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
@@ -9955,9 +9939,9 @@ func (client *baseClient) executeScriptWithRoute(
 		}
 	}
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return nil, NewClosingError("ExecuteScript failed. The client is closed.")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -9977,7 +9961,7 @@ func (client *baseClient) executeScriptWithRoute(
 		routeBytesCount,
 		C.uint64_t(spanPtr),
 	)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
