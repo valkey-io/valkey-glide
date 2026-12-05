@@ -13630,7 +13630,12 @@ class TestSyncScripts:
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize("inflight_requests_limit", [5, 100, 250])
     def test_sync_inflight_request_limit(
-        self, cluster_mode, protocol, inflight_requests_limit, request
+        self,
+        cluster_mode,
+        protocol,
+        inflight_requests_limit,
+        request,
+        glide_sync_client: TGlideClient,
     ):
         key1 = f"{{nonexistinglist}}1-{get_random_string(10)}"
         test_client = create_sync_client(
@@ -13645,27 +13650,30 @@ class TestSyncScripts:
 
         def _blpop():
             try:
-                test_client.blpop([key1], 3)
+                # Block with no timeout so each request holds its slot until the push
+                # below, however long the other threads take to start.
+                test_client.blpop([key1], 0)
             except RequestError as e:
                 error_msg = str(e).lower()
                 if "maximum inflight requests" in error_msg:
                     max_reached.set()
-                # Ignore timeout errors - these are expected for blocked threads
 
         threads = []
-        for _ in range(inflight_requests_limit + 1):
-            thread = threading.Thread(target=_blpop, daemon=True)
-            thread.start()
-            threads.append(thread)
+        try:
+            for _ in range(inflight_requests_limit + 1):
+                thread = threading.Thread(target=_blpop, daemon=True)
+                thread.start()
+                threads.append(thread)
 
-        # Wait for the max inflight error to occur
-        assert max_reached.wait(timeout=10), "Expected inflight request limit error"
-
-        # Wait for threads to complete (they'll timeout after 3 seconds)
-        for thread in threads:
-            thread.join(timeout=4)
-
-        test_client.close()
+            # Wait for the max inflight error to occur
+            assert max_reached.wait(timeout=10), "Expected inflight request limit error"
+        finally:
+            # Push one element per request so every blocked thread returns, including
+            # when the limit was never hit and all of them are blocked.
+            glide_sync_client.lpush(key1, ["v"] * (inflight_requests_limit + 1))
+            for thread in threads:
+                thread.join(timeout=10)
+            test_client.close()
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
