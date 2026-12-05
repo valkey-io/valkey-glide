@@ -524,6 +524,12 @@ pub(crate) fn client_error_unless_timeout(err: ServerError, context: &'static st
     }
 }
 
+/// `GLIDE_JNI_INLINE_CALLBACKS=1`: complete callbacks on the runtime worker (off by default).
+fn inline_callbacks() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("GLIDE_JNI_INLINE_CALLBACKS").as_deref() == Ok("1"))
+}
+
 /// Enqueue callback job to dedicated workers.
 /// If the channel is dead (all workers terminated), sweeps all pending futures with error.
 pub fn complete_callback(
@@ -532,6 +538,15 @@ pub fn complete_callback(
     result: CallbackResult,
     binary_mode: bool,
 ) {
+    // Opt-in: convert and complete on the runtime worker that produced the result, without a
+    // hand-off to the callback workers. The worker stays attached to the JVM as a daemon thread.
+    if inline_callbacks()
+        && tokio::runtime::Handle::try_current().is_ok()
+        && let Ok(mut env) = jvm.attach_current_thread_as_daemon()
+    {
+        process_callback_job_with_env(&mut env, callback_id, result, binary_mode);
+        return;
+    }
     let sender = init_callback_workers();
     if let Err(e) = sender.send((jvm.clone(), callback_id, result, binary_mode)) {
         log::error!("Callback channel dead, sweeping all pending futures: {e}");
