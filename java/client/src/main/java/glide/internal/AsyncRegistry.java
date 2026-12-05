@@ -93,17 +93,76 @@ public final class AsyncRegistry {
     private static final AtomicBoolean isShutdown = new AtomicBoolean(false);
 
     /**
-     * Single-threaded scheduler for timeout tasks. Uses a daemon thread so it won't prevent JVM
-     * shutdown. Tasks are cancellable via {@link ScheduledFuture#cancel(boolean)}.
+     * Schedulers for timeout tasks, one daemon thread each, so they won't prevent JVM shutdown. Each
+     * request's task goes to the scheduler picked by the registering thread, so concurrent callers
+     * schedule and cancel on different queues: a single scheduler takes one lock for every schedule
+     * and every cancel, which serializes all callers under load. Tasks are cancellable via {@link
+     * ScheduledFuture#cancel(boolean)}; deadlines are unchanged.
      */
-    private static final ScheduledThreadPoolExecutor timeoutScheduler = newTimeoutScheduler();
+    private static final ScheduledThreadPoolExecutor[] timeoutSchedulers =
+            newTimeoutSchedulers(timeoutSchedulerCount());
 
-    private static ScheduledThreadPoolExecutor newTimeoutScheduler() {
+    /**
+     * Number of timeout scheduler threads: system property {@code glide.timeoutSchedulerThreads} or
+     * environment variable {@code GLIDE_TIMEOUT_SCHEDULER_THREADS}; default the number of available
+     * processors, capped at {@value #MAX_TIMEOUT_SCHEDULERS}. A value of 1 keeps a single scheduler.
+     */
+    static int timeoutSchedulerCount() {
+        String configured = System.getProperty("glide.timeoutSchedulerThreads");
+        if (configured == null) {
+            configured = System.getenv("GLIDE_TIMEOUT_SCHEDULER_THREADS");
+        }
+        return parseTimeoutSchedulerCount(configured, Runtime.getRuntime().availableProcessors());
+    }
+
+    static final int MAX_TIMEOUT_SCHEDULERS = 16;
+
+    static int parseTimeoutSchedulerCount(String configured, int processors) {
+        int fallback = Math.max(1, Math.min(MAX_TIMEOUT_SCHEDULERS, processors));
+        if (configured == null || configured.trim().isEmpty()) {
+            return fallback;
+        }
+        try {
+            int n = Integer.parseInt(configured.trim());
+            return n < 1 ? fallback : Math.min(MAX_TIMEOUT_SCHEDULERS, n);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static ScheduledThreadPoolExecutor[] newTimeoutSchedulers(int count) {
+        ScheduledThreadPoolExecutor[] schedulers = new ScheduledThreadPoolExecutor[count];
+        for (int i = 0; i < count; i++) {
+            schedulers[i] =
+                    newTimeoutScheduler(count == 1 ? "GlideTimeoutScheduler" : "GlideTimeoutScheduler-" + i);
+        }
+        return schedulers;
+    }
+
+    /**
+     * Below this many in-flight requests all timeout tasks go to the first scheduler. Its queue then
+     * holds several tasks and a new task (with the latest deadline) does not become the queue's head,
+     * so scheduling does not wake the scheduler thread; queues of their own would each hold about one
+     * task and wake their thread on every request. Above it, tasks are spread to avoid lock
+     * contention.
+     */
+    static final int SPREAD_MIN_IN_FLIGHT = 256;
+
+    /** The scheduler for a timeout task registered by the current thread. */
+    private static ScheduledThreadPoolExecutor timeoutSchedulerForCurrentThread() {
+        if (timeoutSchedulers.length == 1 || activeFutures.size() < SPREAD_MIN_IN_FLIGHT) {
+            return timeoutSchedulers[0];
+        }
+        long id = Thread.currentThread().getId();
+        return timeoutSchedulers[(int) ((id ^ (id >>> 32)) & 0x7fffffff) % timeoutSchedulers.length];
+    }
+
+    private static ScheduledThreadPoolExecutor newTimeoutScheduler(String threadName) {
         ScheduledThreadPoolExecutor scheduler =
                 new ScheduledThreadPoolExecutor(
                         1,
                         r -> {
-                            Thread t = new Thread(r, "GlideTimeoutScheduler");
+                            Thread t = new Thread(r, threadName);
                             t.setDaemon(true);
                             return t;
                         });
@@ -279,14 +338,15 @@ public final class AsyncRegistry {
      */
     private static ScheduledFuture<?> scheduleTimeout(
             long correlationId, CompletableFuture<Object> future, long timeoutMillis) {
-        return timeoutScheduler.schedule(
-                () -> {
-                    if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
-                        GlideNativeBridge.markTimedOut(correlationId);
-                    }
-                },
-                timeoutMillis,
-                TimeUnit.MILLISECONDS);
+        return timeoutSchedulerForCurrentThread()
+                .schedule(
+                        () -> {
+                            if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
+                                GlideNativeBridge.markTimedOut(correlationId);
+                            }
+                        },
+                        timeoutMillis,
+                        TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -430,8 +490,10 @@ public final class AsyncRegistry {
         activeFutures.clear();
         clientInflightCounts.clear();
 
-        // Shutdown the timeout scheduler
-        timeoutScheduler.shutdownNow();
+        // Shutdown the timeout schedulers
+        for (ScheduledThreadPoolExecutor scheduler : timeoutSchedulers) {
+            scheduler.shutdownNow();
+        }
     }
 
     /**
@@ -490,9 +552,18 @@ public final class AsyncRegistry {
         return pending;
     }
 
-    /** Number of tasks in the timeout scheduler's queue. Intended for testing. */
+    /** Number of tasks in the timeout schedulers' queues. Intended for testing. */
     static int timeoutQueueSize() {
-        return timeoutScheduler.getQueue().size();
+        int size = 0;
+        for (ScheduledThreadPoolExecutor scheduler : timeoutSchedulers) {
+            size += scheduler.getQueue().size();
+        }
+        return size;
+    }
+
+    /** Number of timeout scheduler threads in use. Intended for testing. */
+    static int timeoutSchedulerThreads() {
+        return timeoutSchedulers.length;
     }
 
     /**

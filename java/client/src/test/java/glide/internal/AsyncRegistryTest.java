@@ -252,6 +252,72 @@ public class AsyncRegistryTest {
         assertEquals(queuedBefore, AsyncRegistry.timeoutQueueSize());
     }
 
+    @Test
+    void completedRequestsFromManyThreads_leaveNoTimeoutTaskQueued() throws Exception {
+        int queuedBefore = AsyncRegistry.timeoutQueueSize();
+        Thread[] threads = new Thread[8];
+        for (int t = 0; t < threads.length; t++) {
+            threads[t] =
+                    new Thread(
+                            () -> {
+                                for (int i = 0; i < 500; i++) {
+                                    long id = AsyncRegistry.register(new CompletableFuture<>(), 0, 1L, 60_000);
+                                    assertTrue(AsyncRegistry.completeCallback(id, "OK"));
+                                }
+                            });
+            threads[t].start();
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+
+        assertEquals(0, AsyncRegistry.getPendingTimeoutCount());
+        assertEquals(queuedBefore, AsyncRegistry.timeoutQueueSize());
+    }
+
+    @Test
+    void pendingTimeoutsFromManyThreads_areQueuedAndCancelled() throws Exception {
+        // Requests registered from several threads land on different schedulers; every task must
+        // be queued while the request is pending and leave its queue when the request is cancelled.
+        // (Firing a timeout calls into the native library, which unit tests do not load.)
+        int queuedBefore = AsyncRegistry.timeoutQueueSize();
+        int n = Math.max(2, AsyncRegistry.timeoutSchedulerThreads() * 2);
+        @SuppressWarnings("unchecked")
+        CompletableFuture<Object>[] futures = new CompletableFuture[n];
+        Thread[] threads = new Thread[n];
+        for (int t = 0; t < n; t++) {
+            final int i = t;
+            futures[i] = new CompletableFuture<>();
+            threads[i] = new Thread(() -> AsyncRegistry.register(futures[i], 0, 1L, 60_000));
+            threads[i].start();
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        assertEquals(n, AsyncRegistry.getPendingTimeoutCount());
+        assertEquals(queuedBefore + n, AsyncRegistry.timeoutQueueSize());
+        for (CompletableFuture<Object> f : futures) {
+            f.cancel(true);
+        }
+        assertEquals(0, AsyncRegistry.getActiveFutureCount());
+        assertEquals(queuedBefore, AsyncRegistry.timeoutQueueSize());
+    }
+
+    @Test
+    void timeoutSchedulerCount_parsesTheSetting() {
+        assertEquals(8, AsyncRegistry.parseTimeoutSchedulerCount(null, 8));
+        assertEquals(1, AsyncRegistry.parseTimeoutSchedulerCount(null, 1));
+        assertEquals(
+                AsyncRegistry.MAX_TIMEOUT_SCHEDULERS, AsyncRegistry.parseTimeoutSchedulerCount("", 64));
+        assertEquals(1, AsyncRegistry.parseTimeoutSchedulerCount("1", 8));
+        assertEquals(4, AsyncRegistry.parseTimeoutSchedulerCount(" 4 ", 8));
+        assertEquals(8, AsyncRegistry.parseTimeoutSchedulerCount("0", 8));
+        assertEquals(8, AsyncRegistry.parseTimeoutSchedulerCount("abc", 8));
+        assertEquals(
+                AsyncRegistry.MAX_TIMEOUT_SCHEDULERS, AsyncRegistry.parseTimeoutSchedulerCount("1000", 8));
+        assertTrue(AsyncRegistry.timeoutSchedulerThreads() >= 1);
+    }
+
     // ==================== Inflight Counter Key Tests ====================
 
     @Test
