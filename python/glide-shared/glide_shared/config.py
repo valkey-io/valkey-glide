@@ -933,6 +933,16 @@ class AdvancedBaseClientConfiguration:
         pubsub_reconciliation_interval (Optional[int]): The interval in milliseconds between PubSub subscription
             reconciliation attempts. The reconciliation process ensures that the client's desired subscriptions
             match the actual subscriptions on the server.
+        submission_order (Optional[bool]): Async clients only; the sync client ignores it. When True, the client
+            starts its commands in the order they were submitted, for callers that submit commands without awaiting
+            earlier replies (for example with `asyncio.gather`). When False, commands may start in any order.
+            If not set, the `GLIDE_SUBMISSION_ORDER` environment variable decides: "1" turns it on, anything else
+            leaves it off (the default). The order is kept only with one runtime worker thread (the default
+            `GLIDE_TOKIO_WORKER_THREADS`). Under load a request that finds its node connection's queue full can
+            still be sent after a later request, and on a cluster client a single-node command can be sent ahead of
+            a batch or multi-node command submitted before it. Keeping the order costs some throughput when the
+            client's worker thread is saturated. With `lazy_connect=True`, commands submitted while the client is
+            still connecting can start in any order: await one command before relying on the order.
     """
 
     def __init__(
@@ -941,6 +951,7 @@ class AdvancedBaseClientConfiguration:
         tls_config: Optional[TlsAdvancedConfiguration] = None,
         tcp_nodelay: Optional[bool] = None,
         pubsub_reconciliation_interval: Optional[int] = None,
+        submission_order: Optional[bool] = None,
     ):
         if (
             pubsub_reconciliation_interval is not None
@@ -953,6 +964,7 @@ class AdvancedBaseClientConfiguration:
         self.tls_config = tls_config
         self.tcp_nodelay = tcp_nodelay
         self.pubsub_reconciliation_interval = pubsub_reconciliation_interval
+        self.submission_order = submission_order
 
     def _create_a_protobuf_conn_request(
         self, request: ConnectionRequest
@@ -962,6 +974,9 @@ class AdvancedBaseClientConfiguration:
 
         if self.tcp_nodelay is not None:
             request.tcp_nodelay = self.tcp_nodelay
+
+        if self.submission_order is not None:
+            request.submission_order = self.submission_order
 
         if self.pubsub_reconciliation_interval is not None:
             request.pubsub_reconciliation_interval_ms = (
@@ -1475,10 +1490,15 @@ class AdvancedGlideClientConfiguration(AdvancedBaseClientConfiguration):
         tls_config: Optional[TlsAdvancedConfiguration] = None,
         tcp_nodelay: Optional[bool] = None,
         pubsub_reconciliation_interval: Optional[int] = None,
+        submission_order: Optional[bool] = None,
     ):
 
         super().__init__(
-            connection_timeout, tls_config, tcp_nodelay, pubsub_reconciliation_interval
+            connection_timeout,
+            tls_config,
+            tcp_nodelay,
+            pubsub_reconciliation_interval,
+            submission_order,
         )
 
 
@@ -1727,6 +1747,16 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
         pubsub_reconciliation_interval (Optional[int]): The interval in milliseconds between PubSub subscription
             reconciliation attempts. The reconciliation process ensures that the client's desired subscriptions
             match the actual subscriptions on the server.
+        submission_order (Optional[bool]): Async clients only; the sync client ignores it. When True, the client
+            starts its commands in the order they were submitted, for callers that submit commands without awaiting
+            earlier replies (for example with `asyncio.gather`). When False, commands may start in any order.
+            If not set, the `GLIDE_SUBMISSION_ORDER` environment variable decides: "1" turns it on, anything else
+            leaves it off (the default). The order is kept only with one runtime worker thread (the default
+            `GLIDE_TOKIO_WORKER_THREADS`). Under load a request that finds its node connection's queue full can
+            still be sent after a later request, and on a cluster client a single-node command can be sent ahead of
+            a batch or multi-node command submitted before it. Keeping the order costs some throughput when the
+            client's worker thread is saturated. With `lazy_connect=True`, commands submitted while the client is
+            still connecting can start in any order: await one command before relying on the order.
     """
 
     def __init__(
@@ -1736,9 +1766,14 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
         refresh_topology_from_initial_nodes: bool = False,
         tcp_nodelay: Optional[bool] = None,
         pubsub_reconciliation_interval: Optional[int] = None,
+        submission_order: Optional[bool] = None,
     ):
         super().__init__(
-            connection_timeout, tls_config, tcp_nodelay, pubsub_reconciliation_interval
+            connection_timeout,
+            tls_config,
+            tcp_nodelay,
+            pubsub_reconciliation_interval,
+            submission_order,
         )
         self.refresh_topology_from_initial_nodes = refresh_topology_from_initial_nodes
 

@@ -619,6 +619,9 @@ public class ConnectionManager {
         if (advanced != null && advanced.getTcpNoDelay() != null) {
             requestBuilder.setTcpNodelay(advanced.getTcpNoDelay());
         }
+        if (advanced != null && advanced.getSubmissionOrder() != null) {
+            requestBuilder.setSubmissionOrder(advanced.getSubmissionOrder());
+        }
         if (advanced != null && advanced.getPubsubReconciliationIntervalMs() != null) {
             requestBuilder.setPubsubReconciliationIntervalMs(
                     advanced.getPubsubReconciliationIntervalMs());

@@ -151,6 +151,102 @@ pub(crate) fn get_runtime() -> &'static Runtime {
     })
 }
 
+/// Commands queued by [`spawn_command`] that no task has started yet.
+static QUEUED_COMMANDS: Mutex<std::collections::VecDeque<QueuedCommand>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+type QueuedCommand = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Starts a command's task on the shared runtime.
+///
+/// Each command is spawned as its own task from the caller's thread, and tokio does not start
+/// such tasks in spawn order: a worker regularly takes a newly spawned task ahead of the tasks it
+/// has already queued. With `ordered` (the command's client starts its commands in submission
+/// order, see [`starts_in_submission_order`]), a spawned task therefore does not run its own
+/// command: it runs the oldest queued command that has not started yet, so the queued commands
+/// start, and are sent, in the order they were submitted, whichever task runs first. Otherwise
+/// the task runs its own command.
+pub(crate) fn spawn_command(ordered: bool, command: impl Future<Output = ()> + Send + 'static) {
+    if ordered {
+        spawn_in_submission_order(get_runtime(), command);
+    } else {
+        get_runtime().spawn(command);
+    }
+}
+
+/// Whether a new client starts its commands in submission order: its own `submission_order`
+/// setting when it has one, otherwise `GLIDE_SUBMISSION_ORDER`, read when the client is created.
+pub(crate) fn submission_order(setting: Option<bool>) -> bool {
+    resolve_submission_order(
+        setting,
+        std::env::var("GLIDE_SUBMISSION_ORDER").ok().as_deref(),
+    )
+}
+
+/// The client's setting wins over the environment variable, also when it turns ordering off.
+fn resolve_submission_order(setting: Option<bool>, env_value: Option<&str>) -> bool {
+    setting.unwrap_or_else(|| submission_order_requested(env_value))
+}
+
+/// Ordered starting is opt-in: only the value `1` turns it on.
+fn submission_order_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Handles of the clients that start their commands in submission order.
+static ORDERED_CLIENTS: std::sync::OnceLock<dashmap::DashSet<u64>> = std::sync::OnceLock::new();
+
+/// How many handles [`ORDERED_CLIENTS`] holds. While it is 0, the default, a command reads this
+/// counter and never looks up its client.
+static ORDERED_CLIENT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn ordered_clients() -> &'static dashmap::DashSet<u64> {
+    ORDERED_CLIENTS.get_or_init(dashmap::DashSet::new)
+}
+
+/// Records that the client behind `handle` starts its commands in submission order, if
+/// `ordered`. Called before the handle is handed out, so every command issued with it sees the
+/// record (a relaxed counter is enough: the caller received the handle after this call), and
+/// the counter stays above 0 while the record exists.
+pub(crate) fn register_submission_order(handle: u64, ordered: bool) {
+    if ordered && ordered_clients().insert(handle) {
+        ORDERED_CLIENT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Drops the record of a closed or discarded client.
+pub(crate) fn forget_submission_order(handle: u64) {
+    if ORDERED_CLIENT_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
+        && ordered_clients().remove(&handle).is_some()
+    {
+        ORDERED_CLIENT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether the client behind `handle` starts its commands in submission order.
+pub(crate) fn starts_in_submission_order(handle: u64) -> bool {
+    ORDERED_CLIENT_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
+        && ordered_clients().contains(&handle)
+}
+
+fn spawn_in_submission_order(
+    runtime: &Runtime,
+    command: impl Future<Output = ()> + Send + 'static,
+) {
+    // Boxed before locking: a method call evaluates its receiver, here the lock, before its
+    // argument, so boxing inline would allocate inside the section every caller shares.
+    let command: QueuedCommand = Box::pin(command);
+    QUEUED_COMMANDS.lock().push_back(command);
+    runtime.spawn(async {
+        // Every task is spawned after its own command was queued, so one is waiting.
+        let oldest = QUEUED_COMMANDS.lock().pop_front();
+        if let Some(command) = oldest {
+            command.await;
+        }
+    });
+}
+
 /// Handle table for native clients.
 type JniHandleTable = Arc<DashMap<u64, GlideClient>>;
 type PendingMap = Arc<DashMap<u64, ConnectionRequest>>;
@@ -1078,7 +1174,11 @@ pub fn complete_error_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes};
+    use super::{
+        client_error_unless_timeout, forget_submission_order, generate_safe_handle,
+        register_submission_order, resolve_submission_order, serialize_array_to_bytes,
+        spawn_in_submission_order, starts_in_submission_order, submission_order_requested,
+    };
     use glide_core::errors::{RequestErrorType, error_type};
     use redis::{RedisError, Value, parse_redis_value};
 
@@ -1160,6 +1260,72 @@ mod tests {
         assert_eq!(
             i32::from_be_bytes(bytes[null_offset + 1..null_offset + 5].try_into().unwrap()),
             -1
+        );
+    }
+
+    #[test]
+    fn submission_order_is_opt_in() {
+        assert!(!submission_order_requested(None));
+        assert!(submission_order_requested(Some("1")));
+        for value in ["0", "", "true", " 1", "01", "2"] {
+            assert!(!submission_order_requested(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_setting_overrides_the_environment_variable() {
+        assert!(resolve_submission_order(Some(true), None));
+        assert!(resolve_submission_order(Some(true), Some("0")));
+        assert!(!resolve_submission_order(Some(false), Some("1")));
+        assert!(!resolve_submission_order(Some(false), None));
+        assert!(resolve_submission_order(None, Some("1")));
+        for value in [None, Some("0"), Some(""), Some("true")] {
+            assert!(!resolve_submission_order(None, value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_clients_registered_as_ordered_start_in_submission_order() {
+        // Fresh handles, so other tests' clients cannot collide with them.
+        let ordered = generate_safe_handle();
+        let unordered = generate_safe_handle();
+        register_submission_order(ordered, true);
+        register_submission_order(unordered, false);
+        assert!(starts_in_submission_order(ordered));
+        assert!(!starts_in_submission_order(unordered));
+        forget_submission_order(ordered);
+        forget_submission_order(unordered);
+        assert!(!starts_in_submission_order(ordered));
+    }
+
+    #[test]
+    fn commands_start_in_submission_order() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for i in 0..10_000 {
+            let started = started.clone();
+            spawn_in_submission_order(&runtime, async move {
+                started.lock().unwrap().push(i);
+                // Requeue on the worker, as a command waiting for its reply does.
+                tokio::task::yield_now().await;
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while started.lock().unwrap().len() < 10_000 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "commands did not all start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let started = started.lock().unwrap();
+        assert!(
+            started.windows(2).all(|w| w[0] < w[1]),
+            "commands started out of order"
         );
     }
 }
