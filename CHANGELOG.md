@@ -75,6 +75,7 @@ Release notes are published on [GitHub Releases](https://github.com/valkey-io/va
 * Core: With `maxDecompressedSize` set and `raiseOnError` false, batches return a size-limit error for each oversized reply and preserve the other replies ([#7601](https://github.com/valkey-io/valkey-glide/issues/7601))
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
 * Python: offload `GlideClient.create()` off the event-loop thread ([#7814](https://github.com/valkey-io/valkey-glide/pull/7814))
+* Core: dial resolved addresses one at a time instead of racing them all ([#7929](https://github.com/valkey-io/valkey-glide/pull/7929))
 
 ### Breaking Changes
 

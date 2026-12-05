@@ -16,13 +16,15 @@ use ::tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 #[cfg(feature = "tokio-comp")]
 use ::tokio::net::lookup_host;
 use combine::{parser::combinator::AnySendSyncPartialState, stream::PointerOffset};
-use futures_util::future::select_ok;
 use futures_util::{
     future::FutureExt,
-    stream::{Stream, StreamExt},
+    stream::{FuturesUnordered, Stream, StreamExt},
 };
+use std::collections::VecDeque;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::time::Duration;
 
 /// Write all segments of a packed command to an async stream using vectored
 /// I/O, so large shared payloads ([`crate::cmd::SegmentedBytes`]) go straight
@@ -523,6 +525,128 @@ pub(crate) async fn get_socket_addrs(
     }
 }
 
+/// How long a connection attempt to one resolved address runs before the next address is also
+/// tried. This is the default "Connection Attempt Delay" of RFC 8305 (Happy Eyeballs v2).
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// The delay between connection attempts to `addr_count` addresses: [`CONNECTION_ATTEMPT_DELAY`],
+/// shortened so that every address has been tried by half of `budget`, the time left for the
+/// connect. Without the cap, a short connection timeout would expire before the next address is
+/// tried, and an unresponsive first address would make every connection attempt fail. With
+/// little time left, the delay tends to zero and the attempts start almost together.
+fn connection_attempt_delay(budget: Option<Duration>, addr_count: usize) -> Duration {
+    let Some(timeout) = budget else {
+        return CONNECTION_ATTEMPT_DELAY;
+    };
+    let slots = u32::try_from(addr_count.max(1))
+        .unwrap_or(u32::MAX)
+        .saturating_mul(2);
+    CONNECTION_ATTEMPT_DELAY.min(timeout / slots)
+}
+
+/// Orders resolved addresses for [`connect_staggered`]: the resolver's first address stays first,
+/// then the address families alternate (RFC 8305, section 4), keeping the resolver's order within
+/// each family. Addresses of a single family keep their order.
+fn interleave_address_families(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let addrs: Vec<SocketAddr> = addrs.collect();
+    let Some(first_is_ipv6) = addrs.first().map(SocketAddr::is_ipv6) else {
+        return addrs;
+    };
+    let (mut first_family, mut other_family): (VecDeque<_>, VecDeque<_>) = addrs
+        .into_iter()
+        .partition(|addr| addr.is_ipv6() == first_is_ipv6);
+    let mut ordered = Vec::with_capacity(first_family.len() + other_family.len());
+    while !first_family.is_empty() || !other_family.is_empty() {
+        ordered.extend(first_family.pop_front());
+        ordered.extend(other_family.pop_front());
+    }
+    ordered
+}
+
+/// Connects to the first of `addrs` that accepts, opening as few connections as possible.
+///
+/// Addresses are tried in order. The next address is tried as soon as the current attempt fails,
+/// or once it has run for `delay` without finishing; earlier attempts keep running. An attempt
+/// covers everything `connect` does, which for TLS includes the handshake, so a handshake slower
+/// than `delay` also starts the next attempt. The first
+/// attempt to succeed wins, and dropping the remaining attempts cancels them. When the first
+/// address connects within `delay`, which is the common case, only one connection is opened.
+///
+/// When every attempt fails, returns the error of the last one to fail.
+async fn connect_staggered<S, F, Fut>(
+    addrs: Vec<SocketAddr>,
+    delay: Duration,
+    mut connect: F,
+) -> RedisResult<S>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = RedisResult<S>>,
+{
+    let mut pending = addrs.into_iter();
+    let mut in_flight = FuturesUnordered::new();
+    let mut last_error = None;
+    loop {
+        if in_flight.is_empty() {
+            match pending.next() {
+                Some(addr) => in_flight.push(connect(addr)),
+                None => break,
+            }
+        }
+        let finished = if pending.len() == 0 {
+            in_flight.next().await
+        } else {
+            match ::tokio::time::timeout(delay, in_flight.next()).await {
+                Ok(finished) => finished,
+                Err(_elapsed) => {
+                    if let Some(addr) = pending.next() {
+                        in_flight.push(connect(addr));
+                    }
+                    continue;
+                }
+            }
+        };
+        match finished {
+            Some(Ok(connection)) => return Ok(connection),
+            Some(Err(err)) => {
+                tracing::debug!("Connection attempt failed: {err}");
+                last_error = Some(err);
+                if let Some(addr) = pending.next() {
+                    in_flight.push(connect(addr));
+                }
+            }
+            None => {}
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        RedisError::from((ErrorKind::InvalidClientConfig, "No address found for host"))
+    }))
+}
+
+/// Resolves `host` and returns its addresses in dial order, with the delay between attempts to
+/// them; see [`dial_plan`].
+async fn resolve_for_dial(
+    host: &str,
+    port: u16,
+    connection_timeout: Option<Duration>,
+) -> RedisResult<(Vec<SocketAddr>, Duration)> {
+    dial_plan(get_socket_addrs(host, port), connection_timeout).await
+}
+
+/// Runs `resolve` and returns the addresses it gives in dial order, with the delay between
+/// attempts to them. The time `resolve` takes counts against `connection_timeout`, so the delay
+/// is computed from what is left of it. Time the caller spent before this call, such as earlier
+/// retries under the same timeout, is not counted.
+async fn dial_plan<I: Iterator<Item = SocketAddr>>(
+    resolve: impl Future<Output = RedisResult<I>>,
+    connection_timeout: Option<Duration>,
+) -> RedisResult<(Vec<SocketAddr>, Duration)> {
+    let started = ::tokio::time::Instant::now();
+    let socket_addrs = interleave_address_families(resolve.await?);
+    let remaining = connection_timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
+    let delay = connection_attempt_delay(remaining, socket_addrs.len());
+    Ok((socket_addrs, delay))
+}
+
 /// Logs the creation of a connection, including its type, the node, and optionally its IP address.
 fn log_conn_creation<T>(conn_type: &str, node: T, ip: Option<IpAddr>)
 where
@@ -534,10 +658,14 @@ where
     );
 }
 
+/// Opens a connection to `connection_info`. When its host name resolves to several addresses,
+/// `connection_timeout` (the caller's limit on the whole connect) shortens the delay between
+/// attempts to them; see [`connection_attempt_delay`].
 pub(crate) async fn connect_simple<T: RedisRuntime>(
     connection_info: &ConnectionInfo,
     _socket_addr: Option<SocketAddr>,
     tcp_nodelay: bool,
+    connection_timeout: Option<Duration>,
 ) -> RedisResult<(T, Option<IpAddr>)> {
     Ok(match connection_info.addr {
         ConnectionAddr::Tcp(ref host, port) => {
@@ -547,18 +675,17 @@ pub(crate) async fn connect_simple<T: RedisRuntime>(
                     Some(socket_addr.ip()),
                 ));
             }
-            let socket_addrs = get_socket_addrs(host, port).await?;
-            select_ok(socket_addrs.map(|socket_addr| {
+            let (socket_addrs, delay) = resolve_for_dial(host, port, connection_timeout).await?;
+            connect_staggered(socket_addrs, delay, |socket_addr| {
                 log_conn_creation("TCP", format!("{host}:{port}"), Some(socket_addr.ip()));
-                Box::pin(async move {
+                async move {
                     Ok::<_, RedisError>((
                         <T>::connect_tcp(socket_addr, tcp_nodelay).await?,
                         Some(socket_addr.ip()),
                     ))
-                })
-            }))
+                }
+            })
             .await?
-            .0
         }
 
         ConnectionAddr::TcpTls {
@@ -574,23 +701,22 @@ pub(crate) async fn connect_simple<T: RedisRuntime>(
                     Some(socket_addr.ip()),
                 ));
             }
-            let socket_addrs = get_socket_addrs(host, port).await?;
-            select_ok(socket_addrs.map(|socket_addr| {
+            let (socket_addrs, delay) = resolve_for_dial(host, port, connection_timeout).await?;
+            connect_staggered(socket_addrs, delay, |socket_addr| {
                 log_conn_creation(
                     "TCP with TLS",
                     format!("{host}:{port}"),
                     Some(socket_addr.ip()),
                 );
-                Box::pin(async move {
+                async move {
                     Ok::<_, RedisError>((
                         <T>::connect_tcp_tls(host, socket_addr, insecure, tls_params, tcp_nodelay)
                             .await?,
                         Some(socket_addr.ip()),
                     ))
-                })
-            }))
+                }
+            })
             .await?
-            .0
         }
 
         #[cfg(unix)]
@@ -608,6 +734,275 @@ pub(crate) async fn connect_simple<T: RedisRuntime>(
             )))
         }
     })
+}
+
+#[cfg(all(test, feature = "tokio-comp"))]
+mod staggered_connect_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn io_error(msg: &str) -> RedisError {
+        RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            msg.to_string(),
+        ))
+    }
+
+    /// How a fake connection attempt to an address behaves.
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        /// Succeeds after this many milliseconds.
+        Connect(u64),
+        /// Fails after this many milliseconds.
+        Fail(u64),
+        /// Never finishes.
+        Hang,
+    }
+
+    /// Runs `connect_staggered` over `addrs` with fake attempts and returns its result, plus
+    /// each started attempt's address and start time in milliseconds after the call.
+    async fn run(addrs: &[(&str, Outcome)]) -> (RedisResult<SocketAddr>, Vec<(SocketAddr, u128)>) {
+        let outcomes: Vec<(SocketAddr, Outcome)> =
+            addrs.iter().map(|(a, o)| (addr(a), *o)).collect();
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let begin = ::tokio::time::Instant::now();
+        let result = connect_staggered(
+            outcomes.iter().map(|(a, _)| *a).collect(),
+            CONNECTION_ATTEMPT_DELAY,
+            |socket_addr| {
+                started
+                    .lock()
+                    .unwrap()
+                    .push((socket_addr, begin.elapsed().as_millis()));
+                let outcome = outcomes.iter().find(|(a, _)| *a == socket_addr).unwrap().1;
+                async move {
+                    match outcome {
+                        Outcome::Connect(ms) => {
+                            ::tokio::time::sleep(Duration::from_millis(ms)).await;
+                            Ok(socket_addr)
+                        }
+                        Outcome::Fail(ms) => {
+                            ::tokio::time::sleep(Duration::from_millis(ms)).await;
+                            Err(io_error(&socket_addr.to_string()))
+                        }
+                        Outcome::Hang => std::future::pending().await,
+                    }
+                }
+            },
+        )
+        .await;
+        let started = started.lock().unwrap().clone();
+        (result, started)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_first_address_opens_one_connection() {
+        let (result, started) = run(&[
+            ("127.0.0.1:6379", Outcome::Connect(10)),
+            ("127.0.0.2:6379", Outcome::Connect(10)),
+            ("127.0.0.3:6379", Outcome::Connect(10)),
+        ])
+        .await;
+        assert_eq!(result.unwrap(), addr("127.0.0.1:6379"));
+        assert_eq!(started, vec![(addr("127.0.0.1:6379"), 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_attempt_starts_next_address_immediately() {
+        let (result, started) = run(&[
+            ("127.0.0.1:6379", Outcome::Fail(10)),
+            ("127.0.0.2:6379", Outcome::Connect(10)),
+        ])
+        .await;
+        assert_eq!(result.unwrap(), addr("127.0.0.2:6379"));
+        assert_eq!(
+            started,
+            vec![(addr("127.0.0.1:6379"), 0), (addr("127.0.0.2:6379"), 10)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_attempt_starts_next_address_after_delay() {
+        let (result, started) = run(&[
+            ("127.0.0.1:6379", Outcome::Hang),
+            ("127.0.0.2:6379", Outcome::Connect(10)),
+            ("127.0.0.3:6379", Outcome::Connect(10)),
+        ])
+        .await;
+        assert_eq!(result.unwrap(), addr("127.0.0.2:6379"));
+        assert_eq!(
+            started,
+            vec![(addr("127.0.0.1:6379"), 0), (addr("127.0.0.2:6379"), 250)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn earlier_attempt_can_still_win() {
+        let (result, started) = run(&[
+            ("127.0.0.1:6379", Outcome::Connect(300)),
+            ("127.0.0.2:6379", Outcome::Connect(100)),
+        ])
+        .await;
+        assert_eq!(result.unwrap(), addr("127.0.0.1:6379"));
+        assert_eq!(started.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_failed_reports_last_failure() {
+        let (result, _) = run(&[
+            ("127.0.0.1:6379", Outcome::Fail(300)),
+            ("127.0.0.2:6379", Outcome::Fail(10)),
+        ])
+        .await;
+        // 127.0.0.2 starts at 250 ms and fails at 260 ms; 127.0.0.1 fails last, at 300 ms.
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("127.0.0.1:6379"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn no_addresses_is_an_error() {
+        let result = connect_staggered(Vec::new(), CONNECTION_ATTEMPT_DELAY, |a| async move {
+            Ok::<_, RedisError>(a)
+        })
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidClientConfig);
+    }
+
+    /// Connects to `localhost` while it resolves to both `127.0.0.1` and `::1`, with a listener
+    /// on each. Only one of them should get each connection. Loopback connects finish so quickly
+    /// that racing both addresses often opens only one connection too, so this checks the whole
+    /// path end to end; the paused-clock tests above check the dial order and delays.
+    #[tokio::test]
+    async fn localhost_with_two_addresses_opens_one_connection() {
+        const CONNECTS: usize = 20;
+        let addrs: Vec<SocketAddr> = match lookup_host(("localhost", 0)).await {
+            Ok(addrs) => addrs.collect(),
+            Err(_) => return,
+        };
+        if !(addrs.iter().any(SocketAddr::is_ipv4) && addrs.iter().any(SocketAddr::is_ipv6)) {
+            eprintln!("skipped: localhost doesn't resolve to both IPv4 and IPv6");
+            return;
+        }
+        let v4 = ::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let Ok(v6) = ::tokio::net::TcpListener::bind(("::1", port)).await else {
+            eprintln!("skipped: couldn't bind [::1]:{port}");
+            return;
+        };
+        let info = ConnectionInfo {
+            addr: ConnectionAddr::Tcp("localhost".to_string(), port),
+            redis: Default::default(),
+        };
+        let mut streams = Vec::new();
+        for _ in 0..CONNECTS {
+            let (stream, _ip) = connect_simple::<crate::aio::tokio::Tokio>(&info, None, true, None)
+                .await
+                .unwrap();
+            streams.push(stream);
+        }
+
+        // Give any other connection time to arrive, then count what each listener accepted.
+        ::tokio::time::sleep(CONNECTION_ATTEMPT_DELAY * 2).await;
+        let mut accepted = 0;
+        for listener in [&v4, &v6] {
+            while let Ok(Ok(_)) =
+                ::tokio::time::timeout(Duration::from_millis(10), listener.accept()).await
+            {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, CONNECTS);
+    }
+
+    /// Resolves to two addresses after `resolve_ms` and returns the planned attempt delay.
+    async fn planned_delay(timeout: Option<Duration>, resolve_ms: u64) -> Duration {
+        let resolve = async move {
+            ::tokio::time::sleep(Duration::from_millis(resolve_ms)).await;
+            Ok::<_, RedisError>(vec![addr("127.0.0.1:6379"), addr("127.0.0.2:6379")].into_iter())
+        };
+        dial_plan(resolve, timeout).await.unwrap().1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolving_time_counts_against_the_timeout() {
+        let one_second = Some(Duration::from_secs(1));
+        assert_eq!(planned_delay(one_second, 0).await, CONNECTION_ATTEMPT_DELAY);
+        // 100 ms left for 2 addresses: tried by 50 ms, so 25 ms apart.
+        assert_eq!(
+            planned_delay(one_second, 900).await,
+            Duration::from_millis(25)
+        );
+        assert_eq!(planned_delay(one_second, 2000).await, Duration::ZERO);
+        assert_eq!(planned_delay(None, 2000).await, CONNECTION_ATTEMPT_DELAY);
+    }
+
+    #[test]
+    fn attempt_delay_leaves_time_for_every_address() {
+        assert_eq!(connection_attempt_delay(None, 3), CONNECTION_ATTEMPT_DELAY);
+        let two_seconds = Some(Duration::from_secs(2));
+        assert_eq!(
+            connection_attempt_delay(two_seconds, 2),
+            CONNECTION_ATTEMPT_DELAY
+        );
+        assert_eq!(
+            connection_attempt_delay(two_seconds, 8),
+            Duration::from_millis(125)
+        );
+        let short = Some(Duration::from_millis(250));
+        assert_eq!(
+            connection_attempt_delay(short, 2),
+            Duration::from_micros(62_500)
+        );
+        assert_eq!(
+            connection_attempt_delay(short, 0),
+            Duration::from_millis(125)
+        );
+        assert_eq!(
+            connection_attempt_delay(Some(Duration::MAX), 2),
+            CONNECTION_ATTEMPT_DELAY
+        );
+    }
+
+    #[test]
+    fn interleaves_address_families_starting_with_the_first() {
+        let input = [
+            "[::1]:1",
+            "[::2]:1",
+            "[::3]:1",
+            "127.0.0.1:1",
+            "127.0.0.2:1",
+        ]
+        .map(addr);
+        assert_eq!(
+            interleave_address_families(input.into_iter()),
+            [
+                "[::1]:1",
+                "127.0.0.1:1",
+                "[::2]:1",
+                "127.0.0.2:1",
+                "[::3]:1"
+            ]
+            .map(addr)
+        );
+        let input = ["127.0.0.1:1", "[::1]:1", "127.0.0.2:1", "127.0.0.3:1"].map(addr);
+        assert_eq!(
+            interleave_address_families(input.into_iter()),
+            ["127.0.0.1:1", "[::1]:1", "127.0.0.2:1", "127.0.0.3:1"].map(addr)
+        );
+    }
+
+    #[test]
+    fn single_family_order_is_kept() {
+        let input = ["10.0.0.3:1", "10.0.0.1:1", "10.0.0.2:1"].map(addr);
+        assert_eq!(interleave_address_families(input.into_iter()), input);
+        assert!(interleave_address_families(std::iter::empty()).is_empty());
+    }
 }
 
 #[cfg(all(test, feature = "tokio-comp"))]
