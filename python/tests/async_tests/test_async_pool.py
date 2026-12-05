@@ -558,17 +558,21 @@ class TestAsyncClientPool:
         config = _get_pool_client_config(cluster_mode)
         pool = await AsyncClientPool.create(
             config,
-            PoolConfig(max_size=1, min_idle=1, abandon_timeout_ms=2000),
+            PoolConfig(max_size=1, min_idle=1, abandon_timeout_ms=4000),
         )
         await _wait_for_pool_ready(pool, 1)
         key = _make_key(cluster_mode, "scope-blocking-abandon")
         try:
             async with pool.borrow() as client:
                 async with await client.scoped_connection() as scope:
+                    # The monitor scans every abandon_timeout / 2 (2s), so the
+                    # sleep must exceed abandon_timeout + abandon_timeout / 2
+                    # (6s) to guarantee a scan lands after the deadline.
+                    # The BLPOP timeout must outlast the sleep by >= 1s.
                     blpop = asyncio.create_task(
-                        scope.execute_command("BLPOP", key, "4")
+                        scope.execute_command("BLPOP", key, "8")
                     )
-                    await asyncio.sleep(3.5)
+                    await asyncio.sleep(7)
                     assert (
                         pool.active_count == 1
                     ), "the blocked scope's parent was reclaimed"
