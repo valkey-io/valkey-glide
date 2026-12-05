@@ -361,8 +361,25 @@ pub(crate) fn get_method_cache(env: &mut JNIEnv) -> Result<MethodCache> {
     Ok(method_cache)
 }
 
+/// Which message a failed command reports to Java. The two differ only for a
+/// disconnect: a client reconnects, a scoped connection does not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorRendering {
+    Client,
+    Scope,
+}
+
+impl ErrorRendering {
+    fn render(self, error: &ServerError) -> String {
+        match self {
+            Self::Client => error_message(error),
+            Self::Scope => glide_core::errors::scope_error_message(error),
+        }
+    }
+}
+
 /// Callback job type handled by dedicated callback workers
-type CallbackJob = (Arc<JavaVM>, jlong, CallbackResult, bool);
+type CallbackJob = (Arc<JavaVM>, jlong, CallbackResult, bool, ErrorRendering);
 
 /// Global unbounded callback queue sender
 static CALLBACK_SENDER: std::sync::OnceLock<Sender<CallbackJob>> = std::sync::OnceLock::new();
@@ -405,12 +422,18 @@ pub fn init_callback_workers() -> &'static Sender<CallbackJob> {
                             let guard = rx_clone.lock().unwrap();
                             guard.recv().ok()
                         };
-                        let Some((_, callback_id, result, binary_mode)) = job_opt else {
+                        let Some((_, callback_id, result, binary_mode, rendering)) = job_opt else {
                             break;
                         };
 
                         // Process callback with pre-attached env
-                        process_callback_job_with_env(&mut env, callback_id, result, binary_mode);
+                        process_callback_job_with_env(
+                            &mut env,
+                            callback_id,
+                            result,
+                            binary_mode,
+                            rendering,
+                        );
                     }
                 })
                 .expect("Failed to spawn callback worker thread");
@@ -427,6 +450,7 @@ fn process_callback_job_with_env(
     callback_id: jlong,
     result: CallbackResult,
     binary_mode: bool,
+    rendering: ErrorRendering,
 ) {
     if take_timed_out_callback(callback_id) {
         glide_logger::log_debug_rate_limited!(
@@ -494,7 +518,7 @@ fn process_callback_job_with_env(
             }
 
             let error_code = error_type(&server_err) as i32;
-            let error_msg = error_message(&server_err);
+            let error_msg = rendering.render(&server_err);
             if let Err(e) =
                 complete_java_callback_with_error_code(env, callback_id, error_code, &error_msg)
             {
@@ -532,8 +556,28 @@ pub fn complete_callback(
     result: CallbackResult,
     binary_mode: bool,
 ) {
+    enqueue_callback(
+        jvm,
+        callback_id,
+        result,
+        binary_mode,
+        ErrorRendering::Client,
+    );
+}
+
+pub fn complete_scope_callback(jvm: Arc<JavaVM>, callback_id: jlong, result: CallbackResult) {
+    enqueue_callback(jvm, callback_id, result, false, ErrorRendering::Scope);
+}
+
+fn enqueue_callback(
+    jvm: Arc<JavaVM>,
+    callback_id: jlong,
+    result: CallbackResult,
+    binary_mode: bool,
+    rendering: ErrorRendering,
+) {
     let sender = init_callback_workers();
-    if let Err(e) = sender.send((jvm.clone(), callback_id, result, binary_mode)) {
+    if let Err(e) = sender.send((jvm.clone(), callback_id, result, binary_mode, rendering)) {
         log::error!("Callback channel dead, sweeping all pending futures: {e}");
         // Workers are dead — sweep the entire AsyncRegistry table
         if let Ok(mut env) = jvm.attach_current_thread_as_daemon() {

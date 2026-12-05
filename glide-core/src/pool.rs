@@ -36,6 +36,7 @@ use crate::client::AuthGeneration;
 use crate::client::Client as GlideClient;
 use crate::fork_slot::ForkSlot;
 use dashmap::DashMap;
+use redis::aio::ConnectionLike as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -1237,6 +1238,31 @@ pub struct ScopedConnection {
     pub last_auth_generation: AuthGeneration,
 }
 
+/// What [`ScopePool::release`] does with a connection it reclaimed from a borrow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseDisposition {
+    Reuse,
+    /// No cleanup command could make this connection reusable.
+    Discard,
+    /// The cleanup pipeline's outcome decides between reuse and discard.
+    Cleanup,
+}
+
+impl ScopedConnection {
+    /// The release outcome this borrow left the connection fit for. A closed
+    /// socket, an armed blocking waiter or a failed re-auth beats everything
+    /// else, since none of them has a cleanup command.
+    pub fn release_disposition(&self) -> ReleaseDisposition {
+        if self.connection.is_closed() || self.state.blocking_in_flight || self.state.must_discard {
+            ReleaseDisposition::Discard
+        } else if self.state.is_clean_for(self.state.parent_db) {
+            ReleaseDisposition::Reuse
+        } else {
+            ReleaseDisposition::Cleanup
+        }
+    }
+}
+
 /// Per-client scope pool.
 pub struct ScopePool {
     pub config: ScopePoolConfig,
@@ -1459,7 +1485,10 @@ impl ScopePool {
         let mut target_match_wrong_db = false;
 
         while let Some(conn) = self.idle.pop_back() {
-            // Evict if idle too long
+            if conn.connection.is_closed() {
+                self.drop_closed_idle(conn);
+                continue;
+            }
             let idle_duration = Instant::now().duration_since(conn.last_idle_at);
             if idle_duration > self.config.idle_timeout {
                 saturating_dec(&self.total_count);
@@ -1529,6 +1558,20 @@ impl ScopePool {
         }
     }
 
+    /// Free the slot of an idle connection whose socket closed while it sat in
+    /// the pool. Dropping `conn` releases the pipeline; the driver is already gone.
+    fn drop_closed_idle(&self, conn: ScopedConnection) {
+        saturating_dec(&self.total_count);
+        glide_logger::log_debug(
+            "pool",
+            format!(
+                "Dropped closed idle scope connection to {:?} (idle {:?})",
+                conn.target,
+                Instant::now().duration_since(conn.last_idle_at)
+            ),
+        );
+    }
+
     /// Reserve one slot against `max_total` without consulting idle connections.
     /// Returns `None` if closed or at capacity.
     pub fn reserve_slot(&mut self) -> Option<ScopeReservation> {
@@ -1564,7 +1607,13 @@ impl ScopePool {
         }
         let mut mismatched: Vec<ScopedConnection> = Vec::new();
         let mut taken: Option<ScopedConnection> = None;
+        let mut evicted = false;
         while let Some(conn) = self.idle.pop_back() {
+            if conn.connection.is_closed() {
+                self.drop_closed_idle(conn);
+                evicted = true;
+                continue;
+            }
             if conn.target == target && conn.state.selected_db != runtime_db {
                 taken = Some(conn);
                 break;
@@ -1573,6 +1622,11 @@ impl ScopePool {
         }
         for conn in mismatched.into_iter().rev() {
             self.idle.push_back(conn);
+        }
+        // The acquirer that asked for this resync is waiting on `wakeup`; a freed
+        // slot with nothing to resync is its cue to retry.
+        if evicted {
+            self.wakeup.notify_waiters();
         }
         taken
     }
@@ -1593,10 +1647,10 @@ impl ScopePool {
     /// Returns `false` without side effects if `scope_id` is unknown or was
     /// already released. Otherwise, in order of precedence: a connection a
     /// command still holds, or any connection of a closed pool, is discarded; a
-    /// clean connection goes straight back to idle with no round-trip; an armed
-    /// blocking waiter or a failed re-auth discards, because no cleanup command
-    /// can undo either; anything else dirty runs the cleanup pipeline and
-    /// discards if it fails. Every discard kills the socket.
+    /// closed socket, an armed blocking waiter or a failed re-auth is discarded,
+    /// because no cleanup command can undo any of them; a clean connection goes
+    /// straight back to idle with no round-trip; anything else dirty runs the
+    /// cleanup pipeline and discards if it fails. Every discard kills the socket.
     pub fn release(&mut self, scope_id: u64, registry: &DashMap<u64, ScopeEntry>) -> bool {
         let released = self.release_inner(scope_id, registry);
         if released {
@@ -1627,184 +1681,184 @@ impl ScopePool {
             return true;
         };
 
-        if conn.state.is_clean_for(conn.state.parent_db) {
-            let idle_conn = ScopedConnection {
-                scope_id: conn.scope_id,
-                connection: conn.connection,
-                created_at: conn.created_at,
-                last_idle_at: Instant::now(),
-                borrowed_at: None,
-                // Clean: already on the baseline. Carry the actual db forward rather
-                // than discarding it to 0.
-                state: ConnectionState::with_configured_db(conn.state.selected_db),
-                pinned_slot: None,
-                // Idle: not borrowed, so no acquisition slot. Set per borrow.
-                acquisition_slot: None,
-                target: conn.target,
-                last_auth_generation: conn.last_auth_generation,
-            };
-            self.idle.push_back(idle_conn);
-        } else {
-            // An armed waiter or a failed re-auth is unrecoverable by any
-            // cleanup command, so discard rather than return to idle.
-            if conn.state.blocking_in_flight || conn.state.must_discard {
+        match conn.release_disposition() {
+            ReleaseDisposition::Reuse => {
+                let idle_conn = ScopedConnection {
+                    scope_id: conn.scope_id,
+                    connection: conn.connection,
+                    created_at: conn.created_at,
+                    last_idle_at: Instant::now(),
+                    borrowed_at: None,
+                    // Clean: already on the baseline. Carry the actual db forward rather
+                    // than discarding it to 0.
+                    state: ConnectionState::with_configured_db(conn.state.selected_db),
+                    pinned_slot: None,
+                    // Idle: not borrowed, so no acquisition slot. Set per borrow.
+                    acquisition_slot: None,
+                    target: conn.target,
+                    last_auth_generation: conn.last_auth_generation,
+                };
+                self.idle.push_back(idle_conn);
+            }
+            ReleaseDisposition::Discard => {
                 conn.connection.kill();
                 saturating_dec(&self.total_count);
-                return true;
             }
-            // Dirty state — pipeline all cleanup commands in a single round-trip.
-            // If any command fails or the pipeline times out, discard the connection.
-            let request_timeout = self.config.request_timeout;
-            // Reset to this borrow's baseline (the parent's runtime db), not the
-            // pool's static config.
-            let self_parent_db = conn.state.parent_db;
-            let self_configured_client_name = self.configured_client_name.clone();
+            ReleaseDisposition::Cleanup => {
+                // Pipeline all cleanup commands in a single round-trip. If any command
+                // fails or the pipeline times out, discard the connection.
+                let request_timeout = self.config.request_timeout;
+                // Reset to this borrow's baseline (the parent's runtime db), not the
+                // pool's static config.
+                let self_parent_db = conn.state.parent_db;
+                let self_configured_client_name = self.configured_client_name.clone();
 
-            let client_id = self.parent_client_id;
-            let pools = get_client_scope_pools();
-            let pool_arc = pools.get(&client_id).map(|p| p.value().pool.clone());
+                let client_id = self.parent_client_id;
+                let pools = get_client_scope_pools();
+                let pool_arc = pools.get(&client_id).map(|p| p.value().pool.clone());
 
-            tokio::spawn(async move {
-                let mut guard = conn;
-                let timeout = request_timeout * 2;
+                tokio::spawn(async move {
+                    let mut guard = conn;
+                    let timeout = request_timeout * 2;
 
-                // Build a single pipeline with all cleanup commands
-                let mut pipe = redis::Pipeline::new();
-                let mut cmd_count = 0;
+                    // Build a single pipeline with all cleanup commands
+                    let mut pipe = redis::Pipeline::new();
+                    let mut cmd_count = 0;
 
-                // DISCARD (implicitly unwatches) or UNWATCH
-                if guard.state.multi_active {
-                    pipe.cmd("DISCARD");
-                    cmd_count += 1;
-                } else if guard.state.watch_active {
-                    pipe.cmd("UNWATCH");
-                    cmd_count += 1;
-                }
-
-                // Subscription cleanup
-                if guard.state.has_subscriptions() {
-                    let mut channels = Vec::new();
-                    let mut patterns = Vec::new();
-                    let mut sharded = Vec::new();
-                    for sub in &guard.state.subscriptions {
-                        match sub {
-                            ScopeSubscription::Channel(c) => channels.push(c.clone()),
-                            ScopeSubscription::Pattern(p) => patterns.push(p.clone()),
-                            ScopeSubscription::ShardedChannel(s) => sharded.push(s.clone()),
-                        }
-                    }
-                    if !channels.is_empty() {
-                        let mut cmd = redis::Cmd::new();
-                        cmd.arg("UNSUBSCRIBE");
-                        for c in &channels {
-                            cmd.arg(c.as_slice());
-                        }
-                        pipe.add_command(cmd);
+                    // DISCARD (implicitly unwatches) or UNWATCH
+                    if guard.state.multi_active {
+                        pipe.cmd("DISCARD");
+                        cmd_count += 1;
+                    } else if guard.state.watch_active {
+                        pipe.cmd("UNWATCH");
                         cmd_count += 1;
                     }
-                    if !patterns.is_empty() {
-                        let mut cmd = redis::Cmd::new();
-                        cmd.arg("PUNSUBSCRIBE");
-                        for p in &patterns {
-                            cmd.arg(p.as_slice());
+
+                    // Subscription cleanup
+                    if guard.state.has_subscriptions() {
+                        let mut channels = Vec::new();
+                        let mut patterns = Vec::new();
+                        let mut sharded = Vec::new();
+                        for sub in &guard.state.subscriptions {
+                            match sub {
+                                ScopeSubscription::Channel(c) => channels.push(c.clone()),
+                                ScopeSubscription::Pattern(p) => patterns.push(p.clone()),
+                                ScopeSubscription::ShardedChannel(s) => sharded.push(s.clone()),
+                            }
                         }
-                        pipe.add_command(cmd);
+                        if !channels.is_empty() {
+                            let mut cmd = redis::Cmd::new();
+                            cmd.arg("UNSUBSCRIBE");
+                            for c in &channels {
+                                cmd.arg(c.as_slice());
+                            }
+                            pipe.add_command(cmd);
+                            cmd_count += 1;
+                        }
+                        if !patterns.is_empty() {
+                            let mut cmd = redis::Cmd::new();
+                            cmd.arg("PUNSUBSCRIBE");
+                            for p in &patterns {
+                                cmd.arg(p.as_slice());
+                            }
+                            pipe.add_command(cmd);
+                            cmd_count += 1;
+                        }
+                        if !sharded.is_empty() {
+                            let mut cmd = redis::Cmd::new();
+                            cmd.arg("SUNSUBSCRIBE");
+                            for s in &sharded {
+                                cmd.arg(s.as_slice());
+                            }
+                            pipe.add_command(cmd);
+                            cmd_count += 1;
+                        }
+                    }
+
+                    // CLIENT TRACKING OFF
+                    if guard.state.tracking_enabled {
+                        pipe.cmd("CLIENT").arg("TRACKING").arg("OFF");
                         cmd_count += 1;
                     }
-                    if !sharded.is_empty() {
-                        let mut cmd = redis::Cmd::new();
-                        cmd.arg("SUNSUBSCRIBE");
-                        for s in &sharded {
-                            cmd.arg(s.as_slice());
-                        }
-                        pipe.add_command(cmd);
+
+                    // SELECT <parent_db> — restore this borrow's database baseline
+                    // (the parent's runtime database at acquire), not the static config.
+                    if guard.state.selected_db != self_parent_db {
+                        pipe.cmd("SELECT").arg(self_parent_db.to_string());
                         cmd_count += 1;
                     }
-                }
 
-                // CLIENT TRACKING OFF
-                if guard.state.tracking_enabled {
-                    pipe.cmd("CLIENT").arg("TRACKING").arg("OFF");
-                    cmd_count += 1;
-                }
+                    // CLIENT SETNAME <configured_client_name> (reset connection
+                    // name back to the configured baseline, empty if none).
+                    if guard.state.client_name_changed {
+                        pipe.cmd("CLIENT")
+                            .arg("SETNAME")
+                            .arg(self_configured_client_name.as_str());
+                        cmd_count += 1;
+                    }
 
-                // SELECT <parent_db> — restore this borrow's database baseline
-                // (the parent's runtime database at acquire), not the static config.
-                if guard.state.selected_db != self_parent_db {
-                    pipe.cmd("SELECT").arg(self_parent_db.to_string());
-                    cmd_count += 1;
-                }
-
-                // CLIENT SETNAME <configured_client_name> (reset connection
-                // name back to the configured baseline, empty if none).
-                if guard.state.client_name_changed {
-                    pipe.cmd("CLIENT")
-                        .arg("SETNAME")
-                        .arg(self_configured_client_name.as_str());
-                    cmd_count += 1;
-                }
-
-                // Send the entire pipeline as one round-trip with timeout
-                let cleanup_result = if cmd_count > 0 {
-                    tokio::time::timeout(
-                        timeout,
-                        guard.connection.send_packed_commands(&pipe, 0, cmd_count),
-                    )
-                    .await
-                } else {
-                    // No cleanup needed (shouldn't reach here, but handle gracefully)
-                    Ok(Ok(vec![]))
-                };
-
-                // Succeeded → re-idle; any error, including a rejected SELECT
-                // (see pipeline_replies_ok) → discard rather than re-idle on the wrong db.
-                let success = pipeline_replies_ok(&cleanup_result);
-
-                if success {
-                    if let Some(pool_arc) = pool_arc {
-                        let idle_conn = ScopedConnection {
-                            scope_id: guard.scope_id,
-                            connection: guard.connection.clone(),
-                            created_at: guard.created_at,
-                            last_idle_at: Instant::now(),
-                            borrowed_at: None,
-                            // After cleanup the connection is on the baseline db,
-                            // so record that as its actual db, not a default.
-                            state: ConnectionState::with_configured_db(self_parent_db),
-                            pinned_slot: None,
-                            // Idle: not borrowed, so no acquisition slot. Set per borrow.
-                            acquisition_slot: None,
-                            target: guard.target.clone(),
-                            last_auth_generation: guard.last_auth_generation,
-                        };
-                        drop(guard);
-
-                        let mut pool = pool_arc.lock();
-                        if pool.state == PoolState::Running {
-                            pool.idle.push_back(idle_conn);
-                        } else {
-                            saturating_dec(&pool.total_count);
-                        }
-                        pool.wakeup.notify_waiters();
+                    // Send the entire pipeline as one round-trip with timeout
+                    let cleanup_result = if cmd_count > 0 {
+                        tokio::time::timeout(
+                            timeout,
+                            guard.connection.send_packed_commands(&pipe, 0, cmd_count),
+                        )
+                        .await
                     } else {
+                        // No cleanup needed (shouldn't reach here, but handle gracefully)
+                        Ok(Ok(vec![]))
+                    };
+
+                    // Succeeded → re-idle; any error, including a rejected SELECT
+                    // (see pipeline_replies_ok) → discard rather than re-idle on the wrong db.
+                    let success = pipeline_replies_ok(&cleanup_result);
+
+                    if success {
+                        if let Some(pool_arc) = pool_arc {
+                            let idle_conn = ScopedConnection {
+                                scope_id: guard.scope_id,
+                                connection: guard.connection.clone(),
+                                created_at: guard.created_at,
+                                last_idle_at: Instant::now(),
+                                borrowed_at: None,
+                                // After cleanup the connection is on the baseline db,
+                                // so record that as its actual db, not a default.
+                                state: ConnectionState::with_configured_db(self_parent_db),
+                                pinned_slot: None,
+                                // Idle: not borrowed, so no acquisition slot. Set per borrow.
+                                acquisition_slot: None,
+                                target: guard.target.clone(),
+                                last_auth_generation: guard.last_auth_generation,
+                            };
+                            drop(guard);
+
+                            let mut pool = pool_arc.lock();
+                            if pool.state == PoolState::Running {
+                                pool.idle.push_back(idle_conn);
+                            } else {
+                                saturating_dec(&pool.total_count);
+                            }
+                            pool.wakeup.notify_waiters();
+                        } else {
+                            drop(guard);
+                        }
+                    } else {
+                        // Cleanup failed — discard the connection entirely
+                        glide_logger::log_warn_rate_limited!(
+                            "pool",
+                            10,
+                            "Scope connection cleanup failed — discarding connection"
+                        );
+                        guard.connection.kill();
                         drop(guard);
+                        if let Some(pool_arc) = pool_arc {
+                            let pool = pool_arc.lock();
+                            saturating_dec(&pool.total_count);
+                            pool.wakeup.notify_waiters();
+                        }
                     }
-                } else {
-                    // Cleanup failed — discard the connection entirely
-                    glide_logger::log_warn_rate_limited!(
-                        "pool",
-                        10,
-                        "Scope connection cleanup failed — discarding connection"
-                    );
-                    guard.connection.kill();
-                    drop(guard);
-                    if let Some(pool_arc) = pool_arc {
-                        let pool = pool_arc.lock();
-                        saturating_dec(&pool.total_count);
-                        pool.wakeup.notify_waiters();
-                    }
-                }
-            });
+                });
+            }
         }
         true
     }
@@ -2112,6 +2166,184 @@ mod connection_state_tests {
 }
 
 #[cfg(test)]
+mod release_disposition_tests {
+    use super::{
+        AuthGeneration, ConnectionState, ReleaseDisposition, ScopeAcquire, ScopePool,
+        ScopePoolConfig, ScopeTarget, ScopedConnection,
+    };
+    use dashmap::DashMap;
+    use redis::aio::ConnectionLike as _;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    /// A scoped connection over an in-memory stream, with the peer end returned so
+    /// a test can hang up on it. RESP2 with no credentials limits the connection
+    /// setup to the two CLIENT SETINFO commands answered below.
+    async fn fake_scoped_connection(state: ConnectionState) -> (ScopedConnection, DuplexStream) {
+        let (ours, peer) = tokio::io::duplex(1024);
+        let mut info: redis::ConnectionInfo =
+            "redis://127.0.0.1:1".parse().expect("connection info");
+        info.redis.protocol = redis::ProtocolVersion::RESP2;
+        let opts = redis::GlideConnectionOptions {
+            #[cfg(feature = "rdma")]
+            rdma_fabric: None,
+            push_sender: None,
+            disconnect_notifier: None,
+            discover_az: false,
+            connection_timeout: None,
+            connection_retry_strategy: None,
+            tcp_nodelay: false,
+            pubsub_synchronizer: None,
+            iam_token_provider: None,
+            cert_params_provider: None,
+        };
+        // Both SETINFO replies are awaited with no timeout.
+        let answer_setup = async {
+            let mut peer = peer;
+            let mut request = [0u8; 256];
+            let _ = peer.read(&mut request).await;
+            peer.write_all(b"+OK\r\n+OK\r\n")
+                .await
+                .expect("answer connection setup");
+            peer
+        };
+        let (setup, peer) = tokio::join!(
+            redis::aio::MultiplexedConnection::new(&info, ours, opts),
+            answer_setup
+        );
+        let (connection, driver) = setup.expect("connection over a duplex stream");
+        tokio::spawn(driver);
+        let conn = ScopedConnection {
+            scope_id: 0,
+            connection,
+            created_at: Instant::now(),
+            last_idle_at: Instant::now(),
+            borrowed_at: Some(Instant::now()),
+            state,
+            pinned_slot: None,
+            acquisition_slot: None,
+            target: ScopeTarget::Standalone,
+            last_auth_generation: AuthGeneration::NEVER,
+        };
+        (conn, peer)
+    }
+
+    /// Hang up on `peer`. The driver observes the EOF on a later poll, so the
+    /// flag is awaited rather than asserted.
+    async fn hang_up(conn: &ScopedConnection, peer: DuplexStream) {
+        drop(peer);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !conn.connection.is_closed() {
+            assert!(
+                Instant::now() < deadline,
+                "driver did not observe the closed stream"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_connection_is_reused() {
+        let (conn, _peer) = fake_scoped_connection(ConnectionState::default()).await;
+        assert_eq!(conn.release_disposition(), ReleaseDisposition::Reuse);
+    }
+
+    #[tokio::test]
+    async fn closed_connection_is_discarded_even_when_clean() {
+        let (conn, peer) = fake_scoped_connection(ConnectionState::default()).await;
+        hang_up(&conn, peer).await;
+        assert_eq!(conn.release_disposition(), ReleaseDisposition::Discard);
+    }
+
+    #[tokio::test]
+    async fn acquire_evicts_a_closed_idle_connection() {
+        let mut pool = ScopePool::new(ScopePoolConfig::default(), Vec::new(), 7_680);
+        let registry = DashMap::new();
+        let (mut conn, peer) = fake_scoped_connection(ConnectionState::default()).await;
+        conn.borrowed_at = None;
+        hang_up(&conn, peer).await;
+        pool.idle.push_back(conn);
+        pool.total_count.store(1, Ordering::Release);
+
+        let acquired = pool.try_acquire(&registry, ScopeTarget::Standalone, 0, None);
+
+        assert!(
+            matches!(acquired, ScopeAcquire::Reserved { evicted: None, .. }),
+            "a closed idle connection must not be reused: {acquired:?}"
+        );
+        assert!(pool.idle.is_empty());
+        assert!(registry.is_empty());
+        assert_eq!(
+            pool.total_count.load(Ordering::Acquire),
+            1,
+            "the evicted slot is freed; only the new reservation is counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn resync_evicts_a_closed_idle_connection() {
+        let mut pool = ScopePool::new(ScopePoolConfig::default(), Vec::new(), 7_680);
+        let (mut conn, peer) = fake_scoped_connection(ConnectionState::with_configured_db(1)).await;
+        conn.borrowed_at = None;
+        hang_up(&conn, peer).await;
+        pool.idle.push_back(conn);
+        pool.total_count.store(1, Ordering::Release);
+
+        let taken = pool.take_idle_for_resync(ScopeTarget::Standalone, 0);
+
+        assert!(
+            taken.is_none(),
+            "a closed idle connection must not be re-SELECTed"
+        );
+        assert!(pool.idle.is_empty());
+        assert_eq!(pool.total_count.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_connection_is_discarded_instead_of_cleaned_up() {
+        let state = ConnectionState {
+            watch_active: true,
+            ..Default::default()
+        };
+        let (conn, peer) = fake_scoped_connection(state).await;
+        hang_up(&conn, peer).await;
+        assert_eq!(conn.release_disposition(), ReleaseDisposition::Discard);
+    }
+
+    #[tokio::test]
+    async fn dirty_connection_runs_cleanup() {
+        let state = ConnectionState {
+            watch_active: true,
+            ..Default::default()
+        };
+        let (conn, _peer) = fake_scoped_connection(state).await;
+        assert_eq!(conn.release_disposition(), ReleaseDisposition::Cleanup);
+    }
+
+    #[tokio::test]
+    async fn armed_blocking_waiter_is_discarded_even_when_otherwise_dirty() {
+        let state = ConnectionState {
+            watch_active: true,
+            blocking_in_flight: true,
+            ..Default::default()
+        };
+        let (conn, _peer) = fake_scoped_connection(state).await;
+        assert_eq!(conn.release_disposition(), ReleaseDisposition::Discard);
+    }
+
+    #[tokio::test]
+    async fn failed_reauth_is_discarded() {
+        let state = ConnectionState {
+            must_discard: true,
+            ..Default::default()
+        };
+        let (conn, _peer) = fake_scoped_connection(state).await;
+        assert_eq!(conn.release_disposition(), ReleaseDisposition::Discard);
+    }
+}
+
+#[cfg(test)]
 mod client_pool_marking_tests {
     use super::{ClientPool, PoolConfig};
     use crate::client::Client as GlideClient;
@@ -2329,6 +2561,7 @@ pub(crate) mod scope_pool_tests {
         ScopeReservation, ScopeTarget, saturating_dec,
     };
     use super::{ScopeMutex, ScopePoolHandle};
+    use redis::aio::ConnectionLike as _;
     use std::net::SocketAddr;
     use std::process::{Child, Command, Stdio};
 
@@ -2877,6 +3110,122 @@ pub(crate) mod scope_pool_tests {
             "CLIENT SETNAME from the released scope leaked into the reused connection: {:?}",
             String::from_utf8_lossy(&name_bytes)
         );
+
+        crate::pool::get_client_scope_pools().remove(&client_id);
+    }
+
+    /// A scope whose connection the server killed mid-borrow is not handed to the
+    /// next borrower: release discards it and the next acquire opens a fresh slot.
+    /// Drives the real `release()` and `try_acquire()` against a live server so
+    /// the path from `CLIENT KILL` to `MultiplexedConnection::is_closed` is the
+    /// production one.
+    #[tokio::test]
+    async fn killed_scope_connection_is_not_reused_after_release() {
+        let server = TestServer::start();
+        wait_for_server_ready(server.port).await;
+
+        let connection_request_bytes = {
+            use protobuf::Message as _;
+            let mut request = crate::connection_request::ConnectionRequest::new();
+            request
+                .addresses
+                .push(crate::connection_request::NodeAddress {
+                    host: "127.0.0.1".into(),
+                    port: server.port.into(),
+                    ..Default::default()
+                });
+            request.lib_name = "GlideRust".into();
+            request
+                .write_to_bytes()
+                .expect("serialize connection request")
+        };
+
+        let client_id = 7_680_000_u64;
+        let pool_arc = Arc::new(ScopeMutex::new(ScopePool::new(
+            ScopePoolConfig::default(),
+            connection_request_bytes.clone(),
+            client_id,
+        )));
+        crate::pool::get_client_scope_pools()
+            .insert(client_id, ScopePoolHandle::for_test(&pool_arc));
+        let registry = crate::pool::get_scope_registry();
+
+        let reservation = pool_arc
+            .lock()
+            .reserve_slot()
+            .expect("fresh pool must grant a reservation");
+        let _ = crate::scope::create_scope_connection(
+            pool_arc.clone(),
+            None,
+            &connection_request_bytes,
+            ScopeTarget::Standalone,
+            reservation,
+        )
+        .await;
+        let scope_id = {
+            let mut pool = pool_arc.lock();
+            match pool.try_acquire(registry, ScopeTarget::Standalone, 0, None) {
+                ScopeAcquire::Reused(id) => id,
+                other => panic!("expected the freshly created connection to be idle: {other:?}"),
+            }
+        };
+
+        // Kill the borrowed scope's connection from a second connection.
+        let scope_client_id =
+            crate::scope::execute_scope_command(scope_id, "CLIENT", &[b"ID".to_vec()], None)
+                .await
+                .expect("CLIENT ID must succeed");
+        let redis::Value::Int(scope_client_id) = scope_client_id else {
+            panic!("unexpected CLIENT ID reply: {scope_client_id:?}");
+        };
+        let killer = redis::Client::open(format!("redis://127.0.0.1:{}", server.port))
+            .expect("killer client");
+        let mut killer = killer
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .expect("killer connection");
+        let killed: i64 = redis::cmd("CLIENT")
+            .arg("KILL")
+            .arg("ID")
+            .arg(scope_client_id)
+            .query_async(&mut killer)
+            .await
+            .expect("CLIENT KILL must succeed");
+        assert_eq!(killed, 1, "exactly the scope's connection is killed");
+
+        // The issue's repro: one failing non-blocking command, then release.
+        crate::scope::execute_scope_command(scope_id, "PING", &[], None)
+            .await
+            .expect_err("PING on a killed connection must fail");
+        assert!(
+            registry
+                .get(&scope_id)
+                .is_some_and(|entry| entry.kill_handle.is_closed()),
+            "the connection must read closed by the time its failure is reported"
+        );
+        {
+            let mut pool = pool_arc.lock();
+            assert!(
+                pool.release(scope_id, registry),
+                "release must succeed for an in-use scope"
+            );
+            // Asserted here, before the next acquire can evict it, so this proves the
+            // release path discarded the connection rather than the acquire path.
+            assert!(
+                pool.idle.is_empty(),
+                "release must discard the killed connection, not re-idle it"
+            );
+            assert_eq!(pool.total_count.load(Ordering::Acquire), 0);
+        }
+
+        let acquired = pool_arc
+            .lock()
+            .try_acquire(registry, ScopeTarget::Standalone, 0, None);
+        assert!(
+            matches!(acquired, ScopeAcquire::Reserved { .. }),
+            "the killed connection must not be handed to the next borrower: {acquired:?}"
+        );
+        assert!(pool_arc.lock().idle.is_empty());
 
         crate::pool::get_client_scope_pools().remove(&client_id);
     }
