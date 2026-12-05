@@ -564,6 +564,8 @@ pub struct ClientShared {
     // Whether this client is in read-only mode (immutable).
     read_only: bool,
     search_coordinator: bool,
+    // `ConnectionRequest::direct_completion` (immutable); see `Client::try_send_direct`.
+    direct_completion: bool,
     // TLS certificate material the live connection was built with. Scope
     // connections read it to inherit the parent's mTLS identity and trust roots.
     // A shared write-once cell because the connection is built after
@@ -949,6 +951,190 @@ fn partial_results_failure(entries: &[(Value, Value)]) -> (bool, Option<RedisErr
 /// `Client` clone. Exactly the commands matched by `is_client_set_name_command`,
 /// `is_select_command`, `is_auth_command`, `is_hello_command` and
 /// `is_reset_command`.
+/// A command sent with [`Client::try_send_direct`]: what its answer needs, and the
+/// answered-once state shared by its reply, its watchdog deadline and its event-loop hand-off.
+/// Where a direct send goes: one node's connection, or every node of a multi-slot command.
+enum DirectTarget {
+    Single(redis::cluster_async::DirectConnection<GlideConnection>),
+    Multi(ClusterConnection<GlideConnection>),
+}
+
+struct DirectRequest {
+    client: Client,
+    cmd: Cmd,
+    cmd_name: Option<CmdName>,
+    route: RoutingInfo,
+    address: String,
+    /// A multi-slot command: its error is final, since every part's error already went
+    /// through the event loop.
+    multi: bool,
+    duration: Duration,
+    start: Instant,
+    inflight_at_register: usize,
+    /// `None` once answered.
+    state: std::sync::Mutex<Option<DirectPending>>,
+}
+
+struct DirectPending {
+    on_done: Box<dyn FnOnce(RedisResult<Value>) + Send>,
+    _slot: redis::cluster_async::InflightSlot,
+    timeout: Option<crate::timeout_watchdog::TimeoutReceiver>,
+}
+
+impl DirectRequest {
+    /// Keeps `deadline` until the request is answered. A deadline that fired before it was
+    /// stored (its wake found nothing to check) answers the request now.
+    fn set_deadline(&self, mut deadline: crate::timeout_watchdog::TimeoutReceiver) {
+        let fired = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.as_mut() {
+                Some(pending) => {
+                    let fired = deadline.try_recv().is_ok();
+                    if !fired {
+                        pending.timeout = Some(deadline);
+                    }
+                    fired
+                }
+                None => false,
+            }
+        };
+        if fired {
+            self.time_out();
+        }
+    }
+
+    fn on_reply(self: Arc<Self>, result: RedisResult<Value>) {
+        match result {
+            Ok(value) => self.finish(Ok(value), None),
+            Err(error) => {
+                if self.is_answered() {
+                    return;
+                }
+                if self.multi {
+                    // Each part's error already went through the event loop (see
+                    // `ClusterConnection::try_route_multi_slot_direct`).
+                    self.finish(Err(error), None);
+                    return;
+                }
+                // Hand the attempt to the event loop, as the caller-task fast path does.
+                match Handle::try_current() {
+                    Ok(handle) => {
+                        handle.spawn(async move {
+                            let result = self.route_again(Some(error)).await;
+                            self.finish(result, None);
+                        });
+                    }
+                    Err(_) => self.finish(Err(error), None),
+                }
+            }
+        }
+    }
+
+    fn is_answered(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
+    /// Sends the command through the cluster connection's usual path: after a failed first
+    /// attempt (`Some(error)`) through the event loop, else from the start.
+    async fn route_again(&self, first_attempt_error: Option<RedisError>) -> RedisResult<Value> {
+        let wrapper = self.client.internal_client.read().await.clone();
+        let ClientWrapper::Cluster { mut client, .. } = wrapper else {
+            return Err(RedisError::from((
+                ErrorKind::ClientError,
+                "the cluster client was replaced while a command was in flight",
+            )));
+        };
+        match first_attempt_error {
+            Some(error) => {
+                client
+                    .route_command_after_first_attempt(
+                        Arc::new(self.cmd.clone()),
+                        self.route.clone(),
+                        self.address.clone(),
+                        error,
+                    )
+                    .await
+            }
+            None => client.route_command(&self.cmd, self.route.clone()).await,
+        }
+    }
+
+    /// Answers the request at its deadline, with `dispatch`'s timeout diagnostics.
+    fn time_out(&self) {
+        if self.is_answered() {
+            return;
+        }
+        let cause = self.client.log_timeout(
+            &self.cmd,
+            format!("{:?}", self.route),
+            self.duration,
+            self.start,
+            Some(self.inflight_at_register),
+        );
+        self.finish(
+            Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+            Some(cause),
+        );
+    }
+
+    /// Answers the request once: type conversion, latency, timeout metric, circuit breaker,
+    /// slot release, then the caller's callback. Later answers are dropped.
+    fn finish(
+        &self,
+        result: RedisResult<Value>,
+        timeout_cause: Option<crate::timeout_watchdog::TimeoutCause>,
+    ) {
+        let Some(pending) = self.state.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let DirectPending {
+            on_done,
+            _slot,
+            timeout,
+        } = pending;
+        drop(timeout);
+        let client = &self.client;
+        if timeout_cause.is_none() {
+            client.latency_tracker.record(self.start.elapsed());
+        }
+        let result = result.and_then(|value| {
+            let expected = self
+                .cmd_name
+                .as_ref()
+                .and_then(|name| expected_type_for_cmd_name(&self.cmd, name.as_bytes()));
+            convert_to_expected_type(value, expected)
+        });
+        record_if_timed_out(&result);
+        client.report_to_circuit_breaker(result.as_ref().map(|_| ()), timeout_cause.as_ref());
+        drop(_slot);
+        on_done(result);
+    }
+}
+
+impl std::task::Wake for DirectRequest {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    /// Called by the watchdog when the deadline fires (or the watchdog goes away).
+    fn wake_by_ref(self: &Arc<Self>) {
+        let fired = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.as_mut().and_then(|pending| pending.timeout.as_mut()) {
+                Some(deadline) => deadline.try_recv().is_ok(),
+                // Not stored yet: `set_deadline` checks it.
+                None => false,
+            }
+        };
+        if fired {
+            self.time_out();
+        }
+    }
+}
+
 fn needs_post_hook(upper_name: &[u8]) -> bool {
     matches!(
         upper_name,
@@ -1916,70 +2102,14 @@ impl Client {
                                 execute.await
                             }
                             Ok(()) => {
-                                // Build diagnostic event on the consumer side (rare timeout path)
-                                let actual_elapsed = cmd_start.elapsed();
-                                let (phase, node, retry_count, command) = {
-                                    let p = diag_cmd.watchdog_phase.load(Ordering::Acquire);
-                                    let n: String = routing_for_diag
-                                        .as_ref()
-                                        .map(|r| format!("{:?}", r))
-                                        .unwrap_or_else(|| "unknown".to_owned());
-                                    let r = diag_cmd.watchdog_retry_count.load(Ordering::Relaxed);
-                                    let c = diag_cmd.arg_idx(0)
-                                        .map(crate::timeout_watchdog::cmd_name_from_bytes)
-                                        .unwrap_or("UNKNOWN");
-                                    (
-                                        if p == redis::PHASE_SENT {
-                                            crate::timeout_watchdog::CommandPhase::Sent
-                                        } else {
-                                            crate::timeout_watchdog::CommandPhase::Queued
-                                        },
-                                        n,
-                                        r,
-                                        c,
-                                    )
-                                };
-                                let pending = crate::timeout_watchdog::pending_count();
-                                let inflight_now = (self.inflight_requests_limit
-                                    - self.inflight_requests_allowed.load(Ordering::Relaxed))
-                                    as usize;
-                                let p99 = self.latency_tracker.p99();
-                                let cause = if phase == crate::timeout_watchdog::CommandPhase::Queued {
-                                    crate::timeout_watchdog::TimeoutCause::ClientBackpressure {
-                                        queue_depth: pending,
-                                        scheduling_delay: actual_elapsed,
-                                    }
-                                } else if pending > 100 {
-                                    crate::timeout_watchdog::TimeoutCause::SystemOverload {
-                                        pending_total: pending,
-                                    }
-                                } else {
-                                    crate::timeout_watchdog::TimeoutCause::ServerUnresponsive {
-                                        node: node.clone(),
-                                    }
-                                };
-                                timeout_cause = Some(cause.clone());
-                                let event = crate::timeout_watchdog::TimeoutEvent {
-                                    cause,
-                                    command,
-                                    node,
-                                    phase,
-                                    configured_timeout: duration,
-                                    actual_elapsed,
-                                    pending_commands: pending,
-                                    recent_p99_latency: p99,
-                                    rss_bytes: crate::timeout_watchdog::get_rss(),
-                                    suggested_timeout: p99.map(|p| (p * 3).max(duration)),
-                                    inflight_at_register: inflight,
-                                    inflight_at_timeout: Some(inflight_now),
-                                    retry_count,
-                                };
-
-                                log_warn_rate_limited!(
-                                    "timeout_watchdog",
-                                    2,
-                                    event.to_string()
-                                );
+                                // Diagnostics are built on the consumer side (rare timeout path).
+                                let node: String = routing_for_diag
+                                    .as_ref()
+                                    .map(|r| format!("{:?}", r))
+                                    .unwrap_or_else(|| "unknown".to_owned());
+                                timeout_cause = Some(self.log_timeout(
+                                    diag_cmd, node, duration, cmd_start, inflight,
+                                ));
                                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
                             }
                         }
@@ -2028,49 +2158,118 @@ impl Client {
         };
 
         // Report result to client-wide circuit breaker
-        if let Some(cb) = &self.circuit_breaker {
-            let (is_error, error_kind) = match partial_failure.as_ref().map_or(result.as_ref(), Err)
-            {
-                Ok(_) => (false, None),
-                Err(e) => {
-                    let counts = if e.is_timeout() {
-                        cb.counts_timeouts()
-                    } else {
-                        counts_as_connection_failure(e)
-                    };
-                    if counts {
-                        let kind_str = if e.is_timeout() {
-                            match &timeout_cause {
-                                Some(crate::timeout_watchdog::TimeoutCause::SystemOverload {
-                                    ..
-                                }) => "TimeoutSystemOverload",
-                                Some(
-                                    crate::timeout_watchdog::TimeoutCause::ClientBackpressure {
-                                        ..
-                                    },
-                                ) => "TimeoutClientBackpressure",
-                                _ => "TimeoutServerUnresponsive",
-                            }
-                        } else {
-                            match e.kind() {
-                                ErrorKind::FatalSendError => "FatalSendError",
-                                ErrorKind::FatalReceiveError => "FatalReceiveError",
-                                _ => "IoError",
-                            }
-                        };
-                        (true, Some(kind_str))
-                    } else {
-                        (false, None)
-                    }
-                }
-            };
-            let current_inflight = (self.inflight_requests_limit
-                - self.inflight_requests_allowed.load(Ordering::Relaxed))
-                as u32;
-            cb.on_result(is_error, error_kind, current_inflight);
-        }
+        self.report_to_circuit_breaker(
+            partial_failure
+                .as_ref()
+                .map_or(result.as_ref().map(|_| ()), Err),
+            timeout_cause.as_ref(),
+        );
 
         result
+    }
+
+    /// Logs the diagnostics of a command answered at its timeout (watchdog) and returns the cause,
+    /// for `dispatch` and direct completion alike. `node` describes the command's route.
+    fn log_timeout(
+        &self,
+        cmd: &Cmd,
+        node: String,
+        configured_timeout: Duration,
+        start: Instant,
+        inflight_at_register: Option<usize>,
+    ) -> crate::timeout_watchdog::TimeoutCause {
+        let actual_elapsed = start.elapsed();
+        let phase = if cmd.watchdog_phase.load(Ordering::Acquire) == redis::PHASE_SENT {
+            crate::timeout_watchdog::CommandPhase::Sent
+        } else {
+            crate::timeout_watchdog::CommandPhase::Queued
+        };
+        let retry_count = cmd.watchdog_retry_count.load(Ordering::Relaxed);
+        let command = cmd
+            .arg_idx(0)
+            .map(crate::timeout_watchdog::cmd_name_from_bytes)
+            .unwrap_or("UNKNOWN");
+        let pending = crate::timeout_watchdog::pending_count();
+        let inflight_now = (self.inflight_requests_limit
+            - self.inflight_requests_allowed.load(Ordering::Relaxed))
+            as usize;
+        let p99 = self.latency_tracker.p99();
+        let cause = if phase == crate::timeout_watchdog::CommandPhase::Queued {
+            crate::timeout_watchdog::TimeoutCause::ClientBackpressure {
+                queue_depth: pending,
+                scheduling_delay: actual_elapsed,
+            }
+        } else if pending > 100 {
+            crate::timeout_watchdog::TimeoutCause::SystemOverload {
+                pending_total: pending,
+            }
+        } else {
+            crate::timeout_watchdog::TimeoutCause::ServerUnresponsive { node: node.clone() }
+        };
+        let event = crate::timeout_watchdog::TimeoutEvent {
+            cause: cause.clone(),
+            command,
+            node,
+            phase,
+            configured_timeout,
+            actual_elapsed,
+            pending_commands: pending,
+            recent_p99_latency: p99,
+            rss_bytes: crate::timeout_watchdog::get_rss(),
+            suggested_timeout: p99.map(|p| (p * 3).max(configured_timeout)),
+            inflight_at_register,
+            inflight_at_timeout: Some(inflight_now),
+            retry_count,
+        };
+        log_warn_rate_limited!("timeout_watchdog", 2, event.to_string());
+        cause
+    }
+
+    /// Reports a command's outcome to the client-wide circuit breaker, if there is one.
+    fn report_to_circuit_breaker(
+        &self,
+        outcome: Result<(), &RedisError>,
+        timeout_cause: Option<&crate::timeout_watchdog::TimeoutCause>,
+    ) {
+        let Some(cb) = &self.circuit_breaker else {
+            return;
+        };
+        let (is_error, error_kind) = match outcome {
+            Ok(()) => (false, None),
+            Err(e) => {
+                let counts = if e.is_timeout() {
+                    cb.counts_timeouts()
+                } else {
+                    counts_as_connection_failure(e)
+                };
+                if counts {
+                    let kind_str = if e.is_timeout() {
+                        match timeout_cause {
+                            Some(crate::timeout_watchdog::TimeoutCause::SystemOverload {
+                                ..
+                            }) => "TimeoutSystemOverload",
+                            Some(crate::timeout_watchdog::TimeoutCause::ClientBackpressure {
+                                ..
+                            }) => "TimeoutClientBackpressure",
+                            _ => "TimeoutServerUnresponsive",
+                        }
+                    } else {
+                        match e.kind() {
+                            ErrorKind::FatalSendError => "FatalSendError",
+                            ErrorKind::FatalReceiveError => "FatalReceiveError",
+                            _ => "IoError",
+                        }
+                    };
+                    (true, Some(kind_str))
+                } else {
+                    (false, None)
+                }
+            }
+        };
+        let current_inflight = (self.inflight_requests_limit
+            - self.inflight_requests_allowed.load(Ordering::Relaxed))
+            as u32;
+        cb.on_result(is_error, error_kind, current_inflight);
     }
 
     /// Execute a command on a provided dedicated connection (for isolated execution).
@@ -2274,6 +2473,11 @@ impl Client {
     /// coordinator runs on every shard.
     pub fn search_coordinator(&self) -> bool {
         self.shared.search_coordinator
+    }
+
+    /// Whether the connection request turned on direct completion (`try_send_direct`).
+    pub fn direct_completion(&self) -> bool {
+        self.shared.direct_completion
     }
 
     /// Errors when this is a read-only standalone client and `cmd` can write.
@@ -2783,6 +2987,161 @@ impl Client {
         } else {
             Err(err)
         }
+    }
+
+    /// Direct completion (`ConnectionRequest::direct_completion`, off by default): sends a
+    /// single-node cluster command, or each per-node part of a multi-slot command, from the
+    /// calling thread to its node's connection, whose task converts the reply and runs
+    /// `on_done`. No tokio task, oneshot or receive timer per command.
+    ///
+    /// Applies to a command that `send_command` would send unchanged on the caller-task fast
+    /// path: cluster, not pooled or discarded, no IAM, circuit breaker closed, not intercepted
+    /// (pubsub), no post-hook, not blocking, no compression, no partial results, a
+    /// `SpecificNode` route (or a multi-slot one) whose connections are in the map. A span gets
+    /// the routed node, as on the fast path. Everything else, and a client out of
+    /// in-flight slots, returns the command back (unchanged, nothing tracked) for `send_command`.
+    ///
+    /// Once admitted the command is tracked (`track_command`), holds an in-flight slot and has a
+    /// watchdog deadline, and exactly one of these answers it (an answered-once state):
+    /// - the reply: converted to the command's expected type, as `dispatch` does;
+    /// - an error reply or IO error: handed to the event loop as the request's first attempt
+    ///   (`route_command_after_first_attempt`), the same hand-off as the fast path's, so retries,
+    ///   redirects, reconnects and at-most-once behave as on the fast path;
+    /// - the watchdog deadline: a timeout error with the same diagnostics as `dispatch`;
+    /// - a full channel: the command is sent the usual way (`route_command`) on `handle`.
+    ///
+    /// Latency, timeout metrics and the circuit breaker are recorded as in `dispatch`.
+    // The declined command comes back by value, unchanged, for `send_command`.
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
+    pub fn try_send_direct(
+        &self,
+        mut cmd: Cmd,
+        routing: Option<RoutingInfo>,
+        handle: &Handle,
+        on_done: Box<dyn FnOnce(RedisResult<Value>) + Send>,
+    ) -> Result<
+        (),
+        (
+            Cmd,
+            Option<RoutingInfo>,
+            Box<dyn FnOnce(RedisResult<Value>) + Send>,
+        ),
+    > {
+        macro_rules! decline {
+            () => {
+                return Err((cmd, routing, on_done))
+            };
+        }
+        if !self.shared.direct_completion
+            || !self.is_cluster
+            || self.is_compression_enabled()
+            || self.iam_token_manager.is_some()
+            || self.pool_discarded.load(Ordering::Acquire)
+            || self.is_pool_managed.load(Ordering::Acquire)
+            || !self.is_circuit_breaker_healthy()
+            || cmd.allow_partial_results()
+            || cmd.is_fenced()
+            || reject_empty_command(&cmd).is_err()
+            || crate::rdma::refuse_direct_command(&cmd).is_err()
+        {
+            decline!();
+        }
+        let cmd_name = CmdName::of(&cmd);
+        let name = name_bytes(&cmd_name);
+        if self.pubsub_synchronizer.may_intercept_pubsub_command(name)
+            || needs_post_hook(name)
+            || is_blocking_cmd_named(&cmd, name)
+        {
+            decline!();
+        }
+        let Ok(Some(duration)) = get_request_timeout_named(&cmd, name, self.request_timeout) else {
+            decline!();
+        };
+        let route = match routing.clone().or_else(|| {
+            RoutingInfo::for_routable_with_search_coordinator(&cmd, self.shared.search_coordinator)
+        }) {
+            Some(r @ RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(_))) => r,
+            // A multi-slot command (cross-slot MGET, DEL, ...): its per-node parts go direct.
+            Some(r @ RoutingInfo::MultiNode((MultipleNodeRoutingInfo::MultiSlot(_), _))) => r,
+            _ => decline!(),
+        };
+        let multi = matches!(route, RoutingInfo::MultiNode(_));
+        let direct = match self.internal_client.try_read() {
+            Ok(guard) => match &*guard {
+                ClientWrapper::Cluster { client, .. } if multi => {
+                    Some(DirectTarget::Multi(client.clone()))
+                }
+                ClientWrapper::Cluster { client, .. } => {
+                    client.direct_connection(&route).map(DirectTarget::Single)
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let Some(mut direct) = direct else {
+            decline!();
+        };
+        let Some(slot) = self.reserve_inflight_slot() else {
+            decline!();
+        };
+        // Admitted: from here on every outcome goes through the request's answered-once state.
+        self.track_command(&cmd, name, Some(&route));
+        cmd.set_is_blocking(false);
+        cmd.set_response_timeout(Some(duration));
+        cmd.watchdog_phase
+            .store(redis::PHASE_QUEUED, Ordering::Release);
+        cmd.watchdog_retry_count.store(0, Ordering::Relaxed);
+        let start = Instant::now();
+        let inflight_at_register = (self.inflight_requests_limit
+            - self.inflight_requests_allowed.load(Ordering::Relaxed))
+            as usize;
+        let req = Arc::new(DirectRequest {
+            client: self.clone(),
+            cmd,
+            cmd_name,
+            route,
+            address: match &mut direct {
+                DirectTarget::Single(d) => std::mem::take(&mut d.address),
+                DirectTarget::Multi(_) => String::new(),
+            },
+            multi,
+            duration,
+            start,
+            inflight_at_register,
+            state: std::sync::Mutex::new(Some(DirectPending {
+                on_done,
+                _slot: slot,
+                timeout: None,
+            })),
+        });
+        // The watchdog wakes this request (`Wake`) at the deadline. A watchdog that is gone
+        // resolves at once: then, as in `dispatch`, the request waits for its reply.
+        let mut deadline =
+            crate::timeout_watchdog::TimeoutWatchdog::global().register(duration, start);
+        let waker = std::task::Waker::from(req.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        if std::pin::Pin::new(&mut deadline).poll(&mut cx).is_pending() {
+            req.set_deadline(deadline);
+        }
+        let completion = redis::aio::DirectCompletion::new({
+            let req = req.clone();
+            move |result| DirectRequest::on_reply(req, result)
+        });
+        let sent = match &direct {
+            DirectTarget::Single(d) => d.send(&req.cmd, completion),
+            DirectTarget::Multi(cluster) => {
+                cluster.try_route_multi_slot_direct(&req.cmd, &req.route, completion)
+            }
+        };
+        if let Err(completion) = sent {
+            // Not sent: send it the usual way, still answered through `req`.
+            completion.cancel();
+            handle.spawn(async move {
+                let result = req.route_again(None).await;
+                req.finish(result, None);
+            });
+        }
+        Ok(())
     }
 
     /// Reserve an inflight slot, returning a tracker whose Drop releases it.
@@ -3914,6 +4273,7 @@ impl Client {
                     is_cluster: request.cluster_mode_enabled,
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
+                    direct_completion: request.direct_completion && request.cluster_mode_enabled,
                     cert_material: cert_material_cell.clone(),
                     address_resolver: request.address_resolver.clone(),
                     configures_cert_material: request_configures_cert_material(&request),
@@ -4809,6 +5169,7 @@ impl Client {
                 is_cluster: false,
                 read_only: false,
                 search_coordinator: false,
+                direct_completion: false,
                 cert_material: Arc::default(),
                 address_resolver: None,
                 configures_cert_material: false,
@@ -4897,6 +5258,7 @@ pub fn create_test_glide_client() -> Client {
             is_cluster: false,
             read_only: false,
             search_coordinator: false,
+            direct_completion: false,
             cert_material: Arc::default(),
             address_resolver: None,
             configures_cert_material: false,
@@ -6091,6 +6453,7 @@ mod tests {
                 is_cluster: false,
                 read_only: false,
                 search_coordinator: false,
+                direct_completion: false,
                 cert_material: Arc::default(),
                 address_resolver: None,
                 configures_cert_material: false,

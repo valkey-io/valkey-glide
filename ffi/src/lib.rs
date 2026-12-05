@@ -6018,6 +6018,41 @@ unsafe fn execute_command(
         .as_ref()
         .map(|(_, _, arc)| UnmarkOnDrop(Some(arc.clone())));
 
+    // Direct completion (ConnectionRequest `direct_completion`): send a qualifying command from
+    // this thread and complete it on its connection's task, with no task per command.
+    let mut routing_info = routing_info;
+    if blocking_flag.is_none()
+        && response_buffer.is_none()
+        && client_adapter.core.client.direct_completion()
+        && client_adapter
+            .pipe_client_id
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        && let ClientType::AsyncClient {
+            success_callback,
+            failure_callback,
+            allow_stack_response,
+        } = client_adapter.core.client_type
+    {
+        let on_done: Box<dyn FnOnce(RedisResult<Value>) + Send> = Box::new(move |result| {
+            let _ = ClientAdapter::handle_result(
+                result,
+                Some(success_callback),
+                Some(failure_callback),
+                request_id,
+                None,
+                allow_stack_response,
+            );
+        });
+        match client.try_send_direct(cmd, routing_info, client_adapter.runtime.handle(), on_done) {
+            Ok(()) => return std::ptr::null_mut(),
+            Err((c, r, _)) => {
+                cmd = c;
+                routing_info = r;
+            }
+        }
+    }
+
     client_adapter.execute_request_with_buffer(
         request_id,
         async move {

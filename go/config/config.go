@@ -883,6 +883,7 @@ type ClusterClientConfiguration struct {
 	subscriptionConfig        *ClusterSubscriptionConfig
 	recoveryRequestsQueueSize *uint32
 	searchCoordinator         bool
+	directCompletion          bool
 	AdvancedClusterClientConfiguration
 }
 
@@ -960,6 +961,10 @@ func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequ
 		request.SearchCoordinator = config.searchCoordinator
 	}
 
+	if config.directCompletion {
+		request.DirectCompletion = config.directCompletion
+	}
+
 	return request, nil
 }
 
@@ -1005,6 +1010,17 @@ func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *Clu
 // return only the documents of the shard they reach.
 func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinator bool) *ClusterClientConfiguration {
 	config.searchCoordinator = searchCoordinator
+	return config
+}
+
+// WithDirectCompletion configures whether the client sends a single-node command, or the per-node parts of a multi-slot
+// command such as a cross-slot MGET or DEL, from the calling goroutine straight to its node's connection, and completes it
+// on that connection's task, instead of through a task per command. Commands keep their semantics: the request timeout,
+// redirects, retries, reconnects and the circuit breaker behave as on the usual path, and the commands one goroutine
+// sends without waiting are written in the order it sent them. Commands it does not apply to (batches, scripts, blocking,
+// pubsub and connection-state commands, compression, partial results) take the usual path. Defaults to false.
+func (config *ClusterClientConfiguration) WithDirectCompletion(directCompletion bool) *ClusterClientConfiguration {
+	config.directCompletion = directCompletion
 	return config
 }
 

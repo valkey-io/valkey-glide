@@ -219,7 +219,74 @@ where
 }
 
 // Senders which the result of a single request are sent through
-type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
+/// Where a request's reply goes: the oneshot its sending task awaits, or a completion the
+/// pipeline task runs itself with the reply (no task wake-up, no oneshot).
+enum PipelineOutput {
+    Oneshot(oneshot::Sender<RedisResult<Value>>),
+    Direct(DirectCompletion),
+}
+
+impl From<oneshot::Sender<RedisResult<Value>>> for PipelineOutput {
+    fn from(sender: oneshot::Sender<RedisResult<Value>>) -> Self {
+        PipelineOutput::Oneshot(sender)
+    }
+}
+
+impl PipelineOutput {
+    fn send(self, result: RedisResult<Value>) -> Result<(), RedisResult<Value>> {
+        match self {
+            PipelineOutput::Oneshot(sender) => sender.send(result),
+            PipelineOutput::Direct(completion) => {
+                completion.complete(result);
+                Ok(())
+            }
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            PipelineOutput::Oneshot(sender) => sender.is_closed(),
+            PipelineOutput::Direct(_) => false,
+        }
+    }
+}
+
+/// A request completion run on the connection's pipeline task with the request's reply
+/// (`Value::ServerError` already turned into `Err`). Dropped without a reply (the connection
+/// closed before answering), it runs with a `FatalReceiveError`, as a dropped oneshot reports.
+pub struct DirectCompletion(Option<Box<dyn FnOnce(RedisResult<Value>) + Send>>);
+
+impl DirectCompletion {
+    /// Wraps `f`.
+    pub fn new(f: impl FnOnce(RedisResult<Value>) + Send + 'static) -> Self {
+        DirectCompletion(Some(Box::new(f)))
+    }
+
+    /// Runs the completion with `result`.
+    pub fn complete(mut self, result: RedisResult<Value>) {
+        if let Some(f) = self.0.take() {
+            f(result);
+        }
+    }
+
+    /// Drops the completion without running it: for a request that was never sent, whose
+    /// caller sends it another way.
+    pub fn cancel(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for DirectCompletion {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f(Err(RedisError::from((
+                crate::ErrorKind::FatalReceiveError,
+                "Failed to receive a response due to a fatal error",
+                "the connection closed before the reply".to_string(),
+            ))));
+        }
+    }
+}
 
 enum ResponseAggregate {
     SingleCommand,
@@ -256,6 +323,44 @@ struct InFlight {
     asking: bool,
 }
 
+/// Direct sends (`Pipeline::try_send_direct`) queued behind a full channel. The writer task
+/// takes them only when the channel is empty, and while any is queued every direct send queues
+/// here too, so the direct sends of one thread reach the socket in the order they were made.
+/// Unbounded: the client's in-flight limit bounds it.
+struct DirectOverflow<S> {
+    queue: std::sync::Mutex<VecDeque<PipelineMessage<S>>>,
+    len: std::sync::atomic::AtomicUsize,
+    waker: futures::task::AtomicWaker,
+}
+
+impl<S> DirectOverflow<S> {
+    fn new() -> Self {
+        DirectOverflow {
+            queue: std::sync::Mutex::new(VecDeque::new()),
+            len: std::sync::atomic::AtomicUsize::new(0),
+            waker: futures::task::AtomicWaker::new(),
+        }
+    }
+
+    fn push(&self, msg: PipelineMessage<S>) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(msg);
+        self.len.store(q.len(), Ordering::Release);
+        drop(q);
+        self.waker.wake();
+    }
+
+    fn pop(&self) -> Option<PipelineMessage<S>> {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let msg = q.pop_front();
+        self.len.store(q.len(), Ordering::Release);
+        msg
+    }
+}
+
 // A single message sent through the pipeline
 struct PipelineMessage<S> {
     input: S,
@@ -274,6 +379,8 @@ struct PipelineMessage<S> {
 #[derive(Clone)]
 pub(crate) struct Pipeline<SinkItem> {
     sender: mpsc::Sender<PipelineMessage<SinkItem>>,
+    /// Direct sends that found the channel full, in submission order (see `try_send_direct`).
+    overflow: Arc<DirectOverflow<SinkItem>>,
     push_manager: Arc<ArcSwap<PushManager>>,
     is_stream_closed: Arc<AtomicBool>,
     /// Monotonic liveness counter bumped by the writer task on each unit of
@@ -860,13 +967,26 @@ where
             progress.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
-        let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
-            .map(Ok)
-            .forward(sink);
+        let overflow = Arc::new(DirectOverflow::new());
+        let task_overflow = overflow.clone();
+        // The channel first: a message in it is older than every queued direct send.
+        let f = stream::poll_fn(move |cx| match receiver.poll_recv(cx) {
+            Poll::Pending => {
+                task_overflow.waker.register(cx.waker());
+                match task_overflow.pop() {
+                    Some(msg) => Poll::Ready(Some(msg)),
+                    None => Poll::Pending,
+                }
+            }
+            ready => ready,
+        })
+        .map(Ok)
+        .forward(sink);
         let f = Abortable::new(f, abort_registration).map(|_| ());
         (
             Pipeline {
                 sender,
+                overflow,
                 push_manager,
                 is_stream_closed,
                 progress,
@@ -984,7 +1104,7 @@ where
         permit.send(PipelineMessage {
             input,
             pipeline_response_count,
-            output: sender,
+            output: PipelineOutput::Oneshot(sender),
             is_transaction: is_atomic,
             is_fenced,
             asking,
@@ -1045,6 +1165,40 @@ where
     /// Checks if the pipeline is closed.
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
+    }
+
+    /// Queues a single request whose reply the pipeline task hands to `completion` itself.
+    /// Never waits: a full or closed channel gives `completion` back unrun, for the caller to
+    /// send the request the usual way. No receive timer: the caller owns the request timeout.
+    fn try_send_direct(
+        &self,
+        input: SinkItem,
+        completion: DirectCompletion,
+    ) -> Result<(), DirectCompletion> {
+        if self.is_closed() {
+            return Err(completion);
+        }
+        let msg = |completion| PipelineMessage {
+            input,
+            pipeline_response_count: None,
+            output: PipelineOutput::Direct(completion),
+            is_transaction: false,
+            is_fenced: false,
+            asking: false,
+        };
+        // While direct sends are queued behind a full channel, queue behind them (order).
+        if self.overflow.len.load(Ordering::Acquire) == 0 {
+            match self.sender.try_reserve() {
+                Ok(permit) => {
+                    permit.send(msg(completion));
+                    return Ok(());
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => return Err(completion),
+                Err(mpsc::error::TrySendError::Full(())) => {}
+            }
+        }
+        self.overflow.push(msg(completion));
+        Ok(())
     }
 
     /// Tears the connection down immediately by aborting the driver task.
@@ -1252,6 +1406,26 @@ impl MultiplexedConnection {
             }
         }
         result
+    }
+
+    /// Sends `cmd` from the calling thread and has the connection's pipeline task run
+    /// `completion` with the reply, with no task, oneshot or timer per request. Only for a plain
+    /// single command (no client-side cache, not fenced, no `ASKING`); anything else, or a full
+    /// channel, gives `completion` back unrun.
+    pub fn try_send_packed_direct(
+        &self,
+        cmd: &Cmd,
+        completion: DirectCompletion,
+    ) -> Result<(), DirectCompletion> {
+        if self.cache.is_some() || cmd.is_fenced() || cmd.is_asking() {
+            return Err(completion);
+        }
+        let input = if cmd.has_out_of_line_args() {
+            crate::cmd::SendBuf::Segmented(cmd.get_packed_segments())
+        } else {
+            crate::cmd::SendBuf::Contiguous(cmd.get_packed_command())
+        };
+        self.pipeline.try_send_direct(input, completion)
     }
 
     async fn send_packed_command_inner(&self, cmd: &Cmd) -> RedisResult<Value> {
@@ -1468,6 +1642,14 @@ impl MultiplexedConnectionBuilder {
 }
 
 impl ConnectionLike for MultiplexedConnection {
+    fn try_send_packed_direct(
+        &self,
+        cmd: &Cmd,
+        completion: DirectCompletion,
+    ) -> Result<(), DirectCompletion> {
+        MultiplexedConnection::try_send_packed_direct(self, cmd, completion)
+    }
+
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         (async move { self.send_packed_command(cmd).await }).boxed()
     }
@@ -2822,6 +3004,149 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "send should time out quickly once the buffer is full, took {:?}",
             elapsed
+        );
+    }
+
+    /// A socket that answers every written command with OK, and records the order of the writes.
+    struct RecordingSink {
+        written: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        replies_tx: mpsc::UnboundedSender<RedisResult<Value>>,
+        replies_rx: mpsc::UnboundedReceiver<RedisResult<Value>>,
+    }
+
+    impl Stream for RecordingSink {
+        type Item = RedisResult<Value>;
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.get_mut().replies_rx.poll_recv(cx)
+        }
+    }
+
+    impl Sink<Vec<u8>> for RecordingSink {
+        type Error = RedisError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Vec<u8>) -> Result<(), Self::Error> {
+            let this = self.get_mut();
+            this.written.lock().unwrap().push(item);
+            let _ = this.replies_tx.send(Ok(Value::Okay));
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn recording_sink() -> (RecordingSink, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+        let (replies_tx, replies_rx) = mpsc::unbounded_channel();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            RecordingSink {
+                written: written.clone(),
+                replies_tx,
+                replies_rx,
+            },
+            written,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_direct_sends_behind_a_full_channel_keep_their_order() {
+        let (sink, written) = recording_sink();
+        // A 1-slot channel, and the writer task is not running yet: the first direct send takes
+        // the slot, every later one goes to the overflow list.
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let completed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for i in 0..200usize {
+            let completed = completed.clone();
+            let sent = pipeline.try_send_direct(
+                i.to_string().into_bytes(),
+                DirectCompletion::new(move |result| {
+                    assert_eq!(result.unwrap(), Value::Okay);
+                    completed.lock().unwrap().push(i);
+                }),
+            );
+            assert!(sent.is_ok(), "direct send {i} was refused");
+        }
+        assert_eq!(pipeline.overflow.len.load(Ordering::Acquire), 199);
+        // A regular send made while direct sends are queued: it goes behind the channel slot.
+        let driver = tokio::spawn(driver);
+        let regular = pipeline
+            .send_single(b"regular".to_vec(), Duration::from_secs(5), false, false)
+            .await;
+        assert_eq!(regular.unwrap(), Value::Okay);
+        for _ in 0..500 {
+            if completed.lock().unwrap().len() == 200 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let expected: Vec<usize> = (0..200).collect();
+        assert_eq!(*completed.lock().unwrap(), expected);
+        let direct_writes: Vec<usize> = written
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| w.as_slice() != b"regular")
+            .map(|w| String::from_utf8(w.clone()).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(direct_writes, expected);
+        assert_eq!(pipeline.overflow.len.load(Ordering::Acquire), 0);
+        drop(pipeline);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn test_direct_send_on_a_closed_pipeline_is_given_back() {
+        let (sink, _written) = recording_sink();
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        drop(driver);
+        pipeline.is_stream_closed.store(true, Ordering::Relaxed);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        let refused = pipeline.try_send_direct(
+            b"x".to_vec(),
+            DirectCompletion::new(move |_| flag.store(true, Ordering::SeqCst)),
+        );
+        let completion = refused.expect_err("a closed pipeline takes no direct send");
+        completion.cancel();
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a cancelled completion must not run"
+        );
+    }
+
+    #[test]
+    fn test_dropped_direct_completion_reports_a_fatal_receive_error() {
+        let got = Arc::new(std::sync::Mutex::new(None));
+        let slot = got.clone();
+        drop(DirectCompletion::new(move |result| {
+            *slot.lock().unwrap() = Some(result);
+        }));
+        let result = got
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the completion ran on drop");
+        assert_eq!(
+            result.unwrap_err().kind(),
+            crate::ErrorKind::FatalReceiveError
         );
     }
 
