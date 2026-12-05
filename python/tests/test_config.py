@@ -1468,6 +1468,32 @@ def test_tcp_nodelay_in_protobuf_request():
     assert not request_default.HasField("tcp_nodelay")
 
 
+def test_submission_order_in_protobuf_request():
+    """submission_order is sent only when set, so an unset option leaves GLIDE_SUBMISSION_ORDER in charge."""
+    assert AdvancedGlideClientConfiguration().submission_order is None
+    for value in (True, False):
+        standalone = GlideClientConfiguration(
+            addresses=[NodeAddress("localhost", 6379)],
+            advanced_config=AdvancedGlideClientConfiguration(submission_order=value),
+        )._create_a_protobuf_conn_request()
+        assert standalone.HasField("submission_order")
+        assert standalone.submission_order is value
+
+        cluster = GlideClusterClientConfiguration(
+            addresses=[NodeAddress("localhost", 6379)],
+            advanced_config=AdvancedGlideClusterClientConfiguration(
+                submission_order=value
+            ),
+        )._create_a_protobuf_conn_request(cluster_mode=True)
+        assert cluster.submission_order is value
+
+    unset = GlideClientConfiguration(
+        addresses=[NodeAddress("localhost", 6379)],
+        advanced_config=AdvancedGlideClientConfiguration(),
+    )._create_a_protobuf_conn_request()
+    assert not unset.HasField("submission_order")
+
+
 def test_recovery_requests_queue_size_in_proto():
     """Verify recovery_requests_queue_size is accepted and mapped to the proto request."""
     # Default: not set — field should be absent (HasField returns False)
