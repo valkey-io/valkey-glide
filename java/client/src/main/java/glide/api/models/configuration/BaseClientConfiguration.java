@@ -173,6 +173,23 @@ public abstract class BaseClientConfiguration {
     @Builder.Default private final boolean lazyConnect = false;
 
     /**
+     * Enables direct completion: a command that goes to a single node (cluster mode: a single-node
+     * command or each per-slot part of a multi-slot command such as a cross-slot MGET or DEL;
+     * standalone mode: a command for the primary) is sent from the calling thread straight to its
+     * node's connection and completed on that connection's task, instead of through a task per
+     * command.
+     *
+     * <p>Commands keep their semantics: the request timeout, redirects, retries, reconnects and the
+     * circuit breaker behave as on the usual path, and the commands one thread sends without waiting
+     * are written in the order it sent them. Commands it does not apply to (batches, scripts,
+     * blocking, pubsub and connection-state commands, compression, partial results, OpenTelemetry
+     * spans) take the usual path.
+     *
+     * <p>If not set, defaults to {@code false}.
+     */
+    @Builder.Default private final boolean directCompletion = false;
+
+    /**
      * Optional callback for resolving server addresses before connection.
      *
      * <p>If provided, this callback will be invoked for each configured address during connection

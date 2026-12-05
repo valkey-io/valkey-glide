@@ -2024,6 +2024,49 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
             }
         };
 
+        // Direct completion (ConnectionRequest `direct_completion`): send the command from this
+        // thread to its node's connection and complete the future from that connection's task,
+        // with no task per command. A command `try_send_direct` declines takes the task below.
+        if pre_blocking_arc.is_none()
+            && span_ptr == 0
+            && let Some(client) = jni_client::get_handle_table()
+                .get(&handle_id)
+                .map(|entry| entry.value().clone())
+            && client.direct_completion()
+            && !client.is_compression_enabled()
+        {
+            let proto_request_type = protobuf::EnumOrUnknown::<
+                glide_core::command_request::RequestType,
+            >::from_i32(request_type);
+            let rt: glide_core::request_type::RequestType = proto_request_type.into();
+            if let Some(mut cmd) = rt.get_command() {
+                for arg in &args_data {
+                    cmd.arg(arg.as_slice());
+                }
+                cmd.set_allow_partial_results(allow_partial_results);
+                if let Ok(routing) = routing::resolve_routing_from_params(
+                    has_route_bool,
+                    route_type_val,
+                    route_param_str.as_deref(),
+                    Some(&cmd),
+                ) {
+                    glide_core::pool::refresh_activity_by_client(handle_id);
+                    let done_jvm = jvm.clone();
+                    let binary_mode = !expect_utf8_bool;
+                    let on_done: Box<dyn FnOnce(redis::RedisResult<redis::Value>) + Send> =
+                        Box::new(move |result| {
+                            complete_callback(done_jvm, callback_id, result, binary_mode)
+                        });
+                    if client
+                        .try_send_direct(cmd, routing, get_runtime().handle(), on_done)
+                        .is_ok()
+                    {
+                        return Some(());
+                    }
+                }
+            }
+        }
+
         get_runtime().spawn(async move {
             // Guard arms immediately on task entry — counter was already incremented before spawn.
             // This ensures the counter is decremented on every exit path: normal completion,
