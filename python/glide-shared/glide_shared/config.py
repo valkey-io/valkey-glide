@@ -941,7 +941,8 @@ class AdvancedBaseClientConfiguration:
             `GLIDE_TOKIO_WORKER_THREADS`). Under load a request that finds its node connection's queue full can
             still be sent after a later request, and on a cluster client a single-node command can be sent ahead of
             a batch or multi-node command submitted before it. Keeping the order costs some throughput when the
-            client's worker thread is saturated.
+            client's worker thread is saturated. With `lazy_connect=True`, commands submitted while the client is
+            still connecting can start in any order: await one command before relying on the order.
     """
 
     def __init__(
@@ -1754,7 +1755,8 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
             `GLIDE_TOKIO_WORKER_THREADS`). Under load a request that finds its node connection's queue full can
             still be sent after a later request, and on a cluster client a single-node command can be sent ahead of
             a batch or multi-node command submitted before it. Keeping the order costs some throughput when the
-            client's worker thread is saturated.
+            client's worker thread is saturated. With `lazy_connect=True`, commands submitted while the client is
+            still connecting can start in any order: await one command before relying on the order.
     """
 
     def __init__(

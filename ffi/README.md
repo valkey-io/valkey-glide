@@ -105,7 +105,8 @@ created.
 With more than one worker thread the order is not kept either way. Under load the order can still change on any
 client: a request that finds its node connection's queue full waits for room and can be sent after a later request.
 On a cluster client, a single-node command can also be sent ahead of a batch or multi-node command submitted before
-it.
+it. A client created with lazy connect connects when its first command arrives, and commands submitted while it is
+still connecting can start in any order: await one command before relying on the order.
 
 ## Environment variables read by async clients
 
