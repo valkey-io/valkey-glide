@@ -36,6 +36,8 @@ on:
             - benchmarks/install_and_test.sh
             - benchmarks/utilities/**
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
 
             # Exclusions
             - "!**/*.md"
@@ -68,6 +70,8 @@ on:
             - benchmarks/install_and_test.sh
             - benchmarks/utilities/**
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
 
             # Exclusions
             - "!**/*.md"
@@ -229,6 +233,106 @@ jobs:
 
             # A fresh checkout is newer than the restored dep-info, so cargo rebuilds these
             # crates on every run; only the registry crates are worth saving.
+            - name: Remove the path crates from the cargo cache
+              if: always()
+              working-directory: ./glide-core
+              run: cargo clean -p glide-core -p glide-core-engine -p glide-logger -p glide-telemetry -p glide-rdma -p glide-libfabric-sys
+
+    # On pull requests, the graph tests run only when graph code changed.
+    # paths-filter compares against the PR base with git (token: ''), not the
+    # API: the API needs pull-requests: read, which the workflows that call this
+    # one don't grant, and a called job can't ask for more than its caller has.
+    graph-changes:
+        if: github.event_name == 'pull_request'
+        runs-on: ubuntu-24.04
+        outputs:
+            graph: ${{ steps.filter.outputs.graph }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  fetch-depth: 0
+            - id: filter
+              uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+              with:
+                  token: ""
+                  filters: |
+                      graph:
+                          - glide-core/Cargo.lock
+                          - glide-core/redis-rs/redis/src/cluster_routing.rs
+                          - glide-core/redis-rs/redis/src/cluster_async/**
+                          - glide-core/redis-rs/redis/src/cmd.rs
+                          - glide-core/redis-rs/redis/src/types.rs
+                          - glide-core/src/client/cmd_name.rs
+                          - glide-core/src/client/mod.rs
+                          - glide-core/src/client/standalone_client.rs
+                          - glide-core/tests/test_graph*.rs
+                          - glide-core/tests/utilities/**
+                          - utils/start-falkordb-docker.sh
+                          - .github/actions/start-falkordb-docker/**
+                          - .github/workflows/glide-core.yml
+
+    # Routing of raw FalkorDB GRAPH.* commands, against real FalkorDB servers.
+    # A full-matrix run (nightly or requested) also runs the FalkorDB module on
+    # Valkey 7.2, 8.0, 8.1 and 9.0; otherwise only on the image's own Valkey 9.2.
+    # Fails closed: it runs unless the filter definitively found no graph change.
+    test-graph:
+        needs: graph-changes
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.graph-changes.outputs.graph != 'false') }}
+        name: Graph routing (${{ matrix.falkordb }} on Valkey${{ matrix.valkey != 'bundled' && format(' {0}', matrix.valkey) || '' }})
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                # The FalkorDB image tag, here so the job name and FALKORDB_IMAGE
+                # share it. Only FalkorDB 6.x on Valkey is supported; 4.x (a Redis
+                # module) is not tested. Pinned by version; bump it in a reviewed PR.
+                falkordb: ["6.2.1"]
+                # "bundled" is the Valkey that the FalkorDB image ships (9.2). The
+                # others are pinned by patch version; bump them in a reviewed PR.
+                valkey: ${{ fromJSON((inputs.full-matrix == true || github.event_name == 'schedule') && '["7.2.16", "8.0.13", "8.1.12", "9.0.8", "bundled"]' || '["bundled"]') }}
+        env:
+            CARGO_INCREMENTAL: "0"
+            FALKORDB_IMAGE: falkordb/falkordb:${{ matrix.falkordb }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: ./.github/actions/install-rust
+
+            - uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      glide-core/target
+                  key: x86_64-unknown-linux-gnu-glide-core-graph-${{ hashFiles('glide-core/Cargo.lock') }}
+                  restore-keys: |
+                      x86_64-unknown-linux-gnu-glide-core-graph-
+                      x86_64-unknown-linux-gnu-glide-core-v2-
+
+            - uses: ./.github/actions/start-falkordb-docker
+              with:
+                  image: ${{ env.FALKORDB_IMAGE }}
+                  valkey-image: ${{ matrix.valkey != 'bundled' && format('valkey/valkey:{0}', matrix.valkey) || '' }}
+
+            - name: Run graph routing tests
+              working-directory: ./glide-core
+              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing -- --ignored
+
+            - name: Server logs
+              if: failure()
+              run: |
+                  for name in $(docker ps -a --format '{{.Names}}' | grep '^glide-falkordb-'); do
+                      echo "::group::${name}"
+                      docker logs "$name" 2>&1 | tail -50
+                      echo "::endgroup::"
+                  done
+
             - name: Remove the path crates from the cargo cache
               if: always()
               working-directory: ./glide-core
