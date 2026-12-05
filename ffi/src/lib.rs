@@ -2964,21 +2964,36 @@ mod tests_block_on_worker {
     }
 
     #[cfg(unix)]
+    fn unblock_sigpipe_on_this_thread() {
+        // SAFETY: libc calls on a local, zero-initialised signal set; they change only the calling
+        // thread's signal mask.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGPIPE);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn runtime_threads_block_sigpipe() {
-        let rt = runtime();
-        assert!(
-            !sigpipe_blocked_on_this_thread(),
-            "the test thread starts unblocked"
-        );
-        let worker = block_on_worker(&rt, None, async { sigpipe_blocked_on_this_thread() });
-        assert!(worker.unwrap(), "worker thread");
-        let blocking = rt.block_on(rt.spawn_blocking(sigpipe_blocked_on_this_thread));
-        assert!(blocking.unwrap(), "blocking-pool thread");
-        assert!(
-            !sigpipe_blocked_on_this_thread(),
-            "the caller's mask is unchanged"
-        );
+        // Runs on a new thread that unblocks SIGPIPE first, so the result does not depend on the
+        // mask the test harness thread inherited: the runtime's threads start from this mask.
+        std::thread::spawn(|| {
+            unblock_sigpipe_on_this_thread();
+            let rt = runtime();
+            let worker = block_on_worker(&rt, None, async { sigpipe_blocked_on_this_thread() });
+            assert!(worker.unwrap(), "worker thread");
+            let blocking = rt.block_on(rt.spawn_blocking(sigpipe_blocked_on_this_thread));
+            assert!(blocking.unwrap(), "blocking-pool thread");
+            assert!(
+                !sigpipe_blocked_on_this_thread(),
+                "the caller's mask is unchanged"
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -8292,17 +8307,24 @@ pub unsafe extern "C" fn init_open_telemetry(
     config = config.with_flush_interval(std::time::Duration::from_millis(flush_interval_ms as u64));
 
     // Initialize OpenTelemetry synchronously, on a thread that blocks SIGPIPE: the shared runtime
-    // thread and the exporter threads it starts inherit that mask.
-    let initialised = std::thread::spawn(move || {
-        block_sigpipe_on_current_thread();
-        glide_core::client::get_or_init_runtime().map(|glide_runtime| {
-            glide_runtime
-                .runtime
-                .block_on(async { GlideOpenTelemetry::initialise(config.build()) })
+    // thread and the exporter threads it starts inherit that mask. A failure to start that thread is
+    // returned as an error, like a failure to start the runtime thread.
+    let initialised = std::thread::Builder::new()
+        .name("glide-otel-init".into())
+        .spawn(move || {
+            block_sigpipe_on_current_thread();
+            glide_core::client::get_or_init_runtime().map(|glide_runtime| {
+                glide_runtime
+                    .runtime
+                    .block_on(async { GlideOpenTelemetry::initialise(config.build()) })
+            })
         })
-    })
-    .join()
-    .unwrap_or_else(|_| Err("OpenTelemetry initialisation panicked".to_string()));
+        .map_err(|e| format!("Failed to spawn the OpenTelemetry initialisation thread: {e}"))
+        .and_then(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|_| Err("OpenTelemetry initialisation panicked".to_string()))
+        });
     match initialised {
         Ok(initialised) => {
             match initialised {
