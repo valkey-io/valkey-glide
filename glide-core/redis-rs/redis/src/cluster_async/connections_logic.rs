@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 
 use futures::prelude::*;
 use futures_util::{future::BoxFuture, join};
-use tracing::warn;
+use tracing::{debug, warn};
 
 pub(crate) type ConnectionFuture<C> = futures::future::Shared<BoxFuture<'static, C>>;
 /// Cluster node for async connections
@@ -62,11 +62,78 @@ pub(crate) async fn get_or_create_conn<C>(
 where
     C: ConnectionLike + Send + Clone + Sync + Connect + 'static,
 {
+    get_or_create_conn_deferring_management(
+        addr,
+        node,
+        params,
+        conn_type,
+        glide_connection_options,
+        false,
+    )
+    .await
+    .map(|(node, _)| node)
+}
+
+/// Like [`get_or_create_conn`], but with `defer_management`, an existing node gets only its user
+/// connection checked. If that is healthy, the node is returned as is, with `true`, and the caller
+/// checks or adds its management connection with [`refresh_management_connection_until`], so that a
+/// slow or hanging management connection can't cost the node its user connection.
+pub(crate) async fn get_or_create_conn_deferring_management<C>(
+    addr: &ReadyToDialAddress,
+    node: Option<AsyncClusterNode<C>>,
+    params: &ClusterParams,
+    conn_type: RefreshConnectionType,
+    glide_connection_options: GlideConnectionOptions,
+    defer_management: bool,
+) -> RedisResult<(AsyncClusterNode<C>, bool)>
+where
+    C: ConnectionLike + Send + Clone + Sync + Connect + 'static,
+{
     if let Some(node) = node {
         // We won't check whether the DNS address of this node has changed and now points to a new IP.
         // Instead, we depend on managed Redis services to close the connection for refresh if the node has changed.
-        match check_node_connections(&node, params, conn_type, addr.as_str()).await {
-            None => Ok(node),
+        let unhealthy = if defer_management && conn_type == RefreshConnectionType::AllConnections {
+            // Both checks start at once, as in `check_node_connections`, but only the user check
+            // is waited for unless it fails.
+            let (user_failed, management_failed) = {
+                let user_check = check_node_connections(
+                    &node,
+                    params,
+                    RefreshConnectionType::OnlyUserConnection,
+                    addr.as_str(),
+                );
+                let management_check = check_node_connections(
+                    &node,
+                    params,
+                    RefreshConnectionType::OnlyManagementConnection,
+                    addr.as_str(),
+                );
+                futures::pin_mut!(user_check, management_check);
+                match future::select(user_check, management_check).await {
+                    future::Either::Left((user, management_check)) => match user {
+                        None => (false, false),
+                        Some(_) => (true, management_check.await.is_some()),
+                    },
+                    future::Either::Right((management, user_check)) => {
+                        (user_check.await.is_some(), management.is_some())
+                    }
+                }
+            };
+            if !user_failed {
+                return Ok((node, true));
+            }
+            // The user connection is reconnected here, with the management connection too if it
+            // is also unhealthy.
+            Some(if management_failed {
+                RefreshConnectionType::AllConnections
+            } else {
+                RefreshConnectionType::OnlyUserConnection
+            })
+        } else {
+            check_node_connections(&node, params, conn_type, addr.as_str()).await
+        };
+        match unhealthy {
+            None => Ok((node, false)),
             Some(conn_type) => connect_and_check_prepared(
                 addr,
                 params.clone(),
@@ -76,7 +143,8 @@ where
                 glide_connection_options,
             )
             .await
-            .get_node(),
+            .get_node()
+            .map(|node| (node, false)),
         }
     } else {
         connect_and_check_prepared(
@@ -89,6 +157,43 @@ where
         )
         .await
         .get_node()
+        .map(|node| (node, false))
+    }
+}
+
+/// Checks the management connection of `node`, whose user connection is healthy, and replaces it
+/// if it is missing or unhealthy, by `deadline`. If that doesn't finish in time, or the new
+/// connection fails, returns `node` with its user connection only; the next refresh or connection
+/// check tries again.
+pub(crate) async fn refresh_management_connection_until<C>(
+    addr: &ReadyToDialAddress,
+    node: AsyncClusterNode<C>,
+    params: &ClusterParams,
+    glide_connection_options: GlideConnectionOptions,
+    deadline: tokio::time::Instant,
+) -> AsyncClusterNode<C>
+where
+    C: ConnectionLike + Send + Clone + Sync + Connect + 'static,
+{
+    let user_only = AsyncClusterNode::new(node.user_connection.clone(), None);
+    let refresh = get_or_create_conn(
+        addr,
+        Some(node),
+        params,
+        RefreshConnectionType::OnlyManagementConnection,
+        glide_connection_options,
+    );
+    match tokio::time::timeout_at(deadline, refresh).await {
+        Ok(Ok(node)) => node,
+        // Not expected: with an existing node, only the management connection can fail
+        Ok(Err(_)) => user_only,
+        Err(_) => {
+            debug!(
+                "The management connection for node {} wasn't ready in time; keeping its user connection",
+                addr.as_str()
+            );
+            user_only
+        }
     }
 }
 
@@ -464,7 +569,10 @@ where
             match node.management_connection.clone() {
                 Some(connection) => check(connection.conn, timeout, "management").await,
                 None => {
-                    warn!("The management connection for node {} isn't set", address);
+                    // Expected for nodes created from a seed host name with several addresses, which
+                    // only get a user connection, and for nodes whose management connection failed,
+                    // which `failed_management_connection` has already warned about.
+                    debug!("The management connection for node {} isn't set", address);
                     true
                 }
             }

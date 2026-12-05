@@ -729,6 +729,37 @@ where
         })
     }
 
+    /// Connected nodes that currently have no management connection, as `(address, node)`. The
+    /// caller dials a management connection out of band and attaches it with
+    /// [`Self::attach_management_connection_if_absent`], leaving the user connection in place.
+    pub(crate) fn nodes_without_management_connection(
+        &self,
+    ) -> Vec<(String, ClusterNode<Connection>)> {
+        self.connection_map
+            .iter()
+            .filter(|item| item.value().management_connection.is_none())
+            .map(|item| (item.key().clone(), item.value().clone()))
+            .collect()
+    }
+
+    /// Attaches `management_connection` to the node at `address`, but only if it is still present
+    /// and still has no management connection, and reports whether it did. The update is atomic
+    /// against other connection-map writers, and the node's user connection is left untouched.
+    pub(crate) fn attach_management_connection_if_absent(
+        &self,
+        address: &str,
+        management_connection: ConnectionDetails<Connection>,
+    ) -> bool {
+        if let Some(mut node) = self.connection_map.get_mut(address) {
+            if node.management_connection.is_none() {
+                node.management_connection = Some(management_connection);
+                Telemetry::incr_total_connections(1);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn all_primary_connections(
         &self,
     ) -> impl Iterator<Item = ConnectionAndAddress<Connection>> + '_ {
