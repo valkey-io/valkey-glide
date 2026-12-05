@@ -56,6 +56,10 @@ public abstract class AdvancedBaseClientConfiguration {
      * connection's request queue has room: a command that finds it full waits, and a later command
      * that finds room is sent first. It costs throughput when the runtime worker is saturated.
      *
+     * <p>A client created with {@code lazyConnect(true)} connects when its first command arrives;
+     * commands submitted while it is still connecting can start in any order. Wait for one command to
+     * complete before relying on the order.
+     *
      * <p>When false, each command starts as soon as the runtime picks up its task, which can reorder
      * commands submitted close together.
      *
