@@ -1,7 +1,6 @@
 use glide_ffi::*;
 use rstest::rstest;
 use std::ffi::{CStr, CString, c_char};
-use std::net::TcpListener;
 use std::process::{Child, Command};
 use std::ptr;
 use std::time::Duration;
@@ -24,11 +23,25 @@ impl Server {
     }
 
     fn get_available_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .ok()
-            .and_then(|listener| listener.local_addr().ok())
-            .map(|addr| addr.port())
-            .expect("Failed to find an available port")
+        use std::hash::{BuildHasher, Hasher};
+        // Each port is handed out once per process, from below Linux's ephemeral range
+        // (32768-60999). The check connects instead of binding: a test spawning a server at
+        // the same time inherits any socket this process has open until its exec, and the
+        // server on this port then fails to bind.
+        static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let mut handed_out = HANDED_OUT.lock().unwrap();
+        for _ in 0..100 {
+            let random = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let port = 10000 + (random % 22768) as u16;
+            if handed_out.insert(port) && std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+            {
+                return port;
+            }
+        }
+        panic!("Failed to find an available port after 100 attempts");
     }
 
     fn start_server(port: u16, requirepass: Option<&str>) -> Child {
@@ -46,7 +59,7 @@ impl Server {
             cmd.spawn()
         };
 
-        let child = match run_server("valkey-server") {
+        let mut child = match run_server("valkey-server") {
             Ok(child) => child,
             Err(e) => {
                 eprintln!("Failed to start valkey-server: {e}. Trying redis-server...");
@@ -55,9 +68,25 @@ impl Server {
             }
         };
 
-        // Give the server some time to start
-        std::thread::sleep(Duration::from_millis(500));
+        // The server is ready once it answers PING. A server started with requirepass
+        // answers with a NOAUTH error, which also counts.
+        wait_until_ready(&mut child, &format!("answer PING on port {port}"), || {
+            Self::answers_ping(port)
+        });
         child
+    }
+
+    fn answers_ping(port: u16) -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+            return false;
+        };
+        let mut reply = [0u8; 1];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .is_ok()
+            && stream.write_all(b"PING\r\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
     }
 }
 
@@ -65,6 +94,23 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.process.kill().ok();
         self.process.wait().ok();
+    }
+}
+
+/// Polls `ready` every 20 ms and panics if the server exits first or is not ready within 10 s.
+/// Nothing owns `child` yet, so a server that is still running is killed before the panic.
+fn wait_until_ready(child: &mut Child, what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("server exited before it could {what}: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("server did not {what} within 10 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -97,18 +143,13 @@ impl UnixSocketServer {
                 .args(["--requirepass", password])
                 .spawn()
         };
-        let process = run_server("valkey-server")
+        let mut process = run_server("valkey-server")
             .or_else(|_| run_server("redis-server"))
             .expect("Failed to start both valkey-server and redis-server");
         // The server creates the socket file once it listens.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !socket_path.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "server did not listen on {socket_path:?}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_until_ready(&mut process, &format!("listen on {socket_path:?}"), || {
+            socket_path.exists()
+        });
         Self {
             process,
             dir,
