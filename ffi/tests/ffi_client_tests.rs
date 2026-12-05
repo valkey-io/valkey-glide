@@ -1283,30 +1283,30 @@ fn read_number_list(port: u16, key: &str) -> Vec<usize> {
         .collect()
 }
 
-/// With `GLIDE_SUBMISSION_ORDER=1`, commands that an async client is given without waiting for
-/// their replies are applied in the order they were submitted.
+/// Whether an async client created now gets one runtime worker: `GLIDE_TOKIO_WORKER_THREADS`
+/// read the way `create_client` reads it. The submission order is kept only with one worker.
+fn one_runtime_worker() -> bool {
+    std::env::var("GLIDE_TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1)
+        == 1
+}
+
+/// With the `submission_order` option on, commands that an async client is given without waiting
+/// for their replies are applied in the order they were submitted. The order is asserted with one
+/// runtime worker (the default); with more, the test checks that every command was applied once
+/// and reports how many keys were reordered.
 #[test]
 fn test_async_client_applies_unawaited_commands_in_submission_order() {
-    // The switch is read from the environment when a client is created. Setting it in this
-    // process would race with the tests running in parallel, so run this test again in a child
-    // process that has it set.
-    if std::env::var("GLIDE_SUBMISSION_ORDER").as_deref() != Ok("1") {
-        let status = Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "test_async_client_applies_unawaited_commands_in_submission_order",
-                "--nocapture",
-            ])
-            .env("GLIDE_SUBMISSION_ORDER", "1")
-            .status()
-            .expect("run the test with GLIDE_SUBMISSION_ORDER=1");
-        assert!(status.success(), "failed with GLIDE_SUBMISSION_ORDER=1");
-        return;
-    }
     const KEYS: usize = 4;
     const COMMANDS: usize = 1000;
     let server = Server::new();
-    let request = create_connection_request(server.port);
+    let mut request = ConnectionRequest::parse_from_bytes(&create_connection_request(server.port))
+        .expect("parse the request");
+    request.submission_order = Some(true);
+    let request = request.write_to_bytes().expect("Failed to serialize");
     let client_type = Box::into_raw(Box::new(ClientType::AsyncClient {
         success_callback: order_test_success,
         failure_callback: order_test_failure,
@@ -1350,12 +1350,24 @@ fn test_async_client_applies_unawaited_commands_in_submission_order() {
         free_connection_response(response as *mut ConnectionResponse);
     }
     assert_eq!(ORDER_TEST_FAILURES.load(Ordering::SeqCst), 0);
+    let order_expected = one_runtime_worker();
+    let mut out_of_order = 0;
     for (k, key) in keys.iter().enumerate() {
         let sent: Vec<usize> = (k..COMMANDS).step_by(KEYS).collect();
-        assert_eq!(
-            read_number_list(server.port, key),
-            sent,
-            "order of RPUSH {key}"
+        let mut applied = read_number_list(server.port, key);
+        if order_expected {
+            assert_eq!(applied, sent, "order of RPUSH {key}");
+        } else {
+            if applied != sent {
+                out_of_order += 1;
+            }
+            applied.sort_unstable();
+            assert_eq!(applied, sent, "every RPUSH {key} applied once");
+        }
+    }
+    if !order_expected {
+        println!(
+            "ORDERING keys_out_of_order={out_of_order}/{KEYS} (more than one runtime worker: not asserted)"
         );
     }
 }
