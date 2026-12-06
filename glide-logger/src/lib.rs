@@ -4,8 +4,8 @@
 use once_cell::sync::OnceCell;
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
     sync::atomic::{AtomicUsize, Ordering},
+    sync::{Mutex, RwLock},
 };
 use tracing::{self, event};
 use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
