@@ -7642,153 +7642,21 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// A batch SELECT that the server applied must be recorded even when a later command
-    /// in the pipeline causes the batch to raise an error with raise_on_error=true (#7705).
-    #[rstest]
-    #[serial_test::serial]
-    fn test_batch_select_recorded_when_pipeline_raises_error() {
-        block_on_all(async {
-            let mut test_basics = setup_test_basics(false, Default::default()).await;
-            // Set string key in db 3 so LPUSH on db 3 triggers WRONGTYPE
-            let mut select_3 = redis::cmd("SELECT");
-            select_3.arg(3);
-            test_basics
-                .client
-                .send_command(&mut select_3, None)
-                .await
-                .expect("SELECT 3 should succeed");
-
-            let mut set_cmd = redis::cmd("SET");
-            set_cmd.arg("str-key-7705").arg("hello");
-            test_basics
-                .client
-                .send_command(&mut set_cmd, None)
-                .await
-                .expect("SET string key should succeed in db 3");
-
-            // Return to db 0
-            let mut select_0 = redis::cmd("SELECT");
-            select_0.arg(0);
-            test_basics
-                .client
-                .send_command(&mut select_0, None)
-                .await
-                .expect("SELECT 0 should succeed");
-            assert_eq!(test_basics.client.current_database(), 0);
-
-            let mut pipeline = redis::Pipeline::new();
-            pipeline.cmd("SELECT").arg(3);
-            pipeline.cmd("LPUSH").arg("str-key-7705").arg("val");
-
-            let res = test_basics
-                .client
-                .send_pipeline(&pipeline, None, true, None, Default::default())
-                .await;
-            assert!(
-                res.is_err(),
-                "pipeline with WRONGTYPE must return Err when raise_on_error=true"
-            );
-
-            assert_eq!(
-                test_basics.client.current_database(),
-                3,
-                "current_database must be updated to 3 after applied batch SELECT despite error"
-            );
-        });
-    }
-
-    /// In an atomic transaction, an applied SELECT before a failing command must still
-    /// update current_database when raise_on_error=true (#7705).
-    #[rstest]
-    #[serial_test::serial]
-    fn test_batch_select_recorded_when_transaction_raises_error() {
-        block_on_all(async {
-            let mut test_basics = setup_test_basics(false, Default::default()).await;
-            let mut select_3 = redis::cmd("SELECT");
-            select_3.arg(3);
-            test_basics
-                .client
-                .send_command(&mut select_3, None)
-                .await
-                .expect("SELECT 3 should succeed");
-
-            let mut set_cmd = redis::cmd("SET");
-            set_cmd.arg("tx-key-7705").arg("hello");
-            test_basics
-                .client
-                .send_command(&mut set_cmd, None)
-                .await
-                .expect("SET string key in db 3 should succeed");
-
-            let mut select_0 = redis::cmd("SELECT");
-            select_0.arg(0);
-            test_basics
-                .client
-                .send_command(&mut select_0, None)
-                .await
-                .expect("SELECT 0 should succeed");
-            assert_eq!(test_basics.client.current_database(), 0);
-
-            let mut pipeline = redis::Pipeline::new();
-            pipeline.atomic();
-            pipeline.cmd("SELECT").arg(3);
-            pipeline.cmd("LPUSH").arg("tx-key-7705").arg("val");
-
-            let res = test_basics
-                .client
-                .send_transaction(&pipeline, None, None, true)
-                .await;
-            assert!(
-                res.is_err(),
-                "transaction with WRONGTYPE must return Err when raise_on_error=true"
-            );
-
-            assert_eq!(
-                test_basics.client.current_database(),
-                3,
-                "current_database must be updated to 3 after applied transaction SELECT despite error"
-            );
-        });
-    }
-
-    /// A batch RESET in send_pipeline that the server applied must reset current_database to 0 (#7705).
-    #[rstest]
-    #[serial_test::serial]
-    fn test_batch_reset_recorded_in_send_pipeline() {
-        block_on_all(async {
-            let mut test_basics = setup_test_basics(false, Default::default()).await;
-            let mut select_3 = redis::cmd("SELECT");
-            select_3.arg(3);
-            test_basics
-                .client
-                .send_command(&mut select_3, None)
-                .await
-                .expect("SELECT 3 should succeed");
-            assert_eq!(test_basics.client.current_database(), 3);
-
-            let mut pipeline = redis::Pipeline::new();
-            pipeline.cmd("RESET");
-
-            let _ = test_basics
-                .client
-                .send_pipeline(&pipeline, None, false, None, Default::default())
-                .await
-                .expect("pipeline with RESET should succeed");
-
-            assert_eq!(
-                test_basics.client.current_database(),
-                0,
-                "current_database must be reset to 0 after applied batch RESET"
-            );
-        });
-    }
-
     /// RESET is not permitted inside an atomic transaction (#7705).
     #[rstest]
     #[serial_test::serial]
     fn test_transaction_rejects_reset_upfront() {
         block_on_all(async {
             let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let mut select = redis::cmd("SELECT");
+            select.arg(3);
+            test_basics
+                .client
+                .send_command(&mut select, None)
+                .await
+                .expect("SELECT 3 should succeed");
+            assert_eq!(test_basics.client.current_database(), 3);
+
             let mut pipeline = redis::Pipeline::new();
             pipeline.atomic();
             pipeline.cmd("RESET");
@@ -7803,6 +7671,195 @@ pub(crate) mod shared_client_tests {
                 err_str.contains("RESET is not permitted in a transaction"),
                 "expected ClientError for RESET in transaction, got: {err_str}"
             );
+            assert_eq!(
+                test_basics.client.current_database(),
+                3,
+                "a rejected transaction RESET must not change the selected database"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    fn test_batch_select_is_recorded_before_pipeline_error_conversion() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let key = format!("str-key-{}", generate_random_string(8));
+            let mut pipeline = redis::Pipeline::new();
+            pipeline
+                .cmd("SELECT")
+                .arg(3)
+                .cmd("SET")
+                .arg(&key)
+                .arg("hello")
+                .cmd("LPUSH")
+                .arg(&key)
+                .arg("value");
+
+            let result = test_basics
+                .client
+                .send_pipeline(&pipeline, None, true, None, Default::default())
+                .await;
+            assert!(result.is_err(), "the LPUSH should return WRONGTYPE");
+            assert_eq!(
+                test_basics.client.current_database(),
+                3,
+                "the successful SELECT must be recorded before the later error is raised"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    fn test_batch_select_is_recorded_before_transaction_error_conversion() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let key = format!("tx-str-key-{}", generate_random_string(8));
+            let mut pipeline = redis::Pipeline::new();
+            pipeline
+                .atomic()
+                .cmd("SELECT")
+                .arg(3)
+                .cmd("SET")
+                .arg(&key)
+                .arg("hello")
+                .cmd("LPUSH")
+                .arg(&key)
+                .arg("value");
+
+            let result = test_basics
+                .client
+                .send_transaction(&pipeline, None, None, true)
+                .await;
+            assert!(result.is_err(), "the LPUSH should return WRONGTYPE");
+            assert_eq!(
+                test_basics.client.current_database(),
+                3,
+                "the successful transaction SELECT must be recorded before the later error is raised"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    fn test_batch_reset_and_hello_effects_follow_successful_reply_order() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let mut set_name = redis::cmd("CLIENT");
+            set_name.arg("SETNAME").arg("before-reset");
+            test_basics
+                .client
+                .send_command(&mut set_name, None)
+                .await
+                .expect("CLIENT SETNAME should succeed");
+            let mut select_3 = redis::cmd("SELECT");
+            select_3.arg(3);
+            test_basics
+                .client
+                .send_command(&mut select_3, None)
+                .await
+                .expect("SELECT 3 should succeed");
+
+            let mut reset_then_select = redis::Pipeline::new();
+            reset_then_select.cmd("RESET").cmd("SELECT").arg(3);
+            test_basics
+                .client
+                .send_pipeline(&reset_then_select, None, true, None, Default::default())
+                .await
+                .expect("RESET; SELECT 3 should succeed");
+            assert_eq!(test_basics.client.current_database(), 3);
+            let mut get_name = redis::cmd("CLIENT");
+            get_name.arg("GETNAME");
+            let name: Option<String> = redis::from_owned_redis_value(
+                test_basics
+                    .client
+                    .send_command(&mut get_name, None)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(name, None, "RESET must clear a prior client name");
+
+            let mut select_then_reset = redis::Pipeline::new();
+            select_then_reset.cmd("SELECT").arg(3).cmd("RESET");
+            test_basics
+                .client
+                .send_pipeline(&select_then_reset, None, true, None, Default::default())
+                .await
+                .expect("SELECT 3; RESET should succeed");
+            assert_eq!(test_basics.client.current_database(), 0);
+
+            let mut reset_then_invalid_select = redis::Pipeline::new();
+            reset_then_invalid_select
+                .cmd("SELECT")
+                .arg(3)
+                .cmd("RESET")
+                .cmd("SELECT")
+                .arg(999);
+            test_basics
+                .client
+                .send_pipeline(
+                    &reset_then_invalid_select,
+                    None,
+                    false,
+                    None,
+                    Default::default(),
+                )
+                .await
+                .expect("raise_on_error=false should return the per-command SELECT error");
+            assert_eq!(
+                test_basics.client.current_database(),
+                0,
+                "a failed later SELECT must not hide the successful RESET"
+            );
+
+            let mut reset_then_hello = redis::Pipeline::new();
+            reset_then_hello
+                .cmd("RESET")
+                .cmd("HELLO")
+                .arg(3)
+                .arg("SETNAME")
+                .arg("after-reset");
+            test_basics
+                .client
+                .send_pipeline(&reset_then_hello, None, true, None, Default::default())
+                .await
+                .expect("RESET; HELLO should succeed");
+            let mut get_name = redis::cmd("CLIENT");
+            get_name.arg("GETNAME");
+            let name: Option<String> = redis::from_owned_redis_value(
+                test_basics
+                    .client
+                    .send_command(&mut get_name, None)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(name.as_deref(), Some("after-reset"));
+
+            let mut hello_then_reset = redis::Pipeline::new();
+            hello_then_reset
+                .cmd("HELLO")
+                .arg(3)
+                .arg("SETNAME")
+                .arg("cleared-by-reset")
+                .cmd("RESET");
+            test_basics
+                .client
+                .send_pipeline(&hello_then_reset, None, true, None, Default::default())
+                .await
+                .expect("HELLO; RESET should succeed");
+            let mut get_name = redis::cmd("CLIENT");
+            get_name.arg("GETNAME");
+            let name: Option<String> = redis::from_owned_redis_value(
+                test_basics
+                    .client
+                    .send_command(&mut get_name, None)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(name, None, "a later RESET must clear HELLO SETNAME state");
         });
     }
 }
