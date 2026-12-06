@@ -150,11 +150,24 @@ public final class AsyncRegistry {
 
     /** The scheduler for a timeout task registered by the current thread. */
     private static ScheduledThreadPoolExecutor timeoutSchedulerForCurrentThread() {
-        if (timeoutSchedulers.length == 1 || activeFutures.size() < SPREAD_MIN_IN_FLIGHT) {
+        if (timeoutSchedulers.length == 1) {
             return timeoutSchedulers[0];
         }
-        long id = Thread.currentThread().getId();
-        return timeoutSchedulers[(int) ((id ^ (id >>> 32)) & 0x7fffffff) % timeoutSchedulers.length];
+        return timeoutSchedulers[
+                timeoutSchedulerIndex(
+                        Thread.currentThread().getId(), activeFutures.size(), timeoutSchedulers.length)];
+    }
+
+    /**
+     * Index of the scheduler for a task registered by thread {@code threadId} while {@code inFlight}
+     * requests are in flight, the new request included: 0 below {@link #SPREAD_MIN_IN_FLIGHT},
+     * otherwise a slot picked by the thread id, in {@code [0, schedulers)}.
+     */
+    static int timeoutSchedulerIndex(long threadId, int inFlight, int schedulers) {
+        if (schedulers == 1 || inFlight < SPREAD_MIN_IN_FLIGHT) {
+            return 0;
+        }
+        return (int) ((threadId ^ (threadId >>> 32)) & 0x7fffffff) % schedulers;
     }
 
     private static ScheduledThreadPoolExecutor newTimeoutScheduler(String threadName) {
@@ -559,6 +572,17 @@ public final class AsyncRegistry {
             size += scheduler.getQueue().size();
         }
         return size;
+    }
+
+    /**
+     * Number of tasks in each timeout scheduler's queue, by scheduler index. Intended for testing.
+     */
+    static int[] timeoutQueueSizes() {
+        int[] sizes = new int[timeoutSchedulers.length];
+        for (int i = 0; i < sizes.length; i++) {
+            sizes[i] = timeoutSchedulers[i].getQueue().size();
+        }
+        return sizes;
     }
 
     /** Number of timeout scheduler threads in use. Intended for testing. */

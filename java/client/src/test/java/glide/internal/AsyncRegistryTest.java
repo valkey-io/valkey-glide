@@ -1,6 +1,7 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package glide.internal;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -12,8 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import glide.api.GlideClient;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -255,20 +262,24 @@ public class AsyncRegistryTest {
     @Test
     void completedRequestsFromManyThreads_leaveNoTimeoutTaskQueued() throws Exception {
         int queuedBefore = AsyncRegistry.timeoutQueueSize();
-        Thread[] threads = new Thread[8];
-        for (int t = 0; t < threads.length; t++) {
-            threads[t] =
-                    new Thread(
-                            () -> {
-                                for (int i = 0; i < 500; i++) {
-                                    long id = AsyncRegistry.register(new CompletableFuture<>(), 0, 1L, 60_000);
-                                    assertTrue(AsyncRegistry.completeCallback(id, "OK"));
-                                }
-                            });
-            threads[t].start();
-        }
-        for (Thread thread : threads) {
-            thread.join();
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            List<Future<?>> workers = new ArrayList<>();
+            for (int t = 0; t < 8; t++) {
+                workers.add(
+                        pool.submit(
+                                () -> {
+                                    for (int i = 0; i < 500; i++) {
+                                        long id = AsyncRegistry.register(new CompletableFuture<>(), 0, 1L, 60_000);
+                                        assertTrue(AsyncRegistry.completeCallback(id, "OK"));
+                                    }
+                                }));
+            }
+            for (Future<?> worker : workers) {
+                worker.get(); // rethrows a failed assertion in a worker
+            }
+        } finally {
+            pool.shutdownNow();
         }
 
         assertEquals(0, AsyncRegistry.getPendingTimeoutCount());
@@ -276,31 +287,76 @@ public class AsyncRegistryTest {
     }
 
     @Test
-    void pendingTimeoutsFromManyThreads_areQueuedAndCancelled() throws Exception {
-        // Requests registered from several threads land on different schedulers; every task must
-        // be queued while the request is pending and leave its queue when the request is cancelled.
-        // (Firing a timeout calls into the native library, which unit tests do not load.)
-        int queuedBefore = AsyncRegistry.timeoutQueueSize();
-        int n = Math.max(2, AsyncRegistry.timeoutSchedulerThreads() * 2);
-        @SuppressWarnings("unchecked")
-        CompletableFuture<Object>[] futures = new CompletableFuture[n];
-        Thread[] threads = new Thread[n];
-        for (int t = 0; t < n; t++) {
-            final int i = t;
-            futures[i] = new CompletableFuture<>();
-            threads[i] = new Thread(() -> AsyncRegistry.register(futures[i], 0, 1L, 60_000));
-            threads[i].start();
+    void pendingTimeoutsAboveTheSpreadThreshold_goToTheThreadsSchedulerAndLeaveOnCancel()
+            throws Exception {
+        // Firing a timeout calls into the native library, which unit tests do not load, so every
+        // request here stays pending until it is cancelled.
+        int schedulers = AsyncRegistry.timeoutSchedulerThreads();
+        int[] queuedBefore = AsyncRegistry.timeoutQueueSizes();
+        // A request counts itself as in flight when its task is scheduled, so these 255 requests
+        // see 1..255 in flight and all go to the first scheduler.
+        List<CompletableFuture<Object>> futures = new ArrayList<>();
+        for (int i = 0; i < 255; i++) {
+            CompletableFuture<Object> future = new CompletableFuture<>();
+            AsyncRegistry.register(future, 0, 1L, 60_000);
+            futures.add(future);
         }
-        for (Thread thread : threads) {
-            thread.join();
+        int[] queuedAtThreshold = AsyncRegistry.timeoutQueueSizes();
+        int[] expectedAtThreshold = queuedBefore.clone();
+        expectedAtThreshold[0] += 255;
+        assertArrayEquals(expectedAtThreshold, queuedAtThreshold);
+
+        // Every later request sees at least 256 in flight, so its task goes to the scheduler its
+        // thread picks.
+        int threads = Math.max(2, 2 * schedulers);
+        int[] expected = queuedAtThreshold.clone();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Long>> registrations = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                CompletableFuture<Object> future = new CompletableFuture<>();
+                futures.add(future);
+                registrations.add(
+                        pool.submit(
+                                () -> {
+                                    AsyncRegistry.register(future, 0, 1L, 60_000);
+                                    return Thread.currentThread().getId();
+                                }));
+            }
+            for (Future<Long> registration : registrations) {
+                expected[AsyncRegistry.timeoutSchedulerIndex(registration.get(), 256, schedulers)]++;
+            }
+        } finally {
+            pool.shutdownNow();
         }
-        assertEquals(n, AsyncRegistry.getPendingTimeoutCount());
-        assertEquals(queuedBefore + n, AsyncRegistry.timeoutQueueSize());
-        for (CompletableFuture<Object> f : futures) {
-            f.cancel(true);
+        int[] queuedAfter = AsyncRegistry.timeoutQueueSizes();
+        assertArrayEquals(expected, queuedAfter);
+        if (schedulers > 1) {
+            long queuesThatGrew =
+                    IntStream.range(0, schedulers).filter(q -> queuedAfter[q] > queuedAtThreshold[q]).count();
+            assertTrue(queuesThatGrew > 1, "tasks should be spread over more than one scheduler");
+        }
+
+        for (CompletableFuture<Object> future : futures) {
+            future.cancel(true);
         }
         assertEquals(0, AsyncRegistry.getActiveFutureCount());
-        assertEquals(queuedBefore, AsyncRegistry.timeoutQueueSize());
+        assertArrayEquals(queuedBefore, AsyncRegistry.timeoutQueueSizes());
+    }
+
+    @Test
+    void timeoutSchedulerIndex_isTheFirstSchedulerBelowTheThresholdAndTheThreadsSlotFromIt() {
+        assertEquals(0, AsyncRegistry.timeoutSchedulerIndex(7, 255, 8));
+        assertEquals(7, AsyncRegistry.timeoutSchedulerIndex(7, 256, 8));
+        assertEquals(3, AsyncRegistry.timeoutSchedulerIndex(11, 10_000, 8));
+        assertEquals(0, AsyncRegistry.timeoutSchedulerIndex(7, 10_000, 1));
+        // A thread id above Integer.MAX_VALUE folds its high bits in and stays in range.
+        assertEquals(5, AsyncRegistry.timeoutSchedulerIndex((1L << 40) + 5, 256, 8));
+        for (long threadId :
+                new long[] {0, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L, 1L << 40, Long.MAX_VALUE}) {
+            int index = AsyncRegistry.timeoutSchedulerIndex(threadId, 256, 16);
+            assertTrue(index >= 0 && index < 16, "index " + index + " for thread id " + threadId);
+        }
     }
 
     @Test
