@@ -1563,14 +1563,6 @@ mod cluster_client_tests {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_hash_ttl_commands_routed_to_replica(#[case] cmd_name: &str) {
         block_on_all(async {
-            match installed_server_version() {
-                Some((major, minor, _)) if (major, minor) >= (9, 0) => {}
-                other => {
-                    println!("Skipping: {cmd_name} requires Valkey 9.0+, found {other:?}");
-                    return;
-                }
-            }
-
             let mut test_basics = setup_test_basics_internal(TestConfiguration {
                 cluster_mode: ClusterMode::Enabled,
                 shared_server: true,
@@ -1578,6 +1570,14 @@ mod cluster_client_tests {
                 ..Default::default()
             })
             .await;
+
+            let server_version = get_server_version(&mut test_basics.client).await;
+            if (server_version.0, server_version.1) < (9, 0) {
+                println!(
+                    "Skipping: {cmd_name} requires Valkey 9.0+, cluster reports {server_version:?}"
+                );
+                return;
+            }
 
             let key = format!("hash_ttl_test_key_{}", generate_random_string(5));
             let mut hset = redis::cmd("HSET");
