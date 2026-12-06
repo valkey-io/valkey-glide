@@ -759,6 +759,11 @@ def create_servers(
     return ready_servers
 
 
+# `--cluster create` waits for the nodes to join over the cluster bus, which can be slow
+# on loaded CI runners; 40s was too tight (see valkey-glide#4867).
+CLUSTER_CREATE_TIMEOUT_SECONDS = 120
+
+
 def create_cluster(
     servers: List[Server],
     shard_count: int,
@@ -789,7 +794,12 @@ def create_cluster(
         stderr=subprocess.PIPE,
         text=True,
     )
-    output, err = p.communicate(timeout=40)
+    try:
+        output, err = p.communicate(timeout=CLUSTER_CREATE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        raise
     if err or "[OK] All 16384 slots covered." not in output:
         raise Exception(f"Failed to create cluster: {err if err else output}")
 
