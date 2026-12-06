@@ -811,16 +811,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multiple_deadlines_fire_in_order() {
+    async fn earlier_deadline_has_fired_when_later_resolves() {
         let watchdog = TimeoutWatchdog::start();
         let start = Instant::now();
         let mut rx1 = watchdog.register(Duration::from_millis(30), start);
         let rx2 = watchdog.register(Duration::from_millis(60), start);
 
-        // The watchdog fires in deadline order on one thread, so once the later
-        // receiver resolves the earlier one must already have been sent. This
-        // avoids asserting a wall-clock gap between the two wake-ups, which
-        // depends on scheduling.
+        // Checks that an earlier deadline is neither lost nor held behind a
+        // later one. Firing order between the two is not observable from
+        // here: when both are due in one pass, the watchdog sends both before
+        // this task wakes.
         rx2.await.unwrap();
         assert!(start.elapsed() >= Duration::from_millis(60));
         assert!(rx1.try_recv().is_ok());
