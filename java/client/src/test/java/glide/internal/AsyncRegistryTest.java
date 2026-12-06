@@ -14,9 +14,7 @@ import glide.api.GlideClient;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -309,11 +307,11 @@ public class AsyncRegistryTest {
         assertArrayEquals(expectedAtThreshold, queuedAtThreshold);
 
         // Every later request sees at least 256 in flight, so its task goes to the scheduler its
-        // thread picks. Register from new threads, one at a time, until every scheduler has been
-        // picked at least once.
+        // thread picks. Register from new threads, one at a time, and check that each task is queued
+        // where timeoutSchedulerIndex says for that thread. Which schedulers the JVM's thread ids
+        // reach is not asserted here; the index test below covers every scheduler with literal ids.
         int[] expected = queuedAtThreshold.clone();
-        Set<Integer> picked = new HashSet<>();
-        for (int t = 0; t < 64 * schedulers && picked.size() < schedulers; t++) {
+        for (int t = 0; t < 4 * schedulers; t++) {
             CompletableFuture<Object> future = new CompletableFuture<>();
             futures.add(future);
             FutureTask<Long> registration =
@@ -323,12 +321,9 @@ public class AsyncRegistryTest {
                                 return Thread.currentThread().getId();
                             });
             new Thread(registration).start();
-            int index = AsyncRegistry.timeoutSchedulerIndex(registration.get(), 256, schedulers);
-            picked.add(index);
-            expected[index]++;
+            expected[AsyncRegistry.timeoutSchedulerIndex(registration.get(), 256, schedulers)]++;
+            assertArrayEquals(expected, AsyncRegistry.timeoutQueueSizes());
         }
-        assertEquals(schedulers, picked.size(), "the registering threads should pick every scheduler");
-        assertArrayEquals(expected, AsyncRegistry.timeoutQueueSizes());
 
         for (CompletableFuture<Object> future : futures) {
             future.cancel(true);
@@ -349,6 +344,11 @@ public class AsyncRegistryTest {
                 new long[] {0, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L, 1L << 40, Long.MAX_VALUE}) {
             int index = AsyncRegistry.timeoutSchedulerIndex(threadId, 256, 16);
             assertTrue(index >= 0 && index < 16, "index " + index + " for thread id " + threadId);
+        }
+        // Consecutive thread ids reach every scheduler.
+        for (int s = 0; s < 16; s++) {
+            assertEquals(s, AsyncRegistry.timeoutSchedulerIndex(s, 256, 16));
+            assertEquals(s % 8, AsyncRegistry.timeoutSchedulerIndex(16 + s, 256, 8));
         }
     }
 
