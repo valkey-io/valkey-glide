@@ -29,8 +29,8 @@ pub enum Arg<D> {
 /// buffer (send-side zero-copy).
 #[derive(Clone)]
 enum StoredArg {
-    /// End offset of an inline argument in `Cmd::data`.
-    Inline(usize),
+    /// Start and end offsets of an inline argument in `Cmd::data`.
+    Inline { start: usize, end: usize },
     /// Refcounted shared payload stored out-of-line.
     Shared(bytes::Bytes),
     /// A cursor placeholder created from `cursor_arg()`.
@@ -497,15 +497,23 @@ impl RedisWrite for Cmd {
                     arg,
                 )));
         } else {
+            let start = self.data.len();
             self.data.extend_from_slice(arg);
-            self.args.push(StoredArg::Inline(self.data.len()));
+            self.args.push(StoredArg::Inline {
+                start,
+                end: self.data.len(),
+            });
         }
     }
 
     fn write_arg_fmt(&mut self, arg: impl fmt::Display) {
         use std::io::Write;
+        let start = self.data.len();
         write!(self.data, "{arg}").unwrap();
-        self.args.push(StoredArg::Inline(self.data.len()));
+        self.args.push(StoredArg::Inline {
+            start,
+            end: self.data.len(),
+        });
     }
 }
 
@@ -678,9 +686,10 @@ impl Cmd {
         let mut out = SegmentedBytes::default();
         let mut scratch = Vec::new();
         self.write_packed_segments(&mut out, &mut scratch);
-        // from_owner: Bytes::from(Vec) shrinks-to-fit when capacity > len
-        // (the framing reserve over-estimates), which reallocs + copies the
-        // whole packed command. from_owner keeps the Vec as-is.
+        // from_owner: the framing reserve over-estimates, so `scratch`
+        // usually has spare capacity. For such a Vec, `Bytes::from` on the
+        // locked bytes 1.12 allocates a `Shared` header, and from_owner
+        // allocates one owner box; both keep the Vec's buffer as-is.
         out.push(bytes::Bytes::from_owner(scratch));
         out
     }
@@ -716,12 +725,10 @@ impl Cmd {
         scratch.extend_from_slice(int_buf.format(self.args.len()).as_bytes());
         scratch.extend_from_slice(b"\r\n");
 
-        let mut prev = 0;
         for arg in &self.args {
             match arg {
-                StoredArg::Inline(i) => {
-                    let payload = &self.data[prev..*i];
-                    prev = *i;
+                StoredArg::Inline { start, end } => {
+                    let payload = &self.data[*start..*end];
                     scratch.push(b'$');
                     scratch.extend_from_slice(int_buf.format(payload.len()).as_bytes());
                     scratch.extend_from_slice(b"\r\n");
@@ -925,13 +932,8 @@ impl Cmd {
 
     /// Iterate over the command arguments as byte slices (framing excluded).
     pub fn args_iter(&self) -> impl Clone + ExactSizeIterator<Item = Arg<&[u8]>> {
-        let mut prev = 0;
         self.args.iter().map(move |arg| match arg {
-            StoredArg::Inline(i) => {
-                let arg = Arg::Simple(&self.data[prev..*i]);
-                prev = *i;
-                arg
-            }
+            StoredArg::Inline { start, end } => Arg::Simple(&self.data[*start..*end]),
             StoredArg::Shared(bytes) => Arg::Simple(&bytes[..]),
             StoredArg::Cursor => Arg::Cursor,
         })
@@ -944,9 +946,10 @@ impl Cmd {
         // string (`b""`) is a present argument and must be distinguished from
         // a missing one, so cluster routing of a `Cmd` matches routing of its
         // packed RESP form (see `Routable for Value`).
-        match self.args_iter().nth(idx)? {
-            Arg::Simple(s) => Some(s),
-            Arg::Cursor => None,
+        match self.args.get(idx)? {
+            StoredArg::Inline { start, end } => Some(&self.data[*start..*end]),
+            StoredArg::Shared(bytes) => Some(&bytes[..]),
+            StoredArg::Cursor => None,
         }
     }
 
@@ -1050,6 +1053,14 @@ impl Cmd {
     #[inline]
     pub fn set_inflight_tracker(&mut self, tracker: crate::cluster_async::InflightRequestTracker) {
         self.inflight_tracker = Some(tracker);
+    }
+
+    /// Drop the inflight tracker, if any, releasing its slot once no other clone
+    /// of this command holds it. For a sender that holds the slot itself rather
+    /// than on the command, so a reused command does not keep a stale slot.
+    #[cfg(feature = "cluster-async")]
+    pub fn clear_inflight_tracker(&mut self) {
+        self.inflight_tracker = None;
     }
 
     /// Mark the command as sent and record the resolved node address.
@@ -1157,6 +1168,75 @@ mod tests {
         e.arg("GET").arg(b"");
         assert_eq!(e.arg_idx(1), Some(&b""[..]));
         assert_eq!(e.arg_idx(2), None);
+
+        // Verify random-access indexing without sequential dependency
+        let mut multi = Cmd::new();
+        multi.arg("MSET").arg("k1").arg("v1").arg("k2").arg("v2");
+        assert_eq!(multi.arg_idx(3), Some(&b"k2"[..]));
+        assert_eq!(multi.arg_idx(1), Some(&b"k1"[..]));
+        assert_eq!(multi.arg_idx(4), Some(&b"v2"[..]));
+        assert_eq!(multi.arg_idx(0), Some(&b"MSET"[..]));
+        assert_eq!(multi.arg_idx(2), Some(&b"v1"[..]));
+        assert_eq!(multi.arg_idx(5), None);
+    }
+
+    #[test]
+    fn test_cmd_arg_idx_is_constant_time() {
+        let mut cmd = Cmd::new();
+        for i in 0..50_000 {
+            cmd.arg(i);
+        }
+
+        // Time lookup only. Repeated scans from the first argument make this
+        // quadratic; direct indexing has ample headroom under this limit.
+        let start = std::time::Instant::now();
+        for i in 0..50_000 {
+            assert!(std::hint::black_box(&cmd)
+                .arg_idx(std::hint::black_box(i))
+                .is_some());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "50,000 indexed argument lookups took {elapsed:?}; expected under 250 ms"
+        );
+    }
+
+    /// The multiplexed connection's write sink queues a packed command as
+    /// `Bytes::from(Vec)` without allocating only when the Vec has no spare
+    /// capacity (otherwise it falls back to `Bytes::from_owner`). This pins
+    /// down that `get_packed_command` reserves the exact packed length.
+    #[test]
+    fn test_packed_command_has_exact_capacity() {
+        // The >SHARED_ARG_INLINE_MAX arg below goes through buf_pool's
+        // shared shards.
+        let _g = crate::buf_pool::TEST_POOL_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut get = Cmd::new();
+        get.arg("GET").arg("key");
+        let mut set = Cmd::new();
+        set.arg("SET").arg("key").arg(vec![b'v'; 1000]);
+        let mut set_large = Cmd::new();
+        set_large
+            .arg("SET")
+            .arg("key")
+            .arg(&vec![b'w'; 2 * super::SHARED_ARG_INLINE_MAX][..]);
+        let mut scan = Cmd::new();
+        scan.arg("SCAN").cursor_arg(1234567).arg("COUNT").arg(10);
+        let mut fenced = super::fenced_cmd("MULTI");
+        fenced.arg("x");
+        let mut empty_arg = Cmd::new();
+        empty_arg.arg("GET").arg(b"");
+        for cmd in [get, set, set_large, scan, fenced, empty_arg] {
+            let packed = cmd.get_packed_command();
+            assert_eq!(
+                packed.len(),
+                packed.capacity(),
+                "packed command {:?} has spare capacity",
+                String::from_utf8_lossy(&packed)
+            );
+        }
     }
 
     #[test]

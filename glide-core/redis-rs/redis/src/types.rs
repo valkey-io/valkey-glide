@@ -198,6 +198,9 @@ pub enum ErrorKind {
     ClientError,
     /// Client circuit breaker is open, rejecting requests.
     CircuitBreakerOpen,
+    /// The client was closed or taken away from its user (e.g. a pooled client
+    /// the pool reclaimed); it will not serve again.
+    ClientClosed,
     /// An extension error.  This is an error created by the server
     /// that is not directly understood by the library.
     ExtensionError,
@@ -419,11 +422,12 @@ const CLIENT_ERROR_CODE_PREFIX: &str = "Client ";
 
 /// The client-side errors whose kind a [`ServerError`] keeps: those that say
 /// the connection to the node failed.
-const KEPT_CLIENT_ERROR_KINDS: [ErrorKind; 5] = [
+const KEPT_CLIENT_ERROR_KINDS: [ErrorKind; 6] = [
     ErrorKind::IoError,
     ErrorKind::FatalSendError,
     ErrorKind::FatalReceiveError,
     ErrorKind::ProtocolDesync,
+    ErrorKind::ParseError,
     ErrorKind::ConnectionNotFoundForRoute,
 ];
 
@@ -761,8 +765,17 @@ impl Value {
     /// decoder is a slice of its response's single frame buffer, so
     /// retaining even one small slice pins the *entire* frame (e.g. keeping
     /// one 16-byte element of a 6 MB MGET response holds all 6 MB — plus its
-    /// recycled `buf_pool` allocation — alive). If you extract and keep a
-    /// subset of a response, detach it first.
+    /// recycled `buf_pool` allocation — alive). Responses of up to 4 KiB
+    /// (other than RESP3 pushes) are split off the connection's read buffer
+    /// instead, so retaining one of their slices pins that read buffer
+    /// allocation (typically 8 KiB, at most about 85 KiB) for as long as it
+    /// is held, including while a language binding holds the response until
+    /// its caller frees it. If you extract and keep a subset of a response,
+    /// detach it first.
+    ///
+    /// To turn such a slice into a `Vec<u8>`, use [`bytes_into_vec`] rather
+    /// than `Vec::from`: on the last slice of a read buffer, `Vec::from`
+    /// would keep the whole read buffer as the `Vec`'s capacity.
     pub fn detach_buffers(self) -> Value {
         match self {
             Value::BulkString(b) => Value::BulkString(bytes::Bytes::copy_from_slice(&b)),
@@ -1221,6 +1234,7 @@ impl RedisError {
             ErrorKind::ExtensionError => "extension error",
             ErrorKind::ClientError => "client error",
             ErrorKind::CircuitBreakerOpen => "circuit breaker open",
+            ErrorKind::ClientClosed => "client closed",
             ErrorKind::ReadOnly => "read-only",
             ErrorKind::MasterNameNotFoundBySentinel => "master name not found by sentinel",
             ErrorKind::NoValidReplicasFoundBySentinel => "no valid replicas found by sentinel",
@@ -1409,6 +1423,7 @@ impl RedisError {
             ErrorKind::CrossSlot => RetryMethod::NoRetry,
             ErrorKind::ClientError => RetryMethod::NoRetry,
             ErrorKind::CircuitBreakerOpen => RetryMethod::NoRetry,
+            ErrorKind::ClientClosed => RetryMethod::NoRetry,
             ErrorKind::EmptySentinelList => RetryMethod::NoRetry,
             ErrorKind::NotBusy => RetryMethod::NoRetry,
             ErrorKind::RESP3NotSupported => RetryMethod::NoRetry,
@@ -2263,7 +2278,9 @@ macro_rules! from_vec_from_redis_value {
                     // Binary data is parsed into a single-element vector, except
                     // for the element type `u8`, which directly consumes the entire
                     // array of bytes.
-                    Value::BulkString(bytes) => FromRedisValue::from_owned_byte_vec(bytes.into()).map($convert),
+                    // `bytes_into_vec`, not `bytes.into()`: a small value split
+                    // off the read buffer would otherwise keep the whole buffer.
+                    Value::BulkString(bytes) => FromRedisValue::from_owned_byte_vec(bytes_into_vec(bytes)).map($convert),
                     Value::Array(items) => FromRedisValue::from_owned_redis_values(items).map($convert),
                     Value::Set(items) => FromRedisValue::from_owned_redis_values(items).map($convert),
                     Value::Map(items) => {
@@ -2642,6 +2659,25 @@ impl FromRedisValue for bytes::Bytes {
             _ => invalid_type_error!(v, "Not a bulk string"),
         }
     }
+}
+
+/// Converts the bytes of a reply value into an owned `Vec<u8>` whose
+/// capacity is at most `2 * len + 64`.
+///
+/// Use this instead of `Vec::from(bytes)` (or `bytes.into()`) when handing
+/// reply bytes to code that keeps the `Vec`. When a `Bytes` holds the only
+/// reference to its allocation, `Vec::from` reuses that allocation with its
+/// full capacity. A small value the decoder split off the connection's read
+/// buffer shares that buffer, so `Vec::from` on the last such value keeps
+/// the whole read buffer (typically 8 KiB) behind a few bytes. This
+/// function shrinks the result in that case. A `Vec` that is not much
+/// larger than its contents is returned without a reallocation.
+pub fn bytes_into_vec(bytes: bytes::Bytes) -> Vec<u8> {
+    let mut vec = Vec::from(bytes);
+    if vec.capacity() > 2 * vec.len() + 64 {
+        vec.shrink_to_fit();
+    }
+    vec
 }
 
 /// A shortcut function to invoke `FromRedisValue::from_redis_value`

@@ -412,7 +412,7 @@ func Example_ftCreateFloat16Vector() {
 	// OK
 }
 
-func Example_ftCreateFilterScoreFieldNoHighlight() {
+func Example_ftCreateFilterScoreField() {
 	if !*vssTest {
 		fmt.Println("OK")
 		return
@@ -425,19 +425,18 @@ func Example_ftCreateFilterScoreFieldNoHighlight() {
 		return
 	}
 
-	index := "parity_index"
+	index := "filter_score_field_index"
 
 	result, err := glideft.FtCreate(
 		ctx, client, index,
 		[]options.Field{
-			options.NewTextField("title").SetSortable(true).SetUnf(true),
+			options.NewTextField("title").SetSortable(true),
 			options.NewNumericField("boost"),
 		},
 		&options.FtCreateOptions{
-			DataType:    constants.IndexDataTypeHash,
-			Filter:      "@title != ''",
-			ScoreField:  "boost",
-			NoHighlight: true,
+			DataType:   constants.IndexDataTypeHash,
+			Filter:     "@title != ''",
+			ScoreField: "boost",
 		},
 	)
 	if err != nil {

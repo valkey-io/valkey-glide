@@ -12,6 +12,7 @@ import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     Optional,
@@ -113,6 +114,8 @@ class _CompatFuture:
     time so completions arriving on another thread are trampolined back onto
     the trio thread via ``run_sync_soon``.
     """
+
+    __slots__ = ("_is_done", "_result", "_exception", "_token")
 
     def __init__(self) -> None:
         if not HAS_ANYIO:
@@ -540,7 +543,11 @@ def _detect_fork_and_reset() -> None:
         _async_pipe_loop = None
         _pipe_remainder = b""
         _trio_pipe_token = None
-        _client_registry.clear()
+        # Keep creates still running here (snapshot: other threads may write).
+        for ref in _client_registry.valuerefs():
+            client = ref()
+            if client is None or client._create_pid != current_pid:
+                _client_registry.pop(ref.key, None)
 
 
 def _drain_stale_pipe_frames():
@@ -688,20 +695,19 @@ async def _trio_pipe_reader(pipe_fd: int, token: object) -> None:
                 _async_pipe_registered = False
 
 
-class _ProviderNativeCreate:
-    """Own a provider-backed create result until the async caller adopts it."""
+class _NativeCreate:
+    """Own a native create result until the async caller adopts it."""
 
-    def __init__(self, ffi, lib, args) -> None:
+    def __init__(self, ffi, lib) -> None:
         self.ffi = ffi
         self.lib = lib
-        self.args = args
         self.lock = threading.Lock()
         self.abandoned = False
         self.core_client = None
         self.error: Optional[Exception] = None
 
-    def _run(self) -> None:
-        response_ptr = self.lib.create_client_with_credential_provider(*self.args)
+    def _run(self, native_create, *args) -> None:
+        response_ptr = native_create(*args)
         core_client = None
         error: Optional[Exception] = None
         if response_ptr == self.ffi.NULL:
@@ -736,7 +742,7 @@ class _ProviderNativeCreate:
                 raise self.error
             core_client, self.core_client = self.core_client, None
         if core_client is None:
-            raise ClosingError("Provider-backed client creation produced no client.")
+            raise ClosingError("Client creation produced no client.")
         return core_client
 
     def _abandon(self) -> None:
@@ -750,6 +756,10 @@ class _ProviderNativeCreate:
 class BaseClient(CoreCommands):
     # Class default: ClientPool builds its adapters without __init__ and owns their lifetime.
     _core_client_finalizer: Optional["weakref.finalize"] = None
+    # Set by ClientPool on a borrowed client: close() ends the borrow instead.
+    _pool_release: Optional[Callable[[], None]] = None
+    # Class default for ClientPool adapters built without __init__; 0 means no owner pid.
+    _create_pid: int = 0
 
     def __init__(self, config: BaseClientConfiguration):
         """To create a new client, use the `create` classmethod"""
@@ -778,7 +788,7 @@ class BaseClient(CoreCommands):
         self._pubsub_lock = threading.Lock()
         self._pending_push_notifications: List[PubSubMsg] = []
         self._pipe_client_id: int = 0
-        self._create_pid: int = 0
+        self._create_pid = 0
         self._is_asyncio: bool = True
 
     @classmethod
@@ -799,6 +809,11 @@ class BaseClient(CoreCommands):
             self._is_asyncio = True
 
         self._loop = asyncio.get_running_loop() if self._is_asyncio else None
+        if not self._is_asyncio:
+            import trio
+
+            # Before the id is registered, so startup frames reach this trio run.
+            self._trio_token = trio.lowlevel.current_trio_token()
 
         # Build connection request
         conn_req = _create_async_connection_request(config)
@@ -831,7 +846,7 @@ class BaseClient(CoreCommands):
         if self.config.address_resolver is not None:
             self._address_resolver_callback_ref = address_resolver_callback
 
-        # Record the creation process before entering provider-backed native creation.
+        # Record the creation process before entering native creation.
         self._create_pid = os.getpid()
 
         iam_config = (
@@ -844,7 +859,8 @@ class BaseClient(CoreCommands):
         )
         if credential_provider is None:
             self._pipe_client_id = self._lib.glide_allocate_client_id()
-            client_response_ptr = self._lib.create_client(
+            self._core_client = await self._create_native(
+                self._lib.create_client,
                 conn_req_bytes,
                 len(conn_req_bytes),
                 client_type,
@@ -852,45 +868,12 @@ class BaseClient(CoreCommands):
                 address_resolver_callback,
                 self._pipe_client_id,
             )
-
-            ClientLogger.log(
-                LogLevel.INFO, "connection info", "new connection established"
-            )
-
-            if client_response_ptr == self._ffi.NULL:
-                raise ClosingError("Failed to create client, response pointer is NULL.")
-
-            client_response = self._ffi.cast("ConnectionResponse*", client_response_ptr)
-            if client_response.conn_ptr != self._ffi.NULL:
-                self._core_client = client_response.conn_ptr
-            else:
-                error_msg = (
-                    self._ffi.string(client_response.connection_error_message).decode(
-                        ENCODING
-                    )
-                    if client_response.connection_error_message != self._ffi.NULL
-                    else "Unknown error"
-                )
-                error_class = get_connection_error_class(
-                    client_response.connection_error_type
-                )
-                self._lib.free_connection_response(client_response_ptr)
-                raise error_class(error_msg)
-
-            self._lib.free_connection_response(client_response_ptr)
         else:
-            import anyio
-
-            trio_token = None
-            if not self._is_asyncio:
-                import trio
-
-                trio_token = trio.lowlevel.current_trio_token()
             credential_callback, credential_owner = create_credential_provider_callback(
                 self._ffi,
                 credential_provider,
                 event_loop=self._loop,
-                trio_token=trio_token,
+                trio_token=self._trio_token,
                 allow_async=True,
                 provider_owner=self,
             )
@@ -898,10 +881,9 @@ class BaseClient(CoreCommands):
             # pipe routing, so provider-backed async clients use their reserved
             # high-half provider ID for both roles.
             self._pipe_client_id = credential_owner.callback_id
-            state = _ProviderNativeCreate(
-                self._ffi,
-                self._lib,
-                (
+            try:
+                core_client = await self._create_native(
+                    self._lib.create_client_with_credential_provider,
                     conn_req_bytes,
                     len(conn_req_bytes),
                     client_type,
@@ -909,11 +891,7 @@ class BaseClient(CoreCommands):
                     address_resolver_callback,
                     self._pipe_client_id,
                     credential_callback,
-                ),
-            )
-            try:
-                await anyio.to_thread.run_sync(state._run, abandon_on_cancel=True)
-                core_client = state._adopt()
+                )
                 with self._lock:
                     if self._is_closed:
                         adopt_client = False
@@ -926,13 +904,10 @@ class BaseClient(CoreCommands):
                     self._lib.close_client(core_client)
                     raise ClosingError("Client was closed during native creation.")
             except BaseException:
-                state._abandon()
                 credential_owner.close()
                 raise
 
-            ClientLogger.log(
-                LogLevel.INFO, "connection info", "new connection established"
-            )
+        ClientLogger.log(LogLevel.INFO, "connection info", "new connection established")
 
         # Close the connection if the client is dropped without close(); holds no ref to self.
         self._core_client_finalizer = weakref.finalize(
@@ -944,6 +919,23 @@ class BaseClient(CoreCommands):
         self._setup_pipe_after_creation(credential_provider is not None)
 
         return self
+
+    async def _create_native(self, native_create: Any, *args: Any) -> Any:
+        """Create off the event loop; the early id lets startup frames route here."""
+        import anyio
+
+        state = _NativeCreate(self._ffi, self._lib)
+        _client_registry[self._pipe_client_id] = self
+        try:
+            await anyio.to_thread.run_sync(
+                state._run, native_create, *args, abandon_on_cancel=True
+            )
+            return state._adopt()
+        except BaseException:
+            state._abandon()
+            _client_registry.pop(self._pipe_client_id, None)
+            self._pipe_client_id = 0
+            raise
 
     def _setup_pipe_after_creation(self, provider_backed: bool) -> None:
         """Set up delivery and roll back only provider-backed direct failures."""
@@ -1012,6 +1004,7 @@ class BaseClient(CoreCommands):
                     _async_pipe_read_fd = -1
                     _async_pipe_write_fd = -1
                     _async_pipe_init_pid = 0
+                    _client_registry.pop(self._pipe_client_id, None)
                     self._pipe_client_id = 0
                     pipe_setup_error = error
             # Detect stale registration: the loop that originally called
@@ -1190,6 +1183,7 @@ class BaseClient(CoreCommands):
         request_type: int,
         args: List[TEncodable],
         route: Optional[Route] = None,
+        allow_partial_results: bool = False,
     ) -> TResult:
         if self._is_closed:
             raise ClosingError(
@@ -1216,9 +1210,14 @@ class BaseClient(CoreCommands):
                 self._ffi, self._lib, span_name_cstr, parent_ctx
             )
 
+        command = (
+            self._lib.command_with_partial_results
+            if allow_partial_results
+            else self._lib.command
+        )
         try:
             if route is None:
-                self._lib.command(
+                command(
                     self._core_client,
                     callback_id,
                     request_type,
@@ -1231,7 +1230,7 @@ class BaseClient(CoreCommands):
                 )
             else:
                 route_ptr, route_len, route_bytes = self._to_c_route_ptr_and_len(route)
-                self._lib.command(
+                command(
                     self._core_client,
                     callback_id,
                     request_type,
@@ -1503,6 +1502,9 @@ class BaseClient(CoreCommands):
             raise RuntimeError(
                 "Cannot close a client from its own credential provider callback"
             )
+        if self._pool_release is not None:
+            self._pool_release()
+            return
         with self._lock:
             if self._is_closed:
                 return

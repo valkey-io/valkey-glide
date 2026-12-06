@@ -6,6 +6,7 @@ import static glide.utils.Java8Utils.createMap;
 import glide.api.GlideClient;
 import glide.api.models.GlideString;
 import glide.api.models.Script;
+import glide.api.models.commands.DelexOptions;
 import glide.api.models.commands.ExpireOptions;
 import glide.api.models.commands.GetExOptions;
 import glide.api.models.commands.InfoOptions.Section;
@@ -82,6 +83,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.logging.Level;
@@ -134,6 +136,7 @@ import redis.clients.jedis.resps.StreamInfo;
 import redis.clients.jedis.resps.StreamPendingEntry;
 import redis.clients.jedis.resps.StreamPendingSummary;
 import redis.clients.jedis.resps.Tuple;
+import redis.clients.jedis.util.CompareCondition;
 import redis.clients.jedis.util.GlideStringSetWrapper;
 import redis.clients.jedis.util.KeyValue;
 import redis.clients.jedis.util.Pool;
@@ -557,6 +560,26 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return ExpireOptions.NEW_EXPIRY_LESS_THAN_CURRENT;
             default:
                 throw new IllegalArgumentException("Unknown ExpiryOption: " + expiryOption);
+        }
+    }
+
+    /** Convert a Jedis CompareCondition to GLIDE DelexOptions. */
+    static DelexOptions convertCompareConditionToDelexOptions(CompareCondition condition) {
+        Objects.requireNonNull(condition, "condition");
+        Object payload = condition.getPayload();
+        // Safe: CompareCondition can only be built by its valueEq/valueNe factories, which take a
+        // String or a byte[].
+        GlideString value =
+                payload instanceof byte[]
+                        ? GlideString.of((byte[]) payload)
+                        : GlideString.of((String) payload);
+        switch (condition.getCondition()) {
+            case VALUE_EQUAL:
+                return DelexOptions.onlyIfEqualTo(value);
+            case VALUE_NOT_EQUAL:
+                return DelexOptions.onlyIfNotEqualTo(value);
+            default:
+                throw new IllegalStateException("Unmapped CompareCondition: " + condition);
         }
     }
 
@@ -1595,6 +1618,44 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                     GlideString[] glideKeys = convertToGlideStringArray(keys);
                     return glideClient.del(glideKeys).get();
                 });
+    }
+
+    /**
+     * Conditionally delete a string key, based on a comparison with its current value.
+     *
+     * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
+     * @param key the key to delete
+     * @param condition the condition that the current value must satisfy for the key to be deleted
+     * @return 1 if the key was deleted, 0 otherwise
+     * @since Valkey 9.2.0
+     */
+    public long delex(String key, CompareCondition condition) {
+        return executeCommandWithGlide(
+                "DELEX",
+                () ->
+                        glideClient.delex(key, convertCompareConditionToDelexOptions(condition)).get()
+                                ? 1L
+                                : 0L);
+    }
+
+    /**
+     * Conditionally delete a string key, based on a comparison with its current value.
+     *
+     * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
+     * @param key the key to delete
+     * @param condition the condition that the current value must satisfy for the key to be deleted
+     * @return 1 if the key was deleted, 0 otherwise
+     * @since Valkey 9.2.0
+     */
+    public long delex(final byte[] key, CompareCondition condition) {
+        return executeCommandWithGlide(
+                "DELEX",
+                () ->
+                        glideClient
+                                        .delex(GlideString.of(key), convertCompareConditionToDelexOptions(condition))
+                                        .get()
+                                ? 1L
+                                : 0L);
     }
 
     /**
@@ -5450,6 +5511,11 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             args.add("HSETEX");
             args.add(key);
 
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(params.getKeyCondition().name());
+            }
+
             // Add existence condition
             if (params.getExistenceCondition() != null) {
                 args.add(params.getExistenceCondition().name());
@@ -5494,6 +5560,11 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             List<String> args = new ArrayList<>();
             args.add("HSETEX");
             args.add(key);
+
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(params.getKeyCondition().name());
+            }
 
             // Add existence condition
             if (params.getExistenceCondition() != null) {
@@ -5622,31 +5693,36 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         checkNotClosed();
         ensureInitialized();
         try {
-            List<String> args = new ArrayList<>();
-            args.add("HSETEX");
-            args.add(new String(key));
+            List<GlideString> args = new ArrayList<>();
+            args.add(GlideString.of("HSETEX"));
+            args.add(GlideString.of(key));
+
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(GlideString.of(params.getKeyCondition().name()));
+            }
 
             // Add existence condition
             if (params.getExistenceCondition() != null) {
-                args.add(params.getExistenceCondition().name());
+                args.add(GlideString.of(params.getExistenceCondition().name()));
             }
 
             // Add expiration parameters
             if (params.getExpirationType() != null) {
-                args.add(params.getExpirationType().name());
+                args.add(GlideString.of(params.getExpirationType().name()));
                 if (params.getExpirationValue() != null) {
-                    args.add(params.getExpirationValue().toString());
+                    args.add(GlideString.of(params.getExpirationValue().toString()));
                 }
             }
 
             // Add FIELDS keyword and numfields count
-            args.add(FIELDS_KEYWORD);
-            args.add("1"); // Single field
+            args.add(GlideString.of(FIELDS_KEYWORD));
+            args.add(GlideString.of("1")); // Single field
 
-            args.add(new String(field));
-            args.add(new String(value));
+            args.add(GlideString.of(field));
+            args.add(GlideString.of(value));
 
-            Object result = glideClient.customCommand(args.toArray(new String[0])).get();
+            Object result = glideClient.customCommand(args.toArray(new GlideString[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
             throw new JedisException("HSETEX operation failed", e);
@@ -5667,34 +5743,39 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         checkNotClosed();
         ensureInitialized();
         try {
-            List<String> args = new ArrayList<>();
-            args.add("HSETEX");
-            args.add(new String(key));
+            List<GlideString> args = new ArrayList<>();
+            args.add(GlideString.of("HSETEX"));
+            args.add(GlideString.of(key));
+
+            // Add key condition
+            if (params.getKeyCondition() != null) {
+                args.add(GlideString.of(params.getKeyCondition().name()));
+            }
 
             // Add existence condition
             if (params.getExistenceCondition() != null) {
-                args.add(params.getExistenceCondition().name());
+                args.add(GlideString.of(params.getExistenceCondition().name()));
             }
 
             // Add expiration parameters
             if (params.getExpirationType() != null) {
-                args.add(params.getExpirationType().name());
+                args.add(GlideString.of(params.getExpirationType().name()));
                 if (params.getExpirationValue() != null) {
-                    args.add(params.getExpirationValue().toString());
+                    args.add(GlideString.of(params.getExpirationValue().toString()));
                 }
             }
 
             // Add FIELDS keyword and numfields count
-            args.add(FIELDS_KEYWORD);
-            args.add(String.valueOf(hash.size()));
+            args.add(GlideString.of(FIELDS_KEYWORD));
+            args.add(GlideString.of(String.valueOf(hash.size())));
 
             // Add field-value pairs
             for (Map.Entry<byte[], byte[]> entry : hash.entrySet()) {
-                args.add(new String(entry.getKey()));
-                args.add(new String(entry.getValue()));
+                args.add(GlideString.of(entry.getKey()));
+                args.add(GlideString.of(entry.getValue()));
             }
 
-            Object result = glideClient.customCommand(args.toArray(new String[0])).get();
+            Object result = glideClient.customCommand(args.toArray(new GlideString[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
             throw new JedisException("HSETEX operation failed", e);

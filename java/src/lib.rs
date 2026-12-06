@@ -1,7 +1,7 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 use glide_core::client::FINISHED_SCAN_CURSOR;
-use glide_core::errors::error_message;
+use glide_core::errors::{RequestErrorType, error_message, error_type};
 // Protocol constants for Java (defined directly since we don't use socket layer)
 const TYPE_HASH: &str = "hash";
 const TYPE_LIST: &str = "list";
@@ -468,18 +468,23 @@ fn resp_value_to_java<'local>(
             Ok(hash_map)
         }
         Value::ServerError(server_error) => {
-            let err_msg = error_message(&server_error.into());
-            let jmsg = env.new_string(err_msg)?;
+            let error = server_error.into();
+            let jmsg = env.new_string(error_message(&error))?;
             let cache = get_java_value_conversion_cache_safe(env)?;
-            let cls = to_local_jclass(env, &cache.request_exception_class)?;
-            let raw = jmsg.into_raw();
-            let obj = unsafe {
-                env.new_object_unchecked(
-                    cls,
-                    cache.request_exception_ctor,
-                    &[jni::sys::jvalue { l: raw }],
-                )?
+            let (class, ctor) = match error_type(&error) {
+                RequestErrorType::Timeout => {
+                    (&cache.timeout_exception_class, cache.timeout_exception_ctor)
+                }
+                RequestErrorType::Disconnect => (
+                    &cache.connection_exception_class,
+                    cache.connection_exception_ctor,
+                ),
+                _ => (&cache.request_exception_class, cache.request_exception_ctor),
             };
+            let cls = to_local_jclass(env, class)?;
+            let raw = jmsg.into_raw();
+            let obj =
+                unsafe { env.new_object_unchecked(cls, ctor, &[jni::sys::jvalue { l: raw }])? };
             // Recreate to allow drop and avoid leaking the local ref
             let _ = unsafe { JString::from_raw(raw) };
             Ok(obj)
@@ -525,6 +530,40 @@ impl Drop for UnmarkOnDrop {
                 std::sync::atomic::Ordering::Acquire,
                 |v| if v > 0 { Some(v - 1) } else { None },
             );
+        }
+    }
+}
+
+/// The strong count of the `Arc<GlideSpan>` that Java hands over as `span_ptr`.
+/// Releasing it in `Drop` covers every exit, including a task that is dropped or panics.
+struct RootSpan(Arc<glide_core::GlideSpan>);
+
+impl RootSpan {
+    /// # Safety
+    /// `span_ptr` is 0, or comes from `Arc::into_raw` on an `Arc<GlideSpan>` (as
+    /// `createLeakedOtelSpan` does). The caller gives up that count and does not use the
+    /// pointer again.
+    unsafe fn take(span_ptr: jlong) -> Option<Self> {
+        // Checking 0 first keeps a call without a span out of the validator's warning log.
+        if span_ptr == 0
+            || !unsafe { glide_core::GlideOpenTelemetry::is_span_pointer_valid(span_ptr as u64) }
+        {
+            return None;
+        }
+        // SAFETY: the caller's contract above. The validation only screens out obviously
+        // bad values; it does not make the pointer valid.
+        Some(RootSpan(unsafe {
+            Arc::from_raw(span_ptr as *const glide_core::GlideSpan)
+        }))
+    }
+}
+
+impl Drop for RootSpan {
+    fn drop(&mut self) {
+        // `end` panics on a poisoned lock, and a panic while unwinding aborts. The SDK span
+        // ends itself when its last owner drops.
+        if !std::thread::panicking() {
+            self.0.end();
         }
     }
 }
@@ -1495,6 +1534,10 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
     span_ptr: jlong,
 ) {
     run_ffi(|| {
+        // SAFETY: `span_ptr` comes from `createLeakedOtelSpan`, and Java never frees a span
+        // it has passed to this call.
+        let root_span = unsafe { RootSpan::take(span_ptr) };
+
         let Some(jvm) = get_jvm_or_complete_error(&mut env, callback_id, "executeBatchAsync")
         else {
             return Some(());
@@ -1528,27 +1571,71 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             return Some(());
         }
 
-        // Extract args: byte[][][] -> Vec<Vec<Vec<u8>>>
-        let all_args: Result<Vec<Vec<Vec<u8>>>, FFIError> = (|| {
-            let mut result = Vec::with_capacity(cmd_count);
-            for i in 0..cmd_count {
-                let cmd_args_obj = env.get_object_array_element(&args, i as i32)?;
-                let cmd_args_array = JObjectArray::from(cmd_args_obj);
-                let arg_count = env.get_array_length(&cmd_args_array)? as usize;
-                let mut cmd_args = Vec::with_capacity(arg_count);
-                for j in 0..arg_count {
-                    let arg_obj = env.get_object_array_element(&cmd_args_array, j as i32)?;
-                    let arg_bytes = env.convert_byte_array(JByteArray::from(arg_obj))?;
-                    cmd_args.push(arg_bytes);
-                }
-                result.push(cmd_args);
+        // Build every Cmd once, directly from the JNI arrays.
+        let built_cmds: Result<Vec<redis::Cmd>, String> = (|| {
+            // The raw loop below indexes `args` by request-type position, so check its
+            // shape first: a null or short array would otherwise be undefined behaviour
+            // or a misleading error.
+            if args.is_null() {
+                return Err("batch args array is null".to_string());
             }
-            Ok(result)
+            let args_len = env.get_array_length(&args).map_err(|e| e.to_string())? as usize;
+            if args_len != cmd_count {
+                return Err(format!(
+                    "batch has {cmd_count} request types but {args_len} argument arrays"
+                ));
+            }
+            let raw = env.get_raw();
+            let mut cmds = Vec::with_capacity(cmd_count);
+            let mut scratch: Vec<u8> = Vec::new();
+            unsafe {
+                let fns = &**raw;
+                let get_elem = fns.GetObjectArrayElement.unwrap();
+                let get_len = fns.GetArrayLength.unwrap();
+                let get_region = fns.GetByteArrayRegion.unwrap();
+                let delete_ref = fns.DeleteLocalRef.unwrap();
+                let exception_check = fns.ExceptionCheck.unwrap();
+                for (i, rt) in req_types.iter().enumerate() {
+                    let proto_rt = protobuf::EnumOrUnknown::<
+                        glide_core::command_request::RequestType,
+                    >::from_i32(*rt);
+                    let request_type: glide_core::request_type::RequestType = proto_rt.into();
+                    let Some(mut cmd) = request_type.get_command() else {
+                        return Err(format!("Invalid request type in batch: request_type={rt}"));
+                    };
+                    let cmd_args = get_elem(raw, args.as_raw(), i as jint);
+                    if cmd_args.is_null() {
+                        return Err(format!("null args for batch command {i}"));
+                    }
+                    let arg_count = get_len(raw, cmd_args);
+                    for j in 0..arg_count {
+                        let arg = get_elem(raw, cmd_args, j);
+                        if arg.is_null() {
+                            delete_ref(raw, cmd_args);
+                            return Err(format!("null arg {j} for batch command {i}"));
+                        }
+                        let len = get_len(raw, arg) as usize;
+                        scratch.clear();
+                        scratch.reserve(len);
+                        get_region(raw, arg, 0, len as jint, scratch.as_mut_ptr() as *mut i8);
+                        scratch.set_len(len);
+                        delete_ref(raw, arg);
+                        cmd.arg(scratch.as_slice());
+                    }
+                    delete_ref(raw, cmd_args);
+                    cmds.push(cmd);
+                }
+                if exception_check(raw) != 0 {
+                    return Err("Java exception while reading batch args".to_string());
+                }
+            }
+            Ok(cmds)
         })();
 
-        let all_args = match all_args {
-            Ok(a) => a,
+        let built_cmds = match built_cmds {
+            Ok(c) => c,
             Err(e) => {
+                let _ = env.exception_clear();
                 jni_client::complete_error_sync(
                     &mut env,
                     callback_id,
@@ -1586,47 +1673,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
         // raise the counter BEFORE spawning, so the abandon monitor cannot observe
         // is_blocking=0 in the window between spawn() and task execution.
         let batch_pre_blocking_arc: Option<Arc<AtomicU32>> = {
-            let has_blocking = req_types.iter().enumerate().any(|(i, rt_int)| {
-                let proto_rt =
-                    protobuf::EnumOrUnknown::<glide_core::command_request::RequestType>::from_i32(
-                        *rt_int,
-                    );
-                let rt: glide_core::request_type::RequestType = proto_rt.into();
-                if matches!(rt, glide_core::request_type::RequestType::CustomCommand) {
-                    // For CustomCommand the actual command name is all_args[i][0].
-                    all_args
-                        .get(i)
-                        .and_then(|args| {
-                            args.first().map(|name| {
-                                let cmd_args = args.as_slice();
-                                glide_core::client::is_blocking_command_name(
-                                    name.as_slice(),
-                                    if cmd_args.len() > 1 {
-                                        &cmd_args[1..]
-                                    } else {
-                                        &[]
-                                    },
-                                )
-                            })
-                        })
-                        .unwrap_or(false)
-                } else {
-                    // Build the full Cmd with arguments so that XREAD BLOCK and
-                    // XREADGROUP BLOCK are detected correctly — they are only
-                    // identifiable by the presence of the BLOCK keyword in the
-                    // args, not by command name alone.
-                    rt.get_command()
-                        .map(|mut cmd| {
-                            if let Some(args) = all_args.get(i) {
-                                for arg in args {
-                                    cmd.arg(arg.as_slice());
-                                }
-                            }
-                            glide_core::client::is_blocking_command(&cmd)
-                        })
-                        .unwrap_or(false)
-                }
-            });
+            let has_blocking = built_cmds
+                .iter()
+                .any(glide_core::client::is_blocking_command);
             if has_blocking {
                 let arc = if crate::jni_pool::get_pool_client_map().contains_key(&handle_id) {
                     glide_core::pool::get_blocking_flag(handle_id)
@@ -1653,18 +1702,12 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             match client_result {
                 Ok(mut client) => {
                     // Create "send_batch" child span for OTel tracing
-                    let mut send_batch_span: Option<glide_core::GlideSpan> = None;
-                    if span_ptr != 0
-                        && let Ok(root_span) = unsafe {
-                            glide_core::GlideOpenTelemetry::span_from_pointer(span_ptr as u64)
-                        }
-                        && let Ok(child) = root_span.add_span("send_batch")
-                    {
-                        send_batch_span = Some(child);
-                    }
+                    let send_batch_span = root_span
+                        .as_ref()
+                        .and_then(|root| root.0.add_span("send_batch").ok());
 
                     let result: Result<redis::Value, redis::RedisError> = async {
-                        // Build pipeline directly from arrays
+                        // Build the pipeline from the commands built above
                         let mut pipeline = redis::Pipeline::with_capacity(cmd_count);
                         if is_atomic_bool {
                             pipeline.atomic();
@@ -1673,23 +1716,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                             pipeline.set_pipeline_span(Some(child.clone()));
                         }
 
-                        for (i, rt) in req_types.iter().enumerate() {
-                            let proto_rt = protobuf::EnumOrUnknown::<
-                                glide_core::command_request::RequestType,
-                            >::from_i32(*rt);
-                            let request_type: glide_core::request_type::RequestType =
-                                proto_rt.into();
-                            let Some(mut cmd) = request_type.get_command() else {
-                                return Err(redis::RedisError::from((
-                                    redis::ErrorKind::ClientError,
-                                    "Invalid request type in batch",
-                                    format!("request_type={}", rt),
-                                )));
-                            };
-                            for arg in &all_args[i] {
-                                cmd.arg(arg.as_slice());
-                            }
-                            // Apply compression
+                        for mut cmd in built_cmds {
                             #[allow(clippy::collapsible_if)]
                             if client.is_compression_enabled() {
                                 if let Err(e) = process_command_for_compression(&mut cmd, &client) {
@@ -1775,23 +1802,13 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                         child.end();
                     }
 
-                    // End OpenTelemetry root span if one was created
-                    if span_ptr != 0
-                        && let Ok(span) = unsafe {
-                            glide_core::GlideOpenTelemetry::span_from_pointer(span_ptr as u64)
-                        }
-                    {
-                        span.end();
-                        unsafe {
-                            std::sync::Arc::from_raw(span_ptr as *const glide_core::GlideSpan);
-                        }
-                    }
-
+                    drop(root_span);
                     // Clear before completing (see the command task).
                     drop(unmark_guard);
                     complete_callback(jvm, callback_id, result, !expect_utf8_bool);
                 }
                 Err(err) => {
+                    drop(root_span);
                     drop(unmark_guard);
                     complete_callback(
                         jvm,
@@ -1827,6 +1844,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
     route_type: jint,
     route_param: JString,
     expect_utf8: jni::sys::jboolean,
+    allow_partial_results: jni::sys::jboolean,
     span_ptr: jlong,
 ) {
     run_ffi(|| {
@@ -1905,6 +1923,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
         };
 
         let expect_utf8_bool = expect_utf8 != 0;
+        let allow_partial_results = allow_partial_results != 0;
 
         // Synchronously detect if this is a blocking command and raise the flag
         // BEFORE spawning the async task, so the abandon monitor cannot observe
@@ -1986,6 +2005,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                 for arg in &args_data {
                     cmd.arg(arg.as_slice());
                 }
+                cmd.set_allow_partial_results(allow_partial_results);
 
                 // Apply compression
                 #[allow(clippy::collapsible_if)]
@@ -2608,6 +2628,10 @@ pub struct JavaValueConversionCache {
     big_integer_ctor: JMethodID,
     request_exception_class: GlobalRef,
     request_exception_ctor: JMethodID,
+    timeout_exception_class: GlobalRef,
+    timeout_exception_ctor: JMethodID,
+    connection_exception_class: GlobalRef,
+    connection_exception_ctor: JMethodID,
 }
 
 static JAVA_VALUE_CONVERSION_CACHE: OnceLock<Mutex<Option<JavaValueConversionCache>>> =
@@ -2671,6 +2695,16 @@ fn get_java_value_conversion_cache(
     let req_exc_ctor = env.get_method_id(&req_exc_cls, "<init>", "(Ljava/lang/String;)V")?;
     let request_exception_class = env.new_global_ref(&req_exc_cls)?;
 
+    let timeout_exc_cls = env.find_class("glide/api/models/exceptions/TimeoutException")?;
+    let timeout_exc_ctor =
+        env.get_method_id(&timeout_exc_cls, "<init>", "(Ljava/lang/String;)V")?;
+    let timeout_exception_class = env.new_global_ref(&timeout_exc_cls)?;
+
+    let connection_exc_cls = env.find_class("glide/api/models/exceptions/ConnectionException")?;
+    let connection_exc_ctor =
+        env.get_method_id(&connection_exc_cls, "<init>", "(Ljava/lang/String;)V")?;
+    let connection_exception_class = env.new_global_ref(&connection_exc_cls)?;
+
     let cache = JavaValueConversionCache {
         long_class,
         long_ctor,
@@ -2691,6 +2725,10 @@ fn get_java_value_conversion_cache(
         big_integer_ctor: bi_ctor,
         request_exception_class,
         request_exception_ctor: req_exc_ctor,
+        timeout_exception_class,
+        timeout_exception_ctor: timeout_exc_ctor,
+        connection_exception_class,
+        connection_exception_ctor: connection_exc_ctor,
     };
 
     // Prefer existing value if concurrently initialized
@@ -3006,4 +3044,51 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_getCacheMetrics(
         Some(())
     })
     .unwrap_or(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RootSpan;
+    use jni::sys::jlong;
+    use std::sync::Arc;
+
+    fn handed_over(span: &Arc<glide_core::GlideSpan>) -> jlong {
+        Arc::into_raw(Arc::clone(span)) as jlong
+    }
+
+    #[test]
+    fn root_span_releases_the_handed_over_count() {
+        let kept = Arc::new(glide_core::GlideOpenTelemetry::new_span("test"));
+        let root = unsafe { RootSpan::take(handed_over(&kept)) };
+        assert!(root.is_some());
+        assert_eq!(Arc::strong_count(&kept), 2);
+
+        drop(root);
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn root_span_releases_the_handed_over_count_while_unwinding() {
+        let kept = Arc::new(glide_core::GlideOpenTelemetry::new_span("test"));
+        let span_ptr = handed_over(&kept);
+
+        let unwound = std::panic::catch_unwind(move || {
+            let _root = unsafe { RootSpan::take(span_ptr) };
+            panic!("unwind with the guard alive");
+        });
+
+        assert!(unwound.is_err());
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn root_span_takes_nothing_from_a_null_pointer() {
+        assert!(unsafe { RootSpan::take(0) }.is_none());
+    }
+
+    #[test]
+    fn root_span_takes_nothing_from_a_pointer_that_fails_validation() {
+        let misaligned: jlong = 0x1_0000_0001;
+        assert!(unsafe { RootSpan::take(misaligned) }.is_none());
+    }
 }
