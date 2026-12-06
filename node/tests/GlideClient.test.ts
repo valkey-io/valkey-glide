@@ -307,7 +307,9 @@ describe("GlideClient", () => {
         const fs = await import("fs");
         const path = await import("path");
         const os = await import("os");
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "glide-logger-test-"));
+        const tmpDir = fs.mkdtempSync(
+            path.join(os.tmpdir(), "glide-logger-test-"),
+        );
         const blockedFile = path.join(tmpDir, "regular_file");
         fs.writeFileSync(blockedFile, "content");
         const invalidPath = path.join(blockedFile, "app.log");
