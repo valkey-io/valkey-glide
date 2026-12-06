@@ -283,7 +283,7 @@ public class GlideClient extends BaseClient
                         scope.close();
                     }
                 });
-        return result;
+        return glide.internal.InlineGuard.wrap(result);
     }
 
     /** Convenience overload — no routing key (standalone mode ignores it). */

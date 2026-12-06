@@ -291,7 +291,7 @@ public class GlideClusterClient extends BaseClient
                         scope.close();
                     }
                 });
-        return result;
+        return glide.internal.InlineGuard.wrap(result);
     }
 
     /** Convenience overload — no routing key, so the scope is unconstrained. */

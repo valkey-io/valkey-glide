@@ -3,6 +3,7 @@ package glide.api.models.scope;
 
 import glide.ffi.resolvers.GlideScopeResolver;
 import glide.internal.AsyncRegistry;
+import glide.internal.InlineGuard;
 import glide.managers.DirectBufferResolver;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -123,7 +124,7 @@ public class IsolatedScope implements AutoCloseable {
         else if (result == -2)
             future.completeExceptionally(new IllegalArgumentException("Serialize failed"));
 
-        return future.thenApply(IsolatedScope::resolve);
+        return InlineGuard.wrap(future.thenApply(IsolatedScope::resolve));
     }
 
     /**

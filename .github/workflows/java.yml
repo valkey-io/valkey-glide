@@ -364,6 +364,15 @@ jobs:
                       fi
                   fi
 
+            - name: Test inline callbacks (GLIDE_JNI_INLINE_CALLBACKS=1)
+              working-directory: java
+              # Java 9+ only: the guard's in-place path uses the newIncompleteFuture() hook, which
+              # Java 8 lacks, so on Java 8 every completion is handed off and this path is a no-op.
+              if: ${{ matrix.java != '8' && matrix.host.OS != 'windows' }}
+              shell: bash
+              run: |
+                  ./gradlew --build-cache :integTest:inlineCallbacksTest
+
             - name: Upload test & spotbugs reports
               if: always()
               continue-on-error: true
