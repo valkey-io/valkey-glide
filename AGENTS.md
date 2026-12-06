@@ -261,9 +261,11 @@ Use conventional commit format for all commit messages:
 [optional footer(s)]
 ```
 
-**Common types:** `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`
+**Types:** `feat`, `fix`, `perf`, `revert`, `docs`, `style`, `refactor`, `test`, `build`, `ci`, `chore`
 
 **Example:** `feat(java): add cluster scan support for Java client`
+
+The PR title uses the same format with a lowercase type; it is checked and becomes the release notes entry. Do not update CHANGELOG.md; it is no longer maintained. See [PR titles and release notes](SUBMITTING_PRS.md#pr-titles-and-release-notes) for which types are listed and how to title backports.
 
 ## Guardrails & Policies
 
@@ -322,7 +324,7 @@ valkey-glide/
 - [ ] Tests pass: `make *-test` succeeds (bindings), the crate's documented test invocation succeeds (touched Rust crates — see glide-core/AGENTS.md and rust/AGENTS.md for feature flags and thread-count requirements)
 - [ ] No generated outputs committed (check `.gitignore`)
 - [ ] DCO signoff present: `git log --format="%B" -n 1 | grep "Signed-off-by"`
-- [ ] Conventional commit format used
+- [ ] Conventional commit format used for commits and the PR title
 - [ ] Cross-language API consistency maintained
 - [ ] Security scan passes (no secrets committed)
 

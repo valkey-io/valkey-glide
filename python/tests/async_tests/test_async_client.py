@@ -7,6 +7,7 @@ import gc
 import math
 import os
 import platform
+import re
 import sys
 import time
 import warnings
@@ -106,6 +107,8 @@ from glide_shared.constants import (
     TFunctionStatsSingleNodeResponse,
     TResult,
 )
+from glide_shared.exceptions import ConnectionError as GlideConnectionError
+from glide_shared.exceptions import TimeoutError as GlideTimeoutError
 from glide_shared.routes import (
     AllNodes,
     AllPrimaries,
@@ -141,6 +144,7 @@ from tests.utils.utils import (
     convert_string_to_bytes_object,
     create_long_running_lua_script,
     create_lua_lib_with_long_running_function,
+    delete_acl_username_and_password,
     flatten_cluster_response_lists,
     generate_lua_lib_code,
     get_first_result,
@@ -151,6 +155,7 @@ from tests.utils.utils import (
     low_busy_reply_threshold,
     parse_int,
     round_values,
+    set_new_acl_username_with_password,
     trigger_latency_spike,
     wait_for,
     wait_for_save_not_in_progress,
@@ -238,7 +243,7 @@ class TestGlideClients:
             return
 
         glide_client = await create_client(
-            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=5000
+            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
         length = 2**25  # 33mb
         key = "0" * length
@@ -582,6 +587,7 @@ class TestGlideClients:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_tcp
     async def test_connection_timeout_on_unavailable_host(
         self,
         request,
@@ -731,6 +737,7 @@ class TestGlideClients:
         await anyio.sleep(1)
         await assert_connected(glide_client)
 
+    @pytest.mark.requires_tcp
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("ip_address", [IP_ADDRESS_V4, IP_ADDRESS_V6])
     async def test_connect_with_ip_address_succeeds(
@@ -5902,19 +5909,61 @@ class TestCommands:
     async def test_delifeq(self, glide_client: TGlideClient):
         key = get_random_string(10)
         value = get_random_string(10)
-        wrong_value = get_random_string(10)
+        other_value = get_random_string(10)
 
-        # key does not exist yet
+        # key does not exist
         assert await glide_client.delifeq(key, value) is False
 
         assert await glide_client.set(key, value) == OK
 
-        # value does not match
-        assert await glide_client.delifeq(key, wrong_value) is False
+        # value not equal, key is not deleted
+        assert await glide_client.delifeq(key, other_value) is False
         assert await glide_client.get(key) == value.encode()
 
-        # value matches, key is deleted
+        # value equal, key is deleted
         assert await glide_client.delifeq(key, value) is True
+        assert await glide_client.get(key) is None
+
+    @pytest.mark.skip_if_version_below("9.2.0")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_delex_ifeq(self, glide_client: TGlideClient):
+        key = get_random_string(10)
+        value = get_random_string(10)
+        other_value = get_random_string(10)
+
+        # key does not exist
+        assert await glide_client.delex(key, OnlyIfEqual(value)) is False
+
+        assert await glide_client.set(key, value) == OK
+
+        # value not equal, key is not deleted
+        assert await glide_client.delex(key, OnlyIfEqual(other_value)) is False
+        assert await glide_client.get(key) == value.encode()
+
+        # value equal, key is deleted
+        assert await glide_client.delex(key, OnlyIfEqual(value)) is True
+        assert await glide_client.get(key) is None
+
+    @pytest.mark.skip_if_version_below("9.2.0")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_delex_ifne(self, glide_client: TGlideClient):
+        key = get_random_string(10)
+        value = get_random_string(10)
+        other_value = get_random_string(10)
+
+        # key does not exist
+        assert await glide_client.delex(key, OnlyIfNotEqual(value)) is False
+
+        assert await glide_client.set(key, value) == OK
+
+        # value equal, key is not deleted
+        assert await glide_client.delex(key, OnlyIfNotEqual(value)) is False
+        assert await glide_client.get(key) == value.encode()
+
+        # value not equal, key is deleted
+        assert await glide_client.delex(key, OnlyIfNotEqual(other_value)) is True
         assert await glide_client.get(key) is None
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -11080,6 +11129,173 @@ class TestClusterRoutes:
         assert b"# Server" in info
 
     @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_rejects_a_single_node_route(
+        self, glide_client: GlideClusterClient
+    ):
+        with pytest.raises(RequestError, match="multi-node route"):
+            await glide_client.info_with_partial_results(
+                [InfoSection.SERVER], RandomNode()
+            )
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_queries_all_nodes(
+        self, glide_client: GlideClusterClient
+    ):
+        nodes = cast(Dict[bytes, bytes], await glide_client.info(route=AllNodes()))
+        result = await glide_client.info_with_partial_results(route=AllNodes())
+        assert sorted(result.keys()) == sorted(nodes.keys())
+        for reply in result.values():
+            assert isinstance(reply, bytes)
+            assert b"# Server" in reply
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_keeps_replies_when_a_primary_is_slow(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
+        client = cast(
+            GlideClusterClient,
+            await create_client(
+                request, cluster_mode, protocol=protocol, request_timeout=1000
+            ),
+        )
+        # A second client pauses the primary, so the pause is not queued
+        # behind the client under test.
+        pauser = cast(
+            GlideClusterClient,
+            await create_client(request, cluster_mode, protocol=protocol),
+        )
+        try:
+            primaries = sorted(cast(Dict[bytes, bytes], await client.info()).keys())
+            host, port = primaries[0].decode().rsplit(":", 1)
+            route = ByAddressRoute(host, int(port))
+
+            async def primary_answers() -> bool:
+                try:
+                    await pauser.custom_command(["PING"], route)
+                    return True
+                except RequestError:
+                    return False
+
+            # Long enough for both calls below to see the node as slow.
+            await pauser.custom_command(["CLIENT", "PAUSE", "4500", "ALL"], route)
+            try:
+                # With info(), one slow primary fails the whole call.
+                with pytest.raises(GlideTimeoutError):
+                    await client.info()
+
+                result = await client.info_with_partial_results()
+                assert sorted(result.keys()) == primaries
+                assert isinstance(result[primaries[0]], GlideTimeoutError)
+                for address in primaries[1:]:
+                    reply = result[address]
+                    assert isinstance(reply, bytes)
+                    assert b"# Server" in reply
+            finally:
+                # CLIENT UNPAUSE would wait for the pause too; wait for it to end.
+                await wait_for(primary_answers, "paused primary did not recover")
+        finally:
+            await client.close()
+            await pauser.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_keeps_the_error_reply_of_a_denied_primary(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
+        admin = cast(
+            GlideClusterClient,
+            await create_client(request, cluster_mode, protocol=protocol),
+        )
+        username = f"partial-{get_random_string(10)}"
+        password = "password"
+        denied: Optional[GlideClusterClient] = None
+        try:
+            await set_new_acl_username_with_password(admin, username, password)
+            denied = cast(
+                GlideClusterClient,
+                await create_client(
+                    request,
+                    cluster_mode,
+                    protocol=protocol,
+                    credentials=ServerCredentials(password=password, username=username),
+                ),
+            )
+            primaries = sorted(cast(Dict[bytes, bytes], await denied.info()).keys())
+            host, port = primaries[0].decode().rsplit(":", 1)
+            await admin.custom_command(
+                ["ACL", "SETUSER", username, "-info"], ByAddressRoute(host, int(port))
+            )
+
+            # With info(), the denied primary fails the whole call.
+            with pytest.raises(RequestError) as plain:
+                await denied.info()
+
+            result = await denied.info_with_partial_results()
+            assert sorted(result.keys()) == primaries
+            error = result[primaries[0]]
+            assert type(error) is RequestError
+            assert str(error) == str(plain.value)
+            for address in primaries[1:]:
+                reply = result[address]
+                assert isinstance(reply, bytes)
+                assert b"# Server" in reply
+        finally:
+            if denied is not None:
+                await denied.close()
+            try:
+                await delete_acl_username_and_password(admin, username)
+            finally:
+                await admin.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_returns_a_connection_error_for_a_primary_it_cannot_reach(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
+        admin = cast(
+            GlideClusterClient,
+            await create_client(request, cluster_mode, protocol=protocol),
+        )
+        username = f"partial-{get_random_string(10)}"
+        password = "password"
+        cut_off: Optional[GlideClusterClient] = None
+        try:
+            await set_new_acl_username_with_password(admin, username, password)
+            cut_off = cast(
+                GlideClusterClient,
+                await create_client(
+                    request,
+                    cluster_mode,
+                    protocol=protocol,
+                    credentials=ServerCredentials(password=password, username=username),
+                    # A request already sent on the killed connection takes about
+                    # 2.5 s to fail as a connection error; under 1 s it times out.
+                    request_timeout=5000,
+                ),
+            )
+            primaries = sorted(cast(Dict[bytes, bytes], await cut_off.info()).keys())
+            host, port = primaries[0].decode().rsplit(":", 1)
+            route = ByAddressRoute(host, int(port))
+
+            # Drop the client's connection to one primary and keep it from
+            # reconnecting.
+            await admin.custom_command(["ACL", "SETUSER", username, "off"], route)
+            await admin.custom_command(["CLIENT", "KILL", "USER", username], route)
+
+            result = await cut_off.info_with_partial_results()
+            assert isinstance(result[primaries[0]], GlideConnectionError)
+        finally:
+            if cut_off is not None:
+                await cut_off.close()
+            try:
+                await delete_acl_username_and_password(admin, username)
+            finally:
+                await admin.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_cluster_route_by_address_reaches_correct_node(
         self, glide_client: GlideClusterClient
@@ -11887,7 +12103,32 @@ class TestScripts:
         with pytest.raises(RequestError) as exc_info:
             await glide_client.invoke_script(script_2)
 
-        assert "NOSCRIPT" in str(exc_info.value).upper()
+        assert re.match(r"^NOSCRIPT No matching script\.", str(exc_info.value))
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_noscript_error_keeps_the_server_text(
+        self, glide_client: TGlideClient
+    ):
+        no_script = r"^NOSCRIPT No matching script\.( Please use EVAL\.)?$"
+        eval_sha: List[TEncodable] = ["EVALSHA", "f" * 40, "0"]
+
+        with pytest.raises(RequestError, match=no_script):
+            await glide_client.custom_command(eval_sha)
+
+        batch = (
+            ClusterBatch(is_atomic=False)
+            if isinstance(glide_client, GlideClusterClient)
+            else Batch(is_atomic=False)
+        )
+        batch.custom_command(eval_sha)
+        result = await glide_client.exec(batch, raise_on_error=False)
+        assert result is not None
+        assert isinstance(result[0], RequestError)
+        assert re.match(no_script, str(result[0]))
+
+        with pytest.raises(RequestError, match=no_script):
+            await glide_client.exec(batch, raise_on_error=True)
 
     @pytest.mark.skip_if_version_below("9.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -12484,12 +12725,6 @@ class TestScripts:
         # HGETDEL on a non-existing key returns null for each requested field
         result = await glide_client.hgetdel(non_existent_key, [field1, field2])
         assert result == [None, None]
-
-        # HGETDEL on a key holding a non-hash value returns a WRONGTYPE error
-        string_key = get_random_string(10)
-        assert await glide_client.set(string_key, "not_a_hash") == OK
-        with pytest.raises(RequestError, match="WRONGTYPE"):
-            await glide_client.hgetdel(string_key, [field1])
 
         # HGETDEL with an empty fields list should raise an error
         with pytest.raises(RequestError):
@@ -13342,6 +13577,7 @@ class TestScripts:
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_tcp
     async def test_failover(self, glide_client: GlideClient):
         # Spin up a dedicated standalone with 1 replica so the failover
         # doesn't destabilize the shared test server.

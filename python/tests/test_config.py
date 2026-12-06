@@ -391,6 +391,25 @@ def test_convert_config_with_azaffinity_all_nodes_to_protobuf():
     assert request.client_az == az
 
 
+@pytest.mark.parametrize(
+    "read_from",
+    [
+        ReadFrom.AZ_AFFINITY,
+        ReadFrom.AZ_AFFINITY_REPLICAS_AND_PRIMARY,
+        ReadFrom.AZ_AFFINITY_ALL_NODES,
+    ],
+)
+def test_whitespace_only_client_az_is_rejected_like_empty(read_from):
+    def error_for(client_az):
+        with pytest.raises(ValueError) as error:
+            BaseClientConfiguration(
+                [NodeAddress("127.0.0.1")], read_from=read_from, client_az=client_az
+            )
+        return str(error.value)
+
+    assert error_for(" \t\n ") == error_for("")
+
+
 def test_connection_timeout_in_protobuf_request():
     connection_timeout = 5000  # in milliseconds
     config = GlideClientConfiguration(
@@ -1471,3 +1490,18 @@ def test_connection_error_class_maps_only_configuration_type():
     assert get_connection_error_class(0) is ClosingError
     assert get_connection_error_class(0, default=RuntimeError) is RuntimeError
     assert get_connection_error_class(1, default=RuntimeError) is ConfigurationError
+
+
+@pytest.mark.parametrize(
+    "configured,expected",
+    [(None, False), (False, False), (True, True)],
+)
+def test_search_coordinator_in_protobuf_request(configured, expected):
+    addresses = [NodeAddress("127.0.0.1")]
+    config = (
+        GlideClusterClientConfiguration(addresses)
+        if configured is None
+        else GlideClusterClientConfiguration(addresses, search_coordinator=configured)
+    )
+    request = config._create_a_protobuf_conn_request(cluster_mode=True)
+    assert request.search_coordinator is expected
