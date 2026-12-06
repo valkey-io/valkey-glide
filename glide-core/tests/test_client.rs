@@ -7813,6 +7813,29 @@ pub(crate) mod shared_client_tests {
                 "a failed later SELECT must not hide the successful RESET"
             );
 
+            let mut select_then_invalid_select = redis::Pipeline::new();
+            select_then_invalid_select
+                .cmd("SELECT")
+                .arg(3)
+                .cmd("SELECT")
+                .arg(999);
+            test_basics
+                .client
+                .send_pipeline(
+                    &select_then_invalid_select,
+                    None,
+                    false,
+                    None,
+                    Default::default(),
+                )
+                .await
+                .expect("raise_on_error=false should return the per-command SELECT error");
+            assert_eq!(
+                test_basics.client.current_database(),
+                3,
+                "a rejected later SELECT must not hide the last successful SELECT"
+            );
+
             let mut reset_then_hello = redis::Pipeline::new();
             reset_then_hello
                 .cmd("RESET")
