@@ -311,6 +311,7 @@ describe("GlideClient", () => {
         const blockedFile = path.join(tmpDir, "regular_file");
         fs.writeFileSync(blockedFile, "content");
         const invalidPath = path.join(blockedFile, "app.log");
+
         try {
             expect(() => {
                 Logger.setLoggerConfig("error", invalidPath);
@@ -319,6 +320,7 @@ describe("GlideClient", () => {
             Logger.log("error", "test", "should survive unwritable path error");
         } finally {
             Logger.setLoggerConfig("error", "log.log");
+
             try {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
             } catch {

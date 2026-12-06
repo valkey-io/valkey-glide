@@ -74,12 +74,14 @@ enum ChosenAction {
 
 fn main() {
     let args = Args::parse();
-    let _ = glide_logger::init(
+    if let Err(err) = glide_logger::init(
         Some(glide_logger::Level::Warn),
         Path::new(&args.results_file)
             .file_stem()
             .and_then(|os_str| os_str.to_str()),
-    );
+    ) {
+        eprintln!("Failed to initialize benchmark logging: {err}");
+    }
 
     // We can test using single or multi threading, by changing the runtime.
     let runtime = tokio::runtime::Builder::new_multi_thread()

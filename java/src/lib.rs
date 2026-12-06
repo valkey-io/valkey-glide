@@ -799,7 +799,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_LoggerResolver_initInternal<'loc
                 None => None,
             };
             let logger_level =
-                glide_logger::init(level, file_name.as_deref()).map_err(FFIError::Logger)?;
+                glide_logger::init(level, file_name.as_deref()).map_err(FFIError::LoggerConfig)?;
             Ok(Level::from(logger_level).0)
         }
         let result = init_internal(&mut env, level, file_name);

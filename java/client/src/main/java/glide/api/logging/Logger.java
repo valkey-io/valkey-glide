@@ -224,6 +224,7 @@ public final class Logger {
      *     configuration decided by Glide core.
      * @param fileName If provided, the target of the logs will be the file mentioned. Otherwise, logs
      *     will be printed to stdout.
+     * @throws IllegalArgumentException if the provided log file path cannot be initialized.
      */
     public static void setLoggerConfig(@NonNull Level level, String fileName) {
         initLogger(level, fileName);
@@ -249,6 +250,7 @@ public final class Logger {
      *
      * @param fileName If provided, the target of the logs will be the file mentioned. Otherwise, logs
      *     will be printed to stdout.
+     * @throws IllegalArgumentException if the provided log file path cannot be initialized.
      */
     public static void setLoggerConfig(String fileName) {
         setLoggerConfig(Level.DEFAULT, fileName);
