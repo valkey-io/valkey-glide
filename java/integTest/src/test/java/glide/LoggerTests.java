@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import glide.api.logging.Logger;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Scanner;
@@ -44,7 +45,7 @@ public class LoggerTests {
         Logger.setLoggerConfig(Logger.Level.INFO);
         Path tempDir = Files.createTempDirectory("glide-logger-test-");
         Path blockedFile = tempDir.resolve("regular_file");
-        Files.writeString(blockedFile, "content");
+        Files.write(blockedFile, "content".getBytes(StandardCharsets.UTF_8));
         String invalidPath = blockedFile.resolve("app.log").toString();
         try {
             assertThrows(
