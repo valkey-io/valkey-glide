@@ -4,7 +4,7 @@
 use once_cell::sync::OnceCell;
 use std::{
     path::{Path, PathBuf},
-    sync::RwLock,
+    sync::{Mutex, RwLock},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tracing::{self, event};
@@ -54,6 +54,10 @@ pub struct InitiateOnce {
 pub static INITIATE_ONCE: InitiateOnce = InitiateOnce {
     init_once: OnceCell::new(),
 };
+
+// Serialize configuration attempts so a failed first initialization cannot overwrite a
+// concurrent successful configuration while restoring the fallback console level.
+static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Cheap, cached effective max log verbosity (0=Off,1=Error,2=Warn,3=Info,4=Debug,5=Trace).
 /// Read on every lazy-log macro invocation to short-circuit the (expensive, RwLock-guarded)
@@ -242,6 +246,9 @@ fn resolve_log_path(logs_dir: &str, file: &str) -> (PathBuf, String) {
 // provided by using the global reloadable handle
 // The logger will save only logs of the given level or above.
 pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Level, String> {
+    let _init_guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let level = minimal_level.unwrap_or(Level::Warn);
     let level_filter = level.to_filter();
     let mut initialized_subscriber = false;
