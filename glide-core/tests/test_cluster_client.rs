@@ -1316,7 +1316,7 @@ mod cluster_client_tests {
             let err = result.expect_err("cluster_scan should fail while every primary is blocked");
             assert!(err.is_timeout(), "expected a timeout error, got: {err}");
             assert!(
-                elapsed < Duration::from_millis(REQUEST_TIMEOUT_MS as u64) * 4,
+                elapsed < std::time::Duration::from_millis(REQUEST_TIMEOUT_MS as u64) * 4,
                 "cluster_scan took {elapsed:?}, which is not bounded by the \
                  {REQUEST_TIMEOUT_MS}ms request timeout",
             );
