@@ -433,9 +433,15 @@ class TestAuthCommands:
         Verifies that the reconnect loop picks up the password set with non-immediate re-auth,
         so immediate re-authentication succeeds
         """
-        # Use a fresh client (not pooled) since this test kills its connection
+        # Use a fresh client (not pooled) since this test kills its connection. Pin the
+        # reconnect backoff so the attempt after the password update lands well inside
+        # the 5 s request timeout of the immediate auth, whatever the library default is.
         test_client = await create_client(
-            request, cluster_mode, protocol=protocol, request_timeout=5000
+            request,
+            cluster_mode,
+            protocol=protocol,
+            request_timeout=5000,
+            reconnect_strategy=_AUTH_RECONNECT_STRATEGY,
         )
         try:
             await test_client.set("test_key", "test_value")

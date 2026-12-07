@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import glide.TestConfiguration;
 import glide.api.GlideClient;
+import glide.api.models.configuration.BackoffStrategy;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
 import glide.api.models.configuration.ServerCredentials;
@@ -371,13 +372,21 @@ public class StandaloneClientTests {
         try {
             setNewAclUserPassword(adminClient, username, pwd);
 
-            // Create client with ACL user credentials
+            // Create client with ACL user credentials. Pin the reconnect backoff so the attempt
+            // after the password update lands well inside the 5 s request timeout of the immediate
+            // auth, whatever the library default is.
             GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
                                             .credentials(
                                                     ServerCredentials.builder().username(username).password(pwd).build())
                                             .requestTimeout(5000)
+                                            .reconnectStrategy(
+                                                    BackoffStrategy.builder()
+                                                            .numOfRetries(5)
+                                                            .factor(25)
+                                                            .exponentBase(2)
+                                                            .build())
                                             .build())
                             .get();
 
