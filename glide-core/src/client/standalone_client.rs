@@ -432,9 +432,11 @@ impl StandaloneClient {
                 root_cert: root_cert_bytes,
             };
             Some(
-                redis::retrieve_tls_certificates(tls_certificates).map_err(|err| {
-                    StandaloneClientConnectionError::FailedConnection(vec![(None, err)])
-                })?,
+                redis::retrieve_tls_certificates(tls_certificates)
+                    .and_then(|params| redis::validate_client_tls_params(&params).map(|()| params))
+                    .map_err(|err| {
+                        StandaloneClientConnectionError::FailedConnection(vec![(None, err)])
+                    })?,
             )
         } else {
             None
