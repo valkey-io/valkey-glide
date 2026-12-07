@@ -594,9 +594,11 @@ impl ReconnectingConnection {
                     );
                 }
 
-                // Re-read the client from backend on each iteration so any password update
-                // (`update_connection_password`), IAM token refresh, or mTLS certificate reload
-                // applied during the reconnect loop is adopted on the next connection attempt.
+                // Re-read the client from backend on each iteration so any connection setting
+                // updated during the reconnect loop is used on the next connection attempt, for
+                // example a password set with `update_connection_password`, an IAM token refresh,
+                // an mTLS certificate reload, or a username, database, client name or protocol
+                // change.
                 let client = {
                     let guard = connection_clone.inner.backend.get_backend_client();
                     guard.clone()
