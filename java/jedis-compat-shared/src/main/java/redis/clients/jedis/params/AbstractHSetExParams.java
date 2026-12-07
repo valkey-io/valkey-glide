@@ -25,9 +25,15 @@ public abstract class AbstractHSetExParams<T extends AbstractHSetExParams<T>> {
         FXX // Field eXists - only set if field already exists
     }
 
+    public enum KeyCondition {
+        NX, // key Not eXists - only set if key does not exist
+        XX // key eXists - only set if key already exists
+    }
+
     private ExpiryType expirationType;
     private Long expirationValue;
     private ExistenceCondition existenceCondition;
+    private KeyCondition keyCondition;
 
     /**
      * Set the specified expire time, in seconds.
@@ -109,6 +115,28 @@ public abstract class AbstractHSetExParams<T extends AbstractHSetExParams<T>> {
     }
 
     /**
+     * Only set if key does not exist. Valkey only.
+     *
+     * @return HSetExParams instance
+     * @since Valkey 9.1.0
+     */
+    public T nx() {
+        this.keyCondition = KeyCondition.NX;
+        return self();
+    }
+
+    /**
+     * Only set if key already exists. Valkey only.
+     *
+     * @return HSetExParams instance
+     * @since Valkey 9.1.0
+     */
+    public T xx() {
+        this.keyCondition = KeyCondition.XX;
+        return self();
+    }
+
+    /**
      * Get the expiration type.
      *
      * @return expiration type
@@ -133,5 +161,14 @@ public abstract class AbstractHSetExParams<T extends AbstractHSetExParams<T>> {
      */
     public ExistenceCondition getExistenceCondition() {
         return existenceCondition;
+    }
+
+    /**
+     * Get the key condition
+     *
+     * @return key condition
+     */
+    public KeyCondition getKeyCondition() {
+        return keyCondition;
     }
 }

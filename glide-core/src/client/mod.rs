@@ -709,6 +709,23 @@ impl std::ops::Deref for Client {
     }
 }
 
+/// Counts a request timeout in `glide.timeout_errors`, if telemetry is initialized.
+fn record_timeout_error() {
+    if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
+        log_error(
+            "OpenTelemetry:timeout_error",
+            format!("Failed to record timeout error: {e}"),
+        );
+    }
+}
+
+/// Counts `result` in `glide.timeout_errors` if it failed by timing out.
+fn record_if_timed_out<T>(result: &RedisResult<T>) {
+    if matches!(result, Err(e) if e.is_timeout()) {
+        record_timeout_error();
+    }
+}
+
 async fn run_with_timeout<T>(
     timeout: Option<Duration>,
     future: impl futures::Future<Output = RedisResult<T>> + Send,
@@ -717,13 +734,7 @@ async fn run_with_timeout<T>(
         Some(duration) => match tokio::time::timeout(duration, future).await {
             Ok(result) => result,
             Err(_) => {
-                // Record timeout error metric if telemetry is initialized
-                if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                    log_error(
-                        "OpenTelemetry:timeout_error",
-                        format!("Failed to record timeout error: {e}"),
-                    );
-                }
+                record_timeout_error();
                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
             }
         },
@@ -1624,10 +1635,10 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
         async move {
-            // TODO #7666: Reject empty commands here, replacing the check in `get_redis_command`
-            // (`socket_listener.rs`).
-            // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
+            // Checked first so a discarded pooled client keeps returning `ClientClosed`.
             self.reject_if_pool_discarded()?;
+            reject_empty_command(cmd)?;
+            // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
             crate::rdma::refuse_direct_command(cmd)?;
             // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
             self.reconcile_iam_before_dispatch().await?;
@@ -1874,7 +1885,9 @@ impl Client {
                 );
 
                 tokio::pin!(execute);
-                tokio::select! {
+                // The connection's response timeout runs alongside the watchdog with the same duration,
+                // and can fire first: count the timeout whichever timer noticed it.
+                let result = tokio::select! {
                     result = &mut execute => {
                         // Record latency into per-client tracker
                         if !is_blocking_cmd {
@@ -1955,17 +1968,13 @@ impl Client {
                                     2,
                                     event.to_string()
                                 );
-                                if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                                    log_error(
-                                        "OpenTelemetry:timeout_error",
-                                        format!("Failed to record timeout error: {e}"),
-                                    );
-                                }
                                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
                             }
                         }
                     }
-                }
+                };
+                record_if_timed_out(&result);
+                result
             }
             None => {
                 let execute = Self::execute_command_owned(
@@ -1998,11 +2007,8 @@ impl Client {
             {
                 self.unresettable.store(true, Ordering::Release);
             }
-            if timed_out && let Err(e) = GlideOpenTelemetry::record_timeout_error() {
-                log_error(
-                    "OpenTelemetry:timeout_error",
-                    format!("Failed to record timeout error: {e}"),
-                );
+            if timed_out {
+                record_timeout_error();
             }
             failure
         } else {
@@ -2142,14 +2148,13 @@ impl Client {
         // Send with timeout
         let raw_value = match request_timeout {
             Some(duration) => {
-                match tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
-                    .await
-                {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
-                    }
-                }
+                // The command's own response timeout can fail it before this timer does.
+                let result =
+                    tokio::time::timeout(duration, connection.send_packed_command(&cmd_to_send))
+                        .await
+                        .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()));
+                record_if_timed_out(&result);
+                result?
             }
             None => connection.send_packed_command(&cmd_to_send).await?,
         };
@@ -2506,9 +2511,17 @@ impl Client {
     ) -> redis::RedisFuture<'a, Value> {
         Box::pin(async move {
             self.reject_if_pool_discarded()?;
+            // An atomic batch runs on one node, so its commands can't have their own routes
+            if pipeline.has_command_routes() {
+                return Err(RedisError::from((
+                    ErrorKind::ClientError,
+                    "per-command routes are not supported in atomic batches",
+                )));
+            }
             crate::rdma::refuse_direct_in_batch(pipeline)?;
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
+                reject_empty_command(cmd)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -2611,9 +2624,18 @@ impl Client {
     ) -> redis::RedisFuture<'a, Value> {
         Box::pin(async move {
             self.reject_if_pool_discarded()?;
+            // A batch-level route sends every command to one node, which per-command routes
+            // would contradict
+            if routing.is_some() && pipeline.has_command_routes() {
+                return Err(RedisError::from((
+                    ErrorKind::ClientError,
+                    "a batch can't have both a batch-level route and per-command routes",
+                )));
+            }
             crate::rdma::refuse_direct_in_batch(pipeline)?;
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
+                reject_empty_command(cmd)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -2623,7 +2645,7 @@ impl Client {
             // earlier (as a command or in a batch) and not yet closed must queue this
             // batch, so it also pins this batch to the primary.
             let multi_open = self.multi_active.load(Ordering::Acquire);
-            for cmd in pipeline.cmd_iter() {
+            for (index, cmd) in pipeline.cmd_iter().enumerate() {
                 self.track_transaction_state(name_bytes(&CmdName::of(cmd)));
                 self.track_unresettable(cmd);
                 // A batch may split across nodes, so its WATCH target is unknown,
@@ -2633,12 +2655,11 @@ impl Client {
                     && self.is_pool_managed.load(Ordering::Acquire)
                     && Self::is_watch(cmd)
                 {
-                    let maybe_replica = matches!(
-                        routing,
-                        Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
-                    ) || Self::classify_watch(cmd, routing.as_ref())
-                        == WatchTarget::MaybeReplica;
-                    if maybe_replica {
+                    if Self::batch_watch_maybe_replica(
+                        cmd,
+                        pipeline.command_route(index),
+                        routing.as_ref(),
+                    ) {
                         self.unresettable.store(true, Ordering::Release);
                     } else {
                         self.watch_routes
@@ -3652,6 +3673,18 @@ fn sanitized_request_string(request: &ConnectionRequest) -> String {
     )
 }
 
+/// Rejects a command with no arguments. The server sends no reply to it, which would
+/// shift every later reply on the connection to the wrong request.
+pub(crate) fn reject_empty_command(cmd: &Cmd) -> RedisResult<()> {
+    if cmd.args_iter().next().is_none() {
+        return Err(RedisError::from((
+            ErrorKind::ClientError,
+            "Received command without a command name or arguments",
+        )));
+    }
+    Ok(())
+}
+
 /// The error for a command refused because the client circuit breaker is open.
 fn circuit_breaker_open() -> RedisError {
     RedisError::from((
@@ -4352,6 +4385,22 @@ impl Client {
             .is_some_and(|name| name.eq_ignore_ascii_case(b"WATCH"))
     }
 
+    /// Whether a WATCH in a non-atomic batch may reach a replica. A WATCH with its own
+    /// route goes to that route's node; otherwise the batch-level route applies. Unlike a
+    /// single command, a `Random` route is not narrowed to a primary.
+    fn batch_watch_maybe_replica(
+        cmd: &Cmd,
+        command_route: Option<&SingleNodeRoutingInfo>,
+        routing: Option<&RoutingInfo>,
+    ) -> bool {
+        let command_routing = command_route.cloned().map(RoutingInfo::SingleNode);
+        let watch_routing = command_routing.as_ref().or(routing);
+        matches!(
+            watch_routing,
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
+        ) || Self::classify_watch(cmd, watch_routing) == WatchTarget::MaybeReplica
+    }
+
     /// Where a WATCH will land, from the routing the cluster client would use for it.
     fn classify_watch(cmd: &Cmd, routing: Option<&RoutingInfo>) -> WatchTarget {
         use redis::cluster_routing::SlotAddr;
@@ -4892,6 +4941,7 @@ mod tests {
         get_connection_info, get_timeout_from_cmd_arg, sanitized_request_string,
         validate_effective_lib_name, validate_effective_lib_ver, validate_unix_socket_addresses,
     };
+    use crate::errors::{RequestErrorType, error_type};
     use std::sync::{Arc, Weak};
 
     #[test]
@@ -5763,6 +5813,24 @@ mod tests {
     }
 
     #[test]
+    fn test_partial_results_node_lost_mid_reply_is_a_disconnect_like_the_plain_call() {
+        // What a node's connection raises when it closes partway through a reply.
+        let cut_short = || {
+            redis::RedisError::from((
+                redis::ErrorKind::ParseError,
+                "parse error",
+                "unexpected end of input".to_string(),
+            ))
+        };
+        let (_, redis::Value::ServerError(entry)) = failed_entry(cut_short()) else {
+            unreachable!("failed_entry holds a ServerError");
+        };
+        let plain = error_type(&cut_short());
+        assert_eq!(plain, RequestErrorType::Disconnect);
+        assert_eq!(error_type(&entry.into()), plain);
+    }
+
+    #[test]
     fn test_get_request_timeout_with_blocking_command_returns_cmd_arg_timeout() {
         let mut cmd = Cmd::new();
         cmd.arg("BLPOP").arg("key1").arg("key2").arg("500");
@@ -6463,6 +6531,46 @@ mod tests {
         }
     }
 
+    /// A WATCH's own route in a batch decides its target over the batch-level route (#7697).
+    #[test]
+    fn batch_watch_uses_the_command_route() {
+        use redis::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
+        let watch = redis::cmd("WATCH").arg("k").clone();
+        let random = SingleNodeRoutingInfo::Random;
+        let by_address = SingleNodeRoutingInfo::ByAddress {
+            host: "127.0.0.1".to_string(),
+            port: 6379,
+        };
+        let primary = SingleNodeRoutingInfo::SpecificNode(Route::new(1, SlotAddr::Master));
+        let batch_random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+
+        // No routes: the WATCH's key decides, and a key goes to its primary
+        assert!(!Client::batch_watch_maybe_replica(&watch, None, None));
+        // A Random or ByAddress command route may reach a replica
+        assert!(Client::batch_watch_maybe_replica(
+            &watch,
+            Some(&random),
+            None
+        ));
+        assert!(Client::batch_watch_maybe_replica(
+            &watch,
+            Some(&by_address),
+            None
+        ));
+        // A primary slot route is a primary, even when the batch-level route is Random
+        assert!(!Client::batch_watch_maybe_replica(
+            &watch,
+            Some(&primary),
+            Some(&batch_random)
+        ));
+        // Without a command route, the batch-level route applies
+        assert!(Client::batch_watch_maybe_replica(
+            &watch,
+            None,
+            Some(&batch_random)
+        ));
+    }
+
     /// Repeated WATCHes on a slot keep one entry; a slot seen under a new owner, or
     /// an unknown target, falls back to every primary.
     #[test]
@@ -6773,10 +6881,9 @@ mod tests {
         tokio::runtime::Runtime,
         Client,
     ) {
-        use crate::pool::scope_pool_tests::{TestServer, wait_for_server_ready};
-        let server = TestServer::start();
+        use crate::pool::scope_pool_tests::TestServer;
         let rt = borrow_test_runtime();
-        rt.block_on(wait_for_server_ready(server.port));
+        let server = rt.block_on(TestServer::start());
         let request = ConnectionRequest {
             read_only: true,
             addresses: vec![NodeAddress {
