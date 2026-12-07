@@ -158,30 +158,30 @@ impl RdmaFabric {
         type Groups = Vec<(String, FabricConfig, std::sync::Weak<FabricInner>)>;
         static GROUPS: Mutex<Groups> = Mutex::new(Vec::new());
 
-        // Dropped after `groups`, so a fabric whose other holders let go meanwhile
-        // closes outside the lock: closing drops the owners of its parked memory,
-        // which run the caller's code and may open a group themselves.
-        let mut upgraded = Vec::new();
+        // Drop any upgraded fabric after releasing `groups`. Its parked memory
+        // owners can run caller code that opens a group.
+        let existing;
         // Held across the open, so two clients starting together open one fabric.
         let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
-        groups.retain(|(_, _, fabric)| {
-            let inner = fabric.upgrade();
-            let keep = inner
-                .as_ref()
-                .is_some_and(|inner| !inner.has_abandoned_region.load(Ordering::Relaxed));
-            upgraded.extend(inner);
-            keep
-        });
-        if let Some((_, open, fabric)) = groups.iter().find(|(name, _, _)| name == group) {
-            if open != config {
-                return Err(RdmaError::Configuration(format!(
-                    "fabric group {group:?} is open with {open}, but a client of it asked for \
-                     {config}"
-                )));
+        // Reap dead entries without keeping unrelated fabrics alive.
+        groups.retain(|(_, _, fabric)| fabric.strong_count() > 0);
+        if let Some(index) = groups.iter().position(|(name, _, _)| name == group) {
+            let (_, open, fabric) = &groups[index];
+            existing = fabric.upgrade();
+            if let Some(inner) = &existing
+                && !inner.has_abandoned_region.load(Ordering::Relaxed)
+            {
+                if open != config {
+                    return Err(RdmaError::Configuration(format!(
+                        "fabric group {group:?} is open with {open}, but a client of it asked for \
+                         {config}"
+                    )));
+                }
+                return Ok(Self {
+                    inner: Arc::clone(inner),
+                });
             }
-            if let Some(inner) = fabric.upgrade() {
-                return Ok(Self { inner });
-            }
+            groups.swap_remove(index);
         }
         let fabric = Self::open(config)?;
         groups.push((
