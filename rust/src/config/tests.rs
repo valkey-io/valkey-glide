@@ -562,6 +562,16 @@ async fn inflight_requests_limit_zero_rejected_at_connect() {
         GlideClusterClientConfiguration::with_address("127.0.0.1", 7000).inflight_requests_limit(0);
     let c_res = GlideClusterClient::connect(c_cfg).await;
     assert!(matches!(c_res, Err(GlideError::Configuration(_))));
+
+    // A limit of 1 still connects; lazily, so no server is needed.
+    let cfg = GlideClientConfiguration::with_address("127.0.0.1", 6379)
+        .inflight_requests_limit(1)
+        .lazy_connect(true);
+    assert!(GlideClient::connect(cfg).await.is_ok());
+    let c_cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", 7000)
+        .inflight_requests_limit(1)
+        .lazy_connect(true);
+    assert!(GlideClusterClient::connect(c_cfg).await.is_ok());
 }
 
 /// Every case fails before any network I/O, so no server is needed.
