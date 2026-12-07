@@ -424,10 +424,10 @@ class TestSyncAuthCommands:
     ):
         """
         Test changing server password when connection is lost before password update.
-        Verifies that the client will not be able to reach the inner core and return an error
-        on immediate re-authentication, but will succeed with non-immediate re-auth
+        Verifies that the reconnect loop picks up the password set with non-immediate re-auth,
+        so immediate re-authentication succeeds
         """
-        # Use a fresh client (not pooled) since this test kills and expects it to stay dead
+        # Use a fresh client (not pooled) since this test kills its connection
         test_client = create_sync_client(
             request, cluster_mode, protocol=protocol, request_timeout=5000
         )
@@ -609,7 +609,7 @@ class TestSyncAuthCommands:
         value = acl_glide_sync_client.get("new_key")
         assert value == b"new_value"
 
-    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_update_connection_password_reconnection_with_immediate_auth_with_acl_user(
         self, acl_glide_sync_client: TGlideClient, management_sync_client: TGlideClient
@@ -620,8 +620,6 @@ class TestSyncAuthCommands:
         1. Upon disconnection (which is caused by the user deletion), the client succeeds in re-authentication
             with the correct password.
         2. The client remains operational after re-authentication
-        This test is relevant only for cluster mode - in standalone, reconnection will fail and new requests for
-        the server won't be served.
         """
         assert delete_acl_username_and_password(management_sync_client, USERNAME) == 1
         set_new_acl_username_with_password(
@@ -670,35 +668,6 @@ class TestSyncAuthCommands:
         )
         value = acl_glide_sync_client.get("test_key")
         assert value == b"test_value"
-
-    @pytest.mark.parametrize("cluster_mode", [False])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_update_connection_password_connection_lost_before_password_update_acl_user(
-        self, acl_glide_sync_client: TGlideClient, management_sync_client: TGlideClient
-    ):
-        """
-        Test replacing connection password with immediate re-authentication.
-        Verifies that:
-        1. Upon disconnection (which is caused by the user deletion), the client succeeds in updating the password
-        with non-immediate auth (this is an internal operation not requiring a server connection).
-        2. Trying to connect with immediate authentication fails due to reconnection attempts with the previous password.
-        This test is relevant only for standalone - in standalone, reconnection will fail and new requests for
-        the server won't be served.
-        """
-        assert delete_acl_username_and_password(management_sync_client, USERNAME) == 1
-        set_new_acl_username_with_password(
-            management_sync_client, USERNAME, NEW_PASSWORD
-        )
-
-        # ensure client disconnection
-        time.sleep(2)
-
-        assert (
-            acl_glide_sync_client.update_connection_password(
-                NEW_PASSWORD, immediate_auth=True
-            )
-            == OK
-        )
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
