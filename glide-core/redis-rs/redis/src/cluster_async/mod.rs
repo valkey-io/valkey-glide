@@ -549,6 +549,13 @@ where
     ) -> RedisResult<Vec<Value>> {
         if let Some(route) = &route {
             reject_out_of_range_slot(route)?;
+        } else if pipeline.has_command_routes() {
+            // Without a pipeline-level route, each command added with its own route goes there.
+            for index in 0..pipeline.len() {
+                if let Some(route) = pipeline.command_route(index) {
+                    reject_out_of_range_slot(route)?;
+                }
+            }
         }
         let (sender, receiver) = oneshot::channel();
         self.sender
@@ -8141,6 +8148,11 @@ pub(super) mod refresh_task_resolution_tests {
         let cmd = crate::cmd("PING");
         let pipeline = crate::Pipeline::new();
         let route = |slot| SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master));
+        let routed_pipeline = |slot| {
+            let mut pipeline = crate::Pipeline::new();
+            pipeline.add_command_with_route(cmd.clone(), route(slot));
+            pipeline
+        };
 
         // The last valid slot is accepted and routed.
         assert!(
@@ -8164,6 +8176,12 @@ pub(super) mod refresh_task_resolution_tests {
                 .await
                 .is_ok(),
             "route_pipeline should accept slot 16383"
+        );
+        assert!(
+            conn.route_pipeline(&routed_pipeline(16383), 0, 1, None, None)
+                .await
+                .is_ok(),
+            "route_pipeline should accept a per-command route to slot 16383"
         );
 
         #[track_caller]
@@ -8194,6 +8212,11 @@ pub(super) mod refresh_task_resolution_tests {
             conn.route_pipeline(&pipeline, 0, 0, Some(route(16384)), None)
                 .await,
             "route_pipeline",
+        );
+        assert_rejected(
+            conn.route_pipeline(&routed_pipeline(16384), 0, 1, None, None)
+                .await,
+            "route_pipeline with a per-command route",
         );
     }
 
