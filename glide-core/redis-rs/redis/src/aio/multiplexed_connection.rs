@@ -331,6 +331,8 @@ struct DirectOverflow<S> {
     queue: std::sync::Mutex<VecDeque<PipelineMessage<S>>>,
     len: std::sync::atomic::AtomicUsize,
     waker: futures::task::AtomicWaker,
+    /// Direct sends in the channel, not yet received by the writer task.
+    in_channel: std::sync::atomic::AtomicUsize,
 }
 
 impl<S> DirectOverflow<S> {
@@ -339,6 +341,7 @@ impl<S> DirectOverflow<S> {
             queue: std::sync::Mutex::new(VecDeque::new()),
             len: std::sync::atomic::AtomicUsize::new(0),
             waker: futures::task::AtomicWaker::new(),
+            in_channel: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -951,7 +954,7 @@ where
         T::Error: Send,
         T::Error: ::std::fmt::Debug,
     {
-        let (sender, mut receiver) = mpsc::channel(buffer_size);
+        let (sender, mut receiver) = mpsc::channel::<PipelineMessage<SinkItem>>(buffer_size);
         let push_manager: Arc<ArcSwap<PushManager>> =
             Arc::new(ArcSwap::new(Arc::new(PushManager::default())));
         let is_stream_closed = Arc::new(AtomicBool::new(false));
@@ -973,10 +976,24 @@ where
         let f = stream::poll_fn(move |cx| match receiver.poll_recv(cx) {
             Poll::Pending => {
                 task_overflow.waker.register(cx.waker());
+                // `Pending` does not mean the channel is empty: a sender that reserved an earlier
+                // slot and has not written it yet hides the later slots, already written, until it
+                // does (and wakes this task). A direct send in such a slot is older than everything
+                // in the overflow list, so take from the list only when no direct send is in the
+                // channel.
+                if task_overflow.in_channel.load(Ordering::Acquire) != 0 {
+                    return Poll::Pending;
+                }
                 match task_overflow.pop() {
                     Some(msg) => Poll::Ready(Some(msg)),
                     None => Poll::Pending,
                 }
+            }
+            Poll::Ready(Some(msg)) => {
+                if matches!(msg.output, PipelineOutput::Direct(_)) {
+                    task_overflow.in_channel.fetch_sub(1, Ordering::AcqRel);
+                }
+                Poll::Ready(Some(msg))
             }
             ready => ready,
         })
@@ -1190,6 +1207,8 @@ where
         if self.overflow.len.load(Ordering::Acquire) == 0 {
             match self.sender.try_reserve() {
                 Ok(permit) => {
+                    // Counted before it is sent, so the task never sees it received but uncounted.
+                    self.overflow.in_channel.fetch_add(1, Ordering::AcqRel);
                     permit.send(msg(completion));
                     return Ok(());
                 }
