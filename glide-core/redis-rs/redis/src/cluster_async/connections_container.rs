@@ -973,6 +973,63 @@ mod tests {
             }
         }
     }
+    fn mget_routes(slots: &[u16]) -> Vec<Route> {
+        slots
+            .iter()
+            .map(|slot| Route::new(*slot, SlotAddr::ReplicaOptional))
+            .collect()
+    }
+
+    #[test]
+    fn routes_share_primary_connection_accepts_only_routes_of_one_primary() {
+        let container =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+
+        assert!(container.routes_share_primary_connection(&mget_routes(&[1500, 1600, 1999])));
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[500, 1500])));
+        assert!(
+            !container.routes_share_primary_connection(&mget_routes(&[1500])),
+            "a single route is not a multi-slot request"
+        );
+    }
+
+    #[test]
+    fn routes_share_primary_connection_declines_every_replica_read_strategy() {
+        for strategy in [
+            ReadFromReplicaStrategy::RoundRobin,
+            ReadFromReplicaStrategy::AZAffinity("us-east-1a".to_owned()),
+            ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary("us-east-1a".to_owned()),
+            ReadFromReplicaStrategy::AllNodes,
+            ReadFromReplicaStrategy::AZAffinityAllNodes("us-east-1a".to_owned()),
+        ] {
+            let container = create_container_with_strategy(strategy.clone(), false);
+
+            assert!(
+                !container.routes_share_primary_connection(&mget_routes(&[1500, 1600])),
+                "{strategy:?} must not be batched"
+            );
+        }
+    }
+
+    #[test]
+    fn routes_share_primary_connection_declines_a_slot_no_primary_serves() {
+        let container =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[1500, 1600, 1001])));
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[1001, 1500, 1600])));
+    }
+
+    #[test]
+    fn routes_share_primary_connection_declines_a_primary_without_a_connection() {
+        let container =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+        remove_nodes(&container, &["primary2"]);
+
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[1500, 1600])));
+        assert!(container.routes_share_primary_connection(&mget_routes(&[2100, 2200])));
+    }
+
     fn remove_nodes(container: &ConnectionsContainer<usize>, addresses: &[&str]) {
         for address in addresses {
             container.remove_node(&(*address).into());
