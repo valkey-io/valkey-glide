@@ -48,7 +48,14 @@ where
 mod tests {
     use super::*;
     use crate::cluster::ReadyToDialAddress;
-    use crate::cluster_async::refresh_task_resolution_tests::core_with_counting_non_idempotent_resolver;
+    use crate::cluster_async::connections_container::{ConnectionsContainer, ConnectionsMap};
+    use crate::cluster_async::refresh_task_resolution_tests::{
+        complete_refresh, core_with_counting_non_idempotent_resolver,
+        core_with_non_idempotent_resolver, insert_in_progress_refresh,
+    };
+    use crate::cluster_routing::Slot;
+    use crate::cluster_slotmap::{ReadFromReplicaStrategy, SlotMap};
+    use dashmap::DashMap;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -61,6 +68,74 @@ mod tests {
             ReadyToDialAddress::new("resolved-node:6381".to_owned()),
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_commands_follow_their_slots_fallback_node_after_the_owner_reconnects() {
+        // "bar" is in slot A, whose owner has no connection, so the batch sends it to the only
+        // connected node. While the batch waits for slot B's owner to reconnect, slot A's owner
+        // reconnects too. The batch's later read of "bar" must still follow its write to the
+        // fallback node, or it would run on the owner before the write bounces there (#7950).
+        // An SPUBLISH for slot A in between goes to the owner, as it is not routed by key, and
+        // must not move the slot's fallback node.
+        let (owner_a, owner_b, fallback) = (
+            "resolved-node:6380",
+            "resolved-node:6381",
+            "resolved-node:6382",
+        );
+        for multi_key in [false, true] {
+            let core = core_with_non_idempotent_resolver();
+            core.conn_lock.write().container = ConnectionsContainer::new(
+                SlotMap::new(
+                    vec![
+                        Slot::new(0, 8191, owner_a.to_owned(), vec![]),
+                        Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
+                        Slot::new(13000, 16383, fallback.to_owned(), vec![]),
+                    ],
+                    HashMap::new(),
+                    ReadFromReplicaStrategy::AlwaysFromPrimary,
+                ),
+                ConnectionsMap(DashMap::new()),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            );
+            complete_refresh(&core, fallback, 6382);
+            insert_in_progress_refresh(&core, owner_b, false);
+
+            // Slots: "bar" 5061, "foo" 12182, "x" 16287.
+            let mut pipeline = crate::pipe();
+            if multi_key {
+                pipeline.cmd("MSET").arg(&["bar", "1", "x", "1"]);
+            } else {
+                pipeline.cmd("SET").arg("bar").arg("1");
+            }
+            pipeline.cmd("SET").arg("foo").arg("1");
+            pipeline.cmd("SPUBLISH").arg("bar").arg("1");
+            if multi_key {
+                pipeline.cmd("MGET").arg(&["bar", "x"]);
+            } else {
+                pipeline.cmd("GET").arg("bar");
+            }
+            let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
+            assert!(
+                (&mut mapping).now_or_never().is_none(),
+                "multi_key: {multi_key}: the batch waits for slot B's owner"
+            );
+            complete_refresh(&core, owner_a, 6380);
+            complete_refresh(&core, owner_b, 6381);
+            let (pipelines, _) = mapping
+                .await
+                .unwrap_or_else(|(_, err)| panic!("multi_key: {multi_key}: {err:?}"));
+
+            // The read is the batch's command 3.
+            let read_on_owner = pipelines
+                .get(owner_a)
+                .is_some_and(|node| node.command_indices.iter().any(|(index, ..)| *index == 3));
+            assert!(
+                !read_on_owner,
+                "multi_key: {multi_key}: the read of slot A went to its owner"
+            );
+        }
     }
 }
 
@@ -343,7 +418,11 @@ where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
     if let InternalSingleNodeRouting::SpecificNode(route) = routing {
-        let conn = core.conn_lock.read().connection_for_route(&route);
+        let conn = if follows_fallback(fallback_by_slot, &route) {
+            None
+        } else {
+            core.conn_lock.read().connection_for_route(&route)
+        };
         let (address, conn) = if let Some((address, conn)) = conn {
             (address, conn.await)
         } else {
@@ -414,9 +493,10 @@ where
 {
     // inner_index is used to keep track of the index of the sub-commands in the multi slot routing info vector.
     for (inner_index, (route, indices)) in slots.iter().enumerate() {
-        let conn = {
-            let lock = core.conn_lock.read();
-            lock.connection_for_route(route)
+        let conn = if follows_fallback(fallback_by_slot, route) {
+            None
+        } else {
+            core.conn_lock.read().connection_for_route(route)
         };
         // create the sub-command for the slot
         let new_cmd = Arc::new(command_for_multi_slot_indices(cmd.as_ref(), indices.iter()));
@@ -446,7 +526,16 @@ where
     Ok(())
 }
 
-/// Returns the node for a batch command whose slot has no connected owner.
+/// Whether an earlier command of the batch sent `route`'s slot to a fallback node, so a later
+/// command for the slot follows it there even if the owner has reconnected since, and the
+/// slot's commands keep their order. A batch that used no fallback node only checks that the
+/// map is empty.
+fn follows_fallback(fallback_by_slot: &HashMap<u16, String>, route: &Route) -> bool {
+    !fallback_by_slot.is_empty() && fallback_by_slot.contains_key(&route.slot())
+}
+
+/// Returns the node for a batch command whose slot has no connected owner, or whose slot an
+/// earlier command of the batch sent to a fallback node.
 ///
 /// As for a single command, the first such command for a slot waits for a reconnect to the owner
 /// that is in progress, then goes to a random node, whose MOVED reply updates the slot map. The
@@ -479,7 +568,9 @@ where
     )
     .await
     .map_err(|err| (OperationTarget::NotFound, err))?;
-    fallback_by_slot.insert(route.slot(), address.clone());
+    if by_key {
+        fallback_by_slot.insert(route.slot(), address.clone());
+    }
     Ok((address, conn))
 }
 
