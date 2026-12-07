@@ -449,7 +449,8 @@ describe("Auth tests", () => {
              * Verifies that the reconnect loop picks up the password set with non-immediate auth,
              * so the client reconnects and immediate auth succeeds.
              *
-             * **Note: This test is only supported for standalone mode*
+             * Standalone mode only: it covers the standalone reconnect loop. Cluster
+             * connections already use the stored password on every reconnect attempt.
              */
             it("test_update_connection_password_connection_lost_before_password_update", async () => {
                 await runTest(
@@ -613,7 +614,8 @@ describe("Auth tests", () => {
              * Verifies that the reconnect loop picks up the password set with non-immediate auth,
              * so the client reconnects and immediate auth succeeds.
              *
-             * **Note: This test is only supported for standalone mode*
+             * Standalone mode only: it covers the standalone reconnect loop. Cluster
+             * connections already use the stored password on every reconnect attempt.
              */
 
             it("test_update_connection_password_connection_lost_before_password_update_acl_user", async () => {
