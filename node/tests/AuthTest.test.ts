@@ -22,6 +22,7 @@ import {
     BaseClient as BaseClientClass,
     BaseClientConfiguration,
     AwsCredentials,
+    ConnectionError,
     GlideClient,
     GlideClusterClient,
     GlideCredentialProvider,
@@ -29,6 +30,7 @@ import {
     RequestError,
     ServiceType,
     IamAuthConfig,
+    TimeoutError,
 } from "../build-ts";
 import {
     assertConnected,
@@ -163,8 +165,16 @@ describe("Auth tests", () => {
                         true,
                     )) === "OK"
                 );
-            } catch {
-                return false;
+            } catch (error) {
+                // A node that is still reconnecting fails the call with one of these
+                if (
+                    error instanceof TimeoutError ||
+                    error instanceof ConnectionError
+                ) {
+                    return false;
+                }
+
+                throw error;
             }
         }, "Immediate auth did not succeed after reconnect");
     }
