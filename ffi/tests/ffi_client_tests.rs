@@ -97,10 +97,10 @@ impl Server {
     fn get_available_port() -> u16 {
         use std::hash::{BuildHasher, Hasher};
         // Each port is handed out once per process, from below Linux's ephemeral range
-        // (32768-60999). The check connects instead of binding: a test spawning a server at
-        // the same time inherits any socket this process has open until its exec, and the
-        // server on this port then fails to bind. The server binds IPv4 and IPv6 by default,
-        // so the check covers both loopback addresses.
+        // (32768-60999), so outgoing connections can't take it. The check connects instead of
+        // binding: a test spawning a server at the same time inherits any socket this process
+        // has open until its exec, and the server on this port then fails to bind. The server
+        // binds IPv4 and IPv6 by default, so the check covers both loopback addresses.
         static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
             std::sync::Mutex::new(std::collections::BTreeSet::new());
         let mut handed_out = HANDED_OUT.lock().unwrap();
