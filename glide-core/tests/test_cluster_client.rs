@@ -79,6 +79,82 @@ mod cluster_client_tests {
         });
     }
 
+    /// Verify that a multi-slot MGET returns each value at its key's position, with nil
+    /// for a missing key, whether its slots belong to one primary or to three.
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_mget_multi_slot_returns_values_in_key_order() {
+        use redis::cluster_topology::get_slot;
+
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+
+            // Slots below 5461 belong to the first primary of the shared three-primary
+            // test cluster.
+            let mut slots = std::collections::HashSet::new();
+            let mut same_primary_keys = Vec::new();
+            for key_index in 0.. {
+                let key = format!("mget-order-same-primary-{key_index}");
+                if get_slot(key.as_bytes()) < 5461 && slots.insert(get_slot(key.as_bytes())) {
+                    same_primary_keys.push(key);
+                }
+                if same_primary_keys.len() == 5 {
+                    break;
+                }
+            }
+            let three_primary_keys = ["{user1000}mget-order", "{foo}mget-order", "{zap}mget-order"]
+                .map(String::from)
+                .to_vec();
+
+            for keys in [same_primary_keys, three_primary_keys] {
+                let mut requested = keys.clone();
+                requested.push(keys[0].clone());
+                let mut expected = Vec::new();
+                for (key_index, key) in keys.iter().enumerate() {
+                    let mut del_cmd = redis::cmd("DEL");
+                    del_cmd.arg(key);
+                    test_basics
+                        .client
+                        .send_command(&mut del_cmd, None)
+                        .await
+                        .unwrap();
+                    if key_index == 2 {
+                        expected.push(Value::Nil);
+                        continue;
+                    }
+                    let value = format!("value-{key_index}");
+                    let mut set_cmd = redis::cmd("SET");
+                    set_cmd.arg(key).arg(&value);
+                    test_basics
+                        .client
+                        .send_command(&mut set_cmd, None)
+                        .await
+                        .unwrap();
+                    expected.push(Value::BulkString(value.into_bytes().into()));
+                }
+                expected.push(expected[0].clone());
+
+                let mut mget = redis::cmd("MGET");
+                for key in &requested {
+                    mget.arg(key);
+                }
+                assert_eq!(
+                    test_basics
+                        .client
+                        .send_command(&mut mget, None)
+                        .await
+                        .unwrap(),
+                    Value::Array(expected)
+                );
+            }
+        });
+    }
+
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_send_routing_to_all_primaries() {
