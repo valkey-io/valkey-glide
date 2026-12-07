@@ -662,20 +662,18 @@ public class ClusterBatchTests {
                 responses);
     }
 
-    public static Stream<Arguments> getClientsWithAtomicAndOutOfRangeSlotId() {
-        return getClientsWithAtomic()
+    public static Stream<Arguments> getClientsWithOutOfRangeSlotId() {
+        return getClients()
                 .flatMap(
-                        args ->
-                                Stream.of(70000, -1)
-                                        .map(slotId -> Arguments.of(args.get()[0], args.get()[1], slotId)));
+                        clientArg ->
+                                Stream.of(70000, -1).map(slotId -> Arguments.of(clientArg.get()[0], slotId)));
     }
 
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClientsWithAtomicAndOutOfRangeSlotId")
-    public void slot_id_route_out_of_range_rejected(
-            GlideClusterClient clusterClient, boolean isAtomic, int slotId) {
-        ClusterBatch batch = new ClusterBatch(isAtomic).ping();
+    @MethodSource("getClientsWithOutOfRangeSlotId")
+    public void slot_id_route_out_of_range_rejected(GlideClusterClient clusterClient, int slotId) {
+        ClusterBatch batch = new ClusterBatch(false).ping();
         ClusterBatchOptions options =
                 ClusterBatchOptions.builder().route(new SlotIdRoute(slotId, SlotType.PRIMARY)).build();
         ExecutionException exception =

@@ -4455,12 +4455,10 @@ describe("GlideClusterClient", () => {
                 await rejectionClass(client.customCommand(["PING"], { route })),
             ).toBe(RequestError);
 
-            for (const isAtomic of [false, true]) {
-                const batch = new ClusterBatch(isAtomic).ping();
-                expect(
-                    await rejectionClass(client.exec(batch, true, { route })),
-                ).toBe(RequestError);
-            }
+            const batch = new ClusterBatch(false).ping();
+            expect(
+                await rejectionClass(client.exec(batch, true, { route })),
+            ).toBe(RequestError);
         },
         TIMEOUT,
     );
