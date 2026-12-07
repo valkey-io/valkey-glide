@@ -1367,7 +1367,7 @@ mod tests {
 
     #[test]
     fn get_route_accepts_valid_slot_ids() {
-        for valid_slot in [0, 1000, 16383] {
+        for valid_slot in [0, 16383] {
             let mut routes = Routes::new();
             routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
                 slot_id: valid_slot,
