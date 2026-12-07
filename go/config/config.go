@@ -282,6 +282,7 @@ const (
 // When provided to a client configuration, this callback is invoked for each configured address
 // during connection establishment and during cluster topology refreshes. The callback receives
 // the configured host and port, and should return the actual host and port to use for the connection.
+// It is not called for an address with [NodeAddress.UnixSocketPath] set.
 //
 // Use cases:
 //   - Custom DNS resolution for service discovery
