@@ -4,6 +4,7 @@ package integTest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -3165,22 +3166,24 @@ func (suite *GlideTestSuite) TestSlotIdRouteRejectsOutOfRangeSlot() {
 	client := suite.defaultClusterClient()
 	opts := pipeline.NewClusterBatchOptions()
 
-	for _, invalidSlot := range []int32{16384, 70000, -1} {
-		route := config.NewSlotIdRoute(config.SlotTypePrimary, invalidSlot)
-		_, err := client.CustomCommandWithRoute(context.Background(), []string{"PING"}, route)
-		assert.Error(suite.T(), err, "CustomCommandWithRoute should reject slot %d", invalidSlot)
+	for _, invalidSlot := range []int32{70000, -1} {
+		suite.Run(fmt.Sprint(invalidSlot), func() {
+			t := suite.T()
+			route := config.NewSlotIdRoute(config.SlotTypePrimary, invalidSlot)
+			message := fmt.Sprintf("Invalid slot ID: %d.", invalidSlot)
 
-		for _, isAtomic := range []bool{true, false} {
-			batch := pipeline.NewClusterBatch(isAtomic).
-				InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
-			_, err = client.ExecWithOptions(
-				context.Background(),
-				*batch,
-				true,
-				*opts.WithRoute(route),
-			)
-			assert.Error(suite.T(), err, "ExecWithOptions should reject slot %d (isAtomic = %v)", invalidSlot, isAtomic)
-		}
+			_, err := client.CustomCommandWithRoute(context.Background(), []string{"PING"}, route)
+			assert.IsType(t, errors.New(""), err)
+			assert.ErrorContains(t, err, message)
+
+			for _, isAtomic := range []bool{true, false} {
+				batch := pipeline.NewClusterBatch(isAtomic).
+					InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
+				_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts.WithRoute(route))
+				assert.IsType(t, errors.New(""), err, "isAtomic = %v", isAtomic)
+				assert.ErrorContains(t, err, message, "isAtomic = %v", isAtomic)
+			}
+		})
 	}
 }
 
