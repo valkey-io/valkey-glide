@@ -618,7 +618,10 @@ class TestAuthCommands:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_update_connection_password_reconnection_with_immediate_auth_with_acl_user(
-        self, acl_glide_client: TGlideClient, management_client: TGlideClient
+        self,
+        acl_glide_client: TGlideClient,
+        management_client: TGlideClient,
+        cluster_mode: bool,
     ):
         """
         Test replacing connection password with immediate re-authentication.
@@ -627,6 +630,11 @@ class TestAuthCommands:
             with the correct password.
         2. The client remains operational after re-authentication
         """
+        reconnect_timeout = (
+            _CLUSTER_RECONNECT_TIMEOUT_SEC
+            if cluster_mode
+            else _STANDALONE_RECONNECT_TIMEOUT_SEC
+        )
         assert await delete_acl_username_and_password(management_client, USERNAME) == 1
         await set_new_acl_username_with_password(
             management_client, USERNAME, NEW_PASSWORD
@@ -654,7 +662,7 @@ class TestAuthCommands:
         await wait_for(
             _immediate_auth,
             "Client did not accept immediate-auth after reconnect",
-            timeout=_CLUSTER_RECONNECT_TIMEOUT_SEC,
+            timeout=reconnect_timeout,
         )
 
         # Verify client is authenticated
@@ -670,7 +678,7 @@ class TestAuthCommands:
         await wait_for(
             _set_succeeds,
             "Client did not serve commands after immediate-auth",
-            timeout=_CLUSTER_RECONNECT_TIMEOUT_SEC,
+            timeout=reconnect_timeout,
         )
         value = await acl_glide_client.get("test_key")
         assert value == b"test_value"
