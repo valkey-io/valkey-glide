@@ -1134,11 +1134,10 @@ mod tests {
     }
 
     #[test]
-    fn worker_threads_override_is_capped() {
-        let max = super::MAX_RUNTIME_WORKER_THREADS;
-        assert_eq!(resolve_worker_threads(Some(&max.to_string())), max);
-        assert_eq!(resolve_worker_threads(Some(&(max + 1).to_string())), max);
-        assert_eq!(resolve_worker_threads(Some(&usize::MAX.to_string())), max);
+    fn worker_threads_override_is_capped_at_64() {
+        assert_eq!(resolve_worker_threads(Some("64")), 64);
+        assert_eq!(resolve_worker_threads(Some("65")), 64);
+        assert_eq!(resolve_worker_threads(Some(&usize::MAX.to_string())), 64);
     }
 
     #[test]
