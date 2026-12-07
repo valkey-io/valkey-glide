@@ -5828,6 +5828,7 @@ pub(crate) mod shared_client_tests {
     #[cfg(feature = "proto")]
     #[rstest]
     #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_update_connection_password_during_reconnect_loop() {
         block_on_all(async {
             let (_server, mut admin_conn, proto_request) =
