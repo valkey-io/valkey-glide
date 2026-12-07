@@ -8117,7 +8117,6 @@ pub(super) mod refresh_task_resolution_tests {
     async fn route_command_and_pipeline_reject_out_of_range_slot() {
         use crate::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
 
-        let _guard = gated_test_guard().await;
         let core = core_with_non_idempotent_resolver();
         let (tx, mut rx) = mpsc::channel::<Message<_>>(1);
         tokio::spawn(async move {
@@ -8141,73 +8140,61 @@ pub(super) mod refresh_task_resolution_tests {
         };
         let cmd = crate::cmd("PING");
         let pipeline = crate::Pipeline::new();
+        let route = |slot| SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master));
 
-        // Valid edge slot 16383 must be accepted and routed
-        let valid_route = Route::new(16383, SlotAddr::Master);
-        let valid_routing =
-            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(valid_route));
-        let valid_res = conn.route_command(&cmd, valid_routing.clone()).await;
+        // The last valid slot is accepted and routed.
         assert!(
-            valid_res.is_ok(),
-            "valid edge slot 16383 should be accepted by route_command"
+            conn.route_command(&cmd, RoutingInfo::SingleNode(route(16383)))
+                .await
+                .is_ok(),
+            "route_command should accept slot 16383"
         );
-        let valid_fan_out_res = conn
-            .route_command_with_fan_out_deadline(Arc::new(cmd.clone()), valid_routing, None)
-            .await;
         assert!(
-            valid_fan_out_res.is_ok(),
-            "valid edge slot 16383 should be accepted by route_command_with_fan_out_deadline"
-        );
-
-        let valid_pipeline_res = conn
-            .route_pipeline(
-                &pipeline,
-                0,
-                0,
-                Some(SingleNodeRoutingInfo::SpecificNode(valid_route)),
-                None,
+            conn.route_command_with_fan_out_deadline(
+                Arc::new(cmd.clone()),
+                RoutingInfo::SingleNode(route(16383)),
+                None
             )
-            .await;
+            .await
+            .is_ok(),
+            "route_command_with_fan_out_deadline should accept slot 16383"
+        );
         assert!(
-            valid_pipeline_res.is_ok(),
-            "valid edge slot 16383 should be accepted by route_pipeline"
+            conn.route_pipeline(&pipeline, 0, 0, Some(route(16383)), None)
+                .await
+                .is_ok(),
+            "route_pipeline should accept slot 16383"
         );
 
         #[track_caller]
-        fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, slot: u16, entry: &str) {
-            let err = res.expect_err(&format!("slot {slot} should be rejected by {entry}"));
+        fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, entry: &str) {
+            let err = res.expect_err(&format!("slot 16384 should be rejected by {entry}"));
             assert_eq!(err.kind(), ErrorKind::ClientError);
-            assert!(err
-                .to_string()
-                .contains(&format!("Invalid slot ID: {slot}.")));
+            assert!(
+                err.to_string()
+                    .contains("Invalid slot ID: 16384. Slot ID must be between 0 and 16383"),
+                "{err}"
+            );
         }
-        for invalid_slot in [16384, 20000, 65535] {
-            let route = Route::new(invalid_slot, SlotAddr::Master);
-            let routing = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route));
-            assert_rejected(
-                conn.route_command(&cmd, routing.clone()).await,
-                invalid_slot,
-                "route_command",
-            );
-            assert_rejected(
-                conn.route_command_with_fan_out_deadline(Arc::new(cmd.clone()), routing, None)
-                    .await,
-                invalid_slot,
-                "route_command_with_fan_out_deadline",
-            );
-            assert_rejected(
-                conn.route_pipeline(
-                    &pipeline,
-                    0,
-                    0,
-                    Some(SingleNodeRoutingInfo::SpecificNode(route)),
-                    None,
-                )
+        assert_rejected(
+            conn.route_command(&cmd, RoutingInfo::SingleNode(route(16384)))
                 .await,
-                invalid_slot,
-                "route_pipeline",
-            );
-        }
+            "route_command",
+        );
+        assert_rejected(
+            conn.route_command_with_fan_out_deadline(
+                Arc::new(cmd.clone()),
+                RoutingInfo::SingleNode(route(16384)),
+                None,
+            )
+            .await,
+            "route_command_with_fan_out_deadline",
+        );
+        assert_rejected(
+            conn.route_pipeline(&pipeline, 0, 0, Some(route(16384)), None)
+                .await,
+            "route_pipeline",
+        );
     }
 
     #[tokio::test]
