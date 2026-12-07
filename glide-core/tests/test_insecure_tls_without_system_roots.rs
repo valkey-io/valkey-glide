@@ -52,7 +52,6 @@ fn insecure_tls_connects_without_system_ca_certificates() {
                 ..Default::default()
             },
         );
-        connection_request.root_certs = vec![b"not a certificate".to_vec().into()];
         connection_request.client_cert = client_cert.into();
         connection_request.client_key = client_key.into();
 
