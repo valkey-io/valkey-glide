@@ -6923,8 +6923,8 @@ impl From<&SlotType> for SlotAddr {
 /// * `route_type`, `slot_key` and `slot_type`, if route is a Slot key route;
 /// * `route_type`, `hostname` and `port`, if route is a Address route;
 ///
-/// A `slot_key` or `hostname` that is not valid UTF-8 fails the command or batch that uses the
-/// route with an error.
+/// A `slot_id` outside 0 to 16383, or a `slot_key` or `hostname` that is not valid UTF-8, fails
+/// the command or batch that uses the route with an error.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RouteInfo {
@@ -6952,8 +6952,8 @@ pub struct CmdInfo {
     ///   `Random` route may reuse a node another command in the batch already goes to.
     /// * A non-atomic batch on a standalone client ignores it, as it ignores a batch-level route.
     /// * The batch fails if the route is multi-node, if the batch is atomic, if the batch also has
-    ///   a batch-level route, or if the route's `slot_key` or `hostname` is not valid UTF-8 (use a
-    ///   `SlotId` route for a binary key).
+    ///   a batch-level route, if the route's `slot_id` is outside 0 to 16383, or if its `slot_key`
+    ///   or `hostname` is not valid UTF-8 (use a `SlotId` route for a binary key).
     /// * The whole batch also fails, whatever `raise_on_error` is, if the route selects no
     ///   connection, for example an address that isn't in the topology.
     /// * A `MOVED` or `ASK` reply to the command is followed like any other redirect, so the
@@ -7141,8 +7141,9 @@ unsafe fn ptr_to_str(ptr: *const c_char, field: &str) -> Result<String, String> 
 
 /// Convert route configuration to a corresponding object.
 ///
-/// Returns an error if the route's `slot_key` (for a `SlotKey` route) or `hostname` (for a
-/// `ByAddress` route) is not valid UTF-8.
+/// Returns an error if the route's `slot_id` (for a `SlotId` route) is outside 0 to 16383, or if
+/// its `slot_key` (for a `SlotKey` route) or `hostname` (for a `ByAddress` route) is not valid
+/// UTF-8.
 ///
 /// # Safety
 /// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`RouteInfo`] struct.
