@@ -4431,29 +4431,35 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
-    it.each([16384, 70000, -1, 2 ** 32, 1.5])(
-        "rejects invalid slot ID %p for command and batch",
-        async (invalidSlot) => {
+    it.each(
+        (["primarySlotId", "replicaSlotId"] as const).flatMap((type) =>
+            [16384, 70000, -1, 2 ** 32, 1.5].map((id) => ({ type, id })),
+        ),
+    )(
+        "rejects $type route to invalid slot ID $id for command and batch",
+        async (route) => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
                     cluster.getAddresses(),
                     ProtocolVersion.RESP3,
                 ),
             );
+            // The exact class: TimeoutError and others extend RequestError.
+            const rejectionClass = (request: Promise<unknown>) =>
+                request.then(
+                    () => undefined,
+                    (error: object) => error.constructor,
+                );
 
-            await expect(
-                client.customCommand(["PING"], {
-                    route: { type: "primarySlotId", id: invalidSlot },
-                }),
-            ).rejects.toThrow(RequestError);
+            expect(
+                await rejectionClass(client.customCommand(["PING"], { route })),
+            ).toBe(RequestError);
 
             for (const isAtomic of [false, true]) {
                 const batch = new ClusterBatch(isAtomic).ping();
-                await expect(
-                    client.exec(batch, true, {
-                        route: { type: "primarySlotId", id: invalidSlot },
-                    }),
-                ).rejects.toThrow(RequestError);
+                expect(
+                    await rejectionClass(client.exec(batch, true, { route })),
+                ).toBe(RequestError);
             }
         },
         TIMEOUT,
