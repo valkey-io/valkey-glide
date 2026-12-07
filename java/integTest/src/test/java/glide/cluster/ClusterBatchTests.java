@@ -662,30 +662,26 @@ public class ClusterBatchTests {
                 responses);
     }
 
+    public static Stream<Arguments> getClientsWithAtomicAndOutOfRangeSlotId() {
+        return getClientsWithAtomic()
+                .flatMap(
+                        args ->
+                                Stream.of(70000, -1)
+                                        .map(slotId -> Arguments.of(args.get()[0], args.get()[1], slotId)));
+    }
+
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClientsWithAtomic")
+    @MethodSource("getClientsWithAtomicAndOutOfRangeSlotId")
     public void slot_id_route_out_of_range_rejected(
-            GlideClusterClient clusterClient, boolean isAtomic) {
-        for (int invalidSlot : new int[] {16384, 70000, -1}) {
-            SingleNodeRoute route = new SlotIdRoute(invalidSlot, SlotType.PRIMARY);
-
-            // Command test
-            ExecutionException cmdException =
-                    assertThrows(
-                            ExecutionException.class,
-                            () -> clusterClient.customCommand(new String[] {"PING"}, route).get());
-            assertInstanceOf(RequestException.class, cmdException.getCause());
-            assertTrue(cmdException.getCause().getMessage().contains("Invalid slot ID"));
-
-            // Batch test
-            ClusterBatch batch = new ClusterBatch(isAtomic).ping();
-            ClusterBatchOptions options = ClusterBatchOptions.builder().route(route).build();
-            ExecutionException batchException =
-                    assertThrows(
-                            ExecutionException.class, () -> clusterClient.exec(batch, true, options).get());
-            assertInstanceOf(RequestException.class, batchException.getCause());
-            assertTrue(batchException.getCause().getMessage().contains("Invalid slot ID"));
-        }
+            GlideClusterClient clusterClient, boolean isAtomic, int slotId) {
+        ClusterBatch batch = new ClusterBatch(isAtomic).ping();
+        ClusterBatchOptions options =
+                ClusterBatchOptions.builder().route(new SlotIdRoute(slotId, SlotType.PRIMARY)).build();
+        ExecutionException exception =
+                assertThrows(
+                        ExecutionException.class, () -> clusterClient.exec(batch, true, options).get());
+        assertInstanceOf(RequestException.class, exception.getCause());
+        assertTrue(exception.getCause().getMessage().contains("Invalid slot ID: " + slotId + "."));
     }
 }

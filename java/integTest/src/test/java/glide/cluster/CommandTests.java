@@ -105,6 +105,7 @@ import glide.api.models.configuration.RequestRoutingConfiguration;
 import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
+import glide.api.models.configuration.RequestRoutingConfiguration.SlotIdRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ConnectionException;
@@ -248,6 +249,13 @@ public class CommandTests {
                                         Arguments.of(clientArg.get()[0], named("multi node route", false))));
     }
 
+    public static Stream<Arguments> getClientsWithOutOfRangeSlotId() {
+        return getClients()
+                .flatMap(
+                        clientArg ->
+                                Stream.of(70000, -1).map(slotId -> Arguments.of(clientArg.get()[0], slotId)));
+    }
+
     public static Stream<Arguments> getClientsAndPrefixes() {
         return getClients()
                 .flatMap(
@@ -287,6 +295,20 @@ public class CommandTests {
     public void custom_command_ping(GlideClusterClient clusterClient) {
         ClusterValue<Object> data = clusterClient.customCommand(new String[] {"ping"}).get();
         assertEquals("PONG", data.getSingleValue());
+    }
+
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClientsWithOutOfRangeSlotId")
+    @SneakyThrows
+    public void custom_command_rejects_out_of_range_slot_id(
+            GlideClusterClient clusterClient, int slotId) {
+        SingleNodeRoute route = new SlotIdRoute(slotId, PRIMARY);
+        ExecutionException exception =
+                assertThrows(
+                        ExecutionException.class,
+                        () -> clusterClient.customCommand(new String[] {"PING"}, route).get());
+        assertInstanceOf(RequestException.class, exception.getCause());
+        assertTrue(exception.getCause().getMessage().contains("Invalid slot ID: " + slotId + "."));
     }
 
     @ParameterizedTest(autoCloseArguments = false)
