@@ -99,7 +99,7 @@ impl Drop for Server {
 }
 
 /// Polls `ready` every 20 ms and panics if the server exits first or is not ready within 10 s.
-/// Nothing owns `child` yet, so a server that is still running is killed before the panic.
+/// A server still running is killed before the panic, since `Server` does not own `child` yet.
 fn wait_until_ready(child: &mut Child, what: &str, ready: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !ready() {
@@ -144,18 +144,19 @@ impl UnixSocketServer {
                 .args(["--requirepass", password])
                 .spawn()
         };
-        let mut process = run_server("valkey-server")
+        let process = run_server("valkey-server")
             .or_else(|_| run_server("redis-server"))
             .expect("Failed to start both valkey-server and redis-server");
-        // The server creates the socket file once it listens.
-        wait_until_ready(&mut process, &format!("listen on {socket_path:?}"), || {
-            socket_path.exists()
-        });
-        Self {
+        // Built before the wait, so a failed wait still removes the directory on drop.
+        let mut server = Self {
             process,
             dir,
             socket_path,
-        }
+        };
+        // The server creates the socket file once it listens.
+        let what = format!("listen on {:?}", server.socket_path);
+        wait_until_ready(&mut server.process, &what, || server.socket_path.exists());
+        server
     }
 }
 
