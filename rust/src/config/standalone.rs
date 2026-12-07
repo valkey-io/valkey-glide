@@ -9,7 +9,6 @@ use super::common::{
 };
 use glide_core::client::ConnectionRequest;
 use glide_core::client::NodeAddress as CoreNodeAddress;
-use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -118,8 +117,14 @@ impl GlideClientConfiguration {
     /// Does not support Valkey URLs (`valkey://`, `valkeys://` or `valkey+unix://`).
     // TODO #7031: Accept `valkey://` and `valkeys://` schemes.
     pub fn from_url(url: impl AsRef<str>) -> crate::ValkeyResult<Self> {
-        let url = check_unix_socket_url(url.as_ref())?;
-        let info = to_redis_connection_info(url)?;
+        // Parse once: the Unix socket checks and the connection info share the parsed URL.
+        let info = match redis::parse_redis_url(url.as_ref()) {
+            Some(parsed) => {
+                redis::IntoConnectionInfo::into_connection_info(check_unix_socket_url(parsed)?)
+                    .map_err(|e| crate::error::GlideError::Configuration(e.to_string()))?
+            }
+            None => to_redis_connection_info(url)?,
+        };
         let mut cfg = match info.addr {
             redis::ConnectionAddr::Unix(path) => Self::with_unix_socket(path),
             addr => {
@@ -166,12 +171,9 @@ impl GlideClientConfiguration {
 /// redis-rs ignores a Unix socket URL's userinfo, a `localhost` host, the fragment and unknown
 /// query keys, so reject the forms it would silently misread. It also form-decodes the query,
 /// turning `+` into a space, so return the URL with `+` percent-encoded to keep it literal.
-fn check_unix_socket_url(url: &str) -> crate::ValkeyResult<Cow<'_, str>> {
-    let Some(mut parsed) = redis::parse_redis_url(url) else {
-        return Ok(Cow::Borrowed(url));
-    };
+fn check_unix_socket_url(mut parsed: url::Url) -> crate::ValkeyResult<url::Url> {
     if !matches!(parsed.scheme(), "unix" | "redis+unix") {
-        return Ok(Cow::Borrowed(url));
+        return Ok(parsed);
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(crate::error::GlideError::Configuration(
@@ -198,12 +200,12 @@ fn check_unix_socket_url(url: &str) -> crate::ValkeyResult<Cow<'_, str>> {
                 .into(),
         ));
     }
-    match parsed.query().filter(|query| query.contains('+')) {
-        Some(query) => {
-            let query = query.replace('+', "%2B");
-            parsed.set_query(Some(&query));
-            Ok(Cow::Owned(parsed.into()))
-        }
-        None => Ok(Cow::Borrowed(url)),
+    if let Some(query) = parsed
+        .query()
+        .filter(|query| query.contains('+'))
+        .map(|query| query.replace('+', "%2B"))
+    {
+        parsed.set_query(Some(&query));
     }
+    Ok(parsed)
 }
