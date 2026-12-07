@@ -619,7 +619,8 @@ macro_rules! impl_common_config_builders {
 
             /// Set a client certificate + private key (both PEM) for **mutual TLS**.
             /// The server must be configured to require/verify client certificates.
-            /// Only meaningful together with [`TlsConfig::SecureTls`].
+            /// Needs TLS: with [`TlsConfig::NoTls`], connecting fails with
+            /// [`GlideError::Configuration`](crate::GlideError::Configuration).
             #[must_use]
             pub fn client_identity(
                 mut self,
