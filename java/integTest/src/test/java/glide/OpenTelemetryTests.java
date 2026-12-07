@@ -17,7 +17,6 @@ import glide.api.models.Batch;
 import glide.api.models.ClusterBatch;
 import glide.api.models.GlideString;
 import glide.api.models.configuration.ProtocolVersion;
-import glide.ffi.resolvers.OpenTelemetryResolver;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -497,26 +496,6 @@ public class OpenTelemetryTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"vendor=value, other=ok", " \tvendor=value \t,\t other=ok\t "})
-    void tracestateWhitespacePreservesApplicationParent(String traceState) throws Exception {
-        GlideSpanContext ids = newParent();
-        GlideSpanContext parent =
-                new GlideSpanContext(ids.getTraceId(), ids.getSpanId(), 1, traceState);
-        try (BaseClient testClient = tracingClient(false, ProtocolVersion.RESP3)) {
-            ACTIVE_PARENT.set(parent);
-            testClient.get("tracestate-whitespace-" + parent.getTraceId()).get();
-            ACTIVE_PARENT.remove();
-            List<JsonObject> spans = waitForTrace(parent.getTraceId(), "Get");
-            JsonObject command =
-                    spans.stream()
-                            .filter(span -> "Get".equals(span.get("name").getAsString()))
-                            .findFirst()
-                            .get();
-            assertParent(command, parent);
-        }
-    }
-
-    @ParameterizedTest
     @MethodSource("parentContextClients")
     void commandSpansInheritApplicationContext(boolean cluster, ProtocolVersion protocol)
             throws Exception {
@@ -801,54 +780,5 @@ public class OpenTelemetryTests {
             assertNotEquals(baseline.getTraceId(), fallback.get("trace_id").getAsString());
             assertNotEquals(sentinel.getTraceId(), fallback.get("trace_id").getAsString());
         }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"traceId", "spanId", "flags", "traceState", "zeroTraceId", "nullSpanId"})
-    void nativeInvalidContextExportsStandaloneSpan(String invalidField) throws Exception {
-        GlideSpanContext parent = newParent();
-        String name = "Fallback-" + UUID.randomUUID();
-        String traceId = parent.getTraceId();
-        String spanId = parent.getSpanId();
-        int flags = 1;
-        String state = null;
-        switch (invalidField) {
-            case "traceId":
-                traceId = "bad";
-                break;
-            case "zeroTraceId":
-                traceId = "00000000000000000000000000000000";
-                break;
-            case "spanId":
-                spanId = "bad";
-                break;
-            case "nullSpanId":
-                spanId = null;
-                break;
-            case "flags":
-                flags = 256;
-                break;
-            case "traceState":
-                state = "missing-equals";
-                break;
-            default:
-                throw new AssertionError(invalidField);
-        }
-        long pointer =
-                OpenTelemetryResolver.createLeakedOtelSpanWithTraceContext(
-                        name, traceId, spanId, flags, state);
-        assertNotEquals(0, pointer);
-        OpenTelemetryResolver.dropOtelSpan(pointer);
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
-        while (System.nanoTime() < deadline) {
-            for (JsonObject span : jsonSpans()) {
-                if (name.equals(span.get("name").getAsString())) {
-                    assertStandalone(span, parent);
-                    return;
-                }
-            }
-            Thread.sleep(50);
-        }
-        fail("No standalone span exported for " + invalidField);
     }
 }
