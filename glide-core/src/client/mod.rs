@@ -5075,6 +5075,29 @@ mod tests {
             get.command().as_deref(),
             &routing
         ));
+
+        let other_routings = [
+            RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
+                Some(ResponsePolicy::OneSucceeded),
+            )),
+            RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
+                None,
+            )),
+            RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::AllMasters,
+                Some(ResponsePolicy::CombineArrays),
+            )),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        ];
+        for other_routing in other_routings {
+            assert!(
+                !should_route_multislot_mget_as_pipeline(mget.command().as_deref(), &other_routing),
+                "{other_routing:?} must not be batched"
+            );
+        }
+        assert!(!should_route_multislot_mget_as_pipeline(None, &routing));
     }
 
     enum MockClusterCall {
