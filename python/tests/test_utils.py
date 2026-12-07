@@ -244,17 +244,21 @@ class TestGetStandaloneAddress:
     """
 
     def test_returns_first_standalone_node(self, monkeypatch):
-        node = SimpleNamespace(host="::1", port=7100, unix_socket_path=None)
+        nodes = [
+            SimpleNamespace(host="::1", port=7100, unix_socket_path="/tmp/p.sock"),
+            SimpleNamespace(host="::1", port=7101, unix_socket_path=None),
+        ]
         monkeypatch.setattr(
             pytest,
             "standalone_cluster",
-            SimpleNamespace(nodes_addr=[node]),
+            SimpleNamespace(nodes_addr=nodes),
             raising=False,
         )
 
         address = get_standalone_address()
 
         assert (address.host, address.port) == ("::1", 7100)
+        assert address.unix_socket_path == "/tmp/p.sock"
 
     def test_skips_when_only_cluster_is_set(self, monkeypatch):
         monkeypatch.delattr(pytest, "standalone_cluster", raising=False)
