@@ -597,7 +597,7 @@ public class OpenTelemetry {
      * Tracestate is parsed by the native OpenTelemetry implementation when creating the span.
      *
      * @return Context with validated IDs and flags, or null if absent, invalid, or the provider
-     *     failed. Tracestate validation occurs during native span creation.
+     *     failed
      */
     public static GlideSpanContext getParentSpanContext() {
         ParentSpanContextProvider provider = parentSpanContextProvider;
