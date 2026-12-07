@@ -388,7 +388,7 @@ public class StandaloneClientTests {
             deleteAclUser(adminClient, username);
             setNewAclUserPassword(adminClient, username, newPwd);
 
-            // Sleep to ensure password change in server and client reconnection
+            // Sleep so the client is disconnected and retrying with the old password
             Thread.sleep(2000);
 
             // Ensure client can still update the password with non-immediate auth (this doesn't require
