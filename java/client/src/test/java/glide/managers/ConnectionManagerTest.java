@@ -721,8 +721,12 @@ public class ConnectionManagerTest {
     static Stream<Arguments> unixSocketMisconfigurations() {
         return Stream.of(
                 Arguments.of(
-                        "TLS",
-                        GlideClientConfiguration.builder().address(socketAddress()).useTLS(true).build(),
+                        "TLS, checked before a later relative path",
+                        GlideClientConfiguration.builder()
+                                .address(socketAddress())
+                                .address(NodeAddress.builder().unixSocketPath("valkey.sock").build())
+                                .useTLS(true)
+                                .build(),
                         "TLS is not supported over Unix domain sockets"),
                 Arguments.of(
                         "mixed with TCP",

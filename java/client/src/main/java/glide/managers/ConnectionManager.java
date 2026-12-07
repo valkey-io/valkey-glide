@@ -788,9 +788,9 @@ public class ConnectionManager {
                 throw new ConfigurationError(
                         "Unix domain socket path \"" + address.getUnixSocketPath() + "\" must be absolute");
             }
-        }
-        if (configuration.isUseTLS()) {
-            throw new ConfigurationError("TLS is not supported over Unix domain sockets");
+            if (configuration.isUseTLS()) {
+                throw new ConfigurationError("TLS is not supported over Unix domain sockets");
+            }
         }
     }
 
