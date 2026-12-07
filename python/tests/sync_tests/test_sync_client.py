@@ -13634,6 +13634,7 @@ class TestSyncScripts:
 
         # Event to signal when a thread receives the inflight limit error
         max_reached = threading.Event()
+        errors: List[RequestError] = []
 
         def _blpop():
             try:
@@ -13641,6 +13642,7 @@ class TestSyncScripts:
                 # below, however long the other threads take to start.
                 test_client.blpop([key1], 0)
             except RequestError as e:
+                errors.append(e)
                 error_msg = str(e).lower()
                 if "maximum inflight requests" in error_msg:
                     max_reached.set()
@@ -13653,7 +13655,9 @@ class TestSyncScripts:
                 threads.append(thread)
 
             # Wait for the max inflight error to occur
-            assert max_reached.wait(timeout=10), "Expected inflight request limit error"
+            assert max_reached.wait(
+                timeout=10
+            ), f"Expected inflight request limit error, got {errors}"
         finally:
             # Push one element per request so every blocked thread returns, including
             # when the limit was never hit and all of them are blocked.
@@ -13661,6 +13665,8 @@ class TestSyncScripts:
             for thread in threads:
                 thread.join(timeout=10)
             test_client.close()
+        # Only request N + 1 fails: the other N each held a slot until the push.
+        assert len(errors) == 1, errors
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
