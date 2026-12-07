@@ -80,7 +80,8 @@ public class RequestRoutingConfiguration {
          * Create a route using a slot ID and a slot type.
          *
          * @param slotId Slot number. There are 16384 slots in a Valkey cluster, and each shard manages
-         *     a slot range. Unless the slot is known, it's better to route using {@link
+         *     a slot range. A slot ID outside 0 to 16383 fails the request with a {@link
+         *     RequestException}. Unless the slot is known, it's better to route using {@link
          *     SlotType#PRIMARY}.
          * @param slotType Defines the type of the node being addressed.
          */
