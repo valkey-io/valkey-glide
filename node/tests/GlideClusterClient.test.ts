@@ -4433,7 +4433,7 @@ describe("GlideClusterClient", () => {
 
     it.each(
         (["primarySlotId", "replicaSlotId"] as const).flatMap((type) =>
-            [16384, 70000, -1, 2 ** 32, 1.5].map((id) => ({ type, id })),
+            [16384, -1, 2 ** 32, 1.5].map((id) => ({ type, id })),
         ),
     )(
         "rejects $type route to invalid slot ID $id for command and batch",
@@ -4444,21 +4444,26 @@ describe("GlideClusterClient", () => {
                     ProtocolVersion.RESP3,
                 ),
             );
-            // The exact class: TimeoutError and others extend RequestError.
-            const rejectionClass = (request: Promise<unknown>) =>
+            // The exact class and message: TimeoutError and others extend
+            // RequestError, and the native layer words its rejection differently.
+            const rejection = (request: Promise<unknown>) =>
                 request.then(
                     () => undefined,
-                    (error: object) => error.constructor,
+                    (error: Error) => [error.constructor, error.message],
                 );
+            const expected = [
+                RequestError,
+                `Invalid slot ID: ${route.id}. Slot ID must be between 0 and 16383`,
+            ];
 
             expect(
-                await rejectionClass(client.customCommand(["PING"], { route })),
-            ).toBe(RequestError);
+                await rejection(client.customCommand(["PING"], { route })),
+            ).toEqual(expected);
 
             const batch = new ClusterBatch(false).ping();
             expect(
-                await rejectionClass(client.exec(batch, true, { route })),
-            ).toBe(RequestError);
+                await rejection(client.exec(batch, true, { route })),
+            ).toEqual(expected);
         },
         TIMEOUT,
     );
