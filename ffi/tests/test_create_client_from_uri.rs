@@ -27,7 +27,8 @@ impl Server {
         // Each port is handed out once per process, from below Linux's ephemeral range
         // (32768-60999). The check connects instead of binding: a test spawning a server at
         // the same time inherits any socket this process has open until its exec, and the
-        // server on this port then fails to bind.
+        // server on this port then fails to bind. The server binds IPv4 and IPv6 by default,
+        // so the check covers both loopback addresses.
         static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
             std::sync::Mutex::new(std::collections::BTreeSet::new());
         let mut handed_out = HANDED_OUT.lock().unwrap();
@@ -36,8 +37,8 @@ impl Server {
                 .build_hasher()
                 .finish();
             let port = 10000 + (random % 22768) as u16;
-            if handed_out.insert(port) && std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
-            {
+            let in_use = |host: &str| std::net::TcpStream::connect((host, port)).is_ok();
+            if handed_out.insert(port) && !in_use("127.0.0.1") && !in_use("::1") {
                 return port;
             }
         }
