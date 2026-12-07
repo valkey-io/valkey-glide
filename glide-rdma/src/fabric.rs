@@ -326,14 +326,18 @@ impl RdmaFabric {
     }
 
     /// Host memory registered as device memory through `FI_HMEM_SYSTEM`, so tests
-    /// drive the device path on providers without a GPU, whatever the fabric was
-    /// opened with.
+    /// drive the device path on providers without a GPU, such as tcp.
+    ///
+    /// Unlike [`Self::register_device_raw`], this does not need a fabric opened with
+    /// [`FabricConfig::with_device_memory`]: the memory is host memory, which needs no
+    /// `FI_HMEM`. Only in builds with the `tcp-dev` feature, for tests.
     ///
     /// # Safety
     ///
     /// As for [`Self::register_raw`].
-    #[cfg(test)]
-    pub(crate) unsafe fn register_system_as_device(
+    #[cfg(any(test, feature = "tcp-dev"))]
+    #[doc(hidden)]
+    pub unsafe fn register_system_as_device(
         &self,
         memory: NonNull<[u8]>,
         owner: impl Send + 'static,

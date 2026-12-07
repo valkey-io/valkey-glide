@@ -563,6 +563,53 @@ pub unsafe extern "C-unwind" fn register_rdma_cuda_region(
     Box::into_raw(Box::new(registration))
 }
 
+/// [`register_rdma_cuda_region`] for host memory registered as device memory, so
+/// tests drive the device path through the C API without a GPU, on the tcp
+/// provider. Not part of the C API: it is not exported, and exists only in builds
+/// with the `rdma-tcp-dev` feature.
+///
+/// # Safety
+///
+/// As [`register_rdma_region`], with a non-null client and memory.
+#[cfg(feature = "rdma-tcp-dev")]
+#[doc(hidden)]
+pub unsafe fn register_rdma_system_region_for_tests(
+    client_adapter_ptr: *const c_void,
+    memory: *mut u8,
+    length: usize,
+) -> *mut RdmaRegistration {
+    let adapter = unsafe { borrow_adapter(client_adapter_ptr) };
+    let released = Arc::new(AtomicBool::new(false));
+    let owner = ForeignOwner {
+        released: released.clone(),
+    };
+    let memory = std::ptr::NonNull::slice_from_raw_parts(
+        std::ptr::NonNull::new(memory).expect("a test registers real memory"),
+        length,
+    );
+    // SAFETY: the caller upholds `register_rdma_region`'s contract.
+    let registered = unsafe {
+        adapter
+            .core
+            .client
+            .register_rdma_system_region_raw(memory, owner)
+    };
+    let registration = match registered {
+        Ok(buffer) => RdmaRegistration {
+            error_message: std::ptr::null(),
+            region: Box::into_raw(Box::new(RdmaRegion::new(
+                RegionBuffer::Device(buffer),
+                released,
+            ))),
+        },
+        Err(err) => RdmaRegistration {
+            error_message: into_c_string(errors::error_message(&err)),
+            region: std::ptr::null_mut(),
+        },
+    };
+    Box::into_raw(Box::new(registration))
+}
+
 /// Register host memory, or with `device` CUDA memory.
 fn register_region(
     client_adapter_ptr: *const c_void,
