@@ -1358,8 +1358,10 @@ mod tests {
                 ..Default::default()
             }));
             let res = get_route(Some(Box::new(routes)), None);
+            let expected =
+                format!("Invalid slot ID: {invalid_slot}. Slot ID must be between 0 and 16383");
             assert!(
-                matches!(res, Err(ClientUsageError::User(_))),
+                matches!(&res, Err(ClientUsageError::User(message)) if *message == expected),
                 "slot {invalid_slot} should be rejected as user error, got {res:?}"
             );
         }
