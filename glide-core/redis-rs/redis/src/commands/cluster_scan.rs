@@ -924,6 +924,17 @@ mod tests {
     }
 
     #[test]
+    fn next_slot_steps_over_fully_scanned_words() {
+        // After the first of three primaries finishes, slots 0 to 5460 are scanned.
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in 0..=5460 {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+
+        assert_eq!(next_slot(&scanned_slots_map, 0), 5461);
+    }
+
+    #[test]
     fn skipping_non_covered_slots_only_searches_forward() {
         use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
 
