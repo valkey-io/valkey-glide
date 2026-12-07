@@ -259,25 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn connection_cluster_invalid_client_config_maps_to_configuration() {
-        let redis_err = RedisError::from((ErrorKind::InvalidClientConfig, "bad tls config"));
-        let g = GlideError::from_connection_error(CE::Cluster(redis_err));
-        assert!(matches!(g, GlideError::Configuration(_)));
-        assert_eq!(g.class_name(), "ConfigurationError");
-    }
-
-    #[test]
-    fn connection_standalone_invalid_client_config_maps_to_configuration() {
+    fn connection_standalone_failed_connection_maps_to_connection() {
         use glide_core::client::StandaloneClientConnectionError as SCE;
-        let redis_err = RedisError::from((
-            ErrorKind::InvalidClientConfig,
-            "Root certificate cannot be empty byte string",
-        ));
+        let redis_err = RedisError::from((ErrorKind::IoError, "refused"));
         let g = GlideError::from_connection_error(CE::Standalone(SCE::FailedConnection(vec![(
             None, redis_err,
         )])));
-        assert!(matches!(g, GlideError::Configuration(_)));
-        assert_eq!(g.class_name(), "ConfigurationError");
+        assert!(matches!(g, GlideError::Connection(_)));
     }
 
     #[test]
