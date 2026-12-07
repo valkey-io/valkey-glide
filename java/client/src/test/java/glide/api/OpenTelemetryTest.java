@@ -7,11 +7,13 @@ import static org.mockito.Mockito.*;
 import glide.api.OpenTelemetry.GlideSpanContext;
 import glide.api.OpenTelemetry.OpenTelemetryConfig;
 import glide.api.logging.Logger;
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -52,6 +54,17 @@ public class OpenTelemetryTest {
                     throw new IllegalStateException("test");
                 });
         assertNull(OpenTelemetry.getParentSpanContext());
+    }
+
+    @Test
+    void checkedProviderExceptionsFallBack() {
+        OpenTelemetry.setParentSpanContextProvider(OpenTelemetryTest::throwCheckedException);
+        assertNull(OpenTelemetry.getParentSpanContext());
+    }
+
+    @SneakyThrows
+    private static GlideSpanContext throwCheckedException() {
+        throw new IOException("test");
     }
 
     @Test

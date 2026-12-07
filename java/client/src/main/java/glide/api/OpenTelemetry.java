@@ -576,7 +576,7 @@ public class OpenTelemetry {
      * <p>The provider runs synchronously on the submitting thread, once per sampled command or batch
      * (at batch execution, not construction). Keep it lightweight and thread-safe: avoid I/O or
      * expensive computation. Applications must propagate their own context across executor threads.
-     * Returning null or throwing a RuntimeException falls back to a standalone span. Java provider
+     * Returning null or throwing an exception falls back to a standalone span. Java provider
      * failures and invalid IDs/flags produce at most one warning per registration; repeated native
      * context-validation warnings are rate-limited.
      *
@@ -605,7 +605,7 @@ public class OpenTelemetry {
         GlideSpanContext context;
         try {
             context = provider.supplier.get();
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
             provider.warnOnce("Parent span context provider failed; falling back to a standalone span");
             return null;
         }
