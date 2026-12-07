@@ -87,8 +87,10 @@ public final class InlineGuard {
      * unusable, so upgrade only if such values ever need to match.
      */
     static int workerThreads(String v) {
-        if (v == null || v.startsWith("-")) {
-            return DEFAULT_CONTINUATION_THREADS; // usize::from_str rejects a '-' sign, even "-0"
+        // usize::from_str takes an optional '+' and ASCII digits only. Integer.parseInt also takes a
+        // '-' sign (even "-0") and non-ASCII digits such as U+0661, so check the characters first.
+        if (v == null || !v.matches("\\+?[0-9]+")) {
+            return DEFAULT_CONTINUATION_THREADS;
         }
         try {
             return Math.max(1, Integer.parseInt(v));
@@ -196,8 +198,17 @@ public final class InlineGuard {
         public T get(long timeout, TimeUnit unit)
                 throws InterruptedException, ExecutionException, TimeoutException {
             long nanos = unit.toNanos(timeout);
-            // A nonpositive timeout polls, as on a plain future: awaitDone(0) would wait untimed.
-            if (nanos <= 0 ? !isDone() : !awaitDone(nanos)) {
+            if (nanos > 0) {
+                if (!awaitDone(nanos)) {
+                    throw new TimeoutException();
+                }
+            } else if (!isDone()) {
+                // A nonpositive timeout polls (awaitDone(0) would wait untimed). As on a plain
+                // future, a pending poll by an interrupted thread throws InterruptedException and
+                // clears the flag.
+                if (Thread.interrupted()) {
+                    throw new InterruptedException();
+                }
                 throw new TimeoutException();
             }
             return super.get();
@@ -263,9 +274,9 @@ public final class InlineGuard {
                         if (rem <= 0) {
                             return false;
                         }
-                        LockSupport.parkNanos(this, Math.min(rem, BACKSTOP_NANOS));
+                        LockSupport.parkNanos(this, Math.min(rem, backstopNanos()));
                     } else {
-                        LockSupport.parkNanos(this, BACKSTOP_NANOS);
+                        LockSupport.parkNanos(this, backstopNanos());
                     }
                 }
                 return true;
@@ -277,6 +288,15 @@ public final class InlineGuard {
                 }
                 WAITERS.decrementAndGet(this);
             }
+        }
+
+        /**
+         * Longest single park in {@link #awaitDone(long)}. A test seam, like the class not being final:
+         * InlineGuardTest returns seconds here, so that only {@link #wakeWaiters()} can wake a blocked
+         * waiter within its bounds.
+         */
+        long backstopNanos() {
+            return BACKSTOP_NANOS;
         }
 
         private ConcurrentLinkedQueue<Thread> parkedQueue() {

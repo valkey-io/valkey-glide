@@ -10,6 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -66,10 +68,21 @@ public class InlineGuardTest {
         assertNotSame(Thread.currentThread(), ran.get());
     }
 
+    /**
+     * A guard whose blocked waiters re-check isDone() only every 30 s, so that the wake tests below
+     * pass only if a completion unparks the waiter (wakeWaiters()), not through the 10 ms backstop.
+     */
+    private static final class SlowBackstop extends InlineGuard.Guarded<String> {
+        @Override
+        long backstopNanos() {
+            return TimeUnit.SECONDS.toNanos(30);
+        }
+    }
+
     @Test
     void blockedWaiter_isWokenAndCompletedInPlace() throws Exception {
         requireHook();
-        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
+        InlineGuard.Guarded<String> g = new SlowBackstop();
         AtomicReference<String> got = new AtomicReference<>();
         Thread waiter =
                 new Thread(
@@ -242,6 +255,9 @@ public class InlineGuardTest {
         assertEquals(2, InlineGuard.workerThreads("-1"));
         assertEquals(2, InlineGuard.workerThreads("-0"));
         assertEquals(2, InlineGuard.workerThreads("two"));
+        assertEquals(2, InlineGuard.workerThreads("+"));
+        assertEquals(2, InlineGuard.workerThreads("\u0661")); // ARABIC-INDIC DIGIT ONE
+        assertEquals(2, InlineGuard.workerThreads("\uff13")); // FULLWIDTH DIGIT THREE
     }
 
     /** get() with a zero or negative timeout polls: it never blocks, as on a plain future. */
@@ -259,6 +275,63 @@ public class InlineGuardTest {
         waitUntilDone(g);
         assertEquals("v", g.get(0L, TimeUnit.MILLISECONDS));
         assertEquals("v", g.get(-1L, TimeUnit.MILLISECONDS));
+    }
+
+    /**
+     * get(timeout, unit) matches a plain CompletableFuture for every combination of a pending or
+     * completed future, an interrupted or uninterrupted caller, and a timeout of -1, 0 or 20 ms: the
+     * same value or exception, and the same interrupt flag afterwards.
+     */
+    @Test
+    @Timeout(10)
+    void timedGet_handlesInterruptLikeCompletableFuture() throws Exception {
+        List<String> differ = new ArrayList<>();
+        int cases = 0;
+        for (boolean done : new boolean[] {false, true}) {
+            for (boolean interrupted : new boolean[] {false, true}) {
+                for (long timeout : new long[] {-1L, 0L, 20L}) {
+                    InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
+                    CompletableFuture<String> plain = new CompletableFuture<>();
+                    if (done) {
+                        g.deliver("v", null);
+                        waitUntilDone(g);
+                        plain.complete("v");
+                    }
+                    String want = timedGetOutcome(plain, interrupted, timeout);
+                    String got = timedGetOutcome(g, interrupted, timeout);
+                    cases++;
+                    if (!want.equals(got)) {
+                        differ.add(
+                                (done ? "done" : "pending")
+                                        + (interrupted ? ", interrupted" : "")
+                                        + ", timeout "
+                                        + timeout
+                                        + ": CompletableFuture "
+                                        + want
+                                        + ", guard "
+                                        + got);
+                    }
+                }
+            }
+        }
+        assertEquals(12, cases);
+        assertTrue(differ.isEmpty(), differ.size() + " of 12 cases differ: " + differ);
+    }
+
+    /** Calls f.get(timeout, ms), optionally interrupted first; reports the result and the flag. */
+    private static String timedGetOutcome(
+            CompletableFuture<String> f, boolean interrupted, long timeout) {
+        Thread.interrupted();
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        String outcome;
+        try {
+            outcome = "value " + f.get(timeout, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            outcome = e.getClass().getSimpleName();
+        }
+        return outcome + ", flag " + Thread.interrupted();
     }
 
     private static void waitUntilDone(CompletableFuture<?> f) throws InterruptedException {
@@ -387,7 +460,7 @@ public class InlineGuardTest {
     /** A waiter blocked in get() wakes at once when another thread cancels the future. */
     @Test
     void blockedGet_wakesOnCancelFromAnotherThread() throws Exception {
-        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
+        InlineGuard.Guarded<String> g = new SlowBackstop();
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         Thread waiter = blockedGetter(g, thrown);
         Thread other = new Thread(() -> g.cancel(true));
@@ -400,7 +473,7 @@ public class InlineGuardTest {
     /** A waiter blocked in get() wakes at once when another thread fails the future. */
     @Test
     void blockedGet_wakesOnCompleteExceptionallyFromAnotherThread() throws Exception {
-        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
+        InlineGuard.Guarded<String> g = new SlowBackstop();
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         Thread waiter = blockedGetter(g, thrown);
         RuntimeException boom = new RuntimeException("boom");
@@ -416,7 +489,7 @@ public class InlineGuardTest {
     @Test
     void blockedGet_wakesOnOrTimeout() throws Exception {
         requireHook();
-        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
+        InlineGuard.Guarded<String> g = new SlowBackstop();
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         Thread waiter = blockedGetter(g, thrown);
         // orTimeout is Java 9 API; the client compiles against the Java 8 API, hence reflection.
