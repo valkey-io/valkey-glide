@@ -159,7 +159,7 @@ fn reject_out_of_range_slot(route: &SingleNodeRoutingInfo) -> RedisResult<()> {
         {
             Err(RedisError::from((
                 ErrorKind::ClientError,
-                "Invalid slot ID",
+                "Invalid route",
                 format!(
                     "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
                     route.slot()

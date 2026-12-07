@@ -6324,7 +6324,7 @@ fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<RoutingInfo
                 _ => {
                     return Err(RedisError::from((
                         ErrorKind::ClientError,
-                        "Invalid slot ID",
+                        "Invalid route",
                         format!(
                             "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
                             slot_id_route.slot_id
