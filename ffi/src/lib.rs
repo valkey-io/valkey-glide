@@ -7418,6 +7418,32 @@ mod tests_create_pipeline_routes {
     }
 
     #[test]
+    fn out_of_range_slot_ids_are_rejected() {
+        use glide_core::command_request::{SlotIdRoute, routes::Value};
+
+        for slot_id in [-1, 16384, 70000] {
+            let message =
+                format!("Invalid slot ID: {slot_id}. Slot ID must be between 0 and 16383");
+            let route = RouteInfo {
+                slot_id,
+                ..route_info(RouteType::SlotId)
+            };
+            let err = pipeline_with_route(Some(&route)).expect_err("out-of-range C route");
+            assert!(err.contains(&message), "{err}");
+
+            let mut routes = Routes::new();
+            routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
+                slot_id,
+                slot_type: protobuf::EnumOrUnknown::new(SlotTypes::Primary),
+                ..Default::default()
+            }));
+            let err = get_route(routes, None).expect_err("out-of-range protobuf route");
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(err.to_string().contains(&message), "{err}");
+        }
+    }
+
+    #[test]
     fn non_utf8_route_strings_are_rejected_without_panicking() {
         let bad = CString::new(vec![0xff, 0xfe]).unwrap();
         for route in [
