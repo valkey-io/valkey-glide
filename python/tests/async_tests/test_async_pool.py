@@ -767,7 +767,7 @@ class TestPoolPubsubRejection:
     async def test_pool_rejects_pubsub_config(self):
         """Pool creation with pubsub subscriptions raises ValueError."""
         config = GlideClientConfiguration(
-            addresses=[_get_standalone_address()],
+            addresses=[NodeAddress()],
             request_timeout=5000,
             pubsub_subscriptions=GlideClientConfiguration.PubSubSubscriptions(
                 callback=None,
