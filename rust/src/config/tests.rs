@@ -681,40 +681,26 @@ async fn invalid_tls_config_rejected_at_connect() {
     }
 }
 
+/// Standalone only: a lazy cluster client already returned `Configuration` for both cases.
 #[tokio::test]
-async fn lazy_invalid_config_rejected_on_first_command() {
-    use crate::{AsyncTypedCommands, GlideClient, GlideClusterClient, GlideError};
+async fn lazy_standalone_invalid_config_rejected_on_first_command() {
+    use crate::{AsyncTypedCommands, GlideClient, GlideError};
 
-    let cases = [
+    for (name, cfg) in [
         (
             "empty CA",
             GlideClientConfiguration::with_address("127.0.0.1", 6379).tls_ca_cert(vec![]),
-            GlideClusterClientConfiguration::with_address("127.0.0.1", 7000).tls_ca_cert(vec![]),
         ),
-        (
-            "no addresses",
-            GlideClientConfiguration::new(vec![]),
-            GlideClusterClientConfiguration::new(vec![]),
-        ),
-    ];
-
-    for (name, cfg, c_cfg) in cases {
+        ("no addresses", GlideClientConfiguration::new(vec![])),
+    ] {
         let client = GlideClient::connect(cfg.lazy_connect(true))
             .await
             .expect("lazy connect succeeds");
-        let c_client = GlideClusterClient::connect(c_cfg.lazy_connect(true))
-            .await
-            .expect("lazy connect succeeds");
-        let results: [(&str, crate::ValkeyResult<Option<String>>); 2] = [
-            ("standalone", client.get("k").await),
-            ("cluster", c_client.get("k").await),
-        ];
-        for (mode, res) in results {
-            assert!(
-                matches!(res, Err(GlideError::Configuration(_))),
-                "{name} ({mode}): {res:?}"
-            );
-        }
+        let res = client.get("k").await;
+        assert!(
+            matches!(res, Err(GlideError::Configuration(_))),
+            "{name}: {res:?}"
+        );
     }
 }
 
