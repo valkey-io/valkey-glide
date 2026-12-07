@@ -2590,6 +2590,8 @@ def get_standalone_address() -> NodeAddress:
         addr = cluster.nodes_addr[0]
         return NodeAddress(addr.host, addr.port, unix_socket_path=addr.unix_socket_path)
     except (AttributeError, IndexError):
+        if hasattr(pytest, "valkey_cluster"):
+            pytest.skip("No standalone endpoints available")
         return NodeAddress("localhost", 6379)
 
 
