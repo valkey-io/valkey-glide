@@ -1216,6 +1216,13 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
             | b"HEXISTS"
             | b"HGET"
             | b"HGETALL"
+            // Hash field-expiration reads (Valkey 8.1): they only inspect
+            // per-field TTL metadata, so they are safe for read-only clients
+            // and for replica routing, like the HGET family above.
+            | b"HEXPIRETIME"
+            | b"HPEXPIRETIME"
+            | b"HPTTL"
+            | b"HTTL"
             | b"HKEYS"
             | b"HLEN"
             | b"HMGET"

@@ -273,19 +273,60 @@ pub async fn execute_scope_command(
     for arg in args {
         cmd.arg(arg.as_slice());
     }
-    // Before any state tracking, so a rejected command leaves the scope untouched.
-    if let Some(c) = client {
-        c.reject_write_in_read_only(&cmd)?;
-    }
-
     let mut conn = entry.lock().await;
+
+    // Captured before the gate below and before the update under it, which
+    // clears multi_active on the very command that closes the transaction
+    // (EXEC/DISCARD); the post-update state would attempt AUTH while the server
+    // is still in the old mode.
+    let multi_active_before_command = conn.state.multi_active;
+
+    // Read-only gate (before any state tracking, so a rejected command leaves
+    // the scope untouched — see PR #7761).
+    //
+    // Transaction-control commands (WATCH/MULTI/EXEC/DISCARD/UNWATCH) carry no
+    // data; whether a transaction is safe to run depends on the commands
+    // queued between MULTI and EXEC, each of which is still gated individually
+    // below. They also cannot simply be added to `is_readonly_cmd`: that list
+    // is also the replica-routing predicate, and marking EXEC read-only would
+    // route transactions to replicas. So they are exempted here, in the scope
+    // path only (#7703 follow-up: read-only scopes must be able to run
+    // transactions of reads).
+    //
+    // A write rejected while a MULTI is open must not leave a half-queued
+    // transaction that a later EXEC would commit (the server's queue lacks
+    // the rejected command, so EXEC commits the rest instead of EXECABORTing).
+    // The cross-slot check below lets queued commands through for exactly that
+    // reason, but a write can never be sent, read-only or not: DISCARD the
+    // transaction before failing, so the scope is left clean and a subsequent
+    // EXEC gets "no MULTI" from the server instead of committing a partial
+    // queue.
+    if let Some(c) = client {
+        let is_transaction_control = matches!(
+            cmd_name.as_bytes(),
+            b"WATCH" | b"MULTI" | b"EXEC" | b"DISCARD" | b"UNWATCH"
+        );
+        if !is_transaction_control {
+            if let Err(e) = c.reject_write_in_read_only(&cmd) {
+                if multi_active_before_command {
+                    let mut discard = Cmd::new();
+                    discard.arg("DISCARD");
+                    // Best-effort: the failure is the rejected write, not the
+                    // discard; update the tracked state either way so release
+                    // does not attempt AUTH/DISCARD against a closed server
+                    // transaction.
+                    let _ = conn.connection.send_packed_command(&discard).await;
+                    update_state_for_command(&mut conn.state, "DISCARD", &[]);
+                }
+                return Err(e);
+            }
+        }
+    }
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    // Captured before the update below, which clears multi_active on the very
-    // command that closes the transaction (EXEC/DISCARD); the post-update state
-    // would attempt AUTH while the server is still in the old mode.
-    let multi_active_before_command = conn.state.multi_active;
+    // (multi_active_before_command is captured above, before the read-only
+    // gate: the gate's auto-DISCARD may have already cleared it.)
     let subscribed_before_command = conn.state.has_subscriptions();
     update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
 
