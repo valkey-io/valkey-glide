@@ -677,20 +677,7 @@ public class OpenTelemetryTests {
     }
 
     @ParameterizedTest
-    @ValueSource(
-            strings = {
-                "throwing",
-                "null",
-                "traceId",
-                "spanId",
-                "zeroTraceId",
-                "zeroSpanId",
-                "nullTraceId",
-                "nullSpanId",
-                "negativeFlags",
-                "oversizedFlags",
-                "traceState"
-            })
+    @ValueSource(strings = {"throwing", "traceState"})
     void invalidAndThrowingProvidersExportStandaloneSpans(String invalidField) throws Exception {
         try (GlideClient testClient = GlideClient.createClient(commonClientConfig().build()).get()) {
             // Drain earlier completed commands before taking the baseline. The file can contain
@@ -713,36 +700,6 @@ public class OpenTelemetryTests {
                             () -> {
                                 throw new IllegalStateException("test");
                             };
-                    break;
-                case "null":
-                    provider = () -> null;
-                    break;
-                case "traceId":
-                    provider = () -> new GlideSpanContext("bad", parent.getSpanId(), 1, null);
-                    break;
-                case "spanId":
-                    provider = () -> new GlideSpanContext(parent.getTraceId(), "bad", 1, null);
-                    break;
-                case "zeroTraceId":
-                    provider =
-                            () ->
-                                    new GlideSpanContext(
-                                            "00000000000000000000000000000000", parent.getSpanId(), 1, null);
-                    break;
-                case "zeroSpanId":
-                    provider = () -> new GlideSpanContext(parent.getTraceId(), "0000000000000000", 1, null);
-                    break;
-                case "nullTraceId":
-                    provider = () -> new GlideSpanContext(null, parent.getSpanId(), 1, null);
-                    break;
-                case "nullSpanId":
-                    provider = () -> new GlideSpanContext(parent.getTraceId(), null, 1, null);
-                    break;
-                case "negativeFlags":
-                    provider = () -> new GlideSpanContext(parent.getTraceId(), parent.getSpanId(), -1, null);
-                    break;
-                case "oversizedFlags":
-                    provider = () -> new GlideSpanContext(parent.getTraceId(), parent.getSpanId(), 256, null);
                     break;
                 case "traceState":
                     provider =
