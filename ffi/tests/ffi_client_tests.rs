@@ -1296,12 +1296,16 @@ fn one_runtime_worker() -> bool {
 
 /// With the `submission_order` option on, commands that an async client is given without waiting
 /// for their replies are applied in the order they were submitted. The order is asserted with one
-/// runtime worker (the default); with more, the test checks that every command was applied once
-/// and reports how many keys were reordered.
+/// runtime worker (the default) and at most `WINDOW` commands outstanding, so that no command
+/// waits for room in its node connection's request queue (50 requests), where a later command can
+/// overtake it. With more workers, the test sends the whole burst at once, checks that every
+/// command was applied once and reports how many keys were reordered.
 #[test]
 fn test_async_client_applies_unawaited_commands_in_submission_order() {
     const KEYS: usize = 4;
     const COMMANDS: usize = 1000;
+    const WINDOW: usize = 25;
+    let order_expected = one_runtime_worker();
     let server = Server::new();
     let mut request = ConnectionRequest::parse_from_bytes(&create_connection_request(server.port))
         .expect("parse the request");
@@ -1317,7 +1321,15 @@ fn test_async_client_applies_unawaited_commands_in_submission_order() {
         let response = create_client(request.as_ptr(), request.len(), client_type, None, None, 0);
         assert!(!response.is_null() && (*response).connection_error_message.is_null());
         let client = (*response).conn_ptr;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         for i in 0..COMMANDS {
+            while order_expected && i - ORDER_TEST_REPLIES.load(Ordering::SeqCst) >= WINDOW {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "not every request was answered"
+                );
+                std::thread::yield_now();
+            }
             let key = &keys[i % KEYS];
             let value = i.to_string();
             let args = [key.as_ptr() as usize, value.as_ptr() as usize];
@@ -1338,7 +1350,6 @@ fn test_async_client_applies_unawaited_commands_in_submission_order() {
                 "an async client answers through its callbacks"
             );
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while ORDER_TEST_REPLIES.load(Ordering::SeqCst) < COMMANDS {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1350,7 +1361,6 @@ fn test_async_client_applies_unawaited_commands_in_submission_order() {
         free_connection_response(response as *mut ConnectionResponse);
     }
     assert_eq!(ORDER_TEST_FAILURES.load(Ordering::SeqCst), 0);
-    let order_expected = one_runtime_worker();
     let mut out_of_order = 0;
     for (k, key) in keys.iter().enumerate() {
         let sent: Vec<usize> = (k..COMMANDS).step_by(KEYS).collect();

@@ -287,23 +287,32 @@ class TestGlideClients:
 
     @pytest.mark.parametrize("cluster_mode", [False])
     async def test_submission_order_applies_unawaited_commands_in_order(
-        self, cluster_mode: bool, anyio_backend_name: str
+        self, request, cluster_mode: bool, anyio_backend_name: str, monkeypatch
     ):
-        """With submission_order=True, commands submitted without awaiting are applied in order."""
+        """With submission_order=True, commands submitted without awaiting are applied in order.
+
+        The order is kept with one runtime worker, and while no command waits for room in its
+        connection's request queue (50 requests). So the client gets one worker, and the commands
+        go in windows of 25, each submitted without awaiting and awaited before the next window.
+        """
         if anyio_backend_name == "trio":
             pytest.skip("trio starts the tasks of a task group in any order")
-        client = await GlideClient.create(
-            GlideClientConfiguration(
-                addresses=pytest.standalone_cluster.nodes_addr,  # type: ignore
-                advanced_config=AdvancedGlideClientConfiguration(submission_order=True),
-            )
-        )
-        keys = [get_random_string(10) for _ in range(8)]
+        from tests.utils.utils import create_client_config
+
+        # Read when the client is created; monkeypatch restores it after the test.
+        monkeypatch.setenv("GLIDE_TOKIO_WORKER_THREADS", "1")
+        config = create_client_config(request, cluster_mode=False)
+        assert config.advanced_config is not None
+        config.advanced_config.submission_order = True
+        client = await GlideClient.create(config)
+        keys = [get_random_string(10) for _ in range(4)]
         commands = 2000
+        window = 25
         try:
-            async with anyio.create_task_group() as tg:
-                for i in range(commands):
-                    tg.start_soon(client.rpush, keys[i % len(keys)], [str(i)])
+            for start in range(0, commands, window):
+                async with anyio.create_task_group() as tg:
+                    for i in range(start, min(start + window, commands)):
+                        tg.start_soon(client.rpush, keys[i % len(keys)], [str(i)])
             for k, key in enumerate(keys):
                 sent = [str(i).encode() for i in range(k, commands, len(keys))]
                 assert await client.lrange(key, 0, -1) == sent
