@@ -940,7 +940,8 @@ mod tests {
 
         // The core's slot map is empty, so every slot is non-covered. Slot 3 is left
         // unscanned: a skip that searches from slot 0 again would mark it. Slot 63 is
-        // already scanned, so the unscanned slots in word 0 do not run up to its last bit.
+        // already scanned, so the unscanned slots in word 0 do not run up to its last bit;
+        // if they did, `count_zeros()` would pick the same slot as `trailing_zeros()`.
         let core = core_with_non_idempotent_resolver();
         let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
         for slot in [0, 1, 2, 63] {
