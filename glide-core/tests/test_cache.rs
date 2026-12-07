@@ -377,12 +377,12 @@ pub(crate) mod test_cache {
         });
     }
 
-    /// Verify that the large multi-slot MGET pipeline optimization does not bypass
-    /// client-side cache lookup and fill.
+    /// Verify that a multi-slot MGET with many keys across three primaries looks up and
+    /// fills the client-side cache for every key.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_mget_cache_multi_slot_cluster_above_pipeline_threshold() {
+    fn test_mget_cache_multi_slot_cluster_many_keys() {
         block_on_all(async {
             let mut test_basics = setup_test_basics(
                 true,
