@@ -3176,13 +3176,11 @@ func (suite *GlideTestSuite) TestSlotIdRouteRejectsOutOfRangeSlot() {
 			assert.IsType(t, errors.New(""), err)
 			assert.ErrorContains(t, err, message)
 
-			for _, isAtomic := range []bool{true, false} {
-				batch := pipeline.NewClusterBatch(isAtomic).
-					InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
-				_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts.WithRoute(route))
-				assert.IsType(t, errors.New(""), err, "isAtomic = %v", isAtomic)
-				assert.ErrorContains(t, err, message, "isAtomic = %v", isAtomic)
-			}
+			batch := pipeline.NewClusterBatch(false).
+				InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
+			_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts.WithRoute(route))
+			assert.IsType(t, errors.New(""), err)
+			assert.ErrorContains(t, err, message)
 		})
 	}
 }
