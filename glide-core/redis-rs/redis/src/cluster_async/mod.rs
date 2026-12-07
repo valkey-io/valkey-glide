@@ -627,12 +627,9 @@ where
         self.inner_core.conn_lock.read().address_for_route(&route)
     }
 
-    /// Returns whether all routes resolve to one connected primary.
-    ///
-    /// This is intentionally false for replica-read strategies because their route selection may
-    /// vary between this check and pipeline dispatch. It is also false when a client-side cache
-    /// is configured, which pipelines bypass, and while a topology refresh holds or waits for
-    /// the slot map's lock, which it never waits for.
+    /// Returns whether all routes resolve to one connected primary. Returns false when a
+    /// client-side cache or a replica read strategy is configured, and instead of waiting
+    /// when a topology refresh holds or awaits the slot map's lock.
     pub fn routes_share_primary_connection<'a>(
         &self,
         routes: impl IntoIterator<Item = &'a Route>,
@@ -824,7 +821,6 @@ where
         Ok(conn_lock.address_for_route(&route))
     }
 
-    /// Non-blocking slot lookup; see [`ClusterConnection::routes_share_primary_connection`].
     fn routes_share_primary_connection<'a>(
         &self,
         routes: impl IntoIterator<Item = &'a Route>,
