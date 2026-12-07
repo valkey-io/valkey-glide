@@ -423,14 +423,21 @@ func TestConfig_UnixSocketRejectedWithTCPAddresses(t *testing.T) {
 	socket := &NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"}
 	tcp := &NodeAddress{Host: "localhost", Port: 6379}
 
-	for _, config := range []*ClientConfiguration{
-		NewClientConfiguration().WithAddress(socket).WithAddress(tcp),
-		NewClientConfiguration().WithAddress(tcp).WithAddress(socket),
-	} {
-		_, err := config.ToProtobuf()
+	tests := []struct {
+		name   string
+		config *ClientConfiguration
+	}{
+		{"socket first", NewClientConfiguration().WithAddress(socket).WithAddress(tcp)},
+		{"tcp first", NewClientConfiguration().WithAddress(tcp).WithAddress(socket)},
+	}
 
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot combine Unix domain socket addresses with TCP addresses")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := test.config.ToProtobuf()
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "cannot combine Unix domain socket addresses with TCP addresses")
+		})
 	}
 }
 
