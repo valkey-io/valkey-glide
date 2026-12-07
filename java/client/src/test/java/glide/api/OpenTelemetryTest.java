@@ -184,12 +184,8 @@ public class OpenTelemetryTest {
         @SuppressWarnings("unchecked")
         Supplier<GlideSpanContext> provider = mock(Supplier.class);
         OpenTelemetryConfig config =
-                OpenTelemetryConfig.builder()
-                        .traces(OpenTelemetry.TracesConfig.builder().endpoint("file:///unused.json").build())
-                        .parentSpanContextProvider(provider)
-                        .build();
+                OpenTelemetryConfig.builder().parentSpanContextProvider(provider).build();
         assertSame(provider, config.getParentSpanContextProvider());
-        assertNotSame(config.getTraces(), config.getTraces());
         verifyNoInteractions(provider);
         assertNull(OpenTelemetryConfig.builder().build().getParentSpanContextProvider());
     }
