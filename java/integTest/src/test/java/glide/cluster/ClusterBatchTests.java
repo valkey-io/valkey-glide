@@ -196,7 +196,7 @@ public class ClusterBatchTests {
             // Empty pipelines returns an error
             return;
         }
-        SingleNodeRoute route = new SlotIdRoute(1, SlotType.PRIMARY);
+        SingleNodeRoute route = new SlotIdRoute(16383, SlotType.PRIMARY);
         ClusterBatchOptions options = ClusterBatchOptions.builder().route(route).build();
         Object[] results = clusterClient.exec(batch, true, options).get();
 
