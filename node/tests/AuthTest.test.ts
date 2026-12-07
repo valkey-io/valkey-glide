@@ -152,6 +152,17 @@ describe("Auth tests", () => {
         expect(result).toEqual(1);
     }
 
+    async function waitForReconnect(client: BaseClient) {
+        await waitFor(async () => {
+            try {
+                await client.ping();
+                return true;
+            } catch {
+                return false;
+            }
+        }, "Client failed to reconnect with updated password");
+    }
+
     afterEach(async () => {
         if (managementClient) {
             try {
@@ -419,20 +430,10 @@ describe("Auth tests", () => {
 
             /**
              * Test changing server password when connection is lost before password update.
-             * Verifies that the client will not be able to reach the connection under the abstraction and return an error.
+             * Verifies that the reconnect loop picks up the password set with non-immediate auth,
+             * so the client reconnects and immediate auth succeeds.
              *
-             * **Note: This test is only supported for standalone mode, bellow explanation why*
-             *
-             * Some explanation for the curious mind:
-             * Our library is abstracting a connection or connections, with a lot of mechanism around it, making it behave like what we call a "client".
-             * When using standalone mode, the client is a single connection, so on disconnection the first thing it planned to do is to reconnect.
-             * However, it will try to reconnect with the wrong password, and thus will fail to reconnect and won't have valid connection
-             * to server. Hence, authenticating with non-immediate auth will succeed, since it doesn't require an active connection
-             * to the server (it's an internal update), while immediate auth will fail (as would any command that requires an active server connection).
-             * For future versions, standalone will be considered as a different animal then it is now, since standalone is not necessarily one node.
-             * It can be replicated and have a lot of nodes, and to be what we like to call "one shard cluster".
-             * So, in the future, we will have many existing connection and request can be managed also when one connection is locked.
-             *
+             * **Note: This test is only supported for standalone mode*
              */
             it("test_update_connection_password_connection_lost_before_password_update", async () => {
                 await runTest(
@@ -459,24 +460,15 @@ describe("Auth tests", () => {
                             setTimeout(resolve, 1000),
                         );
 
-                        // Try updating client password without immediate re-auth and with - non immediate should succeed,
-                        // immediate auth should fail (failing to reconnect)
+                        // Update the client password without immediate auth, wait for the reconnect
+                        // with it, then re-authenticate with immediate auth
 
                         const result = await client.updateConnectionPassword(
                             NEW_PASSWORD,
                             false,
                         );
                         expect(result).toEqual("OK");
-                        await waitFor(async () => {
-                            try {
-                                return (
-                                    (await client.customCommand(["PING"])) ===
-                                    "PONG"
-                                );
-                            } catch {
-                                return false;
-                            }
-                        }, "Client failed to reconnect with updated password");
+                        await waitForReconnect(client);
                         expect(
                             await client.updateConnectionPassword(
                                 NEW_PASSWORD,
@@ -607,10 +599,11 @@ describe("Auth tests", () => {
                 );
             });
             /**
-             * Test changing server password when connection is lost before password update.
-             * Verifies that the client will not be able to reach the connection under the abstraction and return an error.
+             * Test changing server password when connection is lost before password update, with an acl user.
+             * Verifies that the reconnect loop picks up the password set with non-immediate auth,
+             * so the client reconnects and immediate auth succeeds.
              *
-             * **Note: This test is only supported for standalone mode, see explanation at the parallel test above*
+             * **Note: This test is only supported for standalone mode*
              */
 
             it("test_update_connection_password_connection_lost_before_password_update_acl_user", async () => {
@@ -639,24 +632,15 @@ describe("Auth tests", () => {
                             setTimeout(resolve, 1000),
                         );
 
-                        // Try updating client password without immediate re-auth and with - non immediate should succeed,
-                        // immediate auth should fail (failing to reconnect)
+                        // Update the client password without immediate auth, wait for the reconnect
+                        // with it, then re-authenticate with immediate auth
                         expect(
                             await client.updateConnectionPassword(
                                 NEW_PASSWORD,
                                 false,
                             ),
                         ).toEqual("OK");
-                        await waitFor(async () => {
-                            try {
-                                return (
-                                    (await client.customCommand(["PING"])) ===
-                                    "PONG"
-                                );
-                            } catch {
-                                return false;
-                            }
-                        }, "Client failed to reconnect with updated password");
+                        await waitForReconnect(client);
                         expect(
                             await client.updateConnectionPassword(
                                 NEW_PASSWORD,
