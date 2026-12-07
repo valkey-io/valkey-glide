@@ -77,6 +77,7 @@ import glide.api.GlideClusterClient;
 import glide.api.models.ClusterBatch;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
+import glide.api.models.NodeResult;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.FlushMode;
@@ -567,12 +568,12 @@ public class CommandTests {
                         assertThrows(ExecutionException.class, () -> client.info().get());
                 assertInstanceOf(TimeoutException.class, error.getCause());
 
-                Map<String, Object> replies =
-                        client.infoWithPartialResults(new Section[0]).get().getMultiValue();
-                assertEquals(new HashSet<>(primaries), replies.keySet());
-                assertInstanceOf(TimeoutException.class, replies.get(paused));
+                Map<String, NodeResult> results = client.infoWithPartialResults(new Section[0]).get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                assertTrue(results.get(paused).isError());
+                assertInstanceOf(TimeoutException.class, results.get(paused).getError());
                 for (String address : primaries.subList(1, primaries.size())) {
-                    assertTrue(((String) replies.get(address)).contains("# Server"));
+                    assertTrue(results.get(address).getReply().contains("# Server"));
                 }
             } finally {
                 // CLIENT UNPAUSE would wait for the pause too; wait for it to end.
@@ -587,16 +588,6 @@ public class CommandTests {
                         },
                         "paused primary did not recover");
             }
-        }
-    }
-
-    @Test
-    @SneakyThrows
-    public void infoWithPartialResults_with_a_single_node_route_returns_the_reply() {
-        try (GlideClusterClient client =
-                GlideClusterClient.createClient(commonClusterClientConfig().build()).get()) {
-            Object single = client.infoWithPartialResults(new Section[0], RANDOM).get().getSingleValue();
-            assertTrue(((String) single).contains("# Server"));
         }
     }
 
@@ -640,13 +631,14 @@ public class CommandTests {
                         assertThrows(ExecutionException.class, () -> denied.info().get());
                 assertInstanceOf(RequestException.class, plain.getCause());
 
-                Map<String, Object> replies = denied.infoWithPartialResults().get().getMultiValue();
-                assertEquals(new HashSet<>(primaries), replies.keySet());
-                Object error = replies.get(deniedPrimary);
-                assertInstanceOf(RequestException.class, error);
-                assertEquals(plain.getCause().getMessage(), ((RequestException) error).getMessage());
+                Map<String, NodeResult> results = denied.infoWithPartialResults().get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                NodeResult error = results.get(deniedPrimary);
+                assertTrue(error.isError());
+                assertInstanceOf(RequestException.class, error.getError());
+                assertEquals(plain.getCause().getMessage(), error.getError().getMessage());
                 for (String address : primaries.subList(1, primaries.size())) {
-                    assertTrue(((String) replies.get(address)).contains("# Server"));
+                    assertTrue(results.get(address).getReply().contains("# Server"));
                 }
             } finally {
                 admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
@@ -688,8 +680,9 @@ public class CommandTests {
                 admin.customCommand(new String[] {"ACL", "SETUSER", username, "off"}, route).get();
                 admin.customCommand(new String[] {"CLIENT", "KILL", "USER", username}, route).get();
 
-                Map<String, Object> replies = cutOff.infoWithPartialResults().get().getMultiValue();
-                assertInstanceOf(ConnectionException.class, replies.get(lost));
+                NodeResult result = cutOff.infoWithPartialResults().get().get(lost);
+                assertTrue(result.isError());
+                assertInstanceOf(ConnectionException.class, result.getError());
             } finally {
                 admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
             }

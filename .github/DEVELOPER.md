@@ -154,3 +154,15 @@ We use dynamic matrices for our CI/CD workflows, which are created using the `cr
 - `language-version-matrix-output`: The generated language version matrix.
 
 This dynamic matrix generation allows for flexible and efficient CI/CD workflows, adapting the test configurations based on the type of change and the specific language being tested.
+
+### Release Notes
+
+Release notes are drafted from PR titles by the [Draft Release workflow](workflows/draft-release.yml), which valkey-glide-csharp, valkey-glide-php and valkey-glide-ruby also use. Each `release-X.Y` branch has a draft GitHub release for its next version, rebuilt on every push to the branch: cutting `release-2.7` creates the `v2.7.0` draft, and after it is published the next push starts `v2.7.1`. How PR titles map to sections is in [PR titles and release notes](../SUBMITTING_PRS.md#pr-titles-and-release-notes).
+
+To publish a release:
+
+1. Check the draft. If a PR is in the wrong section, retitle it and re-run the Draft Release workflow on the branch.
+2. Push the release tag as usual.
+3. Add a short overview at the top of the draft, then publish it on the existing tag. Untick **Set as latest release** for a patch to an older line.
+
+Hand edits to the draft are lost when it is rebuilt, so add the overview last. In valkey-glide-php, pushing the final tag publishes the draft, so add the overview before tagging and mark it as latest afterwards, unless it is a patch to an older line.
