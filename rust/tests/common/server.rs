@@ -48,7 +48,7 @@ fn server_binary() -> String {
 }
 
 /// Grab a currently-free TCP port on loopback.
-pub fn free_port() -> u16 {
+fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().unwrap().port()
 }

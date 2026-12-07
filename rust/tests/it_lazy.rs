@@ -37,13 +37,13 @@ async fn standalone_lazy_resp3() {
 }
 
 /// Creating a lazy client does not require the server to be reachable *yet*:
-/// construction succeeds even against a dead address; the error surfaces only on
-/// the first command. (If construction fails instead, lazy is not deferring.)
+/// construction succeeds even against a dead address, and the first command
+/// fails with `GlideError::Connection`. (If construction fails instead, lazy is
+/// not deferring.)
 #[tokio::test]
 async fn standalone_lazy_defers_connection_error() {
-    let cfg = GlideClientConfiguration::with_address("127.0.0.1", common::free_port())
+    let cfg = GlideClientConfiguration::with_address("127.0.0.1", 1)
         .lazy_connect(true)
-        .request_timeout(Duration::from_millis(500))
         .connection_timeout(Duration::from_millis(500));
     let c = GlideClient::connect(cfg)
         .await
@@ -75,8 +75,7 @@ async fn cluster_lazy_connect() {
 /// connection error, as eager connect does.
 #[tokio::test]
 async fn cluster_lazy_defers_connection_error() {
-    let cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", common::free_port())
-        .lazy_connect(true);
+    let cfg = GlideClusterClientConfiguration::with_address("127.0.0.1", 1).lazy_connect(true);
     let c = GlideClusterClient::connect(cfg)
         .await
         .expect("lazy cluster construction defers the connect");
@@ -91,10 +90,8 @@ async fn cluster_lazy_defers_connection_error() {
 /// command with a configuration error, not a connection error.
 #[tokio::test]
 async fn standalone_lazy_config_error_is_a_configuration_error() {
-    let certs_without_tls =
-        GlideClientConfiguration::with_address("127.0.0.1", common::free_port()).tls_ca_cert(
-            b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_vec(),
-        );
+    let certs_without_tls = GlideClientConfiguration::with_address("127.0.0.1", 1)
+        .tls_ca_cert(b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_vec());
     let no_addresses = GlideClientConfiguration::new(vec![]);
     for (case, cfg) in [
         ("certificates without TLS", certs_without_tls),
