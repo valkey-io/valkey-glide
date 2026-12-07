@@ -8128,8 +8128,7 @@ mod tests {
         }
     }
 
-    /// IAM settings that can never work fail creation as configuration errors, so
-    /// every binding reports them with its configuration error class.
+    /// IAM settings that can never work fail creation as configuration errors.
     #[tokio::test]
     #[cfg(feature = "proto")]
     async fn test_static_iam_errors_are_configuration_errors() {
