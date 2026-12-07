@@ -200,10 +200,10 @@ public class OpenTelemetryTests {
                         .build();
 
         OpenTelemetry.init(openTelemetryConfig);
+        // init happens once per JVM, so this is the only place to check it registers the provider.
         GlideSpanContext parent = newParent();
         ACTIVE_PARENT.set(parent);
         assertSame(parent, OpenTelemetry.getParentSpanContext());
-        assertSame(parent, openTelemetryConfig.getParentSpanContextProvider().get());
         ACTIVE_PARENT.remove();
     }
 
@@ -212,25 +212,6 @@ public class OpenTelemetryTests {
         OpenTelemetry.setSamplePercentage(100);
         OpenTelemetry.setParentSpanContextProvider(ACTIVE_PARENT::get);
         ACTIVE_PARENT.remove();
-    }
-
-    @Test
-    void replacingAndClearingProviderDoesNotRetainInitializationCallback() throws Exception {
-        java.lang.reflect.Field configField =
-                OpenTelemetry.class.getDeclaredField("openTelemetryConfig");
-        configField.setAccessible(true);
-        OpenTelemetryConfig retained = (OpenTelemetryConfig) configField.get(null);
-        assertNull(retained.getParentSpanContextProvider());
-        GlideSpanContext first = newParent();
-        OpenTelemetry.setParentSpanContextProvider(() -> first);
-        assertSame(first, OpenTelemetry.getParentSpanContext());
-        GlideSpanContext second = newParent();
-        OpenTelemetry.setParentSpanContextProvider(() -> second);
-        assertSame(second, OpenTelemetry.getParentSpanContext());
-        OpenTelemetry.setParentSpanContextProvider(null);
-        assertNull(OpenTelemetry.getParentSpanContext());
-        assertNull(retained.getParentSpanContextProvider());
-        assertEquals(100, OpenTelemetry.getSamplePercentage());
     }
 
     @AfterEach

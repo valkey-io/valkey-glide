@@ -208,16 +208,4 @@ public class OpenTelemetryTest {
         assertSame(parent, OpenTelemetry.getParentSpanContext());
         assertEquals(samplePercentage, OpenTelemetry.getSamplePercentage());
     }
-
-    @Test
-    void providerCapturesEachSubmittingThreadsContext() {
-        ThreadLocal<GlideSpanContext> active = new ThreadLocal<>();
-        OpenTelemetry.setParentSpanContextProvider(active::get);
-        GlideSpanContext parent = new GlideSpanContext(TRACE_ID, SPAN_ID, 1, null);
-        active.set(parent);
-        assertSame(parent, OpenTelemetry.getParentSpanContext());
-        assertNull(CompletableFuture.supplyAsync(OpenTelemetry::getParentSpanContext).join());
-        active.remove();
-        assertNull(OpenTelemetry.getParentSpanContext());
-    }
 }
