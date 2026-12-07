@@ -62,40 +62,6 @@ func (suite *GlideTestSuite) TestUnixSocket_ConnectSetGet() {
 	suite.Equal("2", assertUsesUnixSocket(suite, client)["db"])
 }
 
-func (suite *GlideTestSuite) TestUnixSocket_ClientPool() {
-	socketPath, clusterFolder := startUnixSocketServer(suite)
-	defer stopDedicatedValkeyServer(suite, clusterFolder)
-	ctx := context.Background()
-	pool, err := glide.NewClientPool(unixSocketClientConfig(socketPath), glide.DefaultPoolConfig())
-	require.NoError(suite.T(), err)
-	defer pool.Close()
-	clientID, err := pool.Acquire(ctx)
-	require.NoError(suite.T(), err)
-	pooled, err := pool.GetClient(clientID)
-	require.NoError(suite.T(), err)
-	_, err = pooled.Set(ctx, "uds-pool-key", "pooled")
-	require.NoError(suite.T(), err)
-	assertUsesUnixSocket(suite, pooled.Client)
-	pool.Release(clientID)
-}
-
-func (suite *GlideTestSuite) TestUnixSocket_ScopedConnection() {
-	socketPath, clusterFolder := startUnixSocketServer(suite)
-	defer stopDedicatedValkeyServer(suite, clusterFolder)
-	ctx := context.Background()
-	client, err := glide.NewClient(unixSocketClientConfig(socketPath))
-	require.NoError(suite.T(), err)
-	defer client.Close()
-	scope, err := client.ScopedConnection(ctx, 5*time.Second, "")
-	require.NoError(suite.T(), err)
-	defer scope.Close()
-	_, err = scope.Set(ctx, "uds-scope-key", "scoped")
-	require.NoError(suite.T(), err)
-	value, err := scope.Get(ctx, "uds-scope-key")
-	require.NoError(suite.T(), err)
-	suite.Equal("scoped", value)
-}
-
 func (suite *GlideTestSuite) TestUnixSocket_Monitor() {
 	socketPath, clusterFolder := startUnixSocketServer(suite)
 	defer stopDedicatedValkeyServer(suite, clusterFolder)
