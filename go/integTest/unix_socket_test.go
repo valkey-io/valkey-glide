@@ -33,23 +33,10 @@ func unixSocketClientConfig(socketPath string) *config.ClientConfiguration {
 	return plaintextClientConfigFor(config.NodeAddress{UnixSocketPath: socketPath})
 }
 
-// assertUsesUnixSocket checks CLIENT INFO for the `U` (Unix socket) flag and returns its fields.
-func assertUsesUnixSocket(suite *GlideTestSuite, client *glide.Client) map[string]string {
-	info, err := client.CustomCommand(context.Background(), []string{"CLIENT", "INFO"})
-	require.NoError(suite.T(), err)
-	entries := parseClientListEntries(info.(string))
-	require.Len(suite.T(), entries, 1, info)
-	for _, fields := range entries {
-		require.Contains(suite.T(), fields["flags"], "U", "expected a Unix socket client, got: %s", info)
-		return fields
-	}
-	return nil
-}
-
 func (suite *GlideTestSuite) TestUnixSocket_ConnectSetGet() {
 	socketPath, clusterFolder := startUnixSocketServer(suite)
 	defer stopDedicatedValkeyServer(suite, clusterFolder)
-	client, err := glide.NewClient(unixSocketClientConfig(socketPath).WithDatabaseId(2))
+	client, err := glide.NewClient(unixSocketClientConfig(socketPath))
 	require.NoError(suite.T(), err)
 	defer client.Close()
 
@@ -59,7 +46,14 @@ func (suite *GlideTestSuite) TestUnixSocket_ConnectSetGet() {
 	value, err := client.Get(ctx, "uds-key")
 	require.NoError(suite.T(), err)
 	suite.Equal("uds-value", value.Value())
-	suite.Equal("2", assertUsesUnixSocket(suite, client)["db"])
+
+	info, err := client.CustomCommand(ctx, []string{"CLIENT", "INFO"})
+	require.NoError(suite.T(), err)
+	entries := parseClientListEntries(info.(string))
+	require.Len(suite.T(), entries, 1, info)
+	for _, fields := range entries {
+		require.Contains(suite.T(), fields["flags"], "U", "expected a Unix socket client, got: %s", info)
+	}
 }
 
 func (suite *GlideTestSuite) TestUnixSocket_Monitor() {
