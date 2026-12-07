@@ -142,23 +142,6 @@ fn should_route_multislot_mget_as_pipeline(cmd_name: Option<&[u8]>, routing: &Ro
         )
 }
 
-/// Pipeline retry handling does not yet refresh slots for READONLY. Fall back to the direct
-/// request path, which already implements that refresh-and-retry behavior.
-fn should_retry_multislot_mget_directly(value: &Value) -> bool {
-    matches!(
-        value,
-        Value::ServerError(error) if RedisError::from(error.clone()).kind() == ErrorKind::ReadOnly
-    )
-}
-
-fn extract_multislot_mget_pipeline_response(value: Value) -> RedisResult<Option<Value>> {
-    if should_retry_multislot_mget_directly(&value) {
-        Ok(None)
-    } else {
-        value.extract_error().map(Some)
-    }
-}
-
 trait ClusterCommandRouter {
     async fn route_command(&mut self, cmd: &Cmd, routing: RoutingInfo) -> RedisResult<Value>;
 
@@ -232,10 +215,7 @@ async fn execute_cluster_command_owned(
         )));
     }
     let value = values.pop().expect("response count was checked");
-    match extract_multislot_mget_pipeline_response(value)? {
-        Some(value) => Ok(value),
-        None => client.route_command(cmd, final_routing).await,
-    }
+    value.extract_error()
 }
 
 /// A static Glide runtime instance
@@ -5050,10 +5030,9 @@ mod tests {
     use super::{
         AddressResolver, Client, ClientWrapper, ClusterCommandRouter, ConnectionError, ErrorKind,
         LazyClient, MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo,
-        credentials, execute_cluster_command_owned, extract_multislot_mget_pipeline_response,
-        get_connection_info, get_timeout_from_cmd_arg, sanitized_request_string,
-        should_route_multislot_mget_as_pipeline, validate_effective_lib_name,
-        validate_effective_lib_ver, validate_unix_socket_addresses,
+        credentials, execute_cluster_command_owned, get_connection_info, get_timeout_from_cmd_arg,
+        sanitized_request_string, should_route_multislot_mget_as_pipeline,
+        validate_effective_lib_name, validate_effective_lib_ver, validate_unix_socket_addresses,
     };
     use crate::errors::{RequestErrorType, error_type};
     use std::sync::{Arc, Weak};
@@ -5095,25 +5074,6 @@ mod tests {
         assert!(!should_route_multislot_mget_as_pipeline(
             get.command().as_deref(),
             &routing
-        ));
-    }
-
-    #[test]
-    fn multi_slot_mget_pipeline_response_propagates_server_errors() {
-        let server_error = parse_redis_value(b"-ERR MGET failed\r\n").unwrap();
-
-        let error = extract_multislot_mget_pipeline_response(server_error).unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::ResponseError);
-    }
-
-    #[test]
-    fn multi_slot_mget_pipeline_response_retries_readonly_errors_directly() {
-        let readonly_error = parse_redis_value(b"-READONLY replica is read-only\r\n").unwrap();
-
-        assert!(matches!(
-            extract_multislot_mget_pipeline_response(readonly_error),
-            Ok(None)
         ));
     }
 
@@ -5167,14 +5127,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eligible_multislot_mget_pipeline_retries_readonly_via_direct_route() {
+    async fn eligible_multislot_mget_pipeline_returns_a_server_error_without_a_direct_retry() {
         let (mget, routing) = multislot_mget();
-        assert!(should_route_multislot_mget_as_pipeline(
-            mget.command().as_deref(),
-            &routing
-        ));
         let expected_command = mget.get_packed_command();
-        let expected_routing = routing.clone();
         let mut client = PipelineMockCluster {
             calls: Vec::new(),
             pipeline_values: vec![
@@ -5184,24 +5139,15 @@ mod tests {
             routes_share_primary_connection: true,
         };
 
-        let result =
+        let error =
             execute_cluster_command_owned(&mut client, &mget, mget.command().as_deref(), routing)
                 .await
-                .unwrap();
+                .unwrap_err();
 
-        assert_eq!(
-            result,
-            Value::Array(vec![Value::Nil; MULTISLOT_MGET_TEST_KEY_COUNT])
-        );
-        assert_eq!(client.calls.len(), 2);
+        assert_eq!(error.kind(), ErrorKind::ReadOnly);
         assert!(matches!(
-            &client.calls[0],
-            MockClusterCall::Pipeline(command) if command == &expected_command
-        ));
-        assert!(matches!(
-            &client.calls[1],
-            MockClusterCall::Command(command, routing)
-                if command == &expected_command && routing == &expected_routing
+            client.calls.as_slice(),
+            [MockClusterCall::Pipeline(command)] if command == &expected_command
         ));
     }
 
