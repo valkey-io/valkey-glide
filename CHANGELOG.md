@@ -82,6 +82,7 @@
 
 ### Changes
 
+* Core: A cluster `MGET` whose keys are in several slots on one primary is sent as one pipeline write when the client has no client-side cache and reads only from primaries. A failed cluster pipeline command, including a batch command, now keeps the kind of a timeout or connection error, and a server error aggregated across nodes no longer repeats the server-error description in its message ([#7077](https://github.com/valkey-io/valkey-glide/pull/7077))
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
 * Core: cluster single-node fast path from the caller's task, off while server-assisted client-side caching is on ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
 
