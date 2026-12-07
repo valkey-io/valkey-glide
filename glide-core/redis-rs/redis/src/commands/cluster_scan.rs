@@ -521,7 +521,7 @@ enum NextNodeResult {
 
 /// Determines the next node address to scan within the cluster.
 ///
-/// This asynchronous function iterates through cluster slots to find the next available
+/// This function iterates through cluster slots to find the next available
 /// node responsible for scanning. If a slot is not covered and `allow_non_covered_slots`
 /// is enabled, it marks the slot as scanned and proceeds to the next one. The process
 /// continues until a valid address is found or all slots have been scanned.
@@ -529,7 +529,7 @@ enum NextNodeResult {
 /// # Arguments
 ///
 /// * `core` - Reference to the cluster's inner core connection.
-/// * `slot` - The current slot number to scan.
+/// * `slot` - The first slot not yet scanned. Every slot before it must already be marked in `scanned_slots_map`.
 /// * `scanned_slots_map` - Mutable reference to the bitmap tracking scanned slots.
 /// * `allow_non_covered_slots` - Flag indicating whether to allow scanning of uncovered slots.
 ///
