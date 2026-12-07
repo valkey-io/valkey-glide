@@ -1285,6 +1285,29 @@ pub async fn assert_command_count(
     );
 }
 
+/// The id of the primary node that serves each key's slot, in the order of `keys`.
+pub async fn primary_ids_of_keys(client: &mut Client, keys: &[String]) -> Vec<String> {
+    use redis::cluster_routing::{Route, SingleNodeRoutingInfo, SlotAddr};
+
+    let mut ids = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut myid_cmd = redis::cmd("CLUSTER");
+        myid_cmd.arg("MYID");
+        let routing = Some(RoutingInfo::SingleNode(
+            SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(key.as_bytes()),
+                SlotAddr::Master,
+            )),
+        ));
+        let reply = client
+            .send_command(&mut myid_cmd, routing)
+            .await
+            .expect("CLUSTER MYID command failed");
+        ids.push(redis::from_owned_redis_value(reply).expect("Failed to parse CLUSTER MYID reply"));
+    }
+    ids
+}
+
 /// Helper to check if a key is in cache
 pub fn is_key_cached(
     cache_id: &str,

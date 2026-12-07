@@ -416,6 +416,12 @@ pub(crate) mod test_cache {
                 }
             }
 
+            let primary_ids = primary_ids_of_keys(&mut test_basics.client, &keys).await;
+            assert!(
+                primary_ids.iter().all(|id| id == &primary_ids[0]),
+                "the keys must share one primary: {primary_ids:?}"
+            );
+
             let mut expected = Vec::new();
             for (key_index, key) in keys.iter().enumerate() {
                 let value = format!("value-{key_index}");

@@ -111,6 +111,22 @@ mod cluster_client_tests {
                 .map(String::from)
                 .to_vec();
 
+            let same_primary_ids =
+                primary_ids_of_keys(&mut test_basics.client, &same_primary_keys).await;
+            assert!(
+                same_primary_ids.iter().all(|id| id == &same_primary_ids[0]),
+                "the keys must share one primary: {same_primary_ids:?}"
+            );
+            let mut three_primary_ids =
+                primary_ids_of_keys(&mut test_basics.client, &three_primary_keys).await;
+            three_primary_ids.sort();
+            three_primary_ids.dedup();
+            assert_eq!(
+                three_primary_ids.len(),
+                3,
+                "the keys must be on three primaries"
+            );
+
             for keys in [same_primary_keys, three_primary_keys] {
                 let mut requested = keys.clone();
                 requested.push(keys[0].clone());
