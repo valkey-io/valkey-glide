@@ -5845,11 +5845,27 @@ pub(crate) mod shared_client_tests {
             // Change password on the server
             set_requirepass(&mut admin_conn, "new-password").await;
 
-            // Drop the connection so the client enters the reconnect loop
-            kill_connection(&mut client).await;
+            // Drop the client's connection, keeping admin_conn, so the client enters the reconnect loop
+            admin_conn
+                .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
+                .await
+                .expect("CLIENT KILL should succeed");
 
-            // Wait briefly to ensure reconnection is attempted with the old password and fails
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            // Wait until the server has rejected a reconnect attempt with the old password
+            retry_until_timeout(
+                || async {
+                    let log: Vec<Value> = redis::from_owned_redis_value(
+                        admin_conn
+                            .send_packed_command(redis::cmd("ACL").arg("LOG"))
+                            .await
+                            .expect("ACL LOG should succeed"),
+                    )
+                    .expect("ACL LOG should return an array");
+                    (!log.is_empty()).then_some(())
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
 
             // Update the connection password while disconnected
             client
