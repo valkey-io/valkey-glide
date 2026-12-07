@@ -11,10 +11,13 @@ cluster deployments behave identically.
 
 import asyncio
 import gc
+import itertools
 import multiprocessing
 import os
 import queue
+import threading
 import uuid
+import weakref
 
 import anyio
 import pytest
@@ -32,6 +35,8 @@ from glide import (
     ServerCredentials,
     ServiceType,
 )
+from glide import client_pool as client_pool_module
+from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.exceptions import ClosingError
 
 from tests.utils.utils import check_if_server_version_lt
@@ -100,6 +105,51 @@ def _pooled_id(pool, lease_id: int) -> int:
     assert ref != 0, "the borrow is current"
     pool._lib.glide_pool_release_client_ref(ref)
     return out[0]
+
+
+async def test_borrow_finalizer_can_run_while_cffi_is_locked(monkeypatch):
+    glide_ffi = _GlideFFI()
+    released = []
+
+    class LeaseLibrary:
+        def glide_pool_lease_client(self, _pool_id, _lease_id, pooled_id):
+            pooled_id[0] = 42
+            return 1
+
+        @property
+        def glide_pool_release_client_ref(self):
+            # Exercise CFFI's real lookup without freeing a fake native pointer.
+            getattr(glide_ffi.lib, "glide_pool_release_client_ref")
+            return released.append
+
+    monkeypatch.setattr(client_pool_module, "_bind_to_running_loop", lambda _: None)
+    monkeypatch.setattr(
+        client_pool_module, "_client_registry", weakref.WeakValueDictionary()
+    )
+    pool = object.__new__(AsyncClientPool)
+    pool._ffi = glide_ffi.ffi
+    pool._lib = LeaseLibrary()
+    pool._client_cache = {}
+    pool._cache_lock = threading.Lock()
+    pool._pool_id = 1
+    pool._is_cluster = False
+    pool._client_config = GlideClientConfiguration(addresses=[NodeAddress("127.0.0.1")])
+    pool._callback_ids = itertools.count()
+    pool._conn_req_bytes = b""
+    client = pool._get_or_create_client(1)
+    pool._client_cache.clear()
+
+    def collect_while_locked():
+        nonlocal client
+        with glide_ffi.ffi._lock:
+            del client
+            gc.collect()
+
+    collector = threading.Thread(target=collect_while_locked, daemon=True)
+    collector.start()
+    collector.join(5)
+    assert not collector.is_alive(), "the borrow finalizer waited on its CFFI lock"
+    assert released == [1]
 
 
 class TestAsyncClientPool:
