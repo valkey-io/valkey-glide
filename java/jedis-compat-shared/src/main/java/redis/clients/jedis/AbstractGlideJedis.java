@@ -935,12 +935,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @return "OK" if successful
      */
     public String auth(String password) {
-        checkNotClosed();
-        // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
-        // In case of Glide, the auth is set in  ServerCredentials.
-        // Will need to call the constructor again for this to work.
-
-        return "OK";
+        return executeCommandWithGlide(
+                "AUTH", () -> (String) glideClient.customCommand(new String[] {"AUTH", password}).get());
     }
 
     /**
@@ -951,11 +947,9 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @return "OK" if successful
      */
     public String auth(String user, String password) {
-        checkNotClosed();
-        // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
-        // In case of Glide, the auth is set in  ServerCredentials.
-        // Will need to call the constructor again for this to work.
-        return "OK";
+        return executeCommandWithGlide(
+                "AUTH",
+                () -> (String) glideClient.customCommand(new String[] {"AUTH", user, password}).get());
     }
 
     /**
