@@ -712,71 +712,53 @@ public class ConnectionManagerTest {
         assertEquals(6380, address.getPort());
     }
 
-    @Test
-    void validateUnixSocketAddresses_rejectsTls() {
-        ConfigurationError error =
-                assertThrows(
-                        ConfigurationError.class,
-                        () ->
-                                ConnectionManager.validateUnixSocketAddresses(
-                                        GlideClientConfiguration.builder()
-                                                .address(socketAddress())
-                                                .useTLS(true)
-                                                .build()));
-        assertTrue(error.getMessage().contains("TLS"), error.getMessage());
+    private static GlideClientConfiguration socketConfig(String path) {
+        return GlideClientConfiguration.builder()
+                .address(NodeAddress.builder().unixSocketPath(path).build())
+                .build();
     }
 
-    @Test
-    void validateUnixSocketAddresses_rejectsMixedAddresses() {
-        ConfigurationError error =
-                assertThrows(
-                        ConfigurationError.class,
-                        () ->
-                                ConnectionManager.validateUnixSocketAddresses(
-                                        GlideClientConfiguration.builder()
-                                                .address(socketAddress())
-                                                .address(NodeAddress.builder().build())
-                                                .build()));
-        assertTrue(error.getMessage().contains("combined with TCP addresses"), error.getMessage());
+    static Stream<Arguments> unixSocketMisconfigurations() {
+        return Stream.of(
+                Arguments.of(
+                        "TLS",
+                        GlideClientConfiguration.builder().address(socketAddress()).useTLS(true).build(),
+                        "TLS is not supported over Unix domain sockets"),
+                Arguments.of(
+                        "mixed with TCP",
+                        GlideClientConfiguration.builder()
+                                .address(socketAddress())
+                                .address(NodeAddress.builder().build())
+                                .build(),
+                        "Unix domain socket addresses cannot be combined with TCP addresses"),
+                Arguments.of(
+                        "empty path", socketConfig(""), "Unix domain socket path \"\" must be absolute"),
+                Arguments.of(
+                        "relative path",
+                        socketConfig("valkey.sock"),
+                        "Unix domain socket path \"valkey.sock\" must be absolute"),
+                Arguments.of(
+                        "DISCOVER_ALL",
+                        GlideClientConfiguration.builder()
+                                .address(socketAddress())
+                                .nodeDiscoveryMode(NodeDiscoveryMode.DISCOVER_ALL)
+                                .build(),
+                        "DiscoverAll node discovery is not supported with Unix domain socket addresses"),
+                Arguments.of(
+                        "cluster mode",
+                        GlideClusterClientConfiguration.builder().address(socketAddress()).build(),
+                        "Unix domain socket addresses are not supported in cluster mode"));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"", "valkey.sock"})
-    void validateUnixSocketAddresses_rejectsRelativePath(String path) {
+    /** Each Unix domain socket misconfiguration is rejected with the core's exact message. */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unixSocketMisconfigurations")
+    void validateUnixSocketAddresses_rejectsMisconfiguration(
+            String label, BaseClientConfiguration config, String message) {
         ConfigurationError error =
                 assertThrows(
-                        ConfigurationError.class,
-                        () ->
-                                ConnectionManager.validateUnixSocketAddresses(
-                                        GlideClientConfiguration.builder()
-                                                .address(NodeAddress.builder().unixSocketPath(path).build())
-                                                .build()));
-        assertTrue(error.getMessage().contains("must be absolute"), error.getMessage());
-    }
-
-    @Test
-    void validateUnixSocketAddresses_rejectsDiscoverAll() {
-        ConfigurationError error =
-                assertThrows(
-                        ConfigurationError.class,
-                        () ->
-                                ConnectionManager.validateUnixSocketAddresses(
-                                        GlideClientConfiguration.builder()
-                                                .address(socketAddress())
-                                                .nodeDiscoveryMode(NodeDiscoveryMode.DISCOVER_ALL)
-                                                .build()));
-        assertTrue(error.getMessage().contains("DiscoverAll"), error.getMessage());
-    }
-
-    @Test
-    void validateUnixSocketAddresses_rejectsClusterMode() {
-        ConfigurationError error =
-                assertThrows(
-                        ConfigurationError.class,
-                        () ->
-                                ConnectionManager.validateUnixSocketAddresses(
-                                        GlideClusterClientConfiguration.builder().address(socketAddress()).build()));
-        assertTrue(error.getMessage().contains("cluster mode"), error.getMessage());
+                        ConfigurationError.class, () -> ConnectionManager.validateUnixSocketAddresses(config));
+        assertEquals(message, error.getMessage());
     }
 
     @Test
