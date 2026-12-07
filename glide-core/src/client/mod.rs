@@ -5030,14 +5030,26 @@ mod tests {
 
     const MULTISLOT_MGET_TEST_KEY_COUNT: usize = 3;
 
-    #[test]
-    fn multi_slot_mget_pipeline_path_requires_mget_with_combine_arrays_routing() {
-        use redis::cluster_routing::MultiSlotArgPattern;
-
+    fn multislot_mget_cmd() -> Cmd {
         let mut mget = redis::cmd("MGET");
         for key_index in 0..MULTISLOT_MGET_TEST_KEY_COUNT {
             mget.arg(format!("key-{key_index}"));
         }
+        mget
+    }
+
+    fn multislot_mget() -> (Cmd, RoutingInfo) {
+        let mget = multislot_mget_cmd();
+        let routing = RoutingInfo::for_routable(&mget)
+            .expect("MGET keys must produce multi-slot routing information");
+        (mget, routing)
+    }
+
+    #[test]
+    fn multi_slot_mget_pipeline_path_requires_mget_with_combine_arrays_routing() {
+        use redis::cluster_routing::MultiSlotArgPattern;
+
+        let mget = multislot_mget_cmd();
         let routing = RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
             Some(ResponsePolicy::CombineArrays),
@@ -5126,12 +5138,7 @@ mod tests {
 
     #[tokio::test]
     async fn eligible_multislot_mget_pipeline_retries_readonly_via_direct_route() {
-        let mut mget = redis::cmd("MGET");
-        for key_index in 0..MULTISLOT_MGET_TEST_KEY_COUNT {
-            mget.arg(format!("key-{key_index}"));
-        }
-        let routing = RoutingInfo::for_routable(&mget)
-            .expect("MGET keys must produce multi-slot routing information");
+        let (mget, routing) = multislot_mget();
         assert!(should_route_multislot_mget_as_pipeline(
             mget.command().as_deref(),
             &routing
@@ -5170,12 +5177,7 @@ mod tests {
 
     #[tokio::test]
     async fn multislot_mget_with_multiple_primary_connections_uses_direct_route() {
-        let mut mget = redis::cmd("MGET");
-        for key_index in 0..MULTISLOT_MGET_TEST_KEY_COUNT {
-            mget.arg(format!("key-{key_index}"));
-        }
-        let routing = RoutingInfo::for_routable(&mget)
-            .expect("MGET keys must produce multi-slot routing information");
+        let (mget, routing) = multislot_mget();
         assert!(should_route_multislot_mget_as_pipeline(
             mget.command().as_deref(),
             &routing
@@ -5207,12 +5209,7 @@ mod tests {
 
     #[tokio::test]
     async fn eligible_multislot_mget_pipeline_returns_single_value_unchanged() {
-        let mut mget = redis::cmd("MGET");
-        for key_index in 0..MULTISLOT_MGET_TEST_KEY_COUNT {
-            mget.arg(format!("key-{key_index}"));
-        }
-        let routing = RoutingInfo::for_routable(&mget)
-            .expect("MGET keys must produce multi-slot routing information");
+        let (mget, routing) = multislot_mget();
         let expected_command = mget.get_packed_command();
         let expected_value = Value::Array(vec![
             Value::BulkString(b"value".to_vec().into()),
@@ -5240,12 +5237,7 @@ mod tests {
     #[tokio::test]
     async fn eligible_multislot_mget_pipeline_rejects_unexpected_response_counts() {
         for pipeline_values in [Vec::new(), vec![Value::Nil, Value::Nil]] {
-            let mut mget = redis::cmd("MGET");
-            for key_index in 0..MULTISLOT_MGET_TEST_KEY_COUNT {
-                mget.arg(format!("key-{key_index}"));
-            }
-            let routing = RoutingInfo::for_routable(&mget)
-                .expect("MGET keys must produce multi-slot routing information");
+            let (mget, routing) = multislot_mget();
             let mut client = PipelineMockCluster {
                 calls: Vec::new(),
                 pipeline_values,
