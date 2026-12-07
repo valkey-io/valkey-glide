@@ -196,15 +196,15 @@ public class OpenTelemetry {
              *         .samplePercentage(100)
              *         .build())
              *     .parentSpanContextProvider(() -> {
-             *     io.opentelemetry.api.trace.SpanContext ctx =
-             *         io.opentelemetry.api.trace.Span.current().getSpanContext();
-             *     if (!ctx.isValid()) return null;
-             *     String state = ctx.getTraceState().asMap().entrySet().stream()
-             *         .map(e -> e.getKey() + "=" + e.getValue())
-             *         .collect(java.util.stream.Collectors.joining(","));
-             *     return new OpenTelemetry.GlideSpanContext(
-             *         ctx.getTraceId(), ctx.getSpanId(),
-             *         Byte.toUnsignedInt(ctx.getTraceFlags().asByte()), state);
+             *         io.opentelemetry.api.trace.SpanContext ctx =
+             *             io.opentelemetry.api.trace.Span.current().getSpanContext();
+             *         if (!ctx.isValid()) return null;
+             *         String state = ctx.getTraceState().asMap().entrySet().stream()
+             *             .map(e -> e.getKey() + "=" + e.getValue())
+             *             .collect(java.util.stream.Collectors.joining(","));
+             *         return new OpenTelemetry.GlideSpanContext(
+             *             ctx.getTraceId(), ctx.getSpanId(),
+             *             Byte.toUnsignedInt(ctx.getTraceFlags().asByte()), state);
              *     })
              *     .build());
              * io.opentelemetry.api.trace.Tracer tracer =
