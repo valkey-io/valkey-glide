@@ -15,6 +15,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -135,37 +136,230 @@ public class InlineGuardTest {
     }
 
     /**
-     * Finding 3: a relay attached in the race window must never hang the completing thread. The relay
-     * re-enters newIncompleteFuture() on the completing thread; that must not spin for a publication
-     * only the completing thread can make. Stressed across many iterations racing a relay against the
-     * completion; the old code hangs here, which @Timeout turns into a failure.
+     * A guard whose complete() attaches a relay inside the in-place window: after deliver() has found
+     * no dependent and marked the future COMPLETING, and before the result is published. That window
+     * is a few instructions wide; this subclass (the reason Guarded is not final) opens it
+     * deterministically. allOf() pushes the relay without newIncompleteFuture(), as a racing thread
+     * would. The relay then runs inside complete() on the completing thread, and its stage attaches
+     * to this future again, re-entering newIncompleteFuture() there while the state is COMPLETING.
      */
-    @Test
-    @Timeout(30)
-    void reentrantRelayDuringCompletion_doesNotHang() throws Exception {
-        requireHook();
-        for (int i = 0; i < 4000; i++) {
-            InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
-            // allOf attaches a relay invisibly to the state word; its body re-attaches a stage to g,
-            // which re-enters newIncompleteFuture(). If the relay lands in the in-place window it runs
-            // on the completing thread.
-            CompletableFuture<?> reentrant =
-                    CompletableFuture.allOf(g).thenCompose(ignored -> g.thenApply(v -> v));
-            Thread attacher = new Thread(() -> CompletableFuture.allOf(g).thenRun(() -> {}));
-            attacher.start();
-            g.deliver("v", null);
-            attacher.join(5000);
-            reentrant.get(5, TimeUnit.SECONDS);
-            assertTrue(g.isDone());
+    private static final class ReentrantRelayProbe extends InlineGuard.Guarded<String> {
+        volatile Thread completing;
+        volatile CompletableFuture<Void> relay;
+        final AtomicReference<Thread> relayThread = new AtomicReference<>();
+
+        @Override
+        public boolean complete(String value) {
+            if (relay == null && Thread.currentThread() == completing) {
+                relay =
+                        CompletableFuture.allOf(this)
+                                .thenRun(
+                                        () -> {
+                                            relayThread.set(Thread.currentThread());
+                                            thenApply(v -> v); // re-enters newIncompleteFuture()
+                                        });
+            }
+            return super.complete(value);
         }
     }
 
-    /** Finding 5: the hand-off pool matches the callback workers' default size (2). */
+    /**
+     * A stage that re-enters newIncompleteFuture() on the completing thread inside the in-place
+     * window must not hang that thread: the guard must not wait for a publication only that thread
+     * can make. deliver() runs on its own thread with a bounded wait, so a guard that spins there
+     * fails the assertion instead of hanging the test.
+     */
+    @Test
+    @Timeout(30)
+    void reentryOnTheCompletingThreadInTheWindow_doesNotHang() throws Exception {
+        requireHook();
+        for (int i = 0; i < 100; i++) {
+            ReentrantRelayProbe g = new ReentrantRelayProbe();
+            Thread completing = new Thread(() -> g.deliver("v", null), "completing-" + i);
+            completing.setDaemon(true);
+            g.completing = completing;
+            completing.start();
+            completing.join(5000);
+            assertFalse(
+                    completing.isAlive(), "deliver() did not return: it spins in newIncompleteFuture()");
+            assertSame(
+                    completing,
+                    g.relayThread.get(),
+                    "the relay did not run inside the in-place completion on the completing thread");
+            g.relay.get(5, TimeUnit.SECONDS);
+            assertEquals("v", g.join());
+        }
+    }
+
+    /** A relay attached from another thread while the completion runs never hangs it either. */
+    @Test
+    @Timeout(30)
+    void relayRacingTheCompletion_doesNotHang() throws Exception {
+        requireHook();
+        for (int i = 0; i < 2000; i++) {
+            InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
+            CompletableFuture<CompletableFuture<String>> reentrant = new CompletableFuture<>();
+            Thread attacher =
+                    new Thread(
+                            () ->
+                                    CompletableFuture.allOf(g)
+                                            .thenRun(() -> reentrant.complete(g.thenApply(v -> v))));
+            attacher.setDaemon(true);
+            Thread completing = new Thread(() -> g.deliver("v", null));
+            completing.setDaemon(true);
+            attacher.start();
+            completing.start();
+            completing.join(5000);
+            assertFalse(completing.isAlive(), "deliver() did not return");
+            attacher.join(5000);
+            assertEquals("v", reentrant.get(5, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    /** The default pool size matches the callback workers' default, whatever the environment. */
     @Test
     void continuationPool_matchesCallbackWorkerSizing() {
-        // No GLIDE_CALLBACK_WORKER_THREADS set in the unit-test JVM: both default to 2.
         assertEquals(2, InlineGuard.DEFAULT_CONTINUATION_THREADS);
-        assertEquals(InlineGuard.DEFAULT_CONTINUATION_THREADS, InlineGuard.continuationThreads());
+        assertEquals(
+                InlineGuard.workerThreads(System.getenv("GLIDE_CALLBACK_WORKER_THREADS")),
+                InlineGuard.continuationThreads());
+    }
+
+    /**
+     * GLIDE_CALLBACK_WORKER_THREADS is parsed as jni_client.rs parses it for the callback workers
+     * ({@code parse::<usize>().unwrap_or(2).max(1)}), so both pools get the same size.
+     */
+    @Test
+    void workerThreads_parsesLikeTheNativeCallbackWorkers() {
+        assertEquals(2, InlineGuard.workerThreads(null));
+        assertEquals(3, InlineGuard.workerThreads("3"));
+        assertEquals(3, InlineGuard.workerThreads("+3"));
+        assertEquals(1, InlineGuard.workerThreads("1"));
+        assertEquals(1, InlineGuard.workerThreads("0"));
+        assertEquals(2, InlineGuard.workerThreads(" 1 "));
+        assertEquals(2, InlineGuard.workerThreads("1 "));
+        assertEquals(2, InlineGuard.workerThreads(""));
+        assertEquals(2, InlineGuard.workerThreads("-1"));
+        assertEquals(2, InlineGuard.workerThreads("-0"));
+        assertEquals(2, InlineGuard.workerThreads("two"));
+    }
+
+    /** get() with a zero or negative timeout polls: it never blocks, as on a plain future. */
+    @Test
+    @Timeout(10)
+    void nonpositiveTimedGet_pollsWithoutBlocking() throws Exception {
+        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>();
+        for (long timeout : new long[] {0L, -1L}) {
+            long start = System.nanoTime();
+            assertThrows(TimeoutException.class, () -> g.get(timeout, TimeUnit.MILLISECONDS));
+            assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(1), "get(" + timeout + ")");
+        }
+        assertEquals(0, g.waiters());
+        g.deliver("v", null);
+        waitUntilDone(g);
+        assertEquals("v", g.get(0L, TimeUnit.MILLISECONDS));
+        assertEquals("v", g.get(-1L, TimeUnit.MILLISECONDS));
+    }
+
+    private static void waitUntilDone(CompletableFuture<?> f) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!f.isDone() && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        assertTrue(f.isDone());
+    }
+
+    /** Records each value the guard hands back. */
+    private static final class Undelivered {
+        final AtomicInteger calls = new AtomicInteger();
+        final AtomicReference<String> value = new AtomicReference<>();
+
+        void accept(String v) {
+            value.set(v);
+            calls.incrementAndGet();
+        }
+
+        void awaitCalls(int n) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (calls.get() < n && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+        }
+    }
+
+    /** A value delivered after the caller cancelled goes to the handler, once. */
+    @Test
+    void cancelThenDeliver_handsTheValueBackOnce() throws Exception {
+        Undelivered u = new Undelivered();
+        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>(u::accept);
+        assertTrue(g.cancel(true));
+        g.deliver("scope", null);
+        u.awaitCalls(1);
+        Thread.sleep(50);
+        assertEquals(1, u.calls.get());
+        assertEquals("scope", u.value.get());
+        assertTrue(g.isCancelled());
+    }
+
+    /** Cancelled while the delivery is handed to the pool (a stage is attached): handed back once. */
+    @Test
+    void cancelWithStageAttached_handsTheValueBackOnce() throws Exception {
+        Undelivered u = new Undelivered();
+        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>(u::accept);
+        CompletableFuture<String> stage = g.thenApply(v -> v);
+        assertTrue(g.cancel(true));
+        g.deliver("scope", null);
+        u.awaitCalls(1);
+        Thread.sleep(50);
+        assertEquals(1, u.calls.get());
+        assertEquals("scope", u.value.get());
+        assertTrue(stage.isCompletedExceptionally());
+    }
+
+    /** A value delivered after the caller completed the future itself goes to the handler, once. */
+    @Test
+    void callerCompletesFirst_handsTheValueBackOnce() throws Exception {
+        Undelivered u = new Undelivered();
+        InlineGuard.Guarded<String> g = new InlineGuard.Guarded<>(u::accept);
+        assertTrue(g.complete("mine"));
+        g.deliver("scope", null);
+        u.awaitCalls(1);
+        Thread.sleep(50);
+        assertEquals(1, u.calls.get());
+        assertEquals("scope", u.value.get());
+        assertEquals("mine", g.join());
+    }
+
+    /** A value the future takes is not handed back, on the in-place path or the pool path. */
+    @Test
+    void normalDelivery_doesNotCallTheHandler() throws Exception {
+        Undelivered u = new Undelivered();
+        InlineGuard.Guarded<String> inPlace = new InlineGuard.Guarded<>(u::accept);
+        inPlace.deliver("a", null);
+        waitUntilDone(inPlace);
+        InlineGuard.Guarded<String> handedOff = new InlineGuard.Guarded<>(u::accept);
+        CompletableFuture<String> stage = handedOff.thenApply(v -> v);
+        handedOff.deliver("b", null);
+        assertEquals("b", stage.get(5, TimeUnit.SECONDS));
+        Thread.sleep(50);
+        assertEquals("a", inPlace.join());
+        assertEquals(0, u.calls.get());
+    }
+
+    /** An error is never handed back, whether or not the future is already complete. */
+    @Test
+    void error_doesNotCallTheHandler() throws Exception {
+        Undelivered u = new Undelivered();
+        RuntimeException boom = new RuntimeException("boom");
+        InlineGuard.Guarded<String> open = new InlineGuard.Guarded<>(u::accept);
+        open.deliver(null, boom);
+        waitUntilDone(open);
+        InlineGuard.Guarded<String> cancelled = new InlineGuard.Guarded<>(u::accept);
+        cancelled.cancel(true);
+        cancelled.deliver(null, boom);
+        Thread.sleep(50);
+        assertTrue(open.isCompletedExceptionally());
+        assertEquals(0, u.calls.get());
     }
 
     /** Starts a thread blocked in g.get() and returns it once it is counted as a waiter. */

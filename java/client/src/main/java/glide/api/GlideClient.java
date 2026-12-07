@@ -270,7 +270,9 @@ public class GlideClient extends BaseClient
                     new IllegalArgumentException("Invalid connection request bytes"));
         }
         // The core keeps waiting after the caller cancels. Give back a scope it is
-        // later granted, or its slot stays in use until the client closes.
+        // later granted, or its slot stays in use until the client closes. With
+        // GLIDE_JNI_INLINE_CALLBACKS=1 the caller holds the guard instead of result,
+        // so the guard gives back a scope it does not take.
         CompletableFuture<IsolatedScope> result = new CompletableFuture<>();
         future.whenComplete(
                 (scopeId, err) -> {
@@ -283,7 +285,7 @@ public class GlideClient extends BaseClient
                         scope.close();
                     }
                 });
-        return glide.internal.InlineGuard.wrap(result);
+        return glide.internal.InlineGuard.wrap(result, IsolatedScope::close);
     }
 
     /** Convenience overload — no routing key (standalone mode ignores it). */

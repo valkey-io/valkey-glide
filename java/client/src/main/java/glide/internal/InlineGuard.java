@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 
 /**
  * Keeps caller code off the native runtime worker when responses are completed inline ({@code
@@ -25,16 +26,17 @@ import java.util.concurrent.locks.LockSupport;
  * completion is published and then runs on the attaching thread. If a stage or relay is already
  * attached, the completion is handed to the continuation pool.
  *
- * <p>A thread blocked in {@link #get()}/{@link #get(long, TimeUnit)}/{@link #join()} parks in this
- * class ({@link java.util.concurrent.locks.LockSupport}), not through a {@link CompletableFuture}
- * {@code Signaller}, so a blocked waiter does not appear in {@link
+ * <p>A thread blocked in {@link CompletableFuture#get()}/{@link CompletableFuture#get(long,
+ * TimeUnit)}/{@link CompletableFuture#join()} parks in this class ({@link
+ * java.util.concurrent.locks.LockSupport}), not through a {@link CompletableFuture} {@code
+ * Signaller}, so a blocked waiter does not appear in {@link
  * CompletableFuture#getNumberOfDependents()}. The in-place test is then "no dependent at all"
  * ({@code getNumberOfDependents() == 0}); it no longer nets a separately read waiter count against
  * the dependent count, so a timed {@code get()} that times out can never leave a relay to run on
  * the worker. Every public completion method wakes such a waiter at once (so {@code cancel}, {@code
  * completeExceptionally} and the {@code orTimeout} timer behave as on a plain future), and a waiter
- * re-checks {@link #isDone()} every 10 ms as a backstop for completion paths that bypass the public
- * methods.
+ * re-checks {@link CompletableFuture#isDone()} every 10 ms as a backstop for completion paths that
+ * bypass the public methods.
  *
  * <p>{@link CompletableFuture#allOf}, {@link CompletableFuture#anyOf} and the either/both methods
  * attach relays without {@code newIncompleteFuture()}; such a relay shows in {@link
@@ -74,34 +76,60 @@ public final class InlineGuard {
      * are sized the same, so the switch does not make that worse.
      */
     static int continuationThreads() {
-        String v = System.getenv("GLIDE_CALLBACK_WORKER_THREADS");
-        if (v != null) {
-            try {
-                int n = Integer.parseInt(v.trim());
-                if (n > 0) {
-                    return n;
-                }
-            } catch (NumberFormatException ignored) {
-                // fall through to the default
-            }
+        return workerThreads(System.getenv("GLIDE_CALLBACK_WORKER_THREADS"));
+    }
+
+    /**
+     * Parses {@code GLIDE_CALLBACK_WORKER_THREADS} the way {@code get_callback_worker_threads} in
+     * jni_client.rs does ({@code val.parse::<usize>().unwrap_or(default).max(1)}): no trimming, a
+     * value that is not a plain unsigned number gives the default, and {@code 0} gives 1. shortcut: a
+     * number above Integer.MAX_VALUE gives the default here and that many threads in Rust; both are
+     * unusable, so upgrade only if such values ever need to match.
+     */
+    static int workerThreads(String v) {
+        if (v == null || v.startsWith("-")) {
+            return DEFAULT_CONTINUATION_THREADS; // usize::from_str rejects a '-' sign, even "-0"
         }
-        return DEFAULT_CONTINUATION_THREADS;
+        try {
+            return Math.max(1, Integer.parseInt(v));
+        } catch (NumberFormatException e) {
+            return DEFAULT_CONTINUATION_THREADS;
+        }
     }
 
     private InlineGuard() {}
 
     /** Returns a guarded view of {@code f} when inline completion is on, else {@code f} itself. */
     public static <T> CompletableFuture<T> wrap(CompletableFuture<T> f) {
+        return wrap(f, null);
+    }
+
+    /**
+     * Like {@link #wrap(CompletableFuture)}, for a value that holds a resource. If the guarded view
+     * does not take {@code f}'s value because it is already complete (the caller cancelled it,
+     * completed it, or an {@code orTimeout} fired, before or while the value was delivered), {@code
+     * undelivered} is called with that value, exactly once, on the delivering thread. It is not
+     * called when the value is taken or when {@code f} fails. With the switch off, {@code f} is
+     * returned and the handler is not used: there the caller holds {@code f} itself.
+     */
+    public static <T> CompletableFuture<T> wrap(
+            CompletableFuture<T> f, Consumer<? super T> undelivered) {
         if (!ENABLED) {
             return f;
         }
-        Guarded<T> g = new Guarded<>();
+        Guarded<T> g = new Guarded<>(undelivered);
         f.whenComplete(g::deliver);
         return g;
     }
 
-    /** Caller-facing future that records whether a dependent stage was attached. */
-    static final class Guarded<T> extends CompletableFuture<T> {
+    /**
+     * Caller-facing future that records whether a dependent stage was attached.
+     *
+     * <p>Not final only as a test seam: InlineGuardTest subclasses it to run code inside the in-place
+     * completion window, which is otherwise a few instructions wide. Nothing outside the tests
+     * subclasses it, so the JIT still binds its calls statically; it costs nothing unused.
+     */
+    static class Guarded<T> extends CompletableFuture<T> {
         private static final int FRESH = 0;
         private static final int COMPLETING = 1;
         private static final int ATTACHED = 2;
@@ -143,6 +171,17 @@ public final class InlineGuard {
         /** The thread completing this future in place, so it never waits for its own publication. */
         private volatile Thread completer;
 
+        /** Called with a value this future did not take; null for most futures. */
+        private final Consumer<? super T> undelivered;
+
+        Guarded() {
+            this(null);
+        }
+
+        Guarded(Consumer<? super T> undelivered) {
+            this.undelivered = undelivered;
+        }
+
         int waiters() {
             return waiters;
         }
@@ -156,7 +195,9 @@ public final class InlineGuard {
         @Override
         public T get(long timeout, TimeUnit unit)
                 throws InterruptedException, ExecutionException, TimeoutException {
-            if (!awaitDone(unit.toNanos(timeout))) {
+            long nanos = unit.toNanos(timeout);
+            // A nonpositive timeout polls, as on a plain future: awaitDone(0) would wait untimed.
+            if (nanos <= 0 ? !isDone() : !awaitDone(nanos)) {
                 throw new TimeoutException();
             }
             return super.get();
@@ -320,12 +361,15 @@ public final class InlineGuard {
             }
         }
 
-        /** Completes through the overridden public methods, which wake blocked waiters. */
+        /**
+         * Completes through the overridden public methods, which wake blocked waiters. A value the
+         * future does not take (it is already complete) goes to {@link #undelivered}, if set.
+         */
         private void finish(T value, Throwable error) {
             if (error != null) {
                 completeExceptionally(error);
-            } else {
-                complete(value);
+            } else if (!complete(value) && undelivered != null) {
+                undelivered.accept(value);
             }
         }
 

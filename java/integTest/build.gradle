@@ -392,14 +392,16 @@ tasks.register('scopeTest', Test) {
 
 // Runs a small subset with the inline-callback switch ON, so CI exercises the
 // GLIDE_JNI_INLINE_CALLBACKS=1 path (the guard and the native inline completion), which the other
-// test tasks never set. Covers the guard integration test plus one command suite and one batch
-// suite. ENABLED is read once per JVM, so this needs its own forked Test task with the variable set.
+// test tasks never set. Covers the guard integration test, one command suite, one batch suite and
+// the scoped-connection suites (a cancelled scope acquire must give its slot back with the switch on).
+// ENABLED is read once per JVM, so this needs its own forked Test task with the variable set.
 tasks.register('inlineCallbacksTest', Test) {
     environment 'GLIDE_JNI_INLINE_CALLBACKS', '1'
     filter {
         includeTestsMatching 'glide.InlineGuardTests'
         includeTestsMatching 'glide.SharedCommandTests'
         includeTestsMatching 'glide.cluster.ClusterBatchTests'
+        includeTestsMatching 'glide.scope.*'
     }
     finalizedBy jacocoTestReport, jacocoTestCoverageVerification
 }

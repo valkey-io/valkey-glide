@@ -25,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -64,22 +65,25 @@ public class InlineGuardTests {
             // Attach the stage from another thread: if the response is already complete, the stage
             // runs on that thread, never on the test thread that issues the other requests.
             CountDownLatch stageStarted = new CountDownLatch(1);
-            AtomicReference<String> stageThread = new AtomicReference<>();
+            AtomicReference<Thread> stageThread = new AtomicReference<>();
+            AtomicReference<Thread> attacherThread = new AtomicReference<>();
             AtomicBoolean stageFinished = new AtomicBoolean();
             CompletableFuture<CompletableFuture<String>> slowRef = new CompletableFuture<>();
             attacher.execute(
-                    () ->
-                            slowRef.complete(
-                                    client
-                                            .get(key)
-                                            .thenApply(
-                                                    v -> {
-                                                        stageThread.set(Thread.currentThread().getName());
-                                                        stageStarted.countDown();
-                                                        sleepUninterruptibly(STAGE_SLEEP_MS);
-                                                        stageFinished.set(true);
-                                                        return v;
-                                                    })));
+                    () -> {
+                        attacherThread.set(Thread.currentThread());
+                        slowRef.complete(
+                                client
+                                        .get(key)
+                                        .thenApply(
+                                                v -> {
+                                                    stageThread.set(Thread.currentThread());
+                                                    stageStarted.countDown();
+                                                    sleepUninterruptibly(STAGE_SLEEP_MS);
+                                                    stageFinished.set(true);
+                                                    return v;
+                                                }));
+                    });
             assertTrue(stageStarted.await(5, TimeUnit.SECONDS), "the slow stage did not start");
 
             long start = System.nanoTime();
@@ -95,9 +99,7 @@ public class InlineGuardTests {
             assertTrue(
                     elapsedMs < REQUEST_TIMEOUT_MS,
                     OTHERS + " requests took " + elapsedMs + " ms while a stage slept");
-            assertFalse(
-                    stageThread.get().startsWith("glide-worker"),
-                    "the stage ran on the runtime worker " + stageThread.get());
+            assertGuardedStageThread(stageThread.get(), attacherThread.get(), "slow");
             // If the response was complete before the stage was attached, the stage ran on the
             // attaching thread and slowRef completes only after it; either way the stage finishes.
             assertEquals("value", slowRef.get(5, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS));
@@ -116,25 +118,26 @@ public class InlineGuardTests {
     @Test
     @SneakyThrows
     public void stage_on_cluster_scan_not_on_worker() {
-        GlideClusterClient client =
+        try (GlideClusterClient client =
                 GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(5000).build())
-                        .get();
-        try {
-            AtomicReference<String> stageThread = new AtomicReference<>();
-            client
-                    .scan(ClusterScanCursor.initialCursor(), ScanOptions.builder().count(10L).build())
-                    .thenApply(
-                            result -> {
-                                stageThread.set(Thread.currentThread().getName());
-                                return result;
-                            })
-                    .get(10, TimeUnit.SECONDS);
-            assertNotNull(stageThread.get(), "the scan stage did not run");
-            assertFalse(
-                    stageThread.get().startsWith("glide-worker"),
-                    "the scan stage ran on the runtime worker " + stageThread.get());
-        } finally {
-            client.close();
+                        .get()) {
+            AtomicReference<Thread> stageThread = new AtomicReference<>();
+            // Built before the requests: linking a lambda at its first use can take longer than the
+            // reply, and a stage attached after the reply runs on the attaching thread, guard or not.
+            Function<Object[], Object[]> stage =
+                    result -> {
+                        stageThread.set(Thread.currentThread());
+                        return result;
+                    };
+            ScanOptions options = ScanOptions.builder().count(10L).build();
+            for (int i = 0; i < 5; i++) {
+                stageThread.set(null);
+                client
+                        .scan(ClusterScanCursor.initialCursor(), options)
+                        .thenApply(stage)
+                        .get(10, TimeUnit.SECONDS);
+                assertGuardedStageThread(stageThread.get(), Thread.currentThread(), "scan");
+            }
         }
     }
 
@@ -146,26 +149,39 @@ public class InlineGuardTests {
     @Test
     @SneakyThrows
     public void stage_on_scope_command_not_on_worker() {
-        GlideClient client =
-                GlideClient.createClient(commonClientConfig().requestTimeout(5000).build()).get();
-        IsolatedScope scope = client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
-        try {
-            AtomicReference<String> stageThread = new AtomicReference<>();
+        try (GlideClient client =
+                        GlideClient.createClient(commonClientConfig().requestTimeout(5000).build()).get();
+                IsolatedScope scope =
+                        client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS)) {
+            AtomicReference<Thread> stageThread = new AtomicReference<>();
+            Function<String, String> stage =
+                    result -> {
+                        stageThread.set(Thread.currentThread());
+                        return result;
+                    };
+            // BLPOP on a missing key with a 0.2 s timeout: the reply comes well after the stage is
+            // attached, so the stage cannot run on this thread by attaching late.
             scope
-                    .executeCommand("PING")
-                    .thenApply(
-                            result -> {
-                                stageThread.set(Thread.currentThread().getName());
-                                return result;
-                            })
+                    .executeCommand("BLPOP", "inline-guard-" + UUID.randomUUID(), "0.2")
+                    .thenApply(stage)
                     .get(10, TimeUnit.SECONDS);
-            assertNotNull(stageThread.get(), "the scope stage did not run");
-            assertFalse(
-                    stageThread.get().startsWith("glide-worker"),
-                    "the scope stage ran on the runtime worker " + stageThread.get());
-        } finally {
-            scope.close();
-            client.close();
+            assertGuardedStageThread(stageThread.get(), Thread.currentThread(), "scope");
+        }
+    }
+
+    /**
+     * With GLIDE_JNI_INLINE_CALLBACKS=1 a stage on a guarded future runs on the guard's hand-off pool
+     * (it was attached before the response) or on the attaching thread (attached after). Without the
+     * guard it would run on the runtime worker, which Java sees as an unnamed attached thread, so the
+     * thread name alone cannot tell the worker apart; this identity check can. With the switch off no
+     * future is completed on the runtime worker, so there is nothing to tell apart.
+     */
+    private static void assertGuardedStageThread(Thread stage, Thread attacher, String what) {
+        assertNotNull(stage, "the " + what + " stage did not run");
+        if ("1".equals(System.getenv("GLIDE_JNI_INLINE_CALLBACKS"))) {
+            assertTrue(
+                    stage == attacher || stage.getName().startsWith("glide-continuation-"),
+                    "the " + what + " stage ran on " + stage.getName() + ", not on the hand-off pool");
         }
     }
 
