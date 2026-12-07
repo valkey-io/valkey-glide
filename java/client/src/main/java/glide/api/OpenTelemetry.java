@@ -217,7 +217,7 @@ public class OpenTelemetry {
              * }
              * }</pre>
              *
-             * @param provider Callback returning the active parent, or null to disable propagation
+             * @param provider Callback returning the active parent, or null to keep the registered one
              * @return This builder
              * @see OpenTelemetry#setParentSpanContextProvider(Supplier)
              */
@@ -560,7 +560,9 @@ public class OpenTelemetry {
                         .metrics(config.getMetrics())
                         .flushIntervalMs(config.getFlushIntervalMs())
                         .build();
-        setParentSpanContextProvider(config.getParentSpanContextProvider());
+        if (config.getParentSpanContextProvider() != null) {
+            setParentSpanContextProvider(config.getParentSpanContextProvider());
+        }
         openTelemetry = new OpenTelemetry();
     }
 
@@ -568,16 +570,16 @@ public class OpenTelemetry {
      * Registers, replaces, or clears the parent context provider without reinitializing telemetry.
      *
      * <p>The provider is process-global and applies to all GLIDE clients until replaced or cleared.
-     * Register it through the initialization config or after {@link #init(OpenTelemetryConfig)}:
-     * successful initialization replaces any previously registered provider with the configured one,
-     * including null. Replacement or clearing affects subsequent captures; an already-captured
-     * callback may still finish executing.
+     * Register it through the initialization config or with this method, before or after {@link
+     * #init(OpenTelemetryConfig)}. A provider in the config replaces any registered one when
+     * initialization succeeds; a config without one keeps it. Replacement or clearing affects
+     * subsequent captures; an already-captured callback may still finish executing.
      *
      * <p>The provider runs synchronously on the submitting thread, once per sampled command or batch
      * (at batch execution, not construction). Keep it lightweight and thread-safe: avoid I/O or
      * expensive computation. Applications must propagate their own context across executor threads.
-     * Returning null or throwing an exception falls back to a standalone span. Java provider
-     * failures and invalid IDs/flags produce at most one warning per registration; repeated native
+     * Returning null or throwing an exception falls back to a standalone span. Java provider failures
+     * and invalid IDs/flags produce at most one warning per registration; repeated native
      * context-validation warnings are rate-limited.
      *
      * <p>The provider is not called when GLIDE's percentage sampling rejects an operation. A sampled
