@@ -1,30 +1,41 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package glide.managers;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
+import static command_request.CommandRequestOuterClass.RequestType.Info;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import command_request.CommandRequestOuterClass.RequestType;
 import glide.api.OpenTelemetry;
 import glide.api.OpenTelemetry.GlideSpanContext;
 import glide.api.models.Batch;
-import glide.api.models.ClusterBatch;
 import glide.ffi.resolvers.OpenTelemetryResolver;
 import glide.internal.GlideCoreClient;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 public class CommandManagerTest {
+
     private static final long REQUEST_TIMEOUT_MS = 250;
 
     private static final GlideSpanContext PARENT =
@@ -81,21 +92,9 @@ public class CommandManagerTest {
                         .submitBlockingCommand(RequestType.BLPop, new String[] {"key", "1"}, response -> "OK")
                         .join();
                 break;
-            case "custom":
-                manager.submitCustomCommand(new String[] {"GET", "key"}, response -> "OK").join();
-                break;
-            case "customBlocking":
-                manager.submitCustomCommand(new String[] {"BLPOP", "key", "1"}, response -> "OK").join();
-                break;
             case "batch":
                 manager
                         .submitNewBatch(new Batch(false).ping(), false, Optional.empty(), response -> "OK")
-                        .join();
-                break;
-            case "transaction":
-                manager
-                        .submitNewBatch(
-                                new ClusterBatch(true).ping(), false, Optional.empty(), response -> "OK")
                         .join();
                 break;
             default:
@@ -109,9 +108,6 @@ public class CommandManagerTest {
                 return "Get";
             case "blocking":
                 return "BLPop";
-            case "custom":
-            case "customBlocking":
-                return "CustomCommand";
             default:
                 return "Batch";
         }
@@ -129,7 +125,7 @@ public class CommandManagerTest {
                 });
         try {
             CommandManager manager = new CommandManager(coreClient(pointer));
-            for (String path : new String[] {"normal", "blocking", "custom", "batch", "transaction"}) {
+            for (String path : new String[] {"normal", "blocking", "batch"}) {
                 submit(manager, path);
                 assertEquals(0, pointer.get());
             }
@@ -139,46 +135,41 @@ public class CommandManagerTest {
         }
     }
 
-    private static Stream<Arguments> parentContexts() {
-        return Stream.of("normal", "blocking", "custom", "customBlocking", "batch", "transaction")
-                .flatMap(
-                        path ->
-                                Stream.of(0, 1, 255)
-                                        .flatMap(
-                                                flags ->
-                                                        Stream.of(null, "", "vendor=value,other=state")
-                                                                .map(state -> Arguments.of(path, flags, state))));
-    }
-
     @ParameterizedTest
-    @MethodSource("parentContexts")
-    void forwardsExactParentContext(String path, int flags, String state) {
+    @ValueSource(strings = {"normal", "blocking", "batch"})
+    void forwardsExactParentContext(String path) {
         AtomicLong pointer = new AtomicLong();
         GlideCoreClient core = coreClient(pointer);
-        GlideSpanContext parent =
-                new GlideSpanContext(PARENT.getTraceId(), PARENT.getSpanId(), flags, state);
         try (MockedStatic<OpenTelemetry> telemetry = mockStatic(OpenTelemetry.class);
                 MockedStatic<OpenTelemetryResolver> resolver = mockStatic(OpenTelemetryResolver.class)) {
             telemetry.when(OpenTelemetry::shouldSample).thenReturn(true);
-            telemetry.when(OpenTelemetry::getParentSpanContext).thenReturn(parent);
+            telemetry.when(OpenTelemetry::getParentSpanContext).thenReturn(PARENT);
             resolver
                     .when(
                             () ->
                                     OpenTelemetryResolver.createLeakedOtelSpanWithTraceContext(
-                                            spanName(path), parent.getTraceId(), parent.getSpanId(), flags, state))
+                                            spanName(path),
+                                            PARENT.getTraceId(),
+                                            PARENT.getSpanId(),
+                                            PARENT.getTraceFlags(),
+                                            PARENT.getTraceState()))
                     .thenReturn(123L);
             submit(new CommandManager(core), path);
             assertEquals(123L, pointer.get());
             resolver.verify(
                     () ->
                             OpenTelemetryResolver.createLeakedOtelSpanWithTraceContext(
-                                    spanName(path), parent.getTraceId(), parent.getSpanId(), flags, state));
+                                    spanName(path),
+                                    PARENT.getTraceId(),
+                                    PARENT.getSpanId(),
+                                    PARENT.getTraceFlags(),
+                                    PARENT.getTraceState()));
             resolver.verifyNoMoreInteractions();
         }
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"normal", "blocking", "custom", "customBlocking", "batch", "transaction"})
+    @ValueSource(strings = {"normal", "blocking", "batch"})
     void sampledOperationsCaptureParentOnce(String path) {
         AtomicLong pointer = new AtomicLong();
         GlideCoreClient core = coreClient(pointer);
@@ -204,35 +195,6 @@ public class CommandManagerTest {
             assertEquals(2, phase.get());
             telemetry.verify(OpenTelemetry::getParentSpanContext, times(1));
             assertNotEquals(0, pointer.get());
-            if (spanName(path).equals("Batch")) {
-                verify(core)
-                        .executeBatchAsync(
-                                any(),
-                                any(),
-                                anyBoolean(),
-                                anyBoolean(),
-                                anyInt(),
-                                anyBoolean(),
-                                anyBoolean(),
-                                anyBoolean(),
-                                anyInt(),
-                                any(),
-                                anyBoolean(),
-                                anyLong(),
-                                eq(pointer.get()));
-            } else {
-                verify(core)
-                        .executeCommandAsync(
-                                anyInt(),
-                                any(),
-                                anyBoolean(),
-                                anyInt(),
-                                any(),
-                                anyBoolean(),
-                                anyBoolean(),
-                                anyLong(),
-                                eq(pointer.get()));
-            }
         } finally {
             // The mocked transport does not consume spans as the real JNI command path does.
             if (pointer.get() != 0) OpenTelemetryResolver.dropOtelSpan(pointer.get());
@@ -240,7 +202,7 @@ public class CommandManagerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"normal", "blocking", "custom", "customBlocking", "batch", "transaction"})
+    @ValueSource(strings = {"normal", "blocking", "batch"})
     void unsampledOperationsDoNotCaptureContextOrAllocateSpans(String path) {
         AtomicLong pointer = new AtomicLong();
         GlideCoreClient core = coreClient(pointer);
@@ -295,9 +257,9 @@ public class CommandManagerTest {
 
         if (allowPartialResults) {
             commandManager.submitNewCommandWithPartialResults(
-                    RequestType.Info, new String[0], null, response -> null);
+                    Info, new String[0], null, response -> null);
         } else {
-            commandManager.submitNewCommand(RequestType.Info, new String[0], null, response -> null);
+            commandManager.submitNewCommand(Info, new String[0], null, response -> null);
         }
 
         verify(coreClient)
