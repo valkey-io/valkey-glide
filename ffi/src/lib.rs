@@ -7432,9 +7432,9 @@ mod tests_create_pipeline_routes {
         };
         assert_eq!(
             protobuf_route(16383).expect("last slot"),
-            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
-                Route::new(16383, SlotAddr::Master)
-            )))
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(16383, SlotAddr::Master))
+            ))
         );
 
         for slot_id in [-1, 16384, 70000] {

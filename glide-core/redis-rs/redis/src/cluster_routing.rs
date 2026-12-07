@@ -1856,14 +1856,13 @@ mod tests_routing {
 
     #[test]
     fn test_slot_argument_routes_only_to_an_existing_slot() {
-        let route = |slot: &str| {
-            RoutingInfo::for_routable(cmd("CLUSTER").arg("COUNTKEYSINSLOT").arg(slot))
-        };
+        let route =
+            |slot: &str| RoutingInfo::for_routable(cmd("CLUSTER").arg("COUNTKEYSINSLOT").arg(slot));
         assert_eq!(
             route("16383"),
-            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
-                Route::new(16383, SlotAddr::Master)
-            )))
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(16383, SlotAddr::Master))
+            ))
         );
         assert_eq!(route("16384"), None);
     }
