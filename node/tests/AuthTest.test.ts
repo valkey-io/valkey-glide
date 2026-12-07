@@ -152,15 +152,21 @@ describe("Auth tests", () => {
         expect(result).toEqual(1);
     }
 
-    async function waitForReconnect(client: BaseClient) {
+    // Immediate auth goes to every node within the request timeout, so retry it until
+    // each node's reconnect loop has connected with the updated password.
+    async function waitForImmediateAuth(client: BaseClient) {
         await waitFor(async () => {
             try {
-                await client.ping();
-                return true;
+                return (
+                    (await client.updateConnectionPassword(
+                        NEW_PASSWORD,
+                        true,
+                    )) === "OK"
+                );
             } catch {
                 return false;
             }
-        }, "Client failed to reconnect with updated password");
+        }, "Immediate auth did not succeed after reconnect");
     }
 
     afterEach(async () => {
@@ -460,21 +466,15 @@ describe("Auth tests", () => {
                             setTimeout(resolve, 1000),
                         );
 
-                        // Update the client password without immediate auth, wait for the reconnect
-                        // with it, then re-authenticate with immediate auth
+                        // Update the client password without immediate auth, then retry immediate auth
+                        // until the reconnect with the updated password completes
 
                         const result = await client.updateConnectionPassword(
                             NEW_PASSWORD,
                             false,
                         );
                         expect(result).toEqual("OK");
-                        await waitForReconnect(client);
-                        expect(
-                            await client.updateConnectionPassword(
-                                NEW_PASSWORD,
-                                true,
-                            ),
-                        ).toEqual("OK");
+                        await waitForImmediateAuth(client);
                     },
                     protocol,
                     clusterMode,
@@ -632,21 +632,15 @@ describe("Auth tests", () => {
                             setTimeout(resolve, 1000),
                         );
 
-                        // Update the client password without immediate auth, wait for the reconnect
-                        // with it, then re-authenticate with immediate auth
+                        // Update the client password without immediate auth, then retry immediate auth
+                        // until the reconnect with the updated password completes
                         expect(
                             await client.updateConnectionPassword(
                                 NEW_PASSWORD,
                                 false,
                             ),
                         ).toEqual("OK");
-                        await waitForReconnect(client);
-                        expect(
-                            await client.updateConnectionPassword(
-                                NEW_PASSWORD,
-                                true,
-                            ),
-                        ).toEqual("OK");
+                        await waitForImmediateAuth(client);
                     },
                     protocol,
                     clusterMode,
