@@ -928,10 +928,11 @@ mod tests {
         use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
 
         // The core's slot map is empty, so every slot is non-covered. Slot 3 is left
-        // unscanned: a skip that searches from slot 0 again would mark it.
+        // unscanned: a skip that searches from slot 0 again would mark it. Slot 63 is
+        // already scanned, so the unscanned slots in word 0 do not run up to its last bit.
         let core = core_with_non_idempotent_resolver();
         let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
-        for slot in 0..3 {
+        for slot in [0, 1, 2, 63] {
             mark_slot_as_scanned(&mut scanned_slots_map, slot);
         }
 
