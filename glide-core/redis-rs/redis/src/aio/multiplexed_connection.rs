@@ -336,6 +336,10 @@ pin_project! {
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
+        // Write gathering (see `poll_flush`): whether a command was queued since the last
+        // flush, and whether that flush was already deferred by one scheduler pass.
+        queued_since_flush: bool,
+        flush_deferred: bool,
     }
 
         impl<T> PinnedDrop for PipelineSink<T> {
@@ -386,6 +390,8 @@ where
             cache,
             tracking_on,
             progress,
+            queued_since_flush: false,
+            flush_deferred: false,
         }
     }
 
@@ -726,6 +732,7 @@ where
                 // from shifting every later reply, e.g. by closing the connection when a request
                 // times out.
                 self_.in_flight.push_back(entry);
+                *self_.queued_since_flush = true;
                 Ok(())
             }
             Err(err) => {
@@ -739,6 +746,21 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut task::Context,
     ) -> Poll<Result<(), Self::Error>> {
+        // Write gathering. `Forward` flushes as soon as the request channel is momentarily
+        // empty, and each request task wakes this one when it queues, so under load a write
+        // carried only a few commands. When new commands are queued and other requests are
+        // in flight, defer the first flush by one scheduler pass: the self-wake puts this task
+        // behind the request tasks that are already runnable, and their commands join the
+        // same write. A lone sequential caller (the only request in flight) is flushed at
+        // once, since nobody else can join. At most one deferral per flush.
+        {
+            let this = self.as_mut().project();
+            if *this.queued_since_flush && !*this.flush_deferred && this.in_flight.len() > 1 {
+                *this.flush_deferred = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
         let flush_result = self
             .as_mut()
             .project()
@@ -748,6 +770,9 @@ where
                 self.as_mut().send_result(Err(err));
             })?;
         if flush_result.is_ready() {
+            let this = self.as_mut().project();
+            *this.queued_since_flush = false;
+            *this.flush_deferred = false;
             self.poll_read(cx)
         } else {
             // Flush is blocked (TCP send buffer full). Drain incoming responses
@@ -3408,5 +3433,264 @@ mod tests {
         assert!(sink.queue.is_empty());
         assert_eq!(sink.queued_bytes, 0);
         assert_eq!(sink.writer, expected);
+    }
+
+    // ── Write gathering ──────────────────────────────────────────────────
+    // The harness is adapted from the one in #7982: a sink that records the size of each
+    // flush, and a waker that counts self-wakes (deferrals).
+
+    #[derive(Default)]
+    struct GatherSink {
+        replies: VecDeque<RedisResult<Value>>,
+        unflushed: usize,
+        flushes: Vec<usize>,
+        pending_flushes: usize,
+    }
+
+    impl Stream for GatherSink {
+        type Item = RedisResult<Value>;
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.get_mut().replies.pop_front() {
+                Some(reply) => Poll::Ready(Some(reply)),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl Sink<Vec<u8>> for GatherSink {
+        type Error = RedisError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Vec<u8>) -> Result<(), Self::Error> {
+            self.get_mut().unflushed += 1;
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let this = self.get_mut();
+            if this.pending_flushes > 0 {
+                this.pending_flushes -= 1;
+                return Poll::Pending;
+            }
+            if this.unflushed > 0 {
+                this.flushes.push(std::mem::take(&mut this.unflushed));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct GatherHarness {
+        sink: Pin<Box<PipelineSink<GatherSink>>>,
+        wakes: Arc<WakeCount>,
+        waker: std::task::Waker,
+    }
+
+    impl GatherHarness {
+        fn new() -> Self {
+            let sink = PipelineSink::new::<Vec<u8>>(
+                GatherSink::default(),
+                Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            );
+            let wakes = Arc::new(WakeCount::default());
+            let waker = futures::task::waker(wakes.clone());
+            Self {
+                sink: Box::pin(sink),
+                wakes,
+                waker,
+            }
+        }
+
+        fn send(&mut self) -> oneshot::Receiver<RedisResult<Value>> {
+            let (output, receiver) = oneshot::channel();
+            self.sink
+                .as_mut()
+                .start_send(PipelineMessage {
+                    input: crate::cmd("PING").get_packed_command(),
+                    output,
+                    pipeline_response_count: None,
+                    is_transaction: false,
+                    is_fenced: false,
+                    asking: false,
+                })
+                .unwrap();
+            receiver
+        }
+
+        /// `poll_flush`. It is always `Pending` here: either it deferred, or it flushed and
+        /// then found no more replies to read.
+        fn flush(&mut self) {
+            let mut cx = Context::from_waker(&self.waker);
+            assert!(self.sink.as_mut().poll_flush(&mut cx).is_pending());
+        }
+
+        fn queue_reply(&mut self, reply: Value) {
+            self.sink
+                .as_mut()
+                .project()
+                .sink_stream
+                .get_mut()
+                .replies
+                .push_back(Ok(reply));
+        }
+
+        fn set_pending_flushes(&mut self, count: usize) {
+            self.sink
+                .as_mut()
+                .project()
+                .sink_stream
+                .get_mut()
+                .pending_flushes = count;
+        }
+
+        fn flushes(&mut self) -> Vec<usize> {
+            self.sink
+                .as_mut()
+                .project()
+                .sink_stream
+                .get_mut()
+                .flushes
+                .clone()
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A sequential caller (one request, its reply, the next request) never waits.
+    #[test]
+    fn test_gather_sequential_caller_flushes_without_deferring() {
+        let mut h = GatherHarness::new();
+        let mut request = h.send();
+        h.flush();
+        for round in 1..=5 {
+            h.queue_reply(Value::Okay);
+            h.flush();
+            assert_eq!(request.try_recv().unwrap(), Ok(Value::Okay));
+            request = h.send();
+            h.flush();
+            assert_eq!(h.flushes(), vec![1; round + 1]);
+        }
+        assert_eq!(h.wakes(), 0);
+    }
+
+    /// With other requests in flight, the first flush after new commands defers once (a
+    /// self-wake, nothing written), and commands queued in between join the next write.
+    #[test]
+    fn test_gather_defers_once_and_later_commands_join_the_write() {
+        let mut h = GatherHarness::new();
+        let _first = h.send();
+        let _second = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), Vec::<usize>::new());
+        assert_eq!(h.wakes(), 1);
+
+        let _third = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![3]);
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// A deferral is used at most once per flush, so a caller that never sends again cannot
+    /// hold the write back; the next flush window can defer again.
+    #[test]
+    fn test_gather_defers_at_most_once_per_flush() {
+        let mut h = GatherHarness::new();
+        let _a = h.send();
+        let _b = h.send();
+        h.flush(); // deferred
+        h.flush(); // flushes both, without deferring a second time
+        assert_eq!(h.flushes(), vec![2]);
+        assert_eq!(h.wakes(), 1);
+
+        // Two requests still in flight, one more queued: a new window, so it defers again.
+        let _c = h.send();
+        h.flush();
+        assert_eq!(h.wakes(), 2);
+        h.flush();
+        assert_eq!(h.flushes(), vec![2, 1]);
+        assert_eq!(h.wakes(), 2);
+    }
+
+    /// A request queued behind a request that is waiting for its reply (for example a blocking
+    /// command) defers once and is then written.
+    #[test]
+    fn test_gather_request_behind_an_outstanding_one_is_written_after_one_deferral() {
+        let mut h = GatherHarness::new();
+        let mut blocking = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![1]);
+        assert!(blocking.try_recv().is_err());
+
+        let _request = h.send();
+        h.flush();
+        assert_eq!(h.wakes(), 1);
+        h.flush();
+        assert_eq!(h.flushes(), vec![1, 1]);
+    }
+
+    /// With nothing new queued, `poll_flush` only reads replies and never defers.
+    #[test]
+    fn test_gather_does_not_defer_without_new_commands() {
+        let mut h = GatherHarness::new();
+        let mut first = h.send();
+        let mut second = h.send();
+        h.flush();
+        h.flush();
+        assert_eq!(h.flushes(), vec![2]);
+        h.queue_reply(Value::Okay);
+        h.queue_reply(Value::Okay);
+        h.flush();
+        h.flush();
+        assert_eq!(first.try_recv().unwrap(), Ok(Value::Okay));
+        assert_eq!(second.try_recv().unwrap(), Ok(Value::Okay));
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// When the socket cannot take the write (flush `Pending`), the writer retries the flush
+    /// without deferring again.
+    #[test]
+    fn test_gather_blocked_flush_does_not_defer_again() {
+        let mut h = GatherHarness::new();
+        let _a = h.send();
+        let _b = h.send();
+        h.set_pending_flushes(2);
+        h.flush(); // deferred
+        h.flush(); // flush blocked
+        h.flush(); // flush blocked
+        assert_eq!(h.flushes(), Vec::<usize>::new());
+        h.flush(); // written
+        assert_eq!(h.flushes(), vec![2]);
+        assert_eq!(h.wakes(), 1);
     }
 }
