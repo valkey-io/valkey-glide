@@ -8736,8 +8736,9 @@ mod cluster_async {
             } = MockEnv::with_client_builder(
                 ClusterClient::builder(vec![&*format!("redis://{name}")])
                     .retries(5)
-                    .max_retry_wait(2)
-                    .min_retry_wait(2),
+                    // Far longer than the caller's 1 ms timeout, so a retry can never beat it.
+                    .max_retry_wait(50)
+                    .min_retry_wait(50),
                 name,
                 move |received_cmd: &[u8], _| {
                     respond_startup(name, received_cmd)?;
@@ -8762,7 +8763,7 @@ mod cluster_async {
                 // we sleep here, to allow the cluster connection time to retry. We expect it won't, but without this
                 // sleep the test will complete before the the runtime gave the connection time to retry, which would've made the
                 // test pass regardless of whether the connection tries retrying or not.
-                sleep(Duration::from_millis(10).into()).await;
+                sleep(Duration::from_millis(100).into()).await;
             });
 
             assert_eq!(request_counter.load(Ordering::Relaxed), parts, "{cmd_name}");
