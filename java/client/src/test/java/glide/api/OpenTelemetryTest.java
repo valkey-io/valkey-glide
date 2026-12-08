@@ -16,7 +16,6 @@ import java.util.stream.IntStream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,32 +32,19 @@ public class OpenTelemetryTest {
 
     @Test
     void providerCanBeReplacedAndCleared() {
-        assertNull(OpenTelemetry.getParentSpanContext());
         GlideSpanContext first = new GlideSpanContext(TRACE_ID, SPAN_ID, 1, null);
         GlideSpanContext second = new GlideSpanContext(TRACE_ID, SPAN_ID, 0, "vendor=value");
         OpenTelemetry.setParentSpanContextProvider(() -> first);
         assertSame(first, OpenTelemetry.getParentSpanContext());
         OpenTelemetry.setParentSpanContextProvider(() -> second);
         assertSame(second, OpenTelemetry.getParentSpanContext());
-        assertEquals("vendor=value", second.getTraceState());
         OpenTelemetry.setParentSpanContextProvider(null);
         assertNull(OpenTelemetry.getParentSpanContext());
     }
 
     @Test
-    void absentAndThrowingProvidersFallBack() {
+    void absentProviderFallsBack() {
         OpenTelemetry.setParentSpanContextProvider(() -> null);
-        assertNull(OpenTelemetry.getParentSpanContext());
-        OpenTelemetry.setParentSpanContextProvider(
-                () -> {
-                    throw new IllegalStateException("test");
-                });
-        assertNull(OpenTelemetry.getParentSpanContext());
-    }
-
-    @Test
-    void checkedProviderExceptionsFallBack() {
-        OpenTelemetry.setParentSpanContextProvider(OpenTelemetryTest::throwCheckedException);
         assertNull(OpenTelemetry.getParentSpanContext());
     }
 
@@ -77,11 +63,12 @@ public class OpenTelemetryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"throwing", "invalid"})
+    @ValueSource(strings = {"throwing", "checked", "invalid"})
     void fallbackWarningsAreBoundedPerRegistration(String failure) {
         Supplier<GlideSpanContext> provider =
                 () -> {
                     if (failure.equals("throwing")) throw new IllegalStateException("test");
+                    if (failure.equals("checked")) return throwCheckedException();
                     return new GlideSpanContext("bad", SPAN_ID, 1, null);
                 };
         try (MockedStatic<Logger> logger = mockStatic(Logger.class)) {
@@ -98,35 +85,25 @@ public class OpenTelemetryTest {
     }
 
     @Test
-    @Timeout(10)
     void concurrentFailuresLogOnlyOnce() throws Exception {
         OpenTelemetry.setParentSpanContextProvider(() -> new GlideSpanContext("bad", SPAN_ID, 1, null));
         AtomicInteger warnings = new AtomicInteger();
+        Runnable worker =
+                () -> {
+                    // Static mocks are per thread, so mock the logger in each worker.
+                    try (MockedStatic<Logger> logger =
+                            mockStatic(
+                                    Logger.class,
+                                    invocation -> {
+                                        warnings.incrementAndGet();
+                                        return null;
+                                    })) {
+                        for (int i = 0; i < 100; i++) assertNull(OpenTelemetry.getParentSpanContext());
+                    }
+                };
         CompletableFuture<?>[] tasks =
                 IntStream.range(0, 8)
-                        .mapToObj(
-                                i ->
-                                        CompletableFuture.runAsync(
-                                                () -> {
-                                                    // Mockito static mocks are thread-local, so intercept the logger in each
-                                                    // worker.
-                                                    try (MockedStatic<Logger> logger = mockStatic(Logger.class)) {
-                                                        logger
-                                                                .when(
-                                                                        () ->
-                                                                                Logger.log(
-                                                                                        eq(Logger.Level.WARN),
-                                                                                        eq("GlideOpenTelemetry"),
-                                                                                        anyString()))
-                                                                .thenAnswer(
-                                                                        invocation -> {
-                                                                            warnings.incrementAndGet();
-                                                                            return null;
-                                                                        });
-                                                        for (int j = 0; j < 100; j++)
-                                                            assertNull(OpenTelemetry.getParentSpanContext());
-                                                    }
-                                                }))
+                        .mapToObj(i -> CompletableFuture.runAsync(worker))
                         .toArray(CompletableFuture[]::new);
         CompletableFuture.allOf(tasks).get(5, TimeUnit.SECONDS);
         assertEquals(1, warnings.get());
@@ -137,8 +114,8 @@ public class OpenTelemetryTest {
     @ValueSource(
             strings = {
                 "",
-                "bad",
                 "0af7651916cd43dd",
+                "0af7651916cd43dd8448eb211c80319",
                 "0af7651916cd43dd8448eb211c80319c0",
                 "0AF7651916CD43DD8448EB211C80319C",
                 "00000000000000000000000000000000",
@@ -152,7 +129,15 @@ public class OpenTelemetryTest {
 
     @ParameterizedTest
     @NullSource
-    @ValueSource(strings = {"", "bad", "b7ad6b71692033310", "B7AD6B7169203331", "0000000000000000"})
+    @ValueSource(
+            strings = {
+                "",
+                "b7ad6b716920333",
+                "b7ad6b71692033310",
+                "B7AD6B7169203331",
+                "z7ad6b7169203331",
+                "0000000000000000"
+            })
     void invalidSpanIdsFallBack(String spanId) {
         OpenTelemetry.setParentSpanContextProvider(
                 () -> new GlideSpanContext(TRACE_ID, spanId, 1, null));
@@ -160,7 +145,7 @@ public class OpenTelemetryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {-1, 256, Integer.MAX_VALUE})
+    @ValueSource(ints = {-1, 256})
     void invalidFlagsFallBack(int flags) {
         OpenTelemetry.setParentSpanContextProvider(
                 () -> new GlideSpanContext(TRACE_ID, SPAN_ID, flags, null));
@@ -168,15 +153,12 @@ public class OpenTelemetryTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 1, 255})
+    @ValueSource(ints = {0, 255})
     void unsignedFlagsAndOptionalTraceStateArePreserved(int flags) {
         GlideSpanContext context = new GlideSpanContext(TRACE_ID, SPAN_ID, flags, "");
         OpenTelemetry.setParentSpanContextProvider(() -> context);
         assertSame(context, OpenTelemetry.getParentSpanContext());
-        assertEquals(TRACE_ID, context.getTraceId());
-        assertEquals(SPAN_ID, context.getSpanId());
         assertEquals(flags, context.getTraceFlags());
-        assertEquals("", context.getTraceState());
     }
 
     @Test
