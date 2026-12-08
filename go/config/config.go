@@ -355,7 +355,7 @@ func (config *baseClientConfiguration) toProtobuf() (*protobuf.ConnectionRequest
 	// The monitor client connects only to the first address, so mixed addresses must fail here.
 	if sockets := config.unixSocketAddressCount(); sockets > 0 {
 		if sockets != len(config.addresses) {
-			return nil, errors.New("cannot combine Unix domain socket addresses with TCP addresses")
+			return nil, errors.New("Unix domain socket addresses cannot be combined with TCP addresses")
 		}
 		if config.useTLS {
 			return nil, errors.New("TLS is not supported over Unix domain sockets")
@@ -926,7 +926,7 @@ func NewClusterClientConfiguration() *ClusterClientConfiguration {
 
 func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequest, error) {
 	if config.unixSocketAddressCount() > 0 {
-		return nil, errors.New("cluster mode does not support Unix domain socket addresses")
+		return nil, errors.New("Unix domain socket addresses are not supported in cluster mode")
 	}
 
 	request, err := config.baseClientConfiguration.toProtobuf()

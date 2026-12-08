@@ -446,7 +446,7 @@ func TestConfig_UnixSocketRejectedWithTCPAddresses(t *testing.T) {
 			_, err := test.config.ToProtobuf()
 
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "cannot combine Unix domain socket addresses with TCP addresses")
+			assert.Contains(t, err.Error(), "Unix domain socket addresses cannot be combined with TCP addresses")
 		})
 	}
 }
@@ -458,7 +458,7 @@ func TestClusterConfig_UnixSocketRejected(t *testing.T) {
 	_, err := config.ToProtobuf()
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "cluster mode does not support Unix domain socket addresses")
+	assert.Contains(t, err.Error(), "Unix domain socket addresses are not supported in cluster mode")
 }
 
 func TestServerCredentials(t *testing.T) {
