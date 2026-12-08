@@ -12,10 +12,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	glide "github.com/valkey-io/valkey-glide/go/v2"
+	"github.com/valkey-io/valkey-glide/go/v2/config"
 )
 
 func (suite *GlideTestSuite) TestMonitorReceivesCommands() {
-	suite.assertMonitorReceivesSet()
+	suite.assertMonitorReceivesSet(suite.monitorClientConfig(), suite.defaultClient())
 }
 
 // TestTlsMonitorReceivesCommands runs MONITOR over a TLS socket. The plaintext pass cannot reach the TLS
@@ -23,17 +24,20 @@ func (suite *GlideTestSuite) TestMonitorReceivesCommands() {
 // no CI run would open a monitor connection over TLS.
 func (suite *GlideTestSuite) TestTlsMonitorReceivesCommands() {
 	skipIfTlsDisabled(suite)
-	suite.assertMonitorReceivesSet()
+	suite.assertMonitorReceivesSet(suite.monitorClientConfig(), suite.defaultClient())
 }
 
-// assertMonitorReceivesSet opens a monitor client on the shared standalone server and checks that a SET
-// from a regular client shows up in its output.
-func (suite *GlideTestSuite) assertMonitorReceivesSet() {
+// assertMonitorReceivesSet opens a monitor client with monitorConfig, checks that a SET sent through client
+// shows up in its output and returns that line.
+func (suite *GlideTestSuite) assertMonitorReceivesSet(
+	monitorConfig *config.ClientConfiguration,
+	client *glide.Client,
+) glide.MonitorLine {
 	var received []glide.MonitorLine
 	var mu sync.Mutex
 
 	monitor, err := glide.NewMonitorClient(
-		suite.monitorClientConfig(),
+		monitorConfig,
 		func(line glide.MonitorLine) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -43,17 +47,18 @@ func (suite *GlideTestSuite) assertMonitorReceivesSet() {
 	require.NoError(suite.T(), err)
 	defer monitor.Close()
 
-	client := suite.defaultClient()
 	key := uuid.New().String()
 	_, err = client.Set(context.Background(), key, "value")
 	require.NoError(suite.T(), err)
 
 	deadline := time.Now().Add(5 * time.Second)
+	var setLine glide.MonitorLine
 	found := false
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		for _, line := range received {
 			if line.Command == "SET" {
+				setLine = line
 				found = true
 				break
 			}
@@ -64,7 +69,8 @@ func (suite *GlideTestSuite) assertMonitorReceivesSet() {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	assert.True(suite.T(), found, "SET command not found in monitor output")
+	require.True(suite.T(), found, "SET command not found in monitor output")
+	return setLine
 }
 
 func (suite *GlideTestSuite) TestMonitorQueue() {

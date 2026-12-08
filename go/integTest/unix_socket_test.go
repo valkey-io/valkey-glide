@@ -5,8 +5,6 @@ package integTest
 import (
 	"context"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	glide "github.com/valkey-io/valkey-glide/go/v2"
@@ -59,31 +57,10 @@ func (suite *GlideTestSuite) TestUnixSocket_ConnectSetGet() {
 func (suite *GlideTestSuite) TestUnixSocket_Monitor() {
 	socketPath, clusterFolder := startUnixSocketServer(suite)
 	defer stopDedicatedValkeyServer(suite, clusterFolder)
-	var mu sync.Mutex
-	var received []glide.MonitorLine
-	monitor, err := glide.NewMonitorClient(unixSocketClientConfig(socketPath), func(line glide.MonitorLine) {
-		mu.Lock()
-		defer mu.Unlock()
-		received = append(received, line)
-	})
-	require.NoError(suite.T(), err)
-	defer monitor.Close()
-
 	client, err := glide.NewClient(unixSocketClientConfig(socketPath))
 	require.NoError(suite.T(), err)
 	defer client.Close()
-	_, err = client.Set(context.Background(), "uds-monitor-key", "value")
-	require.NoError(suite.T(), err)
 
-	expectedAddr := "unix:" + socketPath
-	require.Eventually(suite.T(), func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, line := range received {
-			if strings.EqualFold(line.Command, "SET") && line.ClientAddr == expectedAddr {
-				return true
-			}
-		}
-		return false
-	}, 15*time.Second, 10*time.Millisecond, "SET over the socket not seen by MONITOR")
+	line := suite.assertMonitorReceivesSet(unixSocketClientConfig(socketPath), client)
+	suite.Equal("unix:"+socketPath, line.ClientAddr)
 }
