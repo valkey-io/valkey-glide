@@ -103,13 +103,14 @@ func TestConnectionRequest_UnixSocketAddressesAccepted(t *testing.T) {
 func TestNewClient_UnixSocketRejectedWithTCPAddresses(t *testing.T) {
 	socket := &config.NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"}
 	tcp := &config.NodeAddress{Host: "localhost", Port: 6379}
+	// TLS is also set, so this pins that the mixed-address check runs before the TLS check, as in the core.
 
 	tests := []struct {
 		name string
 		cfg  *config.ClientConfiguration
 	}{
-		{"socket first", config.NewClientConfiguration().WithAddress(socket).WithAddress(tcp)},
-		{"tcp first", config.NewClientConfiguration().WithAddress(tcp).WithAddress(socket)},
+		{"socket first", config.NewClientConfiguration().WithAddress(socket).WithAddress(tcp).WithUseTLS(true)},
+		{"tcp first", config.NewClientConfiguration().WithAddress(tcp).WithAddress(socket).WithUseTLS(true)},
 	}
 
 	for _, test := range tests {
