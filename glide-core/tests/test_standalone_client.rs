@@ -2617,8 +2617,7 @@ mod standalone_client_tests {
             // connect then succeeds while no server speaks RESP, so creation
             // times out. This also removes the probe-then-bind race that
             // `get_available_port()` leaves open.
-            let listener =
-                std::net::TcpListener::bind((IP_ADDRESS_V4, 0)).expect("listener should bind");
+            let listener = get_listener_on_available_port();
             let port = listener
                 .local_addr()
                 .expect("listener should have a local address")
