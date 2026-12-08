@@ -709,6 +709,79 @@ impl std::ops::Deref for Client {
     }
 }
 
+/// The error a command gets while a background-connecting client has no connection
+/// yet. A connection error, so every binding raises its connection error class.
+fn not_connected_yet() -> RedisError {
+    RedisError::from((
+        ErrorKind::AllConnectionsUnavailable,
+        "Not connected yet",
+        "the client is still connecting in the background".to_string(),
+    ))
+}
+
+/// The backoff between background connect attempts (`connection_retry_strategy`,
+/// already validated) and the bound on each attempt (the eager creation bound).
+fn background_connect_params(request: &ConnectionRequest) -> (RetryStrategy, Duration) {
+    let retry_strategy = request
+        .connection_retry_strategy
+        .as_ref()
+        .and_then(|s| {
+            RetryStrategy::try_new(
+                s.exponent_base,
+                s.factor,
+                s.number_of_retries,
+                s.jitter_percent,
+            )
+            .ok()
+        })
+        .unwrap_or_default();
+    let attempt_timeout = request.get_connection_timeout() + Duration::from_millis(500);
+    (retry_strategy, attempt_timeout)
+}
+
+/// Connect `client` in the background until an attempt succeeds or every clone of
+/// the client is dropped. Between attempts it holds only a weak reference, so
+/// closing the client stops the retries after at most one attempt.
+fn spawn_background_connect(
+    client: &Client,
+    retry_strategy: RetryStrategy,
+    attempt_timeout: Duration,
+) {
+    let shared = Arc::downgrade(&client.shared);
+    let iam_token_manager = client.iam_token_manager.clone();
+    let otel_metadata = client.otel_metadata.clone();
+    tokio::spawn(async move {
+        let mut backoff = retry_strategy.get_infinite_backoff_dur_iterator();
+        loop {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let client = Client {
+                shared,
+                iam_token_manager: iam_token_manager.clone(),
+                otel_metadata: otel_metadata.clone(),
+            };
+            let error =
+                match tokio::time::timeout(attempt_timeout, client.connect_in_background_once())
+                    .await
+                {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => "timed out".to_string(),
+                };
+            drop(client);
+            let Some(delay) = backoff.next() else {
+                return;
+            };
+            log_warn(
+                "background connect",
+                format!("Connect failed ({error}), retrying in {delay:?}"),
+            );
+            tokio::time::sleep(delay).await;
+        }
+    });
+}
+
 /// Counts a request timeout in `glide.timeout_errors`, if telemetry is initialized.
 fn record_timeout_error() {
     if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
@@ -1422,8 +1495,13 @@ impl Client {
         self.reject_if_pool_discarded()?;
         {
             let guard = self.internal_client.read().await;
-            if !matches!(&*guard, ClientWrapper::Lazy(_)) {
-                return Ok(guard.clone()); // ✅ Already initialized, return clone
+            match &*guard {
+                // The background task owns the first connect; a command never waits for it.
+                ClientWrapper::Lazy(lazy) if lazy.config.connect_in_background => {
+                    return Err(not_connected_yet());
+                }
+                ClientWrapper::Lazy(_) => {}
+                _ => return Ok(guard.clone()), // ✅ Already initialized, return clone
             }
         }
 
@@ -1440,54 +1518,12 @@ impl Client {
             }
         };
 
-        // Continue with client initialization
-        let mut config = config;
-        config.lazy_connect = false;
-
         let mut guard = self.internal_client.write().await;
         // A discard while the config was copied leaves the placeholder here.
         self.reject_if_pool_discarded()?;
-        let iam_manager_ref = self.iam_token_manager.as_ref();
         if let ClientWrapper::Lazy(_) = &*guard {
-            // Create the appropriate client based on configuration
-            let real_client = if config.cluster_mode_enabled {
-                // Create cluster client
-                let (client, cert_material_manager, cert_material) = create_cluster_client(
-                    config,
-                    push_sender,
-                    iam_manager_ref,
-                    self.pubsub_synchronizer.clone(),
-                    None,
-                )
-                .await?;
-                let _ = self.cert_material.set(cert_material);
-                ClientWrapper::Cluster {
-                    client,
-                    _cert_material_manager: cert_material_manager,
-                }
-            } else {
-                // Create standalone client
-                let client = StandaloneClient::create_client(
-                    config,
-                    push_sender,
-                    iam_manager_ref,
-                    Some(self.pubsub_synchronizer.clone()),
-                )
-                .await
-                // TODO #7653: Return a connection error, not a request error.
-                .map_err(|e| {
-                    RedisError::from((
-                        ErrorKind::IoError,
-                        "Standalone connect failed",
-                        format!("{e:?}"),
-                    ))
-                })?;
-                let _ = self.cert_material.set(client.cert_material().clone());
-                ClientWrapper::Standalone(client)
-            };
-
             // Replace the lazy client with the real client
-            *guard = real_client;
+            *guard = self.connect_lazy_config(config, push_sender).await?;
         }
 
         // We must drop the guard so the pubsub synchronizer can acquire it when subscribing
@@ -1509,6 +1545,89 @@ impl Client {
         let guard = self.internal_client.read().await;
         self.reject_if_pool_discarded()?;
         Ok(guard.clone()) // ✅ Return clone of the now-initialized wrapper
+    }
+
+    /// Connect a lazy client's configuration, returning the wrapper that replaces it.
+    async fn connect_lazy_config(
+        &self,
+        mut config: ConnectionRequest,
+        push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
+    ) -> RedisResult<ClientWrapper> {
+        config.lazy_connect = false;
+        config.connect_in_background = false;
+        let iam_manager_ref = self.iam_token_manager.as_ref();
+        if config.cluster_mode_enabled {
+            let (client, cert_material_manager, cert_material) = create_cluster_client(
+                config,
+                push_sender,
+                iam_manager_ref,
+                self.pubsub_synchronizer.clone(),
+                None,
+            )
+            .await?;
+            let _ = self.cert_material.set(cert_material);
+            Ok(ClientWrapper::Cluster {
+                client,
+                _cert_material_manager: cert_material_manager,
+            })
+        } else {
+            let client = StandaloneClient::create_client(
+                config,
+                push_sender,
+                iam_manager_ref,
+                Some(self.pubsub_synchronizer.clone()),
+            )
+            .await
+            // TODO #7653: Return a connection error, not a request error.
+            .map_err(|e| {
+                RedisError::from((
+                    ErrorKind::IoError,
+                    "Standalone connect failed",
+                    format!("{e:?}"),
+                ))
+            })?;
+            let _ = self.cert_material.set(client.cert_material().clone());
+            Ok(ClientWrapper::Standalone(client))
+        }
+    }
+
+    /// One attempt of the background connect. The connection is built without the
+    /// wrapper lock, so commands keep failing at once instead of queueing on it.
+    async fn connect_in_background_once(&self) -> RedisResult<()> {
+        // A pool discard replaces the placeholder with a closed one, which this
+        // check rejects, before the attempt and again before the swap.
+        let pending = |wrapper: &ClientWrapper| {
+            matches!(wrapper, ClientWrapper::Lazy(lazy) if lazy.config.connect_in_background)
+                && !self.pool_discarded.load(Ordering::Acquire)
+        };
+        let (config, push_sender) = {
+            let guard = self.internal_client.read().await;
+            match &*guard {
+                ClientWrapper::Lazy(lazy) if pending(&guard) => {
+                    (lazy.config.clone(), lazy.push_sender.clone())
+                }
+                _ => return Ok(()),
+            }
+        };
+        let wrapper = self.connect_lazy_config(config, push_sender).await?;
+        {
+            let mut guard = self.internal_client.write().await;
+            if !pending(&guard) {
+                return Ok(());
+            }
+            *guard = wrapper;
+        }
+        if let Err(e) = self
+            .pubsub_synchronizer
+            .wait_for_sync(0, None, None, None)
+            .await
+        {
+            log_warn(
+                "background connect",
+                format!("Failed to establish initial subscriptions within timeout: {e:?}"),
+            );
+        }
+        Ok(())
     }
 
     /// Internal command execution logic. Borrows the command for the request's
@@ -3959,7 +4078,10 @@ impl Client {
                 }
             }
 
-            let is_lazy = request.lazy_connect;
+            let connect_in_background = request
+                .connect_in_background
+                .then(|| background_connect_params(&request));
+            let is_lazy = request.lazy_connect || connect_in_background.is_some();
             let internal_client = if is_lazy {
                 ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request,
@@ -4018,6 +4140,9 @@ impl Client {
                 let client_guard = client_arc.read().await;
                 client_guard.clone()
             };
+            if let Some((retry_strategy, attempt_timeout)) = connect_in_background {
+                spawn_background_connect(&client, retry_strategy, attempt_timeout);
+            }
 
             Ok(client)
         })
