@@ -2014,4 +2014,321 @@ pub(crate) mod test_cache {
             assert_eq!(value, Value::BulkString(b"after".to_vec().into()));
         });
     }
+    // ---- Client::peek_cached_string: the cache lookup a binding makes on the caller's
+    // thread. It must answer only where dispatching `GET key` would also just read the
+    // cache, so each state that dispatch handles differently gets a test here. ----
+
+    fn peek_cache(cache_id: &str) -> ClientSideCache {
+        ClientSideCache {
+            cache_id: cache_id.to_string().into(),
+            max_cache_kb: 1024,
+            entry_ttl_ms: 0,
+            eviction_policy: None,
+            enable_metrics: true,
+            ..Default::default()
+        }
+    }
+
+    fn unique(prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{prefix}:{nanos}")
+    }
+
+    fn standalone_address(server: &BackingServer) -> redis::ConnectionAddr {
+        match server {
+            BackingServer::Standalone(server) => server
+                .as_ref()
+                .map(|server| server.get_client_addr())
+                .unwrap_or(get_shared_server_address(false)),
+            BackingServer::Cluster(_) => unreachable!("standalone tests only"),
+        }
+    }
+
+    async fn set_and_fill(client: &mut glide_core::client::Client, key: &str, value: &str) {
+        client
+            .send_command(redis::cmd("SET").arg(key).arg(value), None)
+            .await
+            .expect("SET");
+        let got = client
+            .send_command(redis::cmd("GET").arg(key), None)
+            .await
+            .expect("GET");
+        assert_eq!(got, Value::BulkString(value.as_bytes().to_vec().into()));
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_reads_cache_without_counting() {
+        block_on_all(async {
+            let key = unique("peek_counts");
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&unique("peek_counts_cache"))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            assert_eq!(client.peek_cached_string(key.as_bytes()), None);
+            set_and_fill(client, &key, "v1").await; // one miss
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v1"[..])
+            );
+            assert_eq!(
+                client.cache_total_lookups().unwrap(),
+                Value::Int(1),
+                "a peek counts nothing"
+            );
+            client.record_cache_hit();
+            assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(2));
+
+            // An entry cached for another key type is not a string hit.
+            let hash = format!("{key}:hash");
+            client
+                .send_command(redis::cmd("HSET").arg(&hash).arg("f").arg("v"), None)
+                .await
+                .expect("HSET");
+            client
+                .send_command(redis::cmd("HGETALL").arg(&hash), None)
+                .await
+                .expect("HGETALL");
+            assert_eq!(client.peek_cached_string(hash.as_bytes()), None);
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_during_raw_multi() {
+        block_on_all(async {
+            let key = unique("peek_multi");
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&unique("peek_multi_cache"))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            set_and_fill(client, &key, "v").await;
+            assert!(client.peek_cached_string(key.as_bytes()).is_some());
+
+            client
+                .send_command(&mut redis::cmd("MULTI"), None)
+                .await
+                .expect("MULTI");
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()),
+                None,
+                "an open MULTI must queue the GET on the server"
+            );
+            client
+                .send_command(&mut redis::cmd("DISCARD"), None)
+                .await
+                .expect("DISCARD");
+            assert!(client.peek_cached_string(key.as_bytes()).is_some());
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_with_compression() {
+        block_on_all(async {
+            let key = unique("peek_compressed");
+            let test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let address = standalone_address(&test_basics.server);
+            let mut request = create_connection_request(
+                std::slice::from_ref(&address),
+                &TestConfiguration {
+                    client_side_cache: Some(peek_cache(&unique("peek_compressed_cache"))),
+                    ..Default::default()
+                },
+            );
+            request.compression_config =
+                protobuf::MessageField::some(glide_core::connection_request::CompressionConfig {
+                    enabled: true,
+                    min_compression_size: 64,
+                    ..Default::default()
+                });
+            let mut client = glide_core::client::Client::new(request.into(), None)
+                .await
+                .expect("client with compression");
+
+            let value = "compressible-".repeat(200);
+            set_and_fill(&mut client, &key, &value).await;
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()),
+                None,
+                "the cache holds compressed bytes"
+            );
+            // Dispatch still answers from the cache and decompresses.
+            let again = client
+                .send_command(redis::cmd("GET").arg(&key), None)
+                .await
+                .expect("GET");
+            assert_eq!(again, Value::BulkString(value.into_bytes().into()));
+            assert_eq!(client.cache_hit_rate().unwrap(), Value::Double(0.5));
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_while_lazy() {
+        block_on_all(async {
+            let key = unique("peek_lazy");
+            let cache_id = unique("peek_lazy_cache");
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&cache_id)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            set_and_fill(&mut test_basics.client, &key, "v").await;
+
+            // A second client on the same cache, not connected yet.
+            let mut lazy = create_client(
+                &test_basics.server,
+                TestConfiguration {
+                    shared_server: true,
+                    lazy_connect: true,
+                    client_side_cache: Some(peek_cache(&cache_id)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(lazy.is_lazy());
+            assert_eq!(
+                lazy.peek_cached_string(key.as_bytes()),
+                None,
+                "a lazy client connects before answering"
+            );
+            lazy.send_command(&mut redis::cmd("PING"), None)
+                .await
+                .expect("PING connects");
+            assert_eq!(
+                lazy.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v"[..])
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_while_breaker_open() {
+        block_on_all(async {
+            let key = unique("peek_breaker");
+            // Its own server: CLIENT PAUSE below would stall every client of a shared one.
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let address = standalone_address(&test_basics.server);
+            let mut request = create_connection_request(
+                std::slice::from_ref(&address),
+                &TestConfiguration {
+                    request_timeout: Some(300),
+                    client_side_cache: Some(peek_cache(&unique("peek_breaker_cache"))),
+                    ..Default::default()
+                },
+            );
+            request.client_circuit_breaker = protobuf::MessageField::some(
+                glide_core::connection_request::ClientCircuitBreakerConfig {
+                    window_size_ms: 60_000,
+                    // SET and the filling GET succeed first, so one timeout is 1 failure in 3.
+                    failure_rate_threshold: 0.25,
+                    min_errors: 1,
+                    open_timeout_ms: 60_000,
+                    count_timeouts: true,
+                    consecutive_successes: 1,
+                    ..Default::default()
+                },
+            );
+            let mut client = glide_core::client::Client::new(request.into(), None)
+                .await
+                .expect("client with a breaker");
+            set_and_fill(&mut client, &key, "v").await;
+            assert!(client.peek_cached_string(key.as_bytes()).is_some());
+
+            // Trip the breaker with a timeout.
+            test_basics
+                .client
+                .send_command(redis::cmd("CLIENT").arg("PAUSE").arg(1000), None)
+                .await
+                .expect("pause the server");
+            let _ = client
+                .send_command(redis::cmd("GET").arg(format!("{key}:uncached")), None)
+                .await;
+            assert!(
+                !client.is_circuit_breaker_healthy(),
+                "the timeout trips the breaker"
+            );
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()),
+                None,
+                "an open breaker rejects every command"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        });
+    }
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_for_pooled_clients() {
+        block_on_all(async {
+            let key = unique("peek_pooled");
+            let cache_id = unique("peek_pooled_cache");
+            let configuration = || TestConfiguration {
+                shared_server: true,
+                client_side_cache: Some(peek_cache(&cache_id)),
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(false, configuration()).await;
+            set_and_fill(&mut test_basics.client, &key, "v").await;
+            assert!(
+                test_basics
+                    .client
+                    .peek_cached_string(key.as_bytes())
+                    .is_some()
+            );
+
+            // A pool-managed client may need its borrow-time re-AUTH before answering.
+            let pooled = create_client(&test_basics.server, configuration()).await;
+            assert!(pooled.peek_cached_string(key.as_bytes()).is_some());
+            pooled.mark_pool_managed();
+            assert_eq!(pooled.peek_cached_string(key.as_bytes()), None);
+
+            // A discarded client must fail every command instead of answering.
+            let discarded = create_client(&test_basics.server, configuration()).await;
+            assert!(discarded.peek_cached_string(key.as_bytes()).is_some());
+            discarded.mark_pool_discarded();
+            assert_eq!(discarded.peek_cached_string(key.as_bytes()), None);
+        });
+    }
 }

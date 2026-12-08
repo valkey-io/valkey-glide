@@ -304,10 +304,14 @@ import static glide.utils.Java8Utils.createList;
 import static glide.utils.Java8Utils.createMap;
 import static glide.utils.Java8Utils.createSet;
 import static glide.utils.Java8Utils.repeat;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import command_request.CommandRequestOuterClass.RequestType;
@@ -395,6 +399,7 @@ import glide.api.models.commands.stream.StreamTrimOptions;
 import glide.api.models.commands.stream.StreamTrimOptions.MaxLen;
 import glide.api.models.commands.stream.StreamTrimOptions.MinId;
 import glide.managers.CommandManager;
+import glide.managers.ConnectionManager;
 import glide.utils.ArgsBuilder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -760,6 +765,76 @@ public class GlideClientTest {
         // verify
         assertEquals(testResponse, response);
         assertEquals(value, payload);
+    }
+
+    /** A client whose connection was configured with a client-side cache. */
+    private GlideClient clientWithClientSideCache() {
+        ConnectionManager connectionManager = mock(ConnectionManager.class);
+        when(connectionManager.isClientSideCacheEnabled()).thenReturn(true);
+        return new GlideClient(
+                new BaseClient.ClientBuilder(connectionManager, commandManager, null, null));
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_client_side_cache_hit_completes_without_dispatch() {
+        String key = "testKey";
+        String value = "testValue";
+        when(commandManager.tryGetCached(eq(key.getBytes(UTF_8)), eq(true)))
+                .thenReturn(value.getBytes(UTF_8));
+
+        CompletableFuture<String> response = clientWithClientSideCache().get(key);
+
+        assertTrue(response.isDone());
+        assertEquals(value, response.get());
+        verify(commandManager, never()).submitNewCommand(eq(Get), any(String[].class), any());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_binary_client_side_cache_hit_completes_without_dispatch() {
+        GlideString key = gs(new byte[] {(byte) 0xFF, 0x01});
+        byte[] value = new byte[] {(byte) 0xC3, 0x28, 0x00}; // not valid UTF-8
+        when(commandManager.tryGetCached(eq(key.getBytes()), eq(false))).thenReturn(value);
+
+        CompletableFuture<GlideString> response = clientWithClientSideCache().get(key);
+
+        assertTrue(response.isDone());
+        assertArrayEquals(value, response.get().getBytes());
+        verify(commandManager, never()).submitNewCommand(eq(Get), any(GlideString[].class), any());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_client_side_cache_miss_dispatches_command() {
+        String key = "testKey";
+        String value = "testValue";
+        when(commandManager.tryGetCached(any(), anyBoolean())).thenReturn(null);
+        CompletableFuture<String> testResponse = CompletableFuture.completedFuture(value);
+        when(commandManager.<String>submitNewCommand(eq(Get), eq(new String[] {key}), any()))
+                .thenReturn(testResponse);
+
+        CompletableFuture<String> response = clientWithClientSideCache().get(key);
+
+        assertEquals(testResponse, response);
+        assertEquals(value, response.get());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_without_client_side_cache_does_not_probe_cache() {
+        String key = "testKey";
+        CompletableFuture<String> testResponse = CompletableFuture.completedFuture("testValue");
+        when(commandManager.<String>submitNewCommand(eq(Get), eq(new String[] {key}), any()))
+                .thenReturn(testResponse);
+        when(commandManager.<GlideString>submitNewCommand(
+                        eq(Get), eq(new GlideString[] {gs(key)}), any()))
+                .thenReturn(CompletableFuture.completedFuture(gs("testValue")));
+
+        service.get(key).get();
+        service.get(gs(key)).get();
+
+        verify(commandManager, never()).tryGetCached(any(), anyBoolean());
     }
 
     @SneakyThrows
