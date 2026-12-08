@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * A borrowed dedicated connection for operations requiring per-connection state.
  *
- * <p>Commands bypass the multiplexer and execute on a single TCP connection. Enables
+ * <p>Commands bypass the multiplexer and execute on a single dedicated connection. Enables
  * WATCH/MULTI/EXEC, CLIENT TRACKING, blocking commands, and pub/sub without interference from other
  * callers.
  *
