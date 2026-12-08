@@ -348,8 +348,8 @@ export interface FtAggregateReducer {
 
 /**
  * Typed factories for the reducer functions valkey-search added, built on top of the
- * generic {@link FtAggregateReducer} shape. Equivalent to Python's
- * `FtAggregateReducer` classmethods.
+ * generic {@link FtAggregateReducer} shape. `toList`, `firstValue` and `randomSample` match
+ * Python's `FtAggregateReducer.to_list`/`first_value`/`random_sample` classmethods.
  */
 export const FtAggregateReducer = {
     /**
