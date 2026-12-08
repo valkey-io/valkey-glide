@@ -158,6 +158,8 @@ public class OpenTelemetryTest {
         GlideSpanContext context = new GlideSpanContext(TRACE_ID, SPAN_ID, flags, "");
         OpenTelemetry.setParentSpanContextProvider(() -> context);
         assertSame(context, OpenTelemetry.getParentSpanContext());
+        assertEquals(TRACE_ID, context.getTraceId());
+        assertEquals(SPAN_ID, context.getSpanId());
         assertEquals(flags, context.getTraceFlags());
     }
 
