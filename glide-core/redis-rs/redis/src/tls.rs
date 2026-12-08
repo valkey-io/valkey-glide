@@ -296,14 +296,9 @@ mod tests {
             })
             .unwrap_err()
             .to_string();
-            let prefix =
-                format!("Failed to parse {field} - InvalidClientConfig: malformed PEM section");
-            assert!(error.starts_with(&prefix), "{error}");
-            let secret = format!("{:?}", b"SECRET");
-            let secret = secret.trim_matches(['[', ']']);
-            assert!(
-                !error.contains("SECRET") && !error.contains(secret),
-                "{error}"
+            assert_eq!(
+                error,
+                format!("Failed to parse {field} - InvalidClientConfig: malformed PEM section: a BEGIN or END line is missing, badly formed, mismatched or not on its own line")
             );
         }
     }
