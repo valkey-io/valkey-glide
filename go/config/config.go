@@ -30,7 +30,7 @@ type NodeAddress struct {
 	Port int    // If not supplied, api.DefaultPort will be used.
 	// UnixSocketPath is the absolute path of the server's Unix domain socket; when set, Host and Port
 	// are ignored. Standalone clients only; not supported with TLS, [NodeDiscoveryModeDiscoverAll],
-	// or mixed with TCP addresses.
+	// or mixed with TCP addresses. Leave it empty to connect over TCP to Host and Port.
 	UnixSocketPath string
 }
 
