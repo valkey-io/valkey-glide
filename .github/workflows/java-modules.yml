@@ -17,6 +17,7 @@ on:
             - java/client/src/main/java/glide/api/models/commands/json/**
             - java/integTest/src/test/java/glide/modules/**
             - .github/workflows/java-modules.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -29,6 +30,7 @@ on:
             - java/client/src/main/java/glide/api/models/commands/json/**
             - java/integTest/src/test/java/glide/modules/**
             - .github/workflows/java-modules.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -73,10 +75,10 @@ jobs:
                   language: java
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Start module servers via Docker
               uses: ./.github/actions/start-valkey-docker
@@ -139,10 +141,10 @@ jobs:
                   java-version: 17
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
