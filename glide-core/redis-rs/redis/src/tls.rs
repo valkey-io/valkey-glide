@@ -61,7 +61,7 @@ pub(crate) fn inner_build_with_tls(
 fn pem_error_detail(e: pem::Error) -> String {
     match e {
         pem::Error::MissingSectionEnd { .. } | pem::Error::IllegalSectionStart { .. } => {
-            "malformed PEM section: a BEGIN or END line is missing, mismatched or not on its own line"
+            "malformed PEM section: a BEGIN or END line is missing, badly formed, mismatched or not on its own line"
                 .to_string()
         }
         other => other.to_string(),
