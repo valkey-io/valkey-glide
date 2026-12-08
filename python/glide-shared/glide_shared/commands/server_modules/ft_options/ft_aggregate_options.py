@@ -1,4 +1,5 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
+import warnings
 from abc import ABC, abstractmethod
 from typing import List, Mapping, Optional, Union
 
@@ -517,6 +518,7 @@ class FtAggregateOptions:
             inorder (Optional[bool]): If set, proximity matching of terms must be in order.
             slop (Optional[int]): Specifies a slop value for proximity matching of terms.
             dialect (Optional[int]): The query dialect version to use. The only supported dialect is ``2``.
+                Deprecated: ``dialect`` is deprecated and will be removed in the next major release.
             add_scores (Optional[bool]): If set, exposes the relevance score as a pipeline field
                 named ``__score``. The field can then be referenced like any other pipeline field, for
                 example in a `LoadField`, an `FtAggregateApply` expression, or an `FtAggregateSortProperty`
@@ -527,6 +529,7 @@ class FtAggregateOptions:
                 value is rejected by the server. Has no visible effect unless combined with
                 ``add_scores=True`` (or inspected indirectly via a SORTBY on ``__score``).
                 Available since Valkey 9.1.0 and Valkey Search 1.3.0.
+                Deprecated: ``scorer`` is deprecated and will be removed in the next major release.
             with_cursor (Optional[FtWithCursor]): Requests a paged reply instead of the whole result set at once.
                 See `FtWithCursor`. The reply shape becomes a two-element array of ``[rows, cursor_id]``, where
                 ``rows`` is this same aggregate response shape and ``cursor_id`` is passed to a subsequent
@@ -541,6 +544,18 @@ class FtAggregateOptions:
             the primary that held the cursor loses it. A plain aggregate without ``with_cursor`` is
             unaffected and still prefers replicas.
         """
+        if dialect is not None:
+            warnings.warn(
+                "FtAggregateOptions dialect is deprecated and will be removed in the next major release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        if scorer is not None:
+            warnings.warn(
+                "FtAggregateOptions scorer is deprecated and will be removed in the next major release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.loadAll = loadAll
         self.loadFields = loadFields
         self.timeout = timeout

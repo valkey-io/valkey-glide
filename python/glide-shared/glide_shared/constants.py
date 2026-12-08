@@ -147,3 +147,4 @@ FtAggregateResponse = List[Mapping[TEncodable, Any]]
 FtProfileResponse = List[
     Union[FtSearchResponse, FtAggregateResponse, Mapping[str, int]]
 ]
+"""Reply type of `FT.PROFILE`, which is deprecated and will be removed in the next major release."""

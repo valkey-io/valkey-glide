@@ -9,6 +9,7 @@ slot, the same rule every other cluster command follows; there is no FT-specific
 special case.
 """
 
+import sys
 from typing import List, Mapping, Optional, cast
 from uuid import uuid4
 
@@ -28,6 +29,7 @@ from glide_shared.commands.server_modules.ft_options.ft_hybrid_options import (
     FtHybridOptions,
     FtHybridSearchArm,
     FtHybridVsimArm,
+    _is_param_reference,
 )
 from glide_shared.commands.server_modules.ft_options.ft_profile_options import (
     FtProfileOptions,
@@ -48,6 +50,11 @@ from glide_shared.constants import (
 )
 
 from ..glide_client import TGlideClient
+
+if sys.version_info >= (3, 13):
+    from warnings import deprecated
+else:
+    from typing_extensions import deprecated
 
 
 def create(
@@ -184,9 +191,12 @@ def search(
     return cast(FtSearchResponse, client.custom_command(args))
 
 
+@deprecated("ft.aliasadd is deprecated and will be removed in the next major release.")
 def aliasadd(client: TGlideClient, alias: TEncodable, index_name: TEncodable) -> TOK:
     """
     Adds an alias for an index. The new alias name can be used anywhere that an index name is required.
+
+    Deprecated: `aliasadd` is deprecated and will be removed in the next major release.
 
     Note:
         Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
@@ -210,9 +220,12 @@ def aliasadd(client: TGlideClient, alias: TEncodable, index_name: TEncodable) ->
     return cast(TOK, client.custom_command(args))
 
 
+@deprecated("ft.aliasdel is deprecated and will be removed in the next major release.")
 def aliasdel(client: TGlideClient, alias: TEncodable) -> TOK:
     """
     Deletes an existing alias for an index.
+
+    Deprecated: `aliasdel` is deprecated and will be removed in the next major release.
 
     Note:
         Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
@@ -235,9 +248,14 @@ def aliasdel(client: TGlideClient, alias: TEncodable) -> TOK:
     return cast(TOK, client.custom_command(args))
 
 
+@deprecated(
+    "ft.aliasupdate is deprecated and will be removed in the next major release."
+)
 def aliasupdate(client: TGlideClient, alias: TEncodable, index_name: TEncodable) -> TOK:
     """
     Updates an existing alias to point to a different physical index. This command only affects future references to the alias.
+
+    Deprecated: `aliasupdate` is deprecated and will be removed in the next major release.
 
     Note:
         Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
@@ -353,11 +371,14 @@ def info(
     return cast(FtInfoResponse, client.custom_command(args))
 
 
+@deprecated("ft.explain is deprecated and will be removed in the next major release.")
 def explain(
     client: TGlideClient, index_name: TEncodable, query: TEncodable
 ) -> TEncodable:
     """
     Parse a query and return information about how that query was parsed.
+
+    Deprecated: `explain` is deprecated and will be removed in the next major release.
 
     Note:
         Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
@@ -381,11 +402,16 @@ def explain(
     return cast(TEncodable, client.custom_command(args))
 
 
+@deprecated(
+    "ft.explaincli is deprecated and will be removed in the next major release."
+)
 def explaincli(
     client: TGlideClient, index_name: TEncodable, query: TEncodable
 ) -> List[TEncodable]:
     """
     Same as the FT.EXPLAIN command except that the results are displayed in a different format. More useful with cli.
+
+    Deprecated: `explaincli` is deprecated and will be removed in the next major release.
 
     Note:
         Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
@@ -553,11 +579,14 @@ def cursor_del(client: TGlideClient, index_name: TEncodable, cursor_id: int) -> 
     return cast(TOK, client.custom_command(args))
 
 
+@deprecated("ft.profile is deprecated and will be removed in the next major release.")
 def profile(
     client: TGlideClient, index_name: TEncodable, options: FtProfileOptions
 ) -> FtProfileResponse:
     """
     Runs a search or aggregation query and collects performance profiling information.
+
+    Deprecated: `profile` is deprecated and will be removed in the next major release.
 
     Note:
         Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
@@ -612,9 +641,12 @@ def profile(
     return cast(FtProfileResponse, client.custom_command(args))
 
 
+@deprecated("ft.aliaslist is deprecated and will be removed in the next major release.")
 def aliaslist(client: TGlideClient) -> Mapping[TEncodable, TEncodable]:
     """
     List the index aliases.
+
+    Deprecated: `aliaslist` is deprecated and will be removed in the next major release.
 
     Note:
         Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
@@ -681,7 +713,8 @@ def hybrid(
         ...     glide_client,
         ...     "idx",
         ...     FtHybridSearchArm("hello world"),
-        ...     FtHybridVsimArm("vec", query_vector_bytes, k=10),
+        ...     FtHybridVsimArm("vec", "$query_vec", k=10),
+        ...     options=FtHybridOptions(params={"query_vec": query_vector_bytes}),
         ... )
             [{b'__key': b'd1', b'__score': b'0.014925'}, {b'__key': b'd2', b'__score': b'0.009523'}]
 
@@ -690,11 +723,12 @@ def hybrid(
         ...     glide_client,
         ...     "idx",
         ...     FtHybridSearchArm("hello world", yield_score_as="ss"),
-        ...     FtHybridVsimArm("vec", query_vector_bytes, k=10, yield_score_as="vs"),
+        ...     FtHybridVsimArm("vec", "$query_vec", k=10, yield_score_as="vs"),
         ...     options=FtHybridOptions(
         ...         combine=FtHybridCombine.RRF(constant=60),
         ...         load_fields=["title"],
         ...         with_cursor=FtWithCursor(count=10),
+        ...         params={"query_vec": query_vector_bytes},
         ...     ),
         ... )
             [[{b'title': b'hello world'}], 14058138254]
@@ -704,7 +738,7 @@ def hybrid(
     args: List[TEncodable] = [CommandNames.FT_HYBRID, index_name]
     args.extend(search_arm.to_args())
     generated_vsim_param: Optional[Mapping[TEncodable, TEncodable]] = None
-    if vsim_arm.is_param_reference():
+    if _is_param_reference(vsim_arm.vector):
         args.extend(vsim_arm.to_args())
     else:
         generated_name = f"${uuid4().hex}"

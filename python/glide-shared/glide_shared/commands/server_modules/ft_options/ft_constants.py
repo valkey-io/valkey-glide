@@ -12,13 +12,20 @@ class CommandNames:
     FT_SEARCH = "FT.SEARCH"
     FT_INFO = "FT.INFO"
     FT_ALIASADD = "FT.ALIASADD"
+    """`FT.ALIASADD` is deprecated and will be removed in the next major release."""
     FT_ALIASDEL = "FT.ALIASDEL"
+    """`FT.ALIASDEL` is deprecated and will be removed in the next major release."""
     FT_ALIASUPDATE = "FT.ALIASUPDATE"
+    """`FT.ALIASUPDATE` is deprecated and will be removed in the next major release."""
     FT_EXPLAIN = "FT.EXPLAIN"
+    """`FT.EXPLAIN` is deprecated and will be removed in the next major release."""
     FT_EXPLAINCLI = "FT.EXPLAINCLI"
+    """`FT.EXPLAINCLI` is deprecated and will be removed in the next major release."""
     FT_AGGREGATE = "FT.AGGREGATE"
     FT_PROFILE = "FT.PROFILE"
+    """`FT.PROFILE` is deprecated and will be removed in the next major release."""
     FT_ALIASLIST = "FT._ALIASLIST"
+    """`FT._ALIASLIST` is deprecated and will be removed in the next major release."""
     FT_HYBRID = "FT.HYBRID"
     FT_CURSOR = "FT.CURSOR"
 
@@ -31,6 +38,7 @@ class FtCreateKeywords:
     SCHEMA = "SCHEMA"
     AS = "AS"
     SORTABLE = "SORTABLE"
+    """`SORTABLE` is deprecated and will be removed in the next major release."""
     FILTER = "FILTER"
     ON = "ON"
     PREFIX = "PREFIX"
@@ -49,6 +57,7 @@ class FtCreateKeywords:
     SKIPINITIALSCAN = "SKIPINITIALSCAN"
     MINSTEMSIZE = "MINSTEMSIZE"
     WITHOFFSETS = "WITHOFFSETS"
+    """`WITHOFFSETS` is deprecated and will be removed in the next major release."""
     NOOFFSETS = "NOOFFSETS"
     NOSTOPWORDS = "NOSTOPWORDS"
     STOPWORDS = "STOPWORDS"
@@ -57,6 +66,7 @@ class FtCreateKeywords:
     WITHSUFFIXTRIE = "WITHSUFFIXTRIE"
     NOSUFFIXTRIE = "NOSUFFIXTRIE"
     WEIGHT = "WEIGHT"
+    """`WEIGHT` is deprecated and will be removed in the next major release."""
 
 
 class FtSearchKeywords:
@@ -72,6 +82,7 @@ class FtSearchKeywords:
     AS = "AS"
     NOCONTENT = "NOCONTENT"
     DIALECT = "DIALECT"
+    """`DIALECT` is deprecated and will be removed in the next major release."""
     VERBATIM = "VERBATIM"
     INORDER = "INORDER"
     SLOP = "SLOP"
@@ -81,6 +92,7 @@ class FtSearchKeywords:
     WITHSORTKEYS = "WITHSORTKEYS"
     WITHSCORES = "WITHSCORES"
     SCORER = "SCORER"
+    """`SCORER` is deprecated and will be removed in the next major release."""
     ALLSHARDS = "ALLSHARDS"
     SOMESHARDS = "SOMESHARDS"
     CONSISTENT = "CONSISTENT"
@@ -108,9 +120,11 @@ class FtAggregateKeywords:
     INORDER = "INORDER"
     SLOP = "SLOP"
     DIALECT = "DIALECT"
+    """`DIALECT` is deprecated and will be removed in the next major release."""
     BY = "BY"
     ADDSCORES = "ADDSCORES"
     SCORER = "SCORER"
+    """`SCORER` is deprecated and will be removed in the next major release."""
     WITHCURSOR = "WITHCURSOR"
     COUNT = "COUNT"
     MAXIDLE = "MAXIDLE"
@@ -134,6 +148,7 @@ class FtHybridKeywords:
     SEARCH = "SEARCH"
     VSIM = "VSIM"
     SCORER = "SCORER"
+    """`SCORER` is deprecated and will be removed in the next major release."""
     YIELD_SCORE_AS = "YIELD_SCORE_AS"
     KNN = "KNN"
     RANGE = "RANGE"
@@ -151,17 +166,21 @@ class FtHybridKeywords:
     BETA = "BETA"
     EXPR = "EXPR"
     LOCALONLY = "LOCALONLY"
+    """`LOCALONLY` is deprecated and will be removed in the next major release."""
     WITHCURSOR = "WITHCURSOR"
     COUNT = "COUNT"
     MAXIDLE = "MAXIDLE"
     PARAMS = "PARAMS"
     DIALECT = "DIALECT"
+    """`DIALECT` is deprecated and will be removed in the next major release."""
     TIMEOUT = "TIMEOUT"
 
 
 class FtProfileKeywords:
     """
     Keywords used in the FT.PROFILE command.
+
+    Deprecated: `FT.PROFILE` is deprecated and will be removed in the next major release.
     """
 
     QUERY = "QUERY"

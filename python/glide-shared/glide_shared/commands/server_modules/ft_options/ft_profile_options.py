@@ -1,4 +1,5 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
+import sys
 from enum import Enum
 from typing import List, Optional, Union, cast
 
@@ -13,10 +14,18 @@ from glide_shared.commands.server_modules.ft_options.ft_search_options import (
 )
 from glide_shared.constants import TEncodable
 
+if sys.version_info >= (3, 13):
+    from warnings import deprecated
+else:
+    from typing_extensions import deprecated
 
+
+@deprecated("QueryType is deprecated and will be removed in the next major release.")
 class QueryType(Enum):
     """
     This class represents the query type being profiled.
+
+    Deprecated: `QueryType` is deprecated and will be removed in the next major release.
     """
 
     AGGREGATE = "AGGREGATE"
@@ -29,9 +38,14 @@ class QueryType(Enum):
     """
 
 
+@deprecated(
+    "FtProfileOptions is deprecated and will be removed in the next major release."
+)
 class FtProfileOptions:
     """
     This class represents the arguments/options for the FT.PROFILE command.
+
+    Deprecated: `FtProfileOptions` is deprecated and will be removed in the next major release.
     """
 
     def __init__(
