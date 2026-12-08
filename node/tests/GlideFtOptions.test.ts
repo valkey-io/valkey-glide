@@ -1056,5 +1056,75 @@ describe("GlideFt query option argv serialization", () => {
                 name: "score_sample",
             });
         });
+
+        it("countDistinctish serializes the field", () => {
+            expect(
+                FtAggregateReducer.countDistinctish("@color", "distinct"),
+            ).toEqual({
+                function: "COUNT_DISTINCTISH",
+                args: ["@color"],
+                name: "distinct",
+            });
+        });
+
+        it("quantile serializes field and quantile", () => {
+            expect(
+                FtAggregateReducer.quantile("@price", 0.5, "median"),
+            ).toEqual({
+                function: "QUANTILE",
+                args: ["@price", "0.5"],
+                name: "median",
+            });
+        });
+
+        it.each([-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY])(
+            "quantile throws for %s",
+            (quantile) => {
+                expect(() =>
+                    FtAggregateReducer.quantile("@price", quantile),
+                ).toThrow(/between 0 and 1/);
+            },
+        );
+
+        it.each([0, 1])("quantile accepts the bound %s", (quantile) => {
+            expect(
+                FtAggregateReducer.quantile("@price", quantile).args,
+            ).toEqual(["@price", quantile.toString()]);
+        });
+
+        it("emits REDUCE with the argument count for the new reducers", async () => {
+            const { client, customCommand } = mockClient();
+            await GlideFt.aggregate(client, "idx", "*", {
+                clauses: [
+                    {
+                        type: "GROUPBY",
+                        properties: ["@color"],
+                        reducers: [
+                            FtAggregateReducer.countDistinctish("@size", "d"),
+                            FtAggregateReducer.quantile("@price", 0.9, "q"),
+                        ],
+                    },
+                ],
+            });
+            const args = customCommand.mock.calls[0][0] as string[];
+            expect(args.slice(3)).toEqual([
+                "GROUPBY",
+                "1",
+                "@color",
+                "REDUCE",
+                "COUNT_DISTINCTISH",
+                "1",
+                "@size",
+                "AS",
+                "d",
+                "REDUCE",
+                "QUANTILE",
+                "2",
+                "@price",
+                "0.9",
+                "AS",
+                "q",
+            ]);
+        });
     });
 });

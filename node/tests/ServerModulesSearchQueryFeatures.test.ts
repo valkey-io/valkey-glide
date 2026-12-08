@@ -481,6 +481,125 @@ describe("GlideFt", () => {
                     }
                 });
 
+                it("typed reducer factories: COUNT_DISTINCTISH and QUANTILE", async () => {
+                    if (!capability) return;
+
+                    client = await GlideClusterClient.createClient(
+                        getClientConfigurationOption(
+                            cluster.getAddresses(),
+                            protocol,
+                        ),
+                    );
+                    const prefix = "{" + getRandomKey() + "}:";
+                    const indexName = prefix + "distinct_quantile_idx";
+                    const categoryField: TextField = {
+                        type: "TEXT",
+                        name: "category",
+                    };
+                    const priceField: NumericField = {
+                        type: "NUMERIC",
+                        name: "price",
+                    };
+                    await GlideFt.create(
+                        client,
+                        indexName,
+                        [categoryField, priceField],
+                        {
+                            dataType: "HASH",
+                            prefixes: [prefix],
+                        },
+                    );
+
+                    try {
+                        const prices = ["10", "10", "20", "30", "40"];
+
+                        for (const [i, price] of prices.entries()) {
+                            await client.hset(prefix + i, {
+                                category: "a",
+                                price,
+                            });
+                        }
+
+                        await sleep();
+
+                        const reducersSupported = await client
+                            .customCommand([
+                                "FT.AGGREGATE",
+                                indexName,
+                                "*",
+                                "GROUPBY",
+                                "1",
+                                "@category",
+                                "REDUCE",
+                                "COUNT_DISTINCTISH",
+                                "1",
+                                "@price",
+                            ])
+                            .then(
+                                () => true,
+                                (e: Error) => {
+                                    if (
+                                        /reducer function .* not found/.test(
+                                            e.message,
+                                        )
+                                    ) {
+                                        return false;
+                                    }
+
+                                    throw e;
+                                },
+                            );
+
+                        if (!reducersSupported) return;
+
+                        const result = await GlideFt.aggregate(
+                            client,
+                            indexName,
+                            "*",
+                            {
+                                clauses: [
+                                    {
+                                        type: "GROUPBY",
+                                        properties: ["@category"],
+                                        reducers: [
+                                            FtAggregateReducer.countDistinctish(
+                                                "@price",
+                                                "distinct_prices",
+                                            ),
+                                            FtAggregateReducer.quantile(
+                                                "@price",
+                                                1,
+                                                "max_price",
+                                            ),
+                                            FtAggregateReducer.quantile(
+                                                "@price",
+                                                0,
+                                                "min_price",
+                                            ),
+                                        ],
+                                    },
+                                ],
+                            },
+                        );
+                        expect(result.length).toBe(1);
+                        const flat = result[0] as unknown as {
+                            key: GlideString;
+                            value: unknown;
+                        }[];
+                        const asMap = new Map(
+                            flat.map((e) => [
+                                e.key.toString(),
+                                (e.value as GlideString).toString(),
+                            ]),
+                        );
+                        expect(Number(asMap.get("distinct_prices"))).toBe(4);
+                        expect(Number(asMap.get("max_price"))).toBe(40);
+                        expect(Number(asMap.get("min_price"))).toBe(10);
+                    } finally {
+                        await client.customCommand(["FT.DROPINDEX", indexName]);
+                    }
+                });
+
                 it.each([
                     ["FLOAT16", encodeFloat16] as const,
                     ["BFLOAT16", encodeBfloat16] as const,
