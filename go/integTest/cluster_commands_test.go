@@ -3268,7 +3268,12 @@ func (suite *GlideTestSuite) TestClusterScanWithAllowNonCoveredSlots() {
 	}
 	_, err = client.MSet(ctx, keys)
 	suite.Require().NoError(err)
-	_, err = client.CustomCommandWithRoute(ctx, []string{"CLUSTER", "DELSLOTSRANGE", "1", "100"}, config.AllNodes)
+	// DELSLOTSRANGE needs Redis 7.0, so delete slots 1 to 100 with DELSLOTS.
+	delSlots := []string{"CLUSTER", "DELSLOTS"}
+	for slot := 1; slot <= 100; slot++ {
+		delSlots = append(delSlots, fmt.Sprint(slot))
+	}
+	_, err = client.CustomCommandWithRoute(ctx, delSlots, config.AllNodes)
 	suite.Require().NoError(err)
 
 	scanAll := func(allowNonCoveredSlots bool) ([]string, error) {
