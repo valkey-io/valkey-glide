@@ -446,8 +446,17 @@ where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
     if let InternalSingleNodeRouting::SpecificNode(route) = routing {
-        let (address, conn) =
-            connection_for_batch_route(pipeline_map, node_by_slot, route, core, &cmd).await?;
+        // The batch has met no slot without a connected owner: one lookup, as for a single command.
+        let conn = if node_by_slot.is_empty() {
+            core.conn_lock.read().connection_for_route(&route)
+        } else {
+            None
+        };
+        let (address, conn) = if let Some((address, conn)) = conn {
+            (address, conn.await)
+        } else {
+            connection_for_batch_route(pipeline_map, node_by_slot, route, core, &cmd).await?
+        };
         add_command_to_node_pipeline_map(
             pipeline_map,
             address,
@@ -508,14 +517,24 @@ where
     for (inner_index, (route, indices)) in slots.iter().enumerate() {
         // create the sub-command for the slot
         let new_cmd = Arc::new(command_for_multi_slot_indices(cmd.as_ref(), indices.iter()));
-        let (address, conn) = connection_for_batch_route(
-            pipelines_by_connection,
-            node_by_slot,
-            *route,
-            core.clone(),
-            &new_cmd,
-        )
-        .await?;
+        // The batch has met no slot without a connected owner: one lookup, as for a single command.
+        let conn = if node_by_slot.is_empty() {
+            core.conn_lock.read().connection_for_route(route)
+        } else {
+            None
+        };
+        let (address, conn) = if let Some((address, conn)) = conn {
+            (address, conn.await)
+        } else {
+            connection_for_batch_route(
+                pipelines_by_connection,
+                node_by_slot,
+                *route,
+                core.clone(),
+                &new_cmd,
+            )
+            .await?
+        };
         add_command_to_node_pipeline_map(
             pipelines_by_connection,
             address,
@@ -530,15 +549,16 @@ where
     Ok(())
 }
 
-/// Returns the node for a batch command routed to `route`'s slot.
+/// Returns the node for a batch command whose slot has no connected owner, or for any command once
+/// the batch has met such a slot. While every slot the batch meets has a connected owner, the
+/// callers look that owner up directly and never get here.
 ///
-/// While every slot the batch meets has a connected owner, this is one lookup of that owner.
-/// When a slot has none, the command waits, as a single command does, for a reconnect to the
-/// owner that is in progress, then goes to a random node, whose MOVED reply updates the slot map.
-/// From then on the batch records the node each slot was sent to by key, starting with the
-/// commands already mapped, and sends the slot's later commands there, even if the slot map
-/// changes while the batch waits. A slot's commands so run on one node in order, or all bounce
-/// with MOVED and are retried in order, and a read never misses an earlier write (#7950).
+/// The command waits, as a single command does, for a reconnect to the owner that is in progress,
+/// then goes to a random node, whose MOVED reply updates the slot map. From the first such command
+/// on, the batch records the node each slot was sent to by key, starting with the commands already
+/// mapped, and sends the slot's later commands there, even if the slot map changes while the batch
+/// waits. A slot's commands so run on one node in order, or all bounce with MOVED and are retried
+/// in order, and a read never misses an earlier write (#7950).
 async fn connection_for_batch_route<C>(
     pipeline_map: &NodePipelineMap<C>,
     node_by_slot: &mut HashMap<u16, String>,
@@ -550,10 +570,6 @@ where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
     if node_by_slot.is_empty() {
-        let conn = core.conn_lock.read().connection_for_route(&route);
-        if let Some((address, conn)) = conn {
-            return Ok((address, conn.await));
-        }
         record_mapped_slots(pipeline_map, node_by_slot);
     }
     let by_key = is_routed_by_key(cmd);
