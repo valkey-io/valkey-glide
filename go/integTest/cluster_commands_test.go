@@ -3164,25 +3164,21 @@ func (suite *GlideTestSuite) TestBatchWithSingleNodeRoute() {
 
 func (suite *GlideTestSuite) TestSlotIdRouteRejectsOutOfRangeSlot() {
 	client := suite.defaultClusterClient()
-	opts := pipeline.NewClusterBatchOptions()
+	t := suite.T()
+	// The FFI unit tests cover each out-of-range value; this checks the error Go returns.
+	route := config.NewSlotIdRoute(config.SlotTypePrimary, 70000)
+	message := "Invalid slot ID: 70000."
 
-	for _, invalidSlot := range []int32{70000, -1} {
-		suite.Run(fmt.Sprint(invalidSlot), func() {
-			t := suite.T()
-			route := config.NewSlotIdRoute(config.SlotTypePrimary, invalidSlot)
-			message := fmt.Sprintf("Invalid slot ID: %d.", invalidSlot)
+	_, err := client.CustomCommandWithRoute(context.Background(), []string{"PING"}, route)
+	assert.IsType(t, errors.New(""), err)
+	assert.ErrorContains(t, err, message)
 
-			_, err := client.CustomCommandWithRoute(context.Background(), []string{"PING"}, route)
-			assert.IsType(t, errors.New(""), err)
-			assert.ErrorContains(t, err, message)
-
-			batch := pipeline.NewClusterBatch(false).
-				InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
-			_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts.WithRoute(route))
-			assert.IsType(t, errors.New(""), err)
-			assert.ErrorContains(t, err, message)
-		})
-	}
+	batch := pipeline.NewClusterBatch(false).
+		InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
+	opts := pipeline.NewClusterBatchOptions().WithRoute(route)
+	_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts)
+	assert.IsType(t, errors.New(""), err)
+	assert.ErrorContains(t, err, message)
 }
 
 func (suite *GlideTestSuite) TestClusterScanEarlyTermination() {
