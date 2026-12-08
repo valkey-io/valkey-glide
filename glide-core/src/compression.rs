@@ -314,7 +314,7 @@ pub struct CompressionConfig {
     pub compression_level: Option<i32>,
     pub min_compression_size: usize,
     /// Maximum allowed size for decompressed data to prevent decompression bombs.
-    /// Default is 512MB (matching Valkey's proto-max-bulk-len).
+    /// If None, [`DEFAULT_MAX_DECOMPRESSED_SIZE`] is used.
     pub max_decompressed_size: Option<usize>,
 }
 
@@ -350,7 +350,7 @@ impl CompressionConfig {
     }
 
     /// Set the maximum allowed decompressed size.
-    /// If None, no limit is enforced (used internally for testing).
+    /// If None, [`DEFAULT_MAX_DECOMPRESSED_SIZE`] is used.
     pub fn with_max_decompressed_size(mut self, size: Option<usize>) -> Self {
         self.max_decompressed_size = size;
         self
@@ -516,17 +516,22 @@ impl CompressionManager {
 
         // Extract backend ID from header and route to appropriate backend
         if let Some(backend_id) = extract_backend_id(value) {
+            let max_size = Some(
+                self.config
+                    .max_decompressed_size
+                    .unwrap_or(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            );
+
             // If the data was compressed with our configured backend, use it
             // This respects the client's compression configuration
             let result = if backend_id == self.backend.backend_id() {
-                self.backend
-                    .decompress(value, self.config.max_decompressed_size)
+                self.backend.decompress(value, max_size)
             } else {
                 // Otherwise, use a static backend for decompression
                 // Static backends are shared and don't allocate on each call
                 // Return error if backend is not supported
                 let backend = get_backend_for_decompression(backend_id)?;
-                backend.decompress(value, self.config.max_decompressed_size)
+                backend.decompress(value, max_size)
             };
 
             // Update telemetry on successful decompression
