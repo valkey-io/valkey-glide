@@ -61,35 +61,6 @@ mod tests {
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
-
-    fn recorded_response_for_failed_sub_pipeline(error: RedisError) -> Value {
-        let mut pipeline_responses: PipelineResponses = vec![Vec::new()];
-        process_pipeline_responses(
-            &mut pipeline_responses,
-            vec![Ok(Err(error))],
-            vec![("node:6379".to_owned(), vec![(0, Some(0), false)])],
-            PipelineRetryStrategy::new(false, false),
-        )
-        .expect("the failure is recorded as the command's response");
-        pipeline_responses.remove(0).remove(0).1
-    }
-
-    #[test]
-    fn a_failed_sub_pipeline_keeps_the_kind_of_a_timeout_or_connection_error() {
-        let Value::ServerError(timeout) = recorded_response_for_failed_sub_pipeline(
-            std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
-        ) else {
-            panic!("a failed sub-pipeline records a server error");
-        };
-        assert!(RedisError::from(timeout).is_timeout());
-
-        let Value::ServerError(reset) = recorded_response_for_failed_sub_pipeline(
-            std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
-        ) else {
-            panic!("a failed sub-pipeline records a server error");
-        };
-        assert!(RedisError::from(reset).is_connection_dropped());
-    }
 }
 
 /// Represents a pipeline command execution context for a specific node
@@ -723,7 +694,7 @@ fn process_pipeline_responses(
             // If we received a redis error, we will convert it to a ServerError and append it to the relevant indices
             Ok(Err(err)) => {
                 let retry_method = err.retry_method();
-                (ServerError::from_error_keeping_kind(err), retry_method)
+                (err.into(), retry_method)
             }
             // If we received a receive (connection) error, we will create a ServerError and append it to the relevant indices.
             // If the pipeline retry strategy is set to retry connection errors, we will retry the commands, if not, we will trigger reconnection.
