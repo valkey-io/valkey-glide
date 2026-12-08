@@ -778,13 +778,13 @@ public class ConnectionManagerTest {
         assertEquals(message, error.getMessage());
     }
 
-    /** A TCP config with a null address still fails in the connect, as before Unix sockets. */
+    /** A config with a null address still fails in the connect, as before Unix sockets. */
     @Test
     void validateUnixSocketAddresses_leavesNullAddressToTheConnect() {
         assertDoesNotThrow(
                 () ->
                         ConnectionManager.validateUnixSocketAddresses(
-                                GlideClientConfiguration.builder().address(null).build()));
+                                GlideClientConfiguration.builder().address(socketAddress()).address(null).build()));
     }
 
     @Test
