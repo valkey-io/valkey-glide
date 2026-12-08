@@ -79,7 +79,6 @@ type CallbackResult = Result<ServerValue, ServerError>;
 pub static JVM: std::sync::OnceLock<Arc<JavaVM>> = std::sync::OnceLock::new();
 static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 
-// Default for callback workers
 const DEFAULT_CALLBACK_WORKER_THREADS: usize = 2;
 
 // =========================
