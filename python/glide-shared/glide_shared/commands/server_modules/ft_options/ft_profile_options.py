@@ -20,6 +20,7 @@ else:
     from typing_extensions import deprecated
 
 
+# TODO #8014: Remove QueryType in the next major release.
 @deprecated("QueryType is deprecated and will be removed in the next major release.")
 class QueryType(Enum):
     """
@@ -38,6 +39,7 @@ class QueryType(Enum):
     """
 
 
+# TODO #8014: Remove FtProfileOptions in the next major release.
 @deprecated(
     "FtProfileOptions is deprecated and will be removed in the next major release."
 )

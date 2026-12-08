@@ -125,6 +125,7 @@ class FtHybridSearchArm:
                 "Index field `<alias>` does not exist". The score is already present in the default
                 reply without a LOAD clause.
         """
+        # TODO #8014: Remove FtHybridSearchArm scorer in the next major release.
         if scorer is not None:
             warnings.warn(
                 "FtHybridSearchArm scorer is deprecated and will be removed in the next major release.",
@@ -224,6 +225,7 @@ class FtHybridVsimArm:
                 "(the server rejects this combination: "
                 '"EF_RUNTIME is irrelevant for POLICY ADHOC").'
             )
+        # TODO #8014: Remove the FtHybridVsimArm raw-bytes vector form in the next major release.
         if not _is_param_reference(vector):
             warnings.warn(
                 "FtHybridVsimArm raw-bytes vector is deprecated and will be removed in the next major release. "
@@ -238,6 +240,7 @@ class FtHybridVsimArm:
         self.yield_score_as = yield_score_as
         self.filter = filter
 
+    # TODO #8014: Remove FtHybridVsimArm.is_param_reference in the next major release.
     @deprecated(
         "FtHybridVsimArm.is_param_reference is deprecated and will be removed in the next major release."
     )
@@ -564,12 +567,14 @@ class FtHybridOptions:
                 dialect 2 server-side; passing any other value is rejected by the server.
                 Deprecated: ``dialect`` is deprecated and will be removed in the next major release.
         """
+        # TODO #8014: Remove FtHybridOptions local_only in the next major release.
         if local_only:
             warnings.warn(
                 "FtHybridOptions local_only is deprecated and will be removed in the next major release.",
                 DeprecationWarning,
                 stacklevel=2,
             )
+        # TODO #8014: Remove FtHybridOptions dialect in the next major release.
         if dialect is not None:
             warnings.warn(
                 "FtHybridOptions dialect is deprecated and will be removed in the next major release.",

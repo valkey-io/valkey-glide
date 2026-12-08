@@ -219,6 +219,7 @@ async def search(
     return cast(FtSearchResponse, await client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliasadd in the next major release.
 @deprecated("ft.aliasadd is deprecated and will be removed in the next major release.")
 async def aliasadd(
     client: TGlideClient, alias: TEncodable, index_name: TEncodable
@@ -250,6 +251,7 @@ async def aliasadd(
     return cast(TOK, await client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliasdel in the next major release.
 @deprecated("ft.aliasdel is deprecated and will be removed in the next major release.")
 async def aliasdel(client: TGlideClient, alias: TEncodable) -> TOK:
     """
@@ -278,6 +280,7 @@ async def aliasdel(client: TGlideClient, alias: TEncodable) -> TOK:
     return cast(TOK, await client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliasupdate in the next major release.
 @deprecated(
     "ft.aliasupdate is deprecated and will be removed in the next major release."
 )
@@ -411,6 +414,7 @@ async def info(
     return cast(FtInfoResponse, await client.custom_command(args))
 
 
+# TODO #8014: Remove ft.explain in the next major release.
 @deprecated("ft.explain is deprecated and will be removed in the next major release.")
 async def explain(
     client: TGlideClient, index_name: TEncodable, query: TEncodable
@@ -442,6 +446,7 @@ async def explain(
     return cast(TEncodable, await client.custom_command(args))
 
 
+# TODO #8014: Remove ft.explaincli in the next major release.
 @deprecated(
     "ft.explaincli is deprecated and will be removed in the next major release."
 )
@@ -625,6 +630,7 @@ async def cursor_del(
     return cast(TOK, await client.custom_command(args))
 
 
+# TODO #8014: Remove ft.profile in the next major release.
 @deprecated("ft.profile is deprecated and will be removed in the next major release.")
 async def profile(
     client: TGlideClient, index_name: TEncodable, options: FtProfileOptions
@@ -687,6 +693,7 @@ async def profile(
     return cast(FtProfileResponse, await client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliaslist in the next major release.
 @deprecated("ft.aliaslist is deprecated and will be removed in the next major release.")
 async def aliaslist(client: TGlideClient) -> Mapping[TEncodable, TEncodable]:
     """

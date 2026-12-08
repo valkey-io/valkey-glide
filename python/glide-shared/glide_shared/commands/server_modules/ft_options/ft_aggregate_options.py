@@ -544,12 +544,14 @@ class FtAggregateOptions:
             the primary that held the cursor loses it. A plain aggregate without ``with_cursor`` is
             unaffected and still prefers replicas.
         """
+        # TODO #8014: Remove FtAggregateOptions dialect in the next major release.
         if dialect is not None:
             warnings.warn(
                 "FtAggregateOptions dialect is deprecated and will be removed in the next major release.",
                 DeprecationWarning,
                 stacklevel=2,
             )
+        # TODO #8014: Remove FtAggregateOptions scorer in the next major release.
         if scorer is not None:
             warnings.warn(
                 "FtAggregateOptions scorer is deprecated and will be removed in the next major release.",

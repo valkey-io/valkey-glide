@@ -130,6 +130,7 @@ class Field(ABC):
             sortable (bool): If set, the field value can be used for sorting. Applies to TEXT, TAG, and NUMERIC fields.
                 Deprecated: ``sortable`` is deprecated and will be removed in the next major release.
         """
+        # TODO #8014: Remove Field sortable in the next major release.
         if sortable:
             warnings.warn(
                 f"{self.__class__.__name__} sortable is deprecated and will be removed in the next major release.",
@@ -188,6 +189,7 @@ class TextField(Field):
             sortable (bool): If set, the field value can be used for sorting.
                 Deprecated: ``sortable`` is deprecated and will be removed in the next major release.
         """
+        # TODO #8014: Remove TextField weight in the next major release.
         if weight is not None:
             warnings.warn(
                 "TextField weight is deprecated and will be removed in the next major release.",
@@ -533,6 +535,7 @@ class FtCreateOptions:
                 `default_score` reports the literal string "1". The scoring behavior is unaffected; only
                 FT.INFO's reporting is gated. Available since Valkey 9.1.0 and Valkey Search 1.3.0.
         """
+        # TODO #8014: Remove FtCreateOptions withoffsets in the next major release.
         if withoffsets:
             warnings.warn(
                 "FtCreateOptions withoffsets is deprecated and will be removed in the next major release.",

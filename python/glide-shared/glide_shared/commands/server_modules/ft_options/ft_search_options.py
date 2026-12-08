@@ -195,12 +195,14 @@ class FtSearchOptions:
             # Finds all vectors within radius 5 of the query vector, sorted by distance, which is returned
             # under the "dist" property via YIELD_DISTANCE_AS.
         """
+        # TODO #8014: Remove FtSearchOptions dialect in the next major release.
         if dialect is not None:
             warnings.warn(
                 "FtSearchOptions dialect is deprecated and will be removed in the next major release.",
                 DeprecationWarning,
                 stacklevel=2,
             )
+        # TODO #8014: Remove FtSearchOptions scorer in the next major release.
         if scorer is not None:
             warnings.warn(
                 "FtSearchOptions scorer is deprecated and will be removed in the next major release.",

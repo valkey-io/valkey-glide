@@ -144,6 +144,7 @@ FtSearchResponse = List[
 
 FtAggregateResponse = List[Mapping[TEncodable, Any]]
 
+# TODO #8014: Remove FtProfileResponse in the next major release.
 FtProfileResponse = List[
     Union[FtSearchResponse, FtAggregateResponse, Mapping[str, int]]
 ]
