@@ -198,7 +198,7 @@ async fn execute_cluster_command_owned(
     }
 
     let mut pipeline = redis::Pipeline::with_capacity(1);
-    pipeline.add_shared_command(Arc::new(cmd.clone()));
+    pipeline.add_command(cmd.clone());
     let mut values = client
         .route_pipeline(
             &pipeline,
