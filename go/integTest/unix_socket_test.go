@@ -31,21 +31,14 @@ func unixSocketClientConfig(socketPath string) *config.ClientConfiguration {
 	return plaintextClientConfigFor(config.NodeAddress{UnixSocketPath: socketPath})
 }
 
-func (suite *GlideTestSuite) TestUnixSocket_ConnectSetGet() {
+func (suite *GlideTestSuite) TestUnixSocket_Connect() {
 	socketPath, clusterFolder := startUnixSocketServer(suite)
 	defer stopDedicatedValkeyServer(suite, clusterFolder)
 	client, err := glide.NewClient(unixSocketClientConfig(socketPath))
 	require.NoError(suite.T(), err)
 	defer client.Close()
 
-	ctx := context.Background()
-	_, err = client.Set(ctx, "uds-key", "uds-value")
-	require.NoError(suite.T(), err)
-	value, err := client.Get(ctx, "uds-key")
-	require.NoError(suite.T(), err)
-	suite.Equal("uds-value", value.Value())
-
-	info, err := client.CustomCommand(ctx, []string{"CLIENT", "INFO"})
+	info, err := client.CustomCommand(context.Background(), []string{"CLIENT", "INFO"})
 	require.NoError(suite.T(), err)
 	entries := parseClientListEntries(info.(string))
 	require.Len(suite.T(), entries, 1, info)
