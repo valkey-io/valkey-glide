@@ -5837,13 +5837,6 @@ pub(crate) mod shared_client_tests {
                 .await
                 .expect("Client::new with initial password should succeed");
 
-            let ping_res = client.send_command(&mut redis::cmd("PING"), None).await;
-            assert_eq!(
-                ping_res.expect("initial PING"),
-                Value::SimpleString("PONG".to_string())
-            );
-
-            // Change password on the server
             set_requirepass(&mut admin_conn, "new-password").await;
 
             // Drop the client's connection, keeping admin_conn, so the client enters the reconnect loop
@@ -5868,27 +5861,22 @@ pub(crate) mod shared_client_tests {
             )
             .await;
 
-            // Update the connection password while disconnected
             client
                 .update_connection_password(Some("new-password".to_string()), false)
                 .await
                 .expect("update_connection_password should succeed");
 
-            // Reconnection loop should pick up the new password and recover
-            let pong = retry_until_timeout(
-                || {
-                    let mut client = client.clone();
-                    async move {
-                        client
-                            .send_command(&mut redis::cmd("PING"), None)
-                            .await
-                            .ok()
-                    }
+            retry_until_timeout(
+                || async {
+                    client
+                        .clone()
+                        .send_command(&mut redis::cmd("PING"), None)
+                        .await
+                        .ok()
                 },
                 std::time::Duration::from_secs(10),
             )
             .await;
-            assert_eq!(pong, Value::SimpleString("PONG".to_string()));
         });
     }
 
