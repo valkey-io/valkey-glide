@@ -12,28 +12,13 @@ import lombok.NonNull;
  * The VSIM arm of an FT.HYBRID query: a vector similarity search against a vector field, run
  * alongside the SEARCH arm and fused with it.
  *
- * <p>The query vector can be given two ways:
- *
- * <ul>
- *   <li>As raw bytes (via the {@code byte[]} constructors): the client generates an internal {@code
- *       $}-prefixed PARAMS entry under the hood and references it on the wire. FT.HYBRID's VSIM
- *       clause has no wire-level inline vector literal at all -- the parameter token must start
- *       with {@code $} or the server rejects it outright, so an auto-generated PARAMS entry is the
- *       only way to offer a "just pass the bytes" call shape. A {@code byte[]} is ALWAYS treated as
- *       raw vector data, even if its first byte happens to equal the ASCII value of {@code $}
- *       (0x24) -- never as a parameter reference, regardless of content.
- *   <li>As an explicit {@code $name} string (via the {@code String} constructors): the caller
- *       manages their own entry in {@link FTHybridOptions}' params, exactly like {@code
- *       FTSearchOptions}/{@code FTAggregateOptions} params already work for every other
- *       PARAMS-driven query. Only a {@code String} starting with {@code $} is ever treated as a
- *       parameter reference -- this is decided by which constructor was called, not by inspecting
- *       the value's bytes.
- * </ul>
+ * <p>The query vector is an explicit {@code $name} string referencing an entry the caller manages
+ * in {@link FTHybridOptions}' params, exactly like {@code FTSearchOptions}/{@code
+ * FTAggregateOptions} params work for every other PARAMS-driven query.
  */
 public class FTHybridVsimArm {
     private final GlideString field;
     private final GlideString vectorParamRef;
-    private final byte[] rawVector;
     private final Integer k;
     private final Integer efRuntime;
     private final GlideString yieldScoreAs;
@@ -42,7 +27,6 @@ public class FTHybridVsimArm {
     private FTHybridVsimArm(
             GlideString field,
             GlideString vectorParamRef,
-            byte[] rawVector,
             Integer k,
             Integer efRuntime,
             GlideString yieldScoreAs,
@@ -55,7 +39,6 @@ public class FTHybridVsimArm {
         }
         this.field = field;
         this.vectorParamRef = vectorParamRef;
-        this.rawVector = rawVector;
         this.k = k;
         this.efRuntime = efRuntime;
         this.yieldScoreAs = yieldScoreAs;
@@ -71,20 +54,7 @@ public class FTHybridVsimArm {
      * @param vectorParamRef The {@code $name} parameter reference. Must start with {@code $}.
      */
     public FTHybridVsimArm(@NonNull String field, @NonNull String vectorParamRef) {
-        this(gs(field), requireParamReference(vectorParamRef), null, null, null, null, null);
-    }
-
-    /**
-     * Initialize a new instance with raw vector bytes. An internal PARAMS entry is generated
-     * automatically.
-     *
-     * @param field The vector field's identifier, without the leading {@code @} (added
-     *     automatically).
-     * @param vector The raw query vector bytes. Always treated as raw vector data, never as a
-     *     parameter reference, regardless of content.
-     */
-    public FTHybridVsimArm(@NonNull String field, @NonNull byte[] vector) {
-        this(gs(field), null, vector.clone(), null, null, null, null);
+        this(gs(field), requireParamReference(vectorParamRef), null, null, null, null);
     }
 
     /**
@@ -98,21 +68,7 @@ public class FTHybridVsimArm {
      */
     public FTHybridVsimArm(
             @NonNull String field, @NonNull String vectorParamRef, Integer k, Integer efRuntime) {
-        this(gs(field), requireParamReference(vectorParamRef), null, k, efRuntime, null, null);
-    }
-
-    /**
-     * Initialize a new instance with raw vector bytes and KNN options. An internal PARAMS entry is
-     * generated automatically.
-     *
-     * @param field The vector field's identifier, without the leading {@code @}.
-     * @param vector The raw query vector bytes. Always treated as raw vector data.
-     * @param k The number of nearest neighbours to return.
-     * @param efRuntime HNSW search-time effort parameter.
-     */
-    public FTHybridVsimArm(
-            @NonNull String field, @NonNull byte[] vector, Integer k, Integer efRuntime) {
-        this(gs(field), null, vector.clone(), k, efRuntime, null, null);
+        this(gs(field), requireParamReference(vectorParamRef), k, efRuntime, null, null);
     }
 
     /**
@@ -131,27 +87,7 @@ public class FTHybridVsimArm {
             Integer k,
             Integer efRuntime,
             GlideString yieldScoreAs) {
-        this(gs(field), requireParamReference(vectorParamRef), null, k, efRuntime, yieldScoreAs, null);
-    }
-
-    /**
-     * Initialize a new instance with raw vector bytes and every option. An internal PARAMS entry is
-     * generated automatically.
-     *
-     * @param field The vector field's identifier, without the leading {@code @}.
-     * @param vector The raw query vector bytes. Always treated as raw vector data.
-     * @param k The number of nearest neighbours to return.
-     * @param efRuntime HNSW search-time effort parameter.
-     * @param yieldScoreAs Exposes this arm's score (the vector similarity, not the raw distance)
-     *     under the given column name.
-     */
-    public FTHybridVsimArm(
-            @NonNull String field,
-            @NonNull byte[] vector,
-            Integer k,
-            Integer efRuntime,
-            GlideString yieldScoreAs) {
-        this(gs(field), null, vector.clone(), k, efRuntime, yieldScoreAs, null);
+        this(gs(field), requireParamReference(vectorParamRef), k, efRuntime, yieldScoreAs, null);
     }
 
     /**
@@ -175,79 +111,33 @@ public class FTHybridVsimArm {
             Integer efRuntime,
             GlideString yieldScoreAs,
             FTHybridVsimFilter filter) {
-        this(
-                gs(field), requireParamReference(vectorParamRef), null, k, efRuntime, yieldScoreAs, filter);
-    }
-
-    /**
-     * Initialize a new instance with raw vector bytes and every option, including a VSIM pre-filter.
-     * An internal PARAMS entry is generated automatically.
-     *
-     * @param field The vector field's identifier, without the leading {@code @}.
-     * @param vector The raw query vector bytes. Always treated as raw vector data, even if its first
-     *     byte happens to equal the ASCII value of {@code $} (0x24).
-     * @param k The number of nearest neighbours to return.
-     * @param efRuntime HNSW search-time effort parameter.
-     * @param yieldScoreAs Exposes this arm's score (the vector similarity, not the raw distance)
-     *     under the given column name.
-     * @param filter A pre-filter on the vector search. See {@link FTHybridVsimFilter}.
-     * @throws IllegalArgumentException If {@code efRuntime} is set while {@code filter.policy} is
-     *     {@code HybridFilterPolicy.ADHOC} -- the server rejects that combination outright.
-     */
-    public FTHybridVsimArm(
-            @NonNull String field,
-            @NonNull byte[] vector,
-            Integer k,
-            Integer efRuntime,
-            GlideString yieldScoreAs,
-            FTHybridVsimFilter filter) {
-        this(gs(field), null, vector.clone(), k, efRuntime, yieldScoreAs, filter);
+        this(gs(field), requireParamReference(vectorParamRef), k, efRuntime, yieldScoreAs, filter);
     }
 
     /**
      * Returns a builder referencing a {@code $name} parameter the caller manages in {@link
-     * FTHybridOptions}' params. Keeps the type-split entry point (this overload vs {@link
-     * #builder(String, byte[])}) so the param-reference-by-type rule still holds: only this {@code
-     * String} overload can ever produce a {@code $name} reference.
+     * FTHybridOptions}' params.
      *
      * @param field The vector field's identifier, without the leading {@code @} (added
      *     automatically).
      * @param vectorParamRef The {@code $name} parameter reference. Must start with {@code $}.
      */
     public static Builder builder(@NonNull String field, @NonNull String vectorParamRef) {
-        return new Builder(gs(field), requireParamReference(vectorParamRef), null);
+        return new Builder(gs(field), requireParamReference(vectorParamRef));
     }
 
-    /**
-     * Returns a builder with raw vector bytes. An internal PARAMS entry is generated automatically. A
-     * {@code byte[]} is always treated as raw vector data, never as a parameter reference, regardless
-     * of content -- see {@link #builder(String, String)} for the {@code $name} form.
-     *
-     * @param field The vector field's identifier, without the leading {@code @} (added
-     *     automatically).
-     * @param vector The raw query vector bytes.
-     */
-    public static Builder builder(@NonNull String field, @NonNull byte[] vector) {
-        return new Builder(gs(field), null, vector.clone());
-    }
-
-    /**
-     * Builder for {@link FTHybridVsimArm}, returned by {@link #builder(String, String)}/{@link
-     * #builder(String, byte[])} to keep the type-split vector entry points.
-     */
+    /** Builder for {@link FTHybridVsimArm}, returned by {@link #builder(String, String)}. */
     public static final class Builder {
         private final GlideString field;
         private final GlideString vectorParamRef;
-        private final byte[] rawVector;
         private Integer k;
         private Integer efRuntime;
         private GlideString yieldScoreAs;
         private FTHybridVsimFilter filter;
 
-        private Builder(GlideString field, GlideString vectorParamRef, byte[] rawVector) {
+        private Builder(GlideString field, GlideString vectorParamRef) {
             this.field = field;
             this.vectorParamRef = vectorParamRef;
-            this.rawVector = rawVector;
         }
 
         /**
@@ -296,8 +186,7 @@ public class FTHybridVsimArm {
          *     {@code HybridFilterPolicy.ADHOC} -- the server rejects that combination outright.
          */
         public FTHybridVsimArm build() {
-            return new FTHybridVsimArm(
-                    field, vectorParamRef, rawVector, k, efRuntime, yieldScoreAs, filter);
+            return new FTHybridVsimArm(field, vectorParamRef, k, efRuntime, yieldScoreAs, filter);
         }
     }
 
@@ -310,50 +199,12 @@ public class FTHybridVsimArm {
         return gs(vectorParamRef);
     }
 
-    /**
-     * {@code true} if this arm references an existing {@code $name} parameter rather than raw vector
-     * bytes requiring a generated parameter name.
-     */
-    public boolean isParamReference() {
-        return vectorParamRef != null;
-    }
-
-    /**
-     * The raw vector bytes, if this arm was constructed with raw bytes rather than a {@code $name}
-     * reference.
-     */
-    public byte[] getRawVector() {
-        return rawVector == null ? null : rawVector.clone();
-    }
-
-    /** Get the arguments for the VSIM clause, assuming this arm is a {@code $name} reference. */
+    /** Get the arguments for the VSIM clause. */
     public GlideString[] toArgs() {
-        if (!isParamReference()) {
-            throw new IllegalStateException(
-                    "generatedParamName is required when vector is raw bytes rather than an "
-                            + "explicit $name parameter reference; call toArgs(GlideString) instead.");
-        }
-        return toArgs(vectorParamRef);
-    }
-
-    /**
-     * Get the arguments for the VSIM clause.
-     *
-     * @param generatedParamName The {@code $}-prefixed parameter name to reference on the wire when
-     *     this arm was given raw bytes rather than an explicit {@code $name} string. Ignored if this
-     *     arm is already a parameter reference.
-     */
-    public GlideString[] toArgs(GlideString generatedParamName) {
-        GlideString paramRef = isParamReference() ? vectorParamRef : generatedParamName;
-        if (paramRef == null) {
-            throw new IllegalStateException(
-                    "generatedParamName is required when vector is raw bytes rather than an "
-                            + "explicit $name parameter reference");
-        }
         ArrayList<GlideString> args = new ArrayList<>();
         args.add(gs("VSIM"));
         args.add(gs("@").concat(field));
-        args.add(paramRef);
+        args.add(vectorParamRef);
         if (k != null || efRuntime != null) {
             ArrayList<GlideString> subArgs = new ArrayList<>();
             if (k != null) {

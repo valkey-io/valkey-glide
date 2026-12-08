@@ -47,7 +47,14 @@ public class FTAggregateOptions {
 
     private final Integer slop;
 
-    private final Integer dialect;
+    /**
+     * Query dialect version.
+     *
+     * <p>TODO #8014: Remove DIALECT in the next major release.
+     *
+     * @deprecated DIALECT is deprecated and will be removed in the next major release.
+     */
+    @Deprecated private final Integer dialect;
 
     /**
      * If set, exposes the relevance score as a pipeline field named {@code __score} (valkey-search
@@ -57,14 +64,6 @@ public class FTAggregateOptions {
      * SortBy.SortProperty}.
      */
     @Builder.Default private final boolean addScores = false;
-
-    /**
-     * The scoring function used to compute {@code __score} and rank results (valkey-search 1.3.0,
-     * {@code src/indexes/scoring/scorer.h}). {@code "BM25STD"} is the only value currently registered
-     * and selectable; any other value is rejected by the server. Has no visible effect unless
-     * combined with {@link #addScores} (or inspected indirectly via a SORTBY on {@code __score}).
-     */
-    private final GlideString scorer;
 
     /**
      * Requests a paged reply instead of the whole result set at once. See {@link FTWithCursor}. The
@@ -131,10 +130,6 @@ public class FTAggregateOptions {
         }
         if (addScores) {
             args.add(gs("ADDSCORES"));
-        }
-        if (scorer != null) {
-            args.add(gs("SCORER"));
-            args.add(scorer);
         }
         if (withCursor != null) {
             args.addAll(Arrays.asList(withCursor.toArgs()));
@@ -325,30 +320,6 @@ public class FTAggregateOptions {
         }
 
         /**
-         * Set the scoring function used to compute {@code __score} and rank results. {@code "BM25STD"}
-         * is the only value currently registered and selectable. Requires valkey-search 1.3 or later.
-         * See the <a href="https://valkey.io/commands/ft.aggregate/">FT.AGGREGATE documentation</a>.
-         *
-         * @param scorer The scoring function name.
-         */
-        public FTAggregateOptionsBuilder scorer(@NonNull String scorer) {
-            this.scorer = gs(scorer);
-            return this;
-        }
-
-        /**
-         * Set the scoring function used to compute {@code __score} and rank results. {@code "BM25STD"}
-         * is the only value currently registered and selectable. Requires valkey-search 1.3 or later.
-         * See the <a href="https://valkey.io/commands/ft.aggregate/">FT.AGGREGATE documentation</a>.
-         *
-         * @param scorer The scoring function name.
-         */
-        public FTAggregateOptionsBuilder scorer(@NonNull GlideString scorer) {
-            this.scorer = scorer;
-            return this;
-        }
-
-        /**
          * Request a paged reply instead of the whole result set at once. See {@link FTWithCursor}.
          *
          * @param withCursor The cursor paging options.
@@ -397,8 +368,12 @@ public class FTAggregateOptions {
         /**
          * Set the query dialect version.
          *
+         * <p>TODO #8014: Remove DIALECT in the next major release.
+         *
          * @param dialect The dialect version.
+         * @deprecated DIALECT is deprecated and will be removed in the next major release.
          */
+        @Deprecated
         public FTAggregateOptionsBuilder dialect(int dialect) {
             this.dialect = dialect;
             return this;

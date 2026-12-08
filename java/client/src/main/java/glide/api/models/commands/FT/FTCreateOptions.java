@@ -43,8 +43,14 @@ public class FTCreateOptions {
     /** Minimum word length to stem. Words shorter than this are not stemmed. */
     private final Integer minStemSize;
 
-    /** If set, stores term offsets for document fields. Mutually exclusive with {@code noOffsets}. */
-    @Builder.Default private final boolean withOffsets = false;
+    /**
+     * If set, stores term offsets for document fields. Mutually exclusive with {@code noOffsets}.
+     *
+     * <p>TODO #8014: Remove WITHOFFSETS in the next major release.
+     *
+     * @deprecated WITHOFFSETS is deprecated and will be removed in the next major release.
+     */
+    @Deprecated @Builder.Default private final boolean withOffsets = false;
 
     /** If set, does not store term offsets. Mutually exclusive with {@code withOffsets}. */
     @Builder.Default private final boolean noOffsets = false;
@@ -217,8 +223,13 @@ public class FTCreateOptions {
         /**
          * Create a {@code NUMERIC} field.
          *
+         * <p>TODO #8014: Remove SORTABLE in the next major release.
+         *
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated SORTABLE is deprecated and will be removed in the next major release. Use {@link
+         *     #NumericField()}.
          */
+        @Deprecated
         public NumericField(boolean sortable) {
             this.sortable = sortable;
         }
@@ -254,6 +265,8 @@ public class FTCreateOptions {
         /**
          * Create a {@code TEXT} field.
          *
+         * <p>TODO #8014: Remove WEIGHT and SORTABLE in the next major release.
+         *
          * @param noStem If set, disables stemming when indexing the field.
          * @param weight Declares the importance of this field when calculating result accuracy. Default
          *     is 1.
@@ -262,7 +275,10 @@ public class FTCreateOptions {
          * @param noSuffixTrie If set, disables the suffix trie for the field. Mutually exclusive with
          *     {@code withSuffixTrie}.
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated WEIGHT and SORTABLE are deprecated and will be removed in the next major release.
+         *     Use {@link #TextField(boolean, boolean, boolean)}.
          */
+        @Deprecated
         public TextField(
                 boolean noStem,
                 Double weight,
@@ -274,6 +290,23 @@ public class FTCreateOptions {
             this.withSuffixTrie = withSuffixTrie;
             this.noSuffixTrie = noSuffixTrie;
             this.sortable = sortable;
+        }
+
+        /**
+         * Create a {@code TEXT} field.
+         *
+         * @param noStem If set, disables stemming when indexing the field.
+         * @param withSuffixTrie If set, keeps a suffix trie for the field to optimize contains and
+         *     suffix queries. Mutually exclusive with {@code noSuffixTrie}.
+         * @param noSuffixTrie If set, disables the suffix trie for the field. Mutually exclusive with
+         *     {@code withSuffixTrie}.
+         */
+        public TextField(boolean noStem, boolean withSuffixTrie, boolean noSuffixTrie) {
+            this.noStem = noStem;
+            this.weight = null;
+            this.withSuffixTrie = withSuffixTrie;
+            this.noSuffixTrie = noSuffixTrie;
+            this.sortable = false;
         }
 
         @Override
@@ -361,9 +394,14 @@ public class FTCreateOptions {
         /**
          * Create a <code>TAG</code> field.
          *
+         * <p>TODO #8014: Remove SORTABLE in the next major release.
+         *
          * @param caseSensitive Preserve the original letter cases of tags.
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated SORTABLE is deprecated and will be removed in the next major release. Use {@link
+         *     #TagField(boolean)}.
          */
+        @Deprecated
         public TagField(boolean caseSensitive, boolean sortable) {
             this.separator = Optional.empty();
             this.caseSensitive = caseSensitive;
@@ -373,11 +411,16 @@ public class FTCreateOptions {
         /**
          * Create a <code>TAG</code> field.
          *
+         * <p>TODO #8014: Remove SORTABLE in the next major release.
+         *
          * @param separator Specify how text in the attribute is split into individual tags. Must be a
          *     single character.
          * @param caseSensitive Preserve the original letter cases of tags.
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated SORTABLE is deprecated and will be removed in the next major release. Use {@link
+         *     #TagField(char, boolean)}.
          */
+        @Deprecated
         public TagField(char separator, boolean caseSensitive, boolean sortable) {
             this.separator = Optional.of(separator);
             this.caseSensitive = caseSensitive;

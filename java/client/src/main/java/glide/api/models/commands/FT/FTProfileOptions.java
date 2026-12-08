@@ -10,7 +10,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import lombok.NonNull;
 
-/** Mandatory parameters for {@link FT#profile} command. */
+/**
+ * Mandatory parameters for {@link FT#profile} command.
+ *
+ * <p>TODO #8014: Remove FT.PROFILE in the next major release.
+ *
+ * @deprecated FT.PROFILE is deprecated and will be removed in the next major release.
+ */
+@Deprecated
 public class FTProfileOptions {
     private final QueryType queryType;
     private final boolean limited;

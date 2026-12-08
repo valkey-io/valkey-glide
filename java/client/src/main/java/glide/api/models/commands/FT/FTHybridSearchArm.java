@@ -14,7 +14,6 @@ import lombok.NonNull;
  */
 public class FTHybridSearchArm {
     private final GlideString query;
-    private final GlideString scorer;
     private final GlideString yieldScoreAs;
 
     /**
@@ -25,7 +24,7 @@ public class FTHybridSearchArm {
      *     combination.
      */
     public FTHybridSearchArm(@NonNull String query) {
-        this(gs(query), null, null);
+        this(gs(query), null);
     }
 
     /**
@@ -36,63 +35,45 @@ public class FTHybridSearchArm {
      *     combination.
      */
     public FTHybridSearchArm(@NonNull GlideString query) {
-        this(query, null, null);
+        this(query, null);
     }
 
     /**
      * Initialize a new instance.
      *
      * @param query The text/tag/numeric query, in the same language FT.SEARCH uses.
-     * @param scorer The scoring function used to rank this arm's results (valkey-search 1.3.0).
-     *     {@code "BM25STD"} is the only value currently registered and selectable; any other value is
-     *     rejected by the server.
      * @param yieldScoreAs Exposes this arm's score under the given column name, reachable from
      *     aggregate-tail clauses. This alias cannot itself be named inside a {@link
      *     FTAggregateOptions.LoadField}/{@link FTHybridOptions} load-field entry -- it is already
      *     present in the default reply with no LOAD needed.
      */
-    public FTHybridSearchArm(@NonNull String query, GlideString scorer, GlideString yieldScoreAs) {
-        this(gs(query), scorer, yieldScoreAs);
+    public FTHybridSearchArm(@NonNull String query, GlideString yieldScoreAs) {
+        this(gs(query), yieldScoreAs);
     }
 
     /**
      * Initialize a new instance.
      *
      * @param query The text/tag/numeric query, in the same language FT.SEARCH uses.
-     * @param scorer The scoring function used to rank this arm's results (valkey-search 1.3.0).
-     *     {@code "BM25STD"} is the only value currently registered and selectable; any other value is
-     *     rejected by the server.
      * @param yieldScoreAs Exposes this arm's score under the given column name, reachable from
      *     aggregate-tail clauses. This alias cannot itself be named inside a {@link
      *     FTAggregateOptions.LoadField}/{@link FTHybridOptions} load-field entry -- it is already
      *     present in the default reply with no LOAD needed.
      */
-    public FTHybridSearchArm(
-            @NonNull GlideString query, GlideString scorer, GlideString yieldScoreAs) {
+    public FTHybridSearchArm(@NonNull GlideString query, GlideString yieldScoreAs) {
         this.query = query;
-        this.scorer = scorer;
         this.yieldScoreAs = yieldScoreAs;
     }
 
     /**
-     * Initialize a new instance with a scorer and no yield-score alias.
-     *
-     * @param query The text/tag/numeric query.
-     * @param scorer The scoring function name.
-     */
-    public static FTHybridSearchArm withScorer(@NonNull String query, @NonNull String scorer) {
-        return new FTHybridSearchArm(gs(query), gs(scorer), null);
-    }
-
-    /**
-     * Initialize a new instance with a yield-score alias and no scorer.
+     * Initialize a new instance with a yield-score alias.
      *
      * @param query The text/tag/numeric query.
      * @param yieldScoreAs The column name to expose this arm's score under.
      */
     public static FTHybridSearchArm withYieldScoreAs(
             @NonNull String query, @NonNull String yieldScoreAs) {
-        return new FTHybridSearchArm(gs(query), null, gs(yieldScoreAs));
+        return new FTHybridSearchArm(gs(query), gs(yieldScoreAs));
     }
 
     /** Get the arguments for the SEARCH clause. */
@@ -100,10 +81,6 @@ public class FTHybridSearchArm {
         ArrayList<GlideString> args = new ArrayList<>();
         args.add(gs("SEARCH"));
         args.add(query);
-        if (scorer != null) {
-            args.add(gs("SCORER"));
-            args.add(scorer);
-        }
         if (yieldScoreAs != null) {
             args.add(gs("YIELD_SCORE_AS"));
             args.add(yieldScoreAs);

@@ -61,17 +61,6 @@ public class FTHybridOptions {
         return withCursor != null;
     }
 
-    /**
-     * Restricts the query to the local shard rather than fanning out across the cluster. This is a
-     * valkey-search extension to FT.HYBRID. LOCALONLY is accepted anywhere in this tail BEFORE PARAMS
-     * (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument `LOCALONLY`")
-     * once PARAMS has been parsed, regardless of what follows PARAMS. {@link #toArgs} always emits it
-     * before {@code params} and {@code clauses} (PARAMS follows it once any LOAD and TIMEOUT
-     * arguments have been emitted, when the merged params map is non-empty), so this restriction is
-     * handled transparently regardless of the order its own arguments were given in.
-     */
-    @Builder.Default private final boolean localOnly = false;
-
     /** Overrides the timeout parameter of the module, in milliseconds. */
     private final Integer timeout;
 
@@ -82,19 +71,9 @@ public class FTHybridOptions {
      * does NOT substitute a {@code $name} token there: depending on the field type, the server either
      * rejects a bare {@code $name} with a parse error ("Unexpected character") or, for a TAG field
      * (e.g. {@code @tag:{$name}}), silently matches the literal text {@code $name} instead of the
-     * param's value -- the same behavior FT.SEARCH has for its own non-vector predicates. If a {@link
-     * FTHybridVsimArm} in the same call is given raw vector bytes rather than an explicit {@code
-     * $name} string, an internally generated entry is merged into this mapping automatically -- a
-     * name collision with a caller-supplied entry here raises {@link IllegalArgumentException} rather
-     * than silently overwriting either one.
+     * param's value -- the same behavior FT.SEARCH has for its own non-vector predicates.
      */
     @Builder.Default private final Map<String, GlideString> params = new HashMap<>();
-
-    /**
-     * The query dialect version to use. FT.HYBRID is fixed at dialect 2 server-side; passing any
-     * other value is rejected by the server.
-     */
-    private final Integer dialect;
 
     /**
      * The COMBINE clause, if set. Used by {@code FT#hybrid}, which emits it directly after the VSIM
@@ -104,45 +83,9 @@ public class FTHybridOptions {
         return combine;
     }
 
-    private Map<String, GlideString> mergeParams(Map<String, GlideString> generatedVsimParam) {
-        Map<String, GlideString> merged = new HashMap<>(params);
-        if (generatedVsimParam != null) {
-            for (Map.Entry<String, GlideString> entry : generatedVsimParam.entrySet()) {
-                if (merged.containsKey(entry.getKey())) {
-                    throw new IllegalArgumentException(
-                            "Generated VSIM parameter name '"
-                                    + entry.getKey()
-                                    + "' collides with an entry already present in params; rename the "
-                                    + "caller-supplied params entry.");
-                }
-                merged.put(entry.getKey(), entry.getValue());
-            }
-        }
-        return merged;
-    }
-
-    /**
-     * Get the optional arguments for the FT.HYBRID command's aggregate-suffix tail, with no
-     * internally generated VSIM parameter to merge.
-     */
+    /** Get the optional arguments for the FT.HYBRID command's aggregate-suffix tail. */
     public GlideString[] toArgs() {
-        return toArgs(null);
-    }
-
-    /**
-     * Get the optional arguments for the FT.HYBRID command's aggregate-suffix tail.
-     *
-     * @param generatedVsimParam An internally generated PARAMS entry for a {@link FTHybridVsimArm}
-     *     given raw vector bytes, merged with {@link #params} here. Supplied by {@code FT#hybrid};
-     *     not intended to be set directly by callers.
-     * @throws IllegalArgumentException If {@code generatedVsimParam}'s key collides with an entry
-     *     already present in {@link #params}.
-     */
-    public GlideString[] toArgs(Map<String, GlideString> generatedVsimParam) {
         ArrayList<GlideString> args = new ArrayList<>();
-        if (localOnly) {
-            args.add(gs("LOCALONLY"));
-        }
         if (loadAll) {
             args.add(gs("LOAD"));
             args.add(gs("*"));
@@ -154,8 +97,7 @@ public class FTHybridOptions {
             args.add(gs("TIMEOUT"));
             args.add(gs(timeout.toString()));
         }
-        args.addAll(
-                Arrays.asList(FTAggregateOptions.paramsToArgs(mergeParams(generatedVsimParam), "PARAMS")));
+        args.addAll(Arrays.asList(FTAggregateOptions.paramsToArgs(params, "PARAMS")));
         if (clauses != null) {
             for (FTAggregateOptions.FTAggregateClause clause : clauses) {
                 args.addAll(Arrays.asList(clause.toArgs()));
@@ -164,17 +106,11 @@ public class FTHybridOptions {
         if (withCursor != null) {
             args.addAll(Arrays.asList(withCursor.toArgs()));
         }
-        if (dialect != null) {
-            args.add(gs("DIALECT"));
-            args.add(gs(dialect.toString()));
-        }
         return args.toArray(new GlideString[0]);
     }
 
     public static class FTHybridOptionsBuilder {
         void loadAll(boolean loadAll) {}
-
-        void localOnly(boolean localOnly) {}
 
         void loadFieldsWithAlias(FTAggregateOptions.LoadField[] loadFieldsWithAlias) {}
 
@@ -221,13 +157,6 @@ public class FTHybridOptions {
         public FTHybridOptionsBuilder addClause(@NonNull FTAggregateOptions.FTAggregateClause clause) {
             if (this.clauses == null) this.clauses = new ArrayList<>();
             this.clauses.add(clause);
-            return this;
-        }
-
-        /** Restrict the query to the local shard rather than fanning out across the cluster. */
-        public FTHybridOptionsBuilder localOnly() {
-            this.localOnly$value = true;
-            this.localOnly$set = true;
             return this;
         }
     }

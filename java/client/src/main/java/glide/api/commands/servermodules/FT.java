@@ -21,11 +21,8 @@ import glide.api.models.commands.FT.FTProfileOptions;
 import glide.api.models.commands.FT.FTSearchOptions;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.NonNull;
@@ -226,7 +223,6 @@ public class FT {
      *             .withSortKeys()
      *             .shardScope(FTSearchOptions.ShardScope.ALLSHARDS)
      *             .consistency(FTSearchOptions.ConsistencyMode.CONSISTENT)
-     *             .dialect(2)
      *             .build())
      *     .get();
      * }</pre>
@@ -455,7 +451,6 @@ public class FT {
      *     .verbatim()
      *     .inorder()
      *     .slop(1)
-     *     .dialect(2)
      *     .build();
      * FT.aggregate(client, "myIndex", "@score:[20 +inf]", opts12).get();
      * }</pre>
@@ -807,42 +802,6 @@ public class FT {
      * <p>Requires valkey-search 1.3 or later. See the <a
      * href="https://valkey.io/commands/ft.hybrid/">FT.HYBRID documentation</a>.
      *
-     * <p>On a client created with {@code readOnly(true)}, this call fails client-side with "write
-     * commands are not allowed in read-only mode", even though the server treats {@code FT.HYBRID} as
-     * read-only and a replica can answer it. glide-core's read-only command list has no entry for
-     * {@code FT.HYBRID}; this is a known gap tracked as a follow-up, not fixed in this PR.
-     *
-     * @param client The client to execute the command.
-     * @param indexName The index name to query.
-     * @param searchArm The text/tag/numeric query arm. See {@link FTHybridSearchArm}.
-     * @param vsimArm The vector similarity search arm. See {@link FTHybridVsimArm}.
-     * @return An array containing a mapping of field name and associated value for each matching
-     *     document, after both arms' results have been fused and any clauses in {@code options}
-     *     applied. With no LOAD clause (the default), each mapping contains just the document key and
-     *     the fused score.
-     * @example
-     *     <pre>{@code
-     * Object[] result = FT.hybrid(client, "idx",
-     *         new FTHybridSearchArm("hello world"),
-     *         FTHybridVsimArm.builder("vec", queryVectorBytes).k(10).build())
-     *     .get();
-     * }</pre>
-     */
-    public static CompletableFuture<Object[]> hybrid(
-            @NonNull BaseClient client,
-            @NonNull String indexName,
-            @NonNull FTHybridSearchArm searchArm,
-            @NonNull FTHybridVsimArm vsimArm) {
-        return hybrid(client, gs(indexName), searchArm, vsimArm, FTHybridOptions.builder().build());
-    }
-
-    /**
-     * Combines a text/tag/numeric query (the SEARCH arm) with a vector similarity search (the VSIM
-     * arm) in a single query, fusing both arms' results into one ranked reply.
-     *
-     * <p>Requires valkey-search 1.3 or later. See the <a
-     * href="https://valkey.io/commands/ft.hybrid/">FT.HYBRID documentation</a>.
-     *
      * <p>Rejects {@code options} with {@code withCursor} set -- use {@link
      * #hybridWithCursor(BaseClient, String, FTHybridSearchArm, FTHybridVsimArm, FTHybridOptions)}
      * instead, which returns the honestly-typed {@code [rows, cursorId]} 2-tuple that WITHCURSOR
@@ -858,8 +817,7 @@ public class FT {
      * @param searchArm The text/tag/numeric query arm. See {@link FTHybridSearchArm}.
      * @param vsimArm The vector similarity search arm. See {@link FTHybridVsimArm}.
      * @param options The optional arguments for the FT.HYBRID command, covering COMBINE, LOAD,
-     *     FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, LOCALONLY, TIMEOUT, PARAMS and DIALECT. See
-     *     {@link FTHybridOptions}.
+     *     FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, TIMEOUT and PARAMS. See {@link FTHybridOptions}.
      * @return An array containing a mapping of field name and associated value for each matching
      *     document, after both arms' results have been fused and any clauses in {@code options}
      *     applied.
@@ -868,8 +826,9 @@ public class FT {
      *     <pre>{@code
      * Object[] result = FT.hybrid(client, "idx",
      *         new FTHybridSearchArm(gs("hello world"), null, gs("ss")),
-     *         FTHybridVsimArm.builder("vec", queryVectorBytes).k(10).yieldScoreAs("vs").build(),
+     *         FTHybridVsimArm.builder("vec", "$vec").k(10).yieldScoreAs("vs").build(),
      *         FTHybridOptions.builder()
+     *             .params(Map.of("vec", gs(queryVectorBytes)))
      *             .combine(FTHybridCombine.Rrf.builder().constant(60.0).build())
      *             .loadFields(new String[] {"title"})
      *             .build())
@@ -930,8 +889,7 @@ public class FT {
                             + " also represent WITHCURSOR's own [rows, cursorId] 2-tuple reply shape; call"
                             + " FT.hybridWithCursor(...) instead, which returns that shape honestly.");
         }
-        GlideString[] args =
-                hybridArgs(indexName, searchArm, vsimArm, options, FT::generatedVsimParamName);
+        GlideString[] args = hybridArgs(indexName, searchArm, vsimArm, options);
         return executeCommand(client, args, false);
     }
 
@@ -971,8 +929,11 @@ public class FT {
      *     <pre>{@code
      * Object[] page = FT.hybridWithCursor(client, "idx",
      *         new FTHybridSearchArm(gs("hello world"), null, gs("ss")),
-     *         FTHybridVsimArm.builder("vec", queryVectorBytes).k(10).yieldScoreAs("vs").build(),
-     *         FTHybridOptions.builder().withCursor(new FTWithCursor(10)).build())
+     *         FTHybridVsimArm.builder("vec", "$vec").k(10).yieldScoreAs("vs").build(),
+     *         FTHybridOptions.builder()
+     *             .params(Map.of("vec", gs(queryVectorBytes)))
+     *             .withCursor(new FTWithCursor(10))
+     *             .build())
      *     .get();
      * Map<GlideString, Object>[] rows = (Map<GlideString, Object>[]) page[0];
      * long cursorId = (long) page[1];
@@ -1032,63 +993,40 @@ public class FT {
                     "FT.hybridWithCursor requires options.withCursor to be set; call FT.hybrid instead"
                             + " for a plain (non-paged) hybrid query.");
         }
-        GlideString[] args =
-                hybridArgs(indexName, searchArm, vsimArm, options, FT::generatedVsimParamName);
+        GlideString[] args = hybridArgs(indexName, searchArm, vsimArm, options);
         return FT.<Object[]>executeCommand(client, args, false).thenApply(FT::castCursorPage);
     }
 
     /**
-     * Generates a fresh {@code $}-prefixed PARAMS name for a VSIM arm given raw vector bytes rather
-     * than an explicit {@code $name} reference. Broken out from {@link #hybridArgs} so tests can
-     * substitute a deterministic supplier instead of a random UUID.
-     */
-    private static String generatedVsimParamName() {
-        return "$" + UUID.randomUUID().toString().replace("-", "");
-    }
-
-    /**
-     * Builds the full FT.HYBRID argv: the command name and index, the SEARCH arm, the VSIM arm (with
-     * a generated PARAMS entry merged in when the arm was given raw vector bytes rather than a {@code
-     * $name} reference), the COMBINE clause (if any), and {@code options}' own aggregate-suffix tail
-     * (LOCALONLY, LOAD, TIMEOUT, PARAMS, clauses, WITHCURSOR, DIALECT). Package-private and separated
-     * from command dispatch specifically so this assembly can be unit-tested end to end without a
-     * live client.
-     *
-     * @param generatedVsimParamNameSupplier Supplies the {@code $name} to generate for a raw-bytes
-     *     VSIM arm. Production callers pass {@link #generatedVsimParamName}; tests pass a
-     *     deterministic supplier so the generated name in the expected argv is known ahead of time.
+     * Builds the full FT.HYBRID argv: the command name and index, the SEARCH arm, the VSIM arm, the
+     * COMBINE clause (if any), and {@code options}' own aggregate-suffix tail (LOAD, TIMEOUT, PARAMS,
+     * clauses, WITHCURSOR). Package-private and separated from command dispatch specifically so this
+     * assembly can be unit-tested end to end without a live client.
      */
     static GlideString[] hybridArgs(
             @NonNull GlideString indexName,
             @NonNull FTHybridSearchArm searchArm,
             @NonNull FTHybridVsimArm vsimArm,
-            @NonNull FTHybridOptions options,
-            @NonNull Supplier<String> generatedVsimParamNameSupplier) {
+            @NonNull FTHybridOptions options) {
         ArrayList<GlideString> argsList = new ArrayList<>();
         argsList.add(gs("FT.HYBRID"));
         argsList.add(indexName);
         argsList.addAll(Arrays.asList(searchArm.toArgs()));
 
-        Map<String, GlideString> generatedVsimParam = null;
-        if (vsimArm.isParamReference()) {
-            argsList.addAll(Arrays.asList(vsimArm.toArgs()));
-        } else {
-            String generatedName = generatedVsimParamNameSupplier.get();
-            generatedVsimParam = new HashMap<>();
-            generatedVsimParam.put(generatedName.substring(1), gs(vsimArm.getRawVector()));
-            argsList.addAll(Arrays.asList(vsimArm.toArgs(gs(generatedName))));
-        }
+        argsList.addAll(Arrays.asList(vsimArm.toArgs()));
 
         if (options.getCombine() != null) {
             argsList.addAll(Arrays.asList(options.getCombine().toArgs()));
         }
-        argsList.addAll(Arrays.asList(options.toArgs(generatedVsimParam)));
+        argsList.addAll(Arrays.asList(options.toArgs()));
 
         return argsList.toArray(new GlideString[0]);
     }
 
     /**
      * Runs a search or aggregation query and collects performance profiling information.
+     *
+     * <p>TODO #8014: Remove FT.PROFILE in the next major release.
      *
      * @param client The client to execute the command.
      * @param indexName The index name.
@@ -1105,7 +1043,10 @@ public class FT {
      * // result[0] contains `FT.SEARCH` response with the given options and query
      * // result[1] contains profiling data as a `Map<GlideString, Long>`
      * }</pre>
+     *
+     * @deprecated FT.PROFILE is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<Object[]> profile(
             @NonNull BaseClient client, @NonNull String indexName, @NonNull FTProfileOptions options) {
         return profile(client, gs(indexName), options);
@@ -1113,6 +1054,8 @@ public class FT {
 
     /**
      * Runs a search or aggregation query and collects performance profiling information.
+     *
+     * <p>TODO #8014: Remove FT.PROFILE in the next major release.
      *
      * @param client The client to execute the command.
      * @param indexName The index name.
@@ -1126,7 +1069,10 @@ public class FT {
      * // result[0] contains `FT.AGGREGATE` response with the given command line
      * // result[1] contains profiling data as a `Map<GlideString, Long>`
      * }</pre>
+     *
+     * @deprecated FT.PROFILE is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<Object[]> profile(
             @NonNull BaseClient client,
             @NonNull GlideString indexName,
@@ -1159,30 +1105,7 @@ public class FT {
      *     "vector_space_usage", 653471L,
      *     "index_degradation_percentage", 0L,
      *     "fulltext_space_usage", 0L,
-     *     "current_lag", 0L,
-     *     "fields", new Object [] {
-     *         Map.of(
-     *             gs("identifier"), gs("$.vec"),
-     *             gs("type"), gs("VECTOR"),
-     *             gs("field_name"), gs("VEC"),
-     *             gs("option"), gs(""),
-     *             gs("vector_params", Map.of(
-     *                 gs("data_type", gs("FLOAT32"),
-     *                 gs("initial_capacity", 1000L,
-     *                 gs("current_capacity", 1000L,
-     *                 gs("distance_metric", gs("L2"),
-     *                 gs("dimension", 6L,
-     *                 gs("block_size", 1024L,
-     *                 gs("algorithm", gs("FLAT")
-     *             )
-     *         ),
-     *         Map.of(
-     *             gs("identifier"), gs("name"),
-     *             gs("type"), gs("TEXT"),
-     *             gs("field_name"), gs("name"),
-     *             gs("option"), gs("")
-     *         ),
-     *     }
+     *     "current_lag", 0L
      * );
      * }</pre>
      */
@@ -1214,30 +1137,7 @@ public class FT {
      *     "vector_space_usage", 653471L,
      *     "index_degradation_percentage", 0L,
      *     "fulltext_space_usage", 0L,
-     *     "current_lag", 0L,
-     *     "fields", new Object [] {
-     *         Map.of(
-     *             gs("identifier"), gs("$.vec"),
-     *             gs("type"), gs("VECTOR"),
-     *             gs("field_name"), gs("VEC"),
-     *             gs("option"), gs(""),
-     *             gs("vector_params", Map.of(
-     *                 gs("data_type", gs("FLOAT32"),
-     *                 gs("initial_capacity", 1000L,
-     *                 gs("current_capacity", 1000L,
-     *                 gs("distance_metric", gs("L2"),
-     *                 gs("dimension", 6L,
-     *                 gs("block_size", 1024L,
-     *                 gs("algorithm", gs("FLAT")
-     *             )
-     *         ),
-     *         Map.of(
-     *             gs("identifier"), gs("name"),
-     *             gs("type"), gs("TEXT"),
-     *             gs("field_name"), gs("name"),
-     *             gs("option"), gs("")
-     *         ),
-     *     }
+     *     "current_lag", 0L
      * );
      * }</pre>
      */
@@ -1324,6 +1224,8 @@ public class FT {
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is
      * required.
      *
+     * <p>TODO #8014: Remove FT.ALIASADD in the next major release.
+     *
      * @param client The client to execute the command.
      * @param aliasName The alias to be added to an index.
      * @param indexName The index name for which the alias has to be added.
@@ -1332,7 +1234,10 @@ public class FT {
      *     <pre>{@code
      * FT.aliasadd(client, "myalias", "myindex").get(); // "OK"
      * }</pre>
+     *
+     * @deprecated FT.ALIASADD is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String> aliasadd(
             @NonNull BaseClient client, @NonNull String aliasName, @NonNull String indexName) {
         return aliasadd(client, gs(aliasName), gs(indexName));
@@ -1342,6 +1247,8 @@ public class FT {
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is
      * required.
      *
+     * <p>TODO #8014: Remove FT.ALIASADD in the next major release.
+     *
      * @param client The client to execute the command.
      * @param aliasName The alias to be added to an index.
      * @param indexName The index name for which the alias has to be added.
@@ -1350,7 +1257,10 @@ public class FT {
      *     <pre>{@code
      * FT.aliasadd(client, gs("myalias"), gs("myindex")).get(); // "OK"
      * }</pre>
+     *
+     * @deprecated FT.ALIASADD is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String> aliasadd(
             @NonNull BaseClient client, @NonNull GlideString aliasName, @NonNull GlideString indexName) {
         GlideString[] args = new GlideString[] {gs("FT.ALIASADD"), aliasName, indexName};
@@ -1361,6 +1271,8 @@ public class FT {
     /**
      * Deletes an existing alias for an index.
      *
+     * <p>TODO #8014: Remove FT.ALIASDEL in the next major release.
+     *
      * @param client The client to execute the command.
      * @param aliasName The existing alias to be deleted for an index.
      * @return <code>"OK"</code>.
@@ -1368,7 +1280,10 @@ public class FT {
      *     <pre>{@code
      * FT.aliasdel(client, "myalias").get(); // "OK"
      * }</pre>
+     *
+     * @deprecated FT.ALIASDEL is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String> aliasdel(
             @NonNull BaseClient client, @NonNull String aliasName) {
         return aliasdel(client, gs(aliasName));
@@ -1377,6 +1292,8 @@ public class FT {
     /**
      * Deletes an existing alias for an index.
      *
+     * <p>TODO #8014: Remove FT.ALIASDEL in the next major release.
+     *
      * @param client The client to execute the command.
      * @param aliasName The existing alias to be deleted for an index.
      * @return <code>"OK"</code>.
@@ -1384,7 +1301,10 @@ public class FT {
      *     <pre>{@code
      * FT.aliasdel(client, gs("myalias")).get(); // "OK"
      * }</pre>
+     *
+     * @deprecated FT.ALIASDEL is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String> aliasdel(
             @NonNull BaseClient client, @NonNull GlideString aliasName) {
         GlideString[] args = new GlideString[] {gs("FT.ALIASDEL"), aliasName};
@@ -1396,6 +1316,8 @@ public class FT {
      * Updates an existing alias to point to a different physical index. This command only affects
      * future references to the alias.
      *
+     * <p>TODO #8014: Remove FT.ALIASUPDATE in the next major release.
+     *
      * @param client The client to execute the command.
      * @param aliasName The alias name. This alias will now be pointed to a different index.
      * @param indexName The index name for which an existing alias has to be updated.
@@ -1404,7 +1326,10 @@ public class FT {
      *     <pre>{@code
      * FT.aliasupdate(client, "myalias", "myindex").get(); // "OK"
      * }</pre>
+     *
+     * @deprecated FT.ALIASUPDATE is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String> aliasupdate(
             @NonNull BaseClient client, @NonNull String aliasName, @NonNull String indexName) {
         return aliasupdate(client, gs(aliasName), gs(indexName));
@@ -1414,6 +1339,8 @@ public class FT {
      * Update an existing alias to point to a different physical index. This command only affects
      * future references to the alias.
      *
+     * <p>TODO #8014: Remove FT.ALIASUPDATE in the next major release.
+     *
      * @param client The client to execute the command.
      * @param aliasName The alias name. This alias will now be pointed to a different index.
      * @param indexName The index name for which an existing alias has to be updated.
@@ -1422,7 +1349,10 @@ public class FT {
      *     <pre>{@code
      * FT.aliasupdate(client, gs("myalias"), gs("myindex")).get(); // "OK"
      * }</pre>
+     *
+     * @deprecated FT.ALIASUPDATE is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String> aliasupdate(
             @NonNull BaseClient client, @NonNull GlideString aliasName, @NonNull GlideString indexName) {
         GlideString[] args = new GlideString[] {gs("FT.ALIASUPDATE"), aliasName, indexName};
@@ -1431,6 +1361,8 @@ public class FT {
 
     /**
      * Lists all index aliases.
+     *
+     * <p>TODO #8014: Remove FT.ALIASLIST in the next major release.
      *
      * @param client The client to execute the command.
      * @return A map of index aliases to indices being aliased.
@@ -1442,7 +1374,10 @@ public class FT {
      *     gs("alias"), gs("myIndex"),
      * );
      * }</pre>
+     *
+     * @deprecated FT.ALIASLIST is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<Map<GlideString, GlideString>> aliaslist(
             @NonNull BaseClient client) {
         // standalone client returns `Map<GlideString, Object>`, but cluster `Map<String, Object>`
@@ -1461,6 +1396,8 @@ public class FT {
     /**
      * Parse a query and return information about how that query was parsed.
      *
+     * <p>TODO #8014: Remove FT.EXPLAIN in the next major release.
+     *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
      * @param query The text query to search. It is the same as the query passed as an argument to
@@ -1472,7 +1409,10 @@ public class FT {
      * String result = FT.explain(client, "myIndex", "@price:[0 10]").get();
      * assert result.equals("Field {\n\tprice\n\t0\n\t10\n}");
      * }</pre>
+     *
+     * @deprecated FT.EXPLAIN is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String> explain(
             @NonNull BaseClient client, @NonNull String indexName, @NonNull String query) {
         GlideString[] args = {gs("FT.EXPLAIN"), gs(indexName), gs(query)};
@@ -1481,6 +1421,8 @@ public class FT {
 
     /**
      * Parse a query and return information about how that query was parsed.
+     *
+     * <p>TODO #8014: Remove FT.EXPLAIN in the next major release.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1493,7 +1435,10 @@ public class FT {
      * GlideString result = FT.explain(client, gs("myIndex"), gs("@price:[0 10]")).get();
      * assert result.equals("Field {\n\tprice\n\t0\n\t10\n}");
      * }</pre>
+     *
+     * @deprecated FT.EXPLAIN is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<GlideString> explain(
             @NonNull BaseClient client, @NonNull GlideString indexName, @NonNull GlideString query) {
         GlideString[] args = {gs("FT.EXPLAIN"), indexName, query};
@@ -1503,6 +1448,8 @@ public class FT {
     /**
      * Same as the {@link FT#explain(BaseClient, String, String)} except that the results are
      * displayed in a different format.
+     *
+     * <p>TODO #8014: Remove FT.EXPLAINCLI in the next major release.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1521,7 +1468,10 @@ public class FT {
      *   "}"
      * });
      * }</pre>
+     *
+     * @deprecated FT.EXPLAINCLI is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<String[]> explaincli(
             @NonNull BaseClient client, @NonNull String indexName, @NonNull String query) {
         CompletableFuture<GlideString[]> result = explaincli(client, gs(indexName), gs(query));
@@ -1532,6 +1482,8 @@ public class FT {
     /**
      * Same as the {@link FT#explain(BaseClient, String, String)} except that the results are
      * displayed in a different format.
+     *
+     * <p>TODO #8014: Remove FT.EXPLAINCLI in the next major release.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1550,7 +1502,10 @@ public class FT {
      *   gs("}")
      * });
      * }</pre>
+     *
+     * @deprecated FT.EXPLAINCLI is deprecated and will be removed in the next major release.
      */
+    @Deprecated
     public static CompletableFuture<GlideString[]> explaincli(
             @NonNull BaseClient client, @NonNull GlideString indexName, @NonNull GlideString query) {
         GlideString[] args = new GlideString[] {gs("FT.EXPLAINCLI"), indexName, query};

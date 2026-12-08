@@ -1097,6 +1097,16 @@ public class ValkeySearchLiveTests {
         return buf.array();
     }
 
+    private static Map<String, GlideString> vecParams(byte[] vec) {
+        return vecParams(vec, new HashMap<>());
+    }
+
+    private static Map<String, GlideString> vecParams(byte[] vec, Map<String, GlideString> extra) {
+        Map<String, GlideString> params = new HashMap<>(extra);
+        params.put("vec", gs(vec));
+        return params;
+    }
+
     /**
      * Creates an index with a TEXT field ("title") and a 2-dimensional FLAT FLOAT32 VECTOR field
      * ("vec"), seeds the HYBRID_DOC_TEXT_WINNER/HYBRID_DOC_VECTOR_WINNER fixture (mirroring Python's
@@ -1187,12 +1197,7 @@ public class ValkeySearchLiveTests {
             Thread.sleep(1000);
 
             Object[] result =
-                    FT.search(
-                                    client,
-                                    index,
-                                    "hello",
-                                    FTSearchOptions.builder().withScores().scorer("BM25STD").build())
-                            .get();
+                    FT.search(client, index, "hello", FTSearchOptions.builder().withScores().build()).get();
             assertEquals(2L, result[0]);
             @SuppressWarnings("unchecked")
             Map<GlideString, Object> resultMap = (Map<GlideString, Object>) result[1];
@@ -1290,51 +1295,6 @@ public class ValkeySearchLiveTests {
                 Map<GlideString, GlideString> fields = (Map<GlideString, GlideString>) triple[2];
                 assertTrue(fields.containsKey(gs("title")));
             }
-        } finally {
-            FT.dropindex(client, index).get();
-        }
-    }
-
-    @SneakyThrows
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClients")
-    public void ft_search_scorer_tfidf_rejected(BaseClient client) {
-        assumeInkeysSupported(client);
-
-        String prefix = "{ft-scorer-tfidf-" + UUID.randomUUID() + "}:";
-        String index = prefix + "index";
-        assertEquals(
-                OK,
-                FT.create(
-                                client,
-                                index,
-                                new FieldInfo[] {new FieldInfo("title", new TextField())},
-                                FTCreateOptions.builder()
-                                        .dataType(DataType.HASH)
-                                        .prefixes(new String[] {prefix})
-                                        .build())
-                        .get());
-        try {
-            Map<String, String> doc = new HashMap<>();
-            doc.put("title", "hello world");
-            if (client instanceof GlideClusterClient) {
-                ((GlideClusterClient) client).hset(prefix + "1", doc).get();
-            } else {
-                ((GlideClient) client).hset(prefix + "1", doc).get();
-            }
-            Thread.sleep(1000);
-
-            ExecutionException e =
-                    assertThrows(
-                            ExecutionException.class,
-                            () ->
-                                    FT.search(
-                                                    client,
-                                                    index,
-                                                    "hello",
-                                                    FTSearchOptions.builder().withScores().scorer("TFIDF").build())
-                                            .get());
-            assertTrue(e.getCause().getMessage().contains("SCORER"));
         } finally {
             FT.dropindex(client, index).get();
         }
@@ -1803,7 +1763,8 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     new FTHybridSearchArm("hello"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(5).build())
+                                    FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
+                                    FTHybridOptions.builder().params(vecParams(packVector(1.0f, 1.0f))).build())
                             .get();
             assertEquals(2, result.length);
             Set<GlideString> keys = new HashSet<>();
@@ -1847,8 +1808,10 @@ public class ValkeySearchLiveTests {
                                                     client,
                                                     index,
                                                     new FTHybridSearchArm("@title:($titleparam)"),
-                                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(5).build(),
-                                                    FTHybridOptions.builder().params(params).build())
+                                                    FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
+                                                    FTHybridOptions.builder()
+                                                            .params(vecParams(packVector(1.0f, 1.0f), params))
+                                                            .build())
                                             .get());
             assertTrue(e.getCause().getMessage().contains("Unexpected character"));
         } finally {
@@ -1878,10 +1841,10 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     FTHybridSearchArm.withYieldScoreAs("hello", "ss"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(5).build(),
+                                    FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
                                     FTHybridOptions.builder()
                                             .addClause(new FTAggregateOptions.Filter("@ss > $thresh"))
-                                            .params(excludingParams)
+                                            .params(vecParams(packVector(1.0f, 1.0f), excludingParams))
                                             .build())
                             .get();
             assertEquals(0, excludingResult.length);
@@ -1893,10 +1856,10 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     FTHybridSearchArm.withYieldScoreAs("hello", "ss"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(5).build(),
+                                    FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
                                     FTHybridOptions.builder()
                                             .addClause(new FTAggregateOptions.Filter("@ss > $thresh"))
-                                            .params(admittingParams)
+                                            .params(vecParams(packVector(1.0f, 1.0f), admittingParams))
                                             .build())
                             .get();
             assertEquals(1, admittingResult.length);
@@ -1929,8 +1892,9 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     FTHybridSearchArm.withYieldScoreAs("goodbye", HYBRID_SEARCH_ALIAS),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(5).build(),
+                                    FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
                                     FTHybridOptions.builder()
+                                            .params(vecParams(packVector(1.0f, 1.0f)))
                                             .addClause(new FTAggregateOptions.Filter("@" + HYBRID_SEARCH_ALIAS + " > 0"))
                                             .build())
                             .get();
@@ -1996,12 +1960,14 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     FTHybridSearchArm.withYieldScoreAs(HYBRID_SEARCH_QUERY, HYBRID_SEARCH_ALIAS),
-                                    FTHybridVsimArm.builder(
-                                                    "vec", packVector(HYBRID_QUERY_VECTOR[0], HYBRID_QUERY_VECTOR[1]))
+                                    FTHybridVsimArm.builder("vec", "$vec")
                                             .k(5)
                                             .yieldScoreAs(gs(HYBRID_VSIM_ALIAS))
                                             .build(),
-                                    FTHybridOptions.builder().combine(combine).build())
+                                    FTHybridOptions.builder()
+                                            .params(vecParams(packVector(HYBRID_QUERY_VECTOR[0], HYBRID_QUERY_VECTOR[1])))
+                                            .combine(combine)
+                                            .build())
                             .get();
             assertEquals(2, result.length);
             Map<GlideString, Map<GlideString, Object>> rowsByKey = new HashMap<>();
@@ -2031,24 +1997,13 @@ public class ValkeySearchLiveTests {
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
-    public void ft_hybrid_vector_inline_bytes_and_param_reference(BaseClient client) {
+    public void ft_hybrid_vector_param_reference(BaseClient client) {
         assumeInkeysSupported(client);
 
         String prefix = "{ft-hybrid-vecparam-" + UUID.randomUUID() + "}:";
         String index = createHybridIndex(client, prefix);
         try {
             byte[] vec = packVector(HYBRID_QUERY_VECTOR[0], HYBRID_QUERY_VECTOR[1]);
-
-            Object[] inlineResult =
-                    FT.hybrid(
-                                    client,
-                                    index,
-                                    new FTHybridSearchArm(HYBRID_SEARCH_QUERY),
-                                    FTHybridVsimArm.builder("vec", vec)
-                                            .k(1)
-                                            .yieldScoreAs(gs(HYBRID_VSIM_ALIAS))
-                                            .build())
-                            .get();
 
             Map<String, GlideString> params = new HashMap<>();
             params.put("myvec", gs(vec));
@@ -2064,10 +2019,9 @@ public class ValkeySearchLiveTests {
                                     FTHybridOptions.builder().params(params).build())
                             .get();
 
-            assertEquals(2, inlineResult.length);
             assertEquals(2, paramResult.length);
 
-            for (Object[] result : new Object[][] {inlineResult, paramResult}) {
+            for (Object[] result : new Object[][] {paramResult}) {
                 int rowsWithVs = 0;
                 GlideString vsKey = null;
                 for (Object rowObj : result) {
@@ -2100,12 +2054,12 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     FTHybridSearchArm.withYieldScoreAs(HYBRID_SEARCH_QUERY, HYBRID_SEARCH_ALIAS),
-                                    FTHybridVsimArm.builder(
-                                                    "vec", packVector(HYBRID_QUERY_VECTOR[0], HYBRID_QUERY_VECTOR[1]))
+                                    FTHybridVsimArm.builder("vec", "$vec")
                                             .k(5)
                                             .yieldScoreAs(gs(HYBRID_VSIM_ALIAS))
                                             .build(),
                                     FTHybridOptions.builder()
+                                            .params(vecParams(packVector(HYBRID_QUERY_VECTOR[0], HYBRID_QUERY_VECTOR[1])))
                                             .combine(FTHybridCombine.Rrf.builder().yieldScoreAs("fused").build())
                                             .build())
                             .get();
@@ -2156,38 +2110,16 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     new FTHybridSearchArm("nonexistentterm12345"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f))
+                                    FTHybridVsimArm.builder("vec", "$vec")
                                             .k(5)
                                             .filter(new FTHybridVsimFilter("@title:hello", policy))
-                                            .build())
+                                            .build(),
+                                    FTHybridOptions.builder().params(vecParams(packVector(1.0f, 1.0f))).build())
                             .get();
             assertEquals(1, result.length);
             @SuppressWarnings("unchecked")
             Map<GlideString, Object> row = (Map<GlideString, Object>) result[0];
             assertEquals(gs(prefix + HYBRID_DOC_TEXT_WINNER), row.get(gs("__key")));
-        } finally {
-            FT.dropindex(client, index).get();
-        }
-    }
-
-    @SneakyThrows
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClients")
-    public void ft_hybrid_localonly_accepted(BaseClient client) {
-        assumeInkeysSupported(client);
-
-        String prefix = "{ft-hybrid-localonly-" + UUID.randomUUID() + "}:";
-        String index = createHybridIndex(client, prefix);
-        try {
-            Object[] result =
-                    FT.hybrid(
-                                    client,
-                                    index,
-                                    new FTHybridSearchArm("hello"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(5).build(),
-                                    FTHybridOptions.builder().localOnly().build())
-                            .get();
-            assertEquals(2, result.length);
         } finally {
             FT.dropindex(client, index).get();
         }
@@ -2230,13 +2162,16 @@ public class ValkeySearchLiveTests {
             Thread.sleep(1000);
 
             FTHybridOptions limitFifteen =
-                    FTHybridOptions.builder().addClause(new FTAggregateOptions.Limit(0, 15)).build();
+                    FTHybridOptions.builder()
+                            .params(vecParams(packVector(1.0f, 1.0f)))
+                            .addClause(new FTAggregateOptions.Limit(0, 15))
+                            .build();
             Object[] defaultK =
                     FT.hybrid(
                                     client,
                                     index,
                                     new FTHybridSearchArm("nonexistentterm12345"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).build(),
+                                    FTHybridVsimArm.builder("vec", "$vec").build(),
                                     limitFifteen)
                             .get();
             assertEquals(10, defaultK.length);
@@ -2246,7 +2181,7 @@ public class ValkeySearchLiveTests {
                                     client,
                                     index,
                                     new FTHybridSearchArm("nonexistentterm12345"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(15).build(),
+                                    FTHybridVsimArm.builder("vec", "$vec").k(15).build(),
                                     limitFifteen)
                             .get();
             assertEquals(15, explicitK.length);
@@ -2265,9 +2200,8 @@ public class ValkeySearchLiveTests {
         String index = createHybridIndex(client, prefix);
         try {
             FTHybridSearchArm searchArm = new FTHybridSearchArm(HYBRID_SEARCH_QUERY);
-            FTHybridVsimArm vsimArm =
-                    FTHybridVsimArm.builder("vec", packVector(HYBRID_QUERY_VECTOR[0], HYBRID_QUERY_VECTOR[1]))
-                            .build();
+            byte[] queryVector = packVector(HYBRID_QUERY_VECTOR[0], HYBRID_QUERY_VECTOR[1]);
+            FTHybridVsimArm vsimArm = FTHybridVsimArm.builder("vec", "$vec").build();
 
             IllegalArgumentException hybridRejection =
                     assertThrows(
@@ -2297,7 +2231,10 @@ public class ValkeySearchLiveTests {
                                     index,
                                     searchArm,
                                     vsimArm,
-                                    FTHybridOptions.builder().withCursor(new FTWithCursor(10)).build())
+                                    FTHybridOptions.builder()
+                                            .params(vecParams(queryVector))
+                                            .withCursor(new FTWithCursor(10))
+                                            .build())
                             .get();
             assertEquals(2, page.length);
         } finally {
@@ -2329,8 +2266,11 @@ public class ValkeySearchLiveTests {
                                     preferReplicaClient,
                                     index,
                                     new FTHybridSearchArm("*"),
-                                    FTHybridVsimArm.builder("vec", packVector(1.0f, 1.0f)).k(5).build(),
-                                    FTHybridOptions.builder().withCursor(new FTWithCursor(1)).build())
+                                    FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
+                                    FTHybridOptions.builder()
+                                            .params(vecParams(packVector(1.0f, 1.0f)))
+                                            .withCursor(new FTWithCursor(1))
+                                            .build())
                             .get();
             Map<GlideString, Object>[] rows = (Map<GlideString, Object>[]) page[0];
             long cursorId = (long) page[1];
