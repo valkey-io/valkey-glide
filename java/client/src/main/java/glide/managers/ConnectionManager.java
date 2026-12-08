@@ -754,9 +754,10 @@ public class ConnectionManager {
     }
 
     /**
-     * Rejects Unix domain socket misconfigurations before connecting, with the core's rules and
-     * messages. {@code MonitorClient} connects only to the first address, so this is its only
-     * mixed-address check. The core also rejects paths that are too long or contain a NUL byte.
+     * Rejects Unix domain socket misconfigurations before connecting, with the core's rules and, for
+     * ordinary paths, its messages. {@code MonitorClient} connects only to the first address, so this
+     * is its only mixed-address check. The core also rejects paths that are too long or contain a NUL
+     * byte.
      *
      * <p>Called synchronously from {@code BaseClient.createClient}, {@code ClientPool.create} and
      * {@code MonitorClient.create}, so callers get a {@link ConfigurationError} directly instead of
