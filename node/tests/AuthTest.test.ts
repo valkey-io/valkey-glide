@@ -446,11 +446,9 @@ describe("Auth tests", () => {
 
             /**
              * Test changing server password when connection is lost before password update.
-             * Verifies that the reconnect loop picks up the password set with non-immediate auth,
-             * so the client reconnects and immediate auth succeeds.
+             * Verifies that the reconnect loop uses the updated password, so immediate auth succeeds.
              *
-             * Standalone mode only: it covers the standalone reconnect loop. Cluster
-             * connections already use the stored password on every reconnect attempt.
+             * Standalone only: cluster connections already reconnect with the stored password.
              */
             it("test_update_connection_password_connection_lost_before_password_update", async () => {
                 await runTest(
@@ -476,9 +474,6 @@ describe("Auth tests", () => {
                         await new Promise((resolve) =>
                             setTimeout(resolve, 1000),
                         );
-
-                        // Update the client password without immediate auth, then retry immediate auth
-                        // until the reconnect with the updated password completes
 
                         const result = await client.updateConnectionPassword(
                             NEW_PASSWORD,
@@ -611,11 +606,9 @@ describe("Auth tests", () => {
             });
             /**
              * Test changing server password when connection is lost before password update, with an acl user.
-             * Verifies that the reconnect loop picks up the password set with non-immediate auth,
-             * so the client reconnects and immediate auth succeeds.
+             * Verifies that the reconnect loop uses the updated password, so immediate auth succeeds.
              *
-             * Standalone mode only: it covers the standalone reconnect loop. Cluster
-             * connections already use the stored password on every reconnect attempt.
+             * Standalone only: cluster connections already reconnect with the stored password.
              */
 
             it("test_update_connection_password_connection_lost_before_password_update_acl_user", async () => {
@@ -644,8 +637,6 @@ describe("Auth tests", () => {
                             setTimeout(resolve, 1000),
                         );
 
-                        // Update the client password without immediate auth, then retry immediate auth
-                        // until the reconnect with the updated password completes
                         expect(
                             await client.updateConnectionPassword(
                                 NEW_PASSWORD,
