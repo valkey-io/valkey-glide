@@ -1898,14 +1898,11 @@ mod standalone_client_tests {
             let redis::ConnectionAddr::TcpTls { host, port, .. } = &server_addr else {
                 panic!("expected a TLS address, got {server_addr:?}");
             };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while std::net::TcpStream::connect((host.as_str(), *port)).is_err() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "server did not start listening"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            wait_until(
+                || std::net::TcpStream::connect((host.as_str(), *port)).is_ok(),
+                "the server to start listening",
+            )
+            .await;
 
             // `use_tls` selects insecure TLS.
             let mut connection_request = create_connection_request(
