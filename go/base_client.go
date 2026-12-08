@@ -146,8 +146,8 @@ func buildAsyncClientType(successCb C.SuccessCallback, failureCb C.FailureCallba
 }
 
 // connectionRequest serializes cfg and rejects Unix domain socket setups that cannot work, as a ConfigurationError
-// with the core's wording. Go checks these itself because the core reports them as a ConnectionError, and the
-// monitor client only looks at the first address, so it would miss a mixed address list.
+// with the core's wording. Go checks these itself because it reports every core creation error as a
+// ConnectionError, and the monitor client only looks at the first address, so it would miss a mixed address list.
 func connectionRequest(cfg clientConfiguration) (*protobuf.ConnectionRequest, error) {
 	request, err := cfg.ToProtobuf()
 	if err != nil {
