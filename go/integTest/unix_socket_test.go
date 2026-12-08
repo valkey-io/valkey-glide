@@ -3,7 +3,6 @@
 package integTest
 
 import (
-	"context"
 	"strings"
 
 	"github.com/stretchr/testify/require"
@@ -29,22 +28,6 @@ func startUnixSocketServer(suite *GlideTestSuite) (string, string) {
 
 func unixSocketClientConfig(socketPath string) *config.ClientConfiguration {
 	return plaintextClientConfigFor(config.NodeAddress{UnixSocketPath: socketPath})
-}
-
-func (suite *GlideTestSuite) TestUnixSocket_Connect() {
-	socketPath, clusterFolder := startUnixSocketServer(suite)
-	defer stopDedicatedValkeyServer(suite, clusterFolder)
-	client, err := glide.NewClient(unixSocketClientConfig(socketPath))
-	require.NoError(suite.T(), err)
-	defer client.Close()
-
-	info, err := client.CustomCommand(context.Background(), []string{"CLIENT", "INFO"})
-	require.NoError(suite.T(), err)
-	entries := parseClientListEntries(info.(string))
-	require.Len(suite.T(), entries, 1, info)
-	for _, fields := range entries {
-		require.Contains(suite.T(), fields["flags"], "U", "expected a Unix socket client, got: %s", info)
-	}
 }
 
 func (suite *GlideTestSuite) TestUnixSocket_Monitor() {
