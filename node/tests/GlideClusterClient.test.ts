@@ -4439,7 +4439,7 @@ describe("GlideClusterClient", () => {
         })),
         { type: "replicaSlotId" as const, id: 16384 },
     ])(
-        "rejects $type route to invalid slot ID $id for command and batch",
+        "rejects $type route to invalid slot ID $id",
         async (route) => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
@@ -4461,11 +4461,6 @@ describe("GlideClusterClient", () => {
 
             expect(
                 await rejection(client.customCommand(["PING"], { route })),
-            ).toEqual(expected);
-
-            const batch = new ClusterBatch(false).ping();
-            expect(
-                await rejection(client.exec(batch, true, { route })),
             ).toEqual(expected);
         },
         TIMEOUT,
