@@ -5,6 +5,7 @@
 package options
 
 import (
+	"math"
 	"slices"
 	"testing"
 
@@ -144,4 +145,37 @@ func TestNewRandomSampleReducer(t *testing.T) {
 		Args:     []string{"@score", "5"},
 		Name:     "score_sample",
 	}, r)
+}
+
+func TestNewCountDistinctishReducer(t *testing.T) {
+	r := NewCountDistinctishReducer("@color", "colors")
+	assert.Equal(t, FtAggregateReducer{Function: "COUNT_DISTINCTISH", Args: []string{"@color"}, Name: "colors"}, r)
+	assert.Equal(t, []string{"REDUCE", "COUNT_DISTINCTISH", "1", "@color", "AS", "colors"}, r.toArgs())
+}
+
+func TestNewCountDistinctishReducer_WithoutName(t *testing.T) {
+	r := NewCountDistinctishReducer("@color", "")
+	assert.Equal(t, []string{"REDUCE", "COUNT_DISTINCTISH", "1", "@color"}, r.toArgs())
+}
+
+func TestNewQuantileReducer(t *testing.T) {
+	r, err := NewQuantileReducer("@price", 0.5, "median")
+	assert.NoError(t, err)
+	assert.Equal(t, FtAggregateReducer{Function: "QUANTILE", Args: []string{"@price", "0.5"}, Name: "median"}, r)
+	assert.Equal(t, []string{"REDUCE", "QUANTILE", "2", "@price", "0.5", "AS", "median"}, r.toArgs())
+}
+
+func TestNewQuantileReducer_Bounds(t *testing.T) {
+	for quantile, want := range map[float64]string{0: "0", 1: "1", 0.0000001: "0.0000001"} {
+		r, err := NewQuantileReducer("@price", quantile, "")
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"@price", want}, r.Args)
+	}
+}
+
+func TestNewQuantileReducer_OutOfRangeErrors(t *testing.T) {
+	for _, quantile := range []float64{-0.1, 1.1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		_, err := NewQuantileReducer("@price", quantile, "")
+		assert.ErrorContains(t, err, "between 0 and 1")
+	}
 }

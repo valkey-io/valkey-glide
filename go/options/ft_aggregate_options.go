@@ -4,6 +4,8 @@ package options
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/valkey-io/valkey-glide/go/v2/constants"
@@ -96,6 +98,30 @@ func NewRandomSampleReducer(field string, size int, name string) FtAggregateRedu
 		Args:     []string{field, strconv.Itoa(size)},
 		Name:     name,
 	}
+}
+
+// NewCountDistinctishReducer creates a COUNT_DISTINCTISH reducer, which returns the approximate
+// number of distinct values of field in a group, using HyperLogLog with a standard error of about
+// 0.81%. Nil values are excluded. It uses a fixed amount of memory per group, unlike an exact
+// distinct count, which makes it preferable for large groups. Requires valkey-search 1.3 or later.
+func NewCountDistinctishReducer(field string, name string) FtAggregateReducer {
+	return FtAggregateReducer{Function: "COUNT_DISTINCTISH", Args: []string{field}, Name: name}
+}
+
+// NewQuantileReducer creates a QUANTILE reducer, which returns an approximation of the value of
+// field at the given quantile across the records in a group. quantile must be between 0 and 1
+// inclusive: 0 returns the smallest value and 1 the largest. Nil, NaN and non-numeric values are
+// ignored, and the reply is nan when no numeric value remains. Returns an error if quantile is
+// outside that range. Requires valkey-search 1.3 or later.
+func NewQuantileReducer(field string, quantile float64, name string) (FtAggregateReducer, error) {
+	if math.IsNaN(quantile) || quantile < 0 || quantile > 1 {
+		return FtAggregateReducer{}, fmt.Errorf("quantile must be between 0 and 1, got %v", quantile)
+	}
+	return FtAggregateReducer{
+		Function: "QUANTILE",
+		Args:     []string{field, strconv.FormatFloat(quantile, 'f', -1, 64)},
+		Name:     name,
+	}, nil
 }
 
 func (r *FtAggregateReducer) toArgs() []string {
