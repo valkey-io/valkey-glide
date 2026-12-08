@@ -29,6 +29,7 @@
 
 ### Fixes
 
+* Core: Apply the default decompressed size limit (512MB) when not set ([#8071](https://github.com/valkey-io/valkey-glide/pull/8071))
 * All: bump serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#8045](https://github.com/valkey-io/valkey-glide/pull/8045))
 * Go: initialize pubsub handlers before client registration ([#7822](https://github.com/valkey-io/valkey-glide/pull/7822))
 * Core: reject empty commands, including inside batches, so they no longer shift later replies to the wrong request ([#7666](https://github.com/valkey-io/valkey-glide/issues/7666))

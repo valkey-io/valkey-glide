@@ -603,19 +603,13 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
                 }
             };
 
-            CompressionConfig {
-                enabled: proto_config.enabled,
-                backend,
-                compression_level: proto_config.compression_level,
-                min_compression_size: proto_config.min_compression_size as usize,
-                // Handle optional max_decompressed_size:
-                // - None (not set) = use default (512MB)
-                // - Some(n) = use n as the limit
-                max_decompressed_size: proto_config
-                    .max_decompressed_size
-                    .map(|size| size as usize)
-                    .or(Some(crate::compression::DEFAULT_MAX_DECOMPRESSED_SIZE)),
-            }
+            CompressionConfig::new(backend)
+                .with_enabled(proto_config.enabled)
+                .with_compression_level(proto_config.compression_level)
+                .with_min_compression_size(proto_config.min_compression_size as usize)
+                .with_max_decompressed_size(
+                    proto_config.max_decompressed_size.map(|size| size as usize),
+                )
         });
 
         let rdma = convert_rdma(value.rdma_config.as_ref());
@@ -828,6 +822,10 @@ mod tests {
             assert_eq!(config.backend, CompressionBackendType::Zstd);
             assert_eq!(config.compression_level, Some(5));
             assert_eq!(config.min_compression_size, 128);
+            assert_eq!(
+                config.max_decompressed_size,
+                crate::compression::DEFAULT_MAX_DECOMPRESSED_SIZE
+            );
         }
 
         #[test]
@@ -844,6 +842,7 @@ mod tests {
             compression_config.backend = protobuf::CompressionBackend::LZ4.into();
             compression_config.compression_level = None;
             compression_config.min_compression_size = 64;
+            compression_config.max_decompressed_size = Some(1024);
 
             proto_request.compression_config = ::protobuf::MessageField::some(compression_config);
 
@@ -855,6 +854,7 @@ mod tests {
             assert_eq!(config.backend, CompressionBackendType::Lz4);
             assert_eq!(config.compression_level, None);
             assert_eq!(config.min_compression_size, 64);
+            assert_eq!(config.max_decompressed_size, 1024);
         }
 
         #[test]
