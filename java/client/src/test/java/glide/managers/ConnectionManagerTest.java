@@ -681,9 +681,18 @@ public class ConnectionManagerTest {
         return NodeAddress.builder().unixSocketPath(SOCKET_PATH).build();
     }
 
-    @Test
-    void unixSocketAddress_toStringShowsThePath() {
-        assertEquals("unix:" + SOCKET_PATH, socketAddress().toString());
+    static Stream<Arguments> addressStrings() {
+        return Stream.of(
+                Arguments.of(socketAddress(), "unix:" + SOCKET_PATH),
+                Arguments.of(
+                        NodeAddress.builder().host("10.0.0.1").port(6380).build(),
+                        "NodeAddress(host=10.0.0.1, port=6380)"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("addressStrings")
+    void nodeAddress_toStringShowsTheEndpoint(NodeAddress address, String expected) {
+        assertEquals(expected, address.toString());
     }
 
     @Test
