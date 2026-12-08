@@ -3153,8 +3153,7 @@ pub(crate) mod scope_pool_tests {
     /// production one.
     #[tokio::test]
     async fn killed_scope_connection_is_not_reused_after_release() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
