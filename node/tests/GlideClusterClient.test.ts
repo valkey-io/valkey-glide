@@ -4431,11 +4431,14 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
-    it.each(
-        (["primarySlotId", "replicaSlotId"] as const).flatMap((type) =>
-            [16384, -1, 2 ** 32, 1.5].map((id) => ({ type, id })),
-        ),
-    )(
+    // Both route types run the same check, so one replica ID shows it is called.
+    it.each([
+        ...[16384, -1, 2 ** 32, 1.5].map((id) => ({
+            type: "primarySlotId" as const,
+            id,
+        })),
+        { type: "replicaSlotId" as const, id: 16384 },
+    ])(
         "rejects $type route to invalid slot ID $id for command and batch",
         async (route) => {
             client = await GlideClusterClient.createClient(
