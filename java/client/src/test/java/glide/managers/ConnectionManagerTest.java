@@ -753,10 +753,10 @@ public class ConnectionManagerTest {
                 Arguments.of(
                         "relative path, checked before TLS",
                         GlideClientConfiguration.builder()
-                                .address(NodeAddress.builder().unixSocketPath("valkey.sock").build())
+                                .address(NodeAddress.builder().unixSocketPath("run/valkey/valkey.sock").build())
                                 .useTLS(true)
                                 .build(),
-                        "Unix domain socket path \"valkey.sock\" must be absolute"),
+                        "Unix domain socket path \"run/valkey/valkey.sock\" must be absolute"),
                 Arguments.of(
                         "DISCOVER_ALL, checked before a relative path",
                         GlideClientConfiguration.builder()
