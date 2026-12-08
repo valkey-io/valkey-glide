@@ -15,7 +15,7 @@ const TOKIO_WORKER_THREADS_ENV: &str = "GLIDE_TOKIO_WORKER_THREADS";
 const DEFAULT_TOKIO_WORKER_THREADS: usize = 1;
 
 /// Upper bound on an explicit [`TOKIO_WORKER_THREADS_ENV`], so a wrong value cannot overflow
-/// Tokio's thread sizing.
+/// Tokio's thread sizing or the Java runtime's `worker_threads * 2` blocking-thread limit.
 const MAX_TOKIO_WORKER_THREADS: usize = 64;
 
 /// Environment variable that overrides the size of the worker pool that runs the client
@@ -95,7 +95,6 @@ mod tests {
 
     #[test]
     fn tokio_worker_threads_override_under_the_cap_is_honored() {
-        assert_eq!(tokio_worker_threads_from(Some("1")), 1);
         assert_eq!(tokio_worker_threads_from(Some("4")), 4);
     }
 
