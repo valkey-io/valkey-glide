@@ -594,8 +594,8 @@ impl ReconnectingConnection {
                     );
                 }
 
-                // Re-read the stored client every attempt so any setting changed during the loop,
-                // such as a password set with `update_connection_password`, takes effect.
+                // Re-read the stored client every attempt. The IAM token and certificate updates above
+                // write into it, and so can `update_connection_password` while the loop runs.
                 let client = connection_clone.inner.backend.get_backend_client().clone();
 
                 match get_multiplexed_connection(&client, &connection_clone.connection_options)
