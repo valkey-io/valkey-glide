@@ -32,8 +32,8 @@ public class NodeAddress {
 
     /**
      * Absolute path of the server's Unix domain socket. When set, {@code host} and {@code port} are
-     * ignored. Standalone clients only; not supported on Windows, with TLS, with {@link
-     * NodeDiscoveryMode#DISCOVER_ALL}, or mixed with TCP addresses.
+     * ignored and the address resolver is not called. Standalone clients only; not supported on
+     * Windows, with TLS, with {@link NodeDiscoveryMode#DISCOVER_ALL}, or mixed with TCP addresses.
      */
     private final String unixSocketPath;
 
