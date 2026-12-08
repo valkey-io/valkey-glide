@@ -2662,19 +2662,18 @@ mod standalone_client_tests {
 
             // All owners of the failed node's connection are gone by now: an
             // orphaned reconnect task would connect to this listener on every
-            // retry, a fixed one exits at its next ownership check. Connections
-            // accepted during the grace window are the in-flight attempt the fix
-            // documents; only redials after it count.
+            // retry, a fixed one exits at its next ownership check. Wait for the
+            // connections to go quiet rather than for a fixed grace period: one
+            // in-flight attempt may still land, but an orphan keeps redialling,
+            // so the stream of connections never goes quiet.
             let start = std::time::Instant::now();
-            let grace = std::time::Duration::from_secs(1);
+            let quiet = std::time::Duration::from_millis(500);
             let total = std::time::Duration::from_secs(3);
-            let mut accepted_after_grace = 0usize;
-            while start.elapsed() < total {
+            let mut last_accept = start;
+            while start.elapsed() < total && last_accept.elapsed() < quiet {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if start.elapsed() >= grace {
-                            accepted_after_grace += 1;
-                        }
+                        last_accept = std::time::Instant::now();
                         drop(stream); // close it, so a redialling loop reconnects
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2684,8 +2683,8 @@ mod standalone_client_tests {
                 }
             }
 
-            assert_eq!(
-                accepted_after_grace, 0,
+            assert!(
+                last_accept.elapsed() >= quiet,
                 "an orphaned connect task is still redialling after the failed \
                  creation dropped its connection"
             );

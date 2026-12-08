@@ -727,3 +727,108 @@ impl ReconnectingConnection {
         client.get_connection_info().redis.username.clone()
     }
 }
+
+#[cfg(test)]
+mod reconnect_ownership_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(100);
+
+    /// A listener that accepts TCP but never speaks RESP: an attempt connects
+    /// and then blocks until the connection timeout, which leaves a window to
+    /// drop the last owner mid-attempt.
+    fn unresponsive_listener() -> (TcpListener, redis::Client) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener should bind");
+        listener
+            .set_nonblocking(true)
+            .expect("listener should go non-blocking");
+        let port = listener.local_addr().unwrap().port();
+        let client = redis::Client::open(redis::ConnectionInfo {
+            addr: redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port),
+            redis: RedisConnectionInfo::default(),
+        })
+        .expect("client should open");
+        (listener, client)
+    }
+
+    fn drain(listener: &TcpListener) -> usize {
+        let mut accepted = 0;
+        while let Ok((stream, _)) = listener.accept() {
+            accepted += 1;
+            drop(stream);
+        }
+        accepted
+    }
+
+    async fn accept_within(listener: &TcpListener, deadline: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            if listener.accept().is_ok() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    async fn count_accepts_for(listener: &TcpListener, window: Duration) -> usize {
+        let start = Instant::now();
+        let mut accepted = 0;
+        while start.elapsed() < window {
+            accepted += drain(listener);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        accepted
+    }
+
+    /// Exercises the loop body of the reconnect task, not just its spawn-time
+    /// upgrade: creation fails but the connection is still owned, so the task
+    /// upgrades and makes an attempt. The owner then drops while that attempt
+    /// is waiting for the RESP handshake; the attempt may finish, but the loop
+    /// must exit instead of redialling (#7809).
+    #[tokio::test]
+    async fn reconnect_loop_exits_when_last_owner_drops_during_an_attempt() {
+        let (listener, client) = unresponsive_listener();
+        let backend = ConnectionBackend {
+            connection_available_signal: ManualResetEvent::new(true),
+            connection_info: RwLock::new(client),
+            client_dropped_flagged: AtomicBool::new(false),
+            iam_token_handle: None,
+            cert_material_handle: None,
+        };
+
+        let result = create_connection(
+            backend,
+            RetryStrategy::new(1, 1, 1, Some(0)),
+            None,
+            false,
+            ATTEMPT_TIMEOUT,
+            false,
+            None,
+            None,
+        )
+        .await;
+
+        let Err(boxed) = result else {
+            panic!("creation against a listener that never speaks RESP should fail");
+        };
+        let (connection, _error) = *boxed;
+
+        // Sockets from `create_connection`'s own attempts may still be queued.
+        let _ = drain(&listener);
+        assert!(
+            accept_within(&listener, Duration::from_secs(2)).await,
+            "the reconnect task should attempt a connection while the connection is owned"
+        );
+
+        drop(connection);
+
+        let redials = count_accepts_for(&listener, ATTEMPT_TIMEOUT * 5).await;
+        assert_eq!(
+            redials, 0,
+            "the reconnect loop kept redialling after its last owner dropped"
+        );
+    }
+}
