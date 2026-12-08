@@ -12,6 +12,7 @@ import {
     jest,
 } from "@jest/globals";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { AddressInfo, Socket, createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
@@ -22,6 +23,7 @@ import {
     ClosingError,
     ClientSideCache,
     ConfigurationError,
+    ConnectionError,
     Decoder,
     FlushMode,
     FunctionRestorePolicy,
@@ -2428,6 +2430,42 @@ describe("GlideClient", () => {
                 );
             } finally {
                 lazyClient.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "connectInBackground fails commands at once while not connected",
+        async () => {
+            // Accepts connections and never answers, so a command that waited for
+            // the connect would wait the whole 5 s connection timeout.
+            const held: Socket[] = [];
+            const server = createServer((socket) => held.push(socket));
+            await new Promise<void>((resolve) =>
+                server.listen(0, "127.0.0.1", resolve),
+            );
+            const { port } = server.address() as AddressInfo;
+
+            try {
+                const client = await GlideClient.createClient({
+                    addresses: [{ host: "127.0.0.1", port }],
+                    connectInBackground: true,
+                    advancedConfiguration: { connectionTimeout: 5000 },
+                });
+
+                try {
+                    const started = Date.now();
+                    await expect(client.get("key")).rejects.toThrow(
+                        ConnectionError,
+                    );
+                    expect(Date.now() - started).toBeLessThan(1000);
+                } finally {
+                    client.close();
+                }
+            } finally {
+                held.forEach((socket) => socket.destroy());
+                server.close();
             }
         },
         TIMEOUT,

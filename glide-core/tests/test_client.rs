@@ -653,6 +653,195 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A listener that accepts connections and never answers, counting them. Abort the
+    /// handle to stop accepting and drop every held connection.
+    async fn silent_listener() -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let handle = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (port, accepted, handle)
+    }
+
+    /// A standalone background-connecting request to `port`, with a short backoff
+    /// (20, 40, 80 ms, then 80 ms) so retries come quickly.
+    fn background_connect_request(
+        port: u16,
+        connection_timeout_ms: u32,
+    ) -> glide_core::connection_request::ConnectionRequest {
+        let mut request = create_connection_request(
+            &[redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+            &TestConfiguration {
+                connection_retry_strategy: Some(
+                    glide_core::connection_request::ConnectionRetryStrategy {
+                        exponent_base: 2,
+                        factor: 10,
+                        number_of_retries: 3,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            },
+        );
+        request.connect_in_background = true;
+        request.connection_timeout = connection_timeout_ms;
+        request
+    }
+
+    /// Polls `accepted` until it reaches `n`, at most 10 s.
+    async fn wait_for_accepts(accepted: &std::sync::atomic::AtomicUsize, n: usize) {
+        retry_until_timeout(
+            || async { (accepted.load(std::sync::atomic::Ordering::SeqCst) >= n).then_some(()) },
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_fails_commands_at_once_while_not_connected() {
+        block_on_all(async {
+            // The server never answers, so a command that waited for the connect would
+            // take the whole 5 s connection timeout.
+            let (port, _accepted, _listener) = silent_listener().await;
+            let mut client = Client::new(background_connect_request(port, 5_000).into(), None)
+                .await
+                .expect("creation does not wait for the server");
+
+            let started = std::time::Instant::now();
+            let err = send_get(&mut client, "foo").await.unwrap_err();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "the command waited {:?} for the connect",
+                started.elapsed()
+            );
+            assert_eq!(
+                glide_core::errors::error_type(&err),
+                glide_core::errors::RequestErrorType::Disconnect,
+                "expected a connection error, got: {err}"
+            );
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_retries_until_the_server_answers() {
+        block_on_all(async {
+            let (port, accepted, listener) = silent_listener().await;
+            let client = Client::new(background_connect_request(port, 200).into(), None)
+                .await
+                .unwrap();
+            // Two attempts reached the silent listener and timed out: the client retries.
+            wait_for_accepts(&accepted, 2).await;
+            listener.abort();
+            let _ = listener.await;
+            let _server = RedisServer::new_with_addr_and_modules(
+                redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port),
+                &[],
+            );
+            // A command never connects a background client, so a reply proves the
+            // background retries did.
+            retry_until_timeout(
+                || {
+                    let mut client = client.clone();
+                    async move { send_get(&mut client, "foo").await.ok() }
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_stops_when_the_client_is_dropped() {
+        block_on_all(async {
+            let (port, accepted, _listener) = silent_listener().await;
+            let client = Client::new(background_connect_request(port, 200).into(), None)
+                .await
+                .unwrap();
+            wait_for_accepts(&accepted, 1).await;
+            drop(client);
+            let after_drop = accepted.load(std::sync::atomic::Ordering::SeqCst);
+            // An absence can only be watched for a while: 1.5 s is about five retry
+            // periods (200 ms timeout plus up to 80 ms backoff). One attempt may already
+            // have been under way when the client was dropped.
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            let attempts = accepted.load(std::sync::atomic::Ordering::SeqCst) - after_drop;
+            assert!(attempts <= 1, "{attempts} connect attempts after the drop");
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_keeps_a_pool_discarded_client_closed() {
+        block_on_all(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let redis::ConnectionAddr::Tcp(_, server_port) = server.get_client_addr() else {
+                panic!("expected a TCP server");
+            };
+            // A proxy that holds each connection until `release`, so the discard lands
+            // while the attempt is in flight. `proxied` counts connections that reached
+            // the server, `open` the ones still open.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+            let proxied = std::sync::Arc::new(AtomicUsize::new(0));
+            let open = std::sync::Arc::new(AtomicUsize::new(0));
+            let (release, released) = tokio::sync::watch::channel(false);
+            let (accepted_c, proxied_c, open_c) = (accepted.clone(), proxied.clone(), open.clone());
+            let _proxy = tokio::spawn(async move {
+                while let Ok((mut inbound, _)) = listener.accept().await {
+                    accepted_c.fetch_add(1, Ordering::SeqCst);
+                    let (proxied, open, mut released) =
+                        (proxied_c.clone(), open_c.clone(), released.clone());
+                    tokio::spawn(async move {
+                        let _ = released.wait_for(|released| *released).await;
+                        let mut outbound =
+                            tokio::net::TcpStream::connect(("127.0.0.1", server_port))
+                                .await
+                                .unwrap();
+                        open.fetch_add(1, Ordering::SeqCst);
+                        proxied.fetch_add(1, Ordering::SeqCst);
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        open.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            });
+
+            let client = Client::new(background_connect_request(port, 5_000).into(), None)
+                .await
+                .unwrap();
+            wait_for_accepts(&accepted, 1).await;
+            client.mark_pool_discarded();
+            release.send(true).unwrap();
+
+            // The attempt now reaches the server and succeeds. A discarded client must
+            // drop that connection instead of installing it, so the connection closes.
+            retry_until_timeout(
+                || async {
+                    let closed =
+                        proxied.load(Ordering::SeqCst) > 0 && open.load(Ordering::SeqCst) == 0;
+                    closed.then_some(())
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]

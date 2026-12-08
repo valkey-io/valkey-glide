@@ -187,6 +187,10 @@ message ConnectionRequest {
     optional string credential_provider_key = 35;
     optional RdmaConfig rdma_config = 36;
     bool search_coordinator = 37;
+    // Return from creation at once and connect in the background, retrying with
+    // `connection_retry_strategy` until the first connection is up. Until then every
+    // command fails at once with a connection error. Takes precedence over `lazy_connect`.
+    bool connect_in_background = 38;
 }
 
 // Configuration for automatic reloading of the mTLS client certificate and key
