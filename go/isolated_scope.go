@@ -348,7 +348,7 @@ func releaseLateScope(resultChannel chan payload, clientID uint64) {
 }
 
 // getConnectionRequest returns the protobuf ConnectionRequest for this client's config.
-// This is needed by scoped connections to create new TCP connections.
+// Scoped connections need it to open their own connections.
 func (client *Client) getConnectionRequest() (*protobuf.ConnectionRequest, error) {
 	if client.clientConfig == nil {
 		return nil, errors.New("client configuration not available for scoped connections")
@@ -418,7 +418,7 @@ func (client *ClusterClient) ScopedConnection(
 }
 
 // getConnectionRequest returns the protobuf ConnectionRequest for this cluster client's config.
-// This is needed by scoped connections to create new TCP connections.
+// Scoped connections need it to open their own connections.
 func (client *ClusterClient) getConnectionRequest() (*protobuf.ConnectionRequest, error) {
 	if client.clientConfig == nil {
 		return nil, errors.New("client configuration not available for scoped connections")
