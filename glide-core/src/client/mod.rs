@@ -5677,50 +5677,49 @@ mod tests {
         );
     }
 
+    // Static discovery reports success even when its node fails, so in that
+    // mode only the check before connecting rejects the pair.
+    #[rstest::rstest]
+    #[case::cluster(true, crate::client::NodeDiscoveryMode::Standard)]
+    #[case::standalone_static(false, crate::client::NodeDiscoveryMode::Static)]
     #[tokio::test]
-    async fn test_new_rejects_mismatched_client_identity() {
-        // Static discovery reports success even when its node fails, so only the
-        // check before connecting can reject the pair in standalone mode.
-        for (cluster_mode_enabled, node_discovery_mode) in [
-            (true, crate::client::NodeDiscoveryMode::Standard),
-            (false, crate::client::NodeDiscoveryMode::Static),
-        ] {
-            let request = ConnectionRequest {
-                addresses: vec![NodeAddress {
-                    host: "127.0.0.1".to_string(),
-                    port: 1,
-                    unix_socket_path: None,
-                }],
-                cluster_mode_enabled,
-                node_discovery_mode,
-                tls_mode: Some(TlsMode::SecureTls),
-                client_cert: include_bytes!("../tls_reload/test_data/cert_a.pem").to_vec(),
-                client_key: include_bytes!("../tls_reload/test_data/key_b.pem").to_vec(),
-                ..Default::default()
-            };
+    async fn test_new_rejects_mismatched_client_identity(
+        #[case] cluster_mode_enabled: bool,
+        #[case] node_discovery_mode: crate::client::NodeDiscoveryMode,
+    ) {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled,
+            node_discovery_mode,
+            tls_mode: Some(TlsMode::SecureTls),
+            client_cert: include_bytes!("../tls_reload/test_data/cert_a.pem").to_vec(),
+            client_key: include_bytes!("../tls_reload/test_data/key_b.pem").to_vec(),
+            ..Default::default()
+        };
 
-            let error = match Client::new(request, None).await {
-                Ok(_) => {
-                    panic!("cluster={cluster_mode_enabled}: a mismatched key should fail creation")
-                }
-                Err(error) => error,
-            };
-            let kind = match &error {
-                ConnectionError::Cluster(e) => Some(e.kind()),
-                ConnectionError::Standalone(
-                    super::StandaloneClientConnectionError::FailedConnection(errs),
-                ) => match errs.as_slice() {
-                    [(None, e)] => Some(e.kind()),
-                    _ => None,
-                },
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("a mismatched client certificate and key should fail client creation"),
+            Err(error) => error,
+        };
+        let kind = match &error {
+            ConnectionError::Cluster(e) => Some(e.kind()),
+            ConnectionError::Standalone(
+                super::StandaloneClientConnectionError::FailedConnection(errs),
+            ) => match errs.as_slice() {
+                [(None, e)] => Some(e.kind()),
                 _ => None,
-            };
-            assert_eq!(
-                kind,
-                Some(redis::ErrorKind::InvalidClientConfig),
-                "{error:?}"
-            );
-        }
+            },
+            _ => None,
+        };
+        assert_eq!(
+            kind,
+            Some(redis::ErrorKind::InvalidClientConfig),
+            "{error:?}"
+        );
     }
 
     #[test]
