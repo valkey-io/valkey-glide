@@ -212,14 +212,19 @@ describe("IsolatedScope", () => {
                     "ID",
                 );
                 expect(scopeClientId).not.toBeNull();
-                // The reply count is not asserted: the scope's own error below
-                // is what shows the server closed this connection.
-                await client.customCommand([
-                    "CLIENT",
-                    "KILL",
-                    "ID",
-                    scopeClientId as string,
-                ]);
+                // Sent on the scope's own connection: the parent client would
+                // send CLIENT KILL to every node, where the same ID can name
+                // an unrelated connection.
+                expect(
+                    await scope.executeCommand(
+                        "CLIENT",
+                        "KILL",
+                        "ID",
+                        scopeClientId as string,
+                        "SKIPME",
+                        "no",
+                    ),
+                ).toBe("1");
 
                 await expect(scope.ping()).rejects.toThrow(
                     /^Scope connection closed `.*`\. Release the scope and acquire a new one$/,
