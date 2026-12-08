@@ -3346,13 +3346,16 @@ describe("Server Module Tests", () => {
                 const { capability, emulateReleaseLevel } =
                     await probeCapabilityAndLevel(client);
 
-                if (
-                    !capability ||
-                    checkVersionLt(emulateReleaseLevel!, "1.3.0")
-                ) {
+                if (!capability) {
                     return;
                 }
 
+                const conditionColumn = checkVersionLt(
+                    emulateReleaseLevel!,
+                    "1.3.0",
+                )
+                    ? "$.condition"
+                    : "condition";
                 const prefixBicycles = "{bicycles}:";
                 const indexBicycles = prefixBicycles + getRandomKey();
                 const query = "*";
@@ -3511,15 +3514,15 @@ describe("Server Module Tests", () => {
                 );
                 const expectedAggreg = [
                     {
-                        condition: "new",
+                        [conditionColumn]: "new",
                         bicycles: "5",
                     },
                     {
-                        condition: "refurbished",
+                        [conditionColumn]: "refurbished",
                         bicycles: "1",
                     },
                     {
-                        condition: "used",
+                        [conditionColumn]: "used",
                         bicycles: "4",
                     },
                 ];
@@ -3528,7 +3531,7 @@ describe("Server Module Tests", () => {
                         .map(convertGlideRecordToRecord)
                         // elements (records in array) could be reordered
                         .sort((a, b) =>
-                            a["condition"]! > b["condition"]! ? 1 : -1,
+                            a[conditionColumn]! > b[conditionColumn]! ? 1 : -1,
                         ),
                 ).toEqual(expectedAggreg);
 
@@ -3615,7 +3618,7 @@ describe("Server Module Tests", () => {
                 );
 
                 // FT.AGGREGATE idx:movie * LOAD * APPLY ceil(@rating) as r_rating GROUPBY 1 @genre REDUCE
-                // COUNT 0 AS nb_of_movies REDUCE SUM 1 votes AS nb_of_votes REDUCE AVG 1 r_rating AS avg_rating
+                // COUNT 0 AS nb_of_movies REDUCE SUM 1 @votes AS nb_of_votes REDUCE AVG 1 @r_rating AS avg_rating
                 // SORTBY 4 @avg_rating DESC @nb_of_votes DESC
                 const options: FtAggregateOptions = {
                     loadAll: true,
