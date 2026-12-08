@@ -28,17 +28,25 @@ impl Server {
         // (32768-60999), so outgoing connections can't take it. The check connects instead of
         // binding: a test spawning a server at the same time inherits any socket this process
         // has open until its exec, and the server on this port then fails to bind. The server
-        // binds IPv4 and IPv6 by default, so the check covers both loopback addresses.
+        // binds IPv4 and IPv6 by default, so the check covers both loopback addresses. A listener
+        // with a full accept queue never answers, so a check that times out counts as taken.
         static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
             std::sync::Mutex::new(std::collections::BTreeSet::new());
-        let mut handed_out = HANDED_OUT.lock().unwrap();
+        let in_use = |addr: std::net::SocketAddr| {
+            let probe = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+            probe.map_or_else(|e| e.kind() == std::io::ErrorKind::TimedOut, |_| true)
+        };
         for _ in 0..100 {
             let random = std::collections::hash_map::RandomState::new()
                 .build_hasher()
                 .finish();
             let port = 10000 + (random % 22768) as u16;
-            let in_use = |host: &str| std::net::TcpStream::connect((host, port)).is_ok();
-            if handed_out.insert(port) && !in_use("127.0.0.1") && !in_use("::1") {
+            // The lock is released before the checks, so a slow check delays only this test.
+            let unclaimed = HANDED_OUT.lock().unwrap().insert(port);
+            if unclaimed
+                && !in_use((std::net::Ipv4Addr::LOCALHOST, port).into())
+                && !in_use((std::net::Ipv6Addr::LOCALHOST, port).into())
+            {
                 return port;
             }
         }
@@ -79,7 +87,9 @@ impl Server {
 
     fn answers_ping(port: u16) -> bool {
         use std::io::{Read, Write};
-        let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        let addr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+        else {
             return false;
         };
         let mut reply = [0u8; 1];
