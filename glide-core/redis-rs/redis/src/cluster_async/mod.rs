@@ -8144,7 +8144,7 @@ pub(super) mod refresh_task_resolution_tests {
         });
         let mut conn = ClusterConnection {
             sender: tx,
-            inner_core: core,
+            inner_core: core.clone(),
         };
         let cmd = crate::cmd("PING");
         let pipeline = crate::Pipeline::new();
@@ -8184,6 +8184,13 @@ pub(super) mod refresh_task_resolution_tests {
                 .is_ok(),
             "route_pipeline should accept a per-command route to slot 16383"
         );
+
+        // Nothing is sent: on a closed channel, a request that is sent fails with BrokenPipe.
+        let (closed, _) = mpsc::channel(1);
+        let mut conn = ClusterConnection {
+            sender: closed,
+            inner_core: core,
+        };
 
         #[track_caller]
         fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, entry: &str) {
