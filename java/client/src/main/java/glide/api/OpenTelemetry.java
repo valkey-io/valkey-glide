@@ -84,15 +84,15 @@ public class OpenTelemetry {
     private static OpenTelemetry openTelemetry = null;
     private static OpenTelemetryConfig openTelemetryConfig = null;
     private static final Random random = new Random();
-    private static volatile ParentSpanContextProvider parentSpanContextProvider;
+    private static volatile ProviderRegistration providerRegistration;
     private static final Pattern TRACE_ID_PATTERN = Pattern.compile("[0-9a-f]{32}");
     private static final Pattern SPAN_ID_PATTERN = Pattern.compile("[0-9a-f]{16}");
 
-    private static final class ParentSpanContextProvider {
+    private static final class ProviderRegistration {
         private final Supplier<GlideSpanContext> supplier;
         private final AtomicBoolean warningLogged = new AtomicBoolean();
 
-        private ParentSpanContextProvider(Supplier<GlideSpanContext> supplier) {
+        private ProviderRegistration(Supplier<GlideSpanContext> supplier) {
             this.supplier = supplier;
         }
 
@@ -586,7 +586,7 @@ public class OpenTelemetry {
      * @param provider Callback returning the active parent context, or null to clear
      */
     public static void setParentSpanContextProvider(Supplier<GlideSpanContext> provider) {
-        parentSpanContextProvider = provider == null ? null : new ParentSpanContextProvider(provider);
+        providerRegistration = provider == null ? null : new ProviderRegistration(provider);
     }
 
     /**
@@ -597,15 +597,16 @@ public class OpenTelemetry {
      *     failed
      */
     public static GlideSpanContext getParentSpanContext() {
-        ParentSpanContextProvider provider = parentSpanContextProvider;
-        if (provider == null) {
+        ProviderRegistration registration = providerRegistration;
+        if (registration == null) {
             return null;
         }
         GlideSpanContext context;
         try {
-            context = provider.supplier.get();
+            context = registration.supplier.get();
         } catch (Exception e) {
-            provider.warnOnce("Parent span context provider failed; falling back to a standalone span");
+            registration.warnOnce(
+                    "Parent span context provider failed; falling back to a standalone span");
             return null;
         }
         if (context == null) {
@@ -619,7 +620,7 @@ public class OpenTelemetry {
                 || context.spanId.equals("0000000000000000")
                 || context.traceFlags < 0
                 || context.traceFlags > 255) {
-            provider.warnOnce("Invalid parent span context; falling back to a standalone span");
+            registration.warnOnce("Invalid parent span context; falling back to a standalone span");
             return null;
         }
         return context;
