@@ -906,6 +906,29 @@ pub async fn wait_for_pubsub_state(
     false
 }
 
+/// Poll until every given channel is subscribed on a different address than in `subs_before`.
+/// Returns true if that state was reached before the timeout.
+#[cfg(not(feature = "mock-pubsub"))]
+pub async fn wait_for_subscription_addresses_changed(
+    setup: &PubSubTestSetup,
+    subs_before: &HashMap<String, PubSubSubscriptionInfo>,
+    channels: &[Vec<u8>],
+    kind: PubSubSubscriptionKind,
+    timeout: Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        let subs_after = setup.get_subscriptions_by_address();
+        let (changed, _, _) =
+            verify_subscription_addresses_changed(subs_before, &subs_after, channels, kind);
+        if changed == channels.len() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 /// Generate test channel/pattern names with guaranteed different slots.
 /// Returns Vec of (bytes, slot) tuples.
 /// If `is_pattern` is true, generates patterns ending with `*`.

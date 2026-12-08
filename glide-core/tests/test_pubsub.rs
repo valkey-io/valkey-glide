@@ -17,6 +17,7 @@ use utilities::cluster::{
     generate_test_subscriptions_different_slots, migrate_channel_to_different_node,
     migrate_channels_to_different_nodes, subscribe_and_wait, trigger_failover,
     verify_subscription_addresses_changed, wait_for_node_to_become_primary, wait_for_pubsub_state,
+    wait_for_subscription_addresses_changed,
 };
 
 const LOG_PREFIX: &str = "test_pubsub";
@@ -244,9 +245,20 @@ fn test_pattern_subscriptions_survive_slot_migrations(#[case] num_patterns: usiz
         )
         .await;
 
-        // small sleep to allow for the synchronizer handle_topology to start and unsubscribe
-        // Otherwise we will pass the wait_for_pubsub_state immediately on the same address
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Wait until every pattern has actually moved to a new address. Checking only the
+        // synchronizer's actual state could pass before handle_topology started resubscribing.
+        let all_moved = wait_for_subscription_addresses_changed(
+            &setup,
+            &subs_before,
+            &patterns,
+            PubSubSubscriptionKind::Pattern,
+            RESUBSCRIPTION_TIMEOUT,
+        )
+        .await;
+        assert!(
+            all_moved,
+            "All pattern subscriptions should move to different addresses after migrations"
+        );
 
         let all_resubscribed = wait_for_pubsub_state(
             &setup.synchronizer,
