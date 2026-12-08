@@ -1,9 +1,10 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 //! Pure-logic configuration tests mirroring Python `tests/test_config.py`.
 //!
-//! Every test asserts that the ergonomic builder structs lower into the
-//! correct `glide_core::client::ConnectionRequest` via `to_request()`, plus
-//! the standalone `From` conversions for each config enum.
+//! The tests check that the ergonomic builder structs lower into the correct
+//! `glide_core::client::ConnectionRequest` via `to_request()`, the standalone
+//! `From` conversions for each config enum, and that `connect()` rejects
+//! invalid configurations without a server.
 use super::*;
 use glide_core::client::{
     ConnectionRetryStrategy, NodeDiscoveryMode as CoreNodeDiscoveryMode, PeriodicCheck,
