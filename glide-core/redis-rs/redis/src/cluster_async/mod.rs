@@ -3762,9 +3762,9 @@ where
                 ),
                 MultipleNodeRoutingInfo::MultiSlot((slots, _)) => {
                     // multi_shard never emits an empty slots vec, so an empty
-                    // one here is a caller bug rather than the topology race
-                    // aggregate_results retries on. Return a non-retryable
-                    // ClientError to keep those two paths distinct.
+                    // one here is a caller bug, not a connectivity failure.
+                    // Return a ClientError rather than the connection error
+                    // aggregate_results gives when no node was reached.
                     if slots.is_empty() {
                         return OperationResult::Err((
                             OperationTarget::FanOut,
