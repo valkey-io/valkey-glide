@@ -7448,8 +7448,10 @@ mod tests_create_pipeline_routes {
             assert!(err.contains(&message), "{err}");
 
             let err = protobuf_route(slot_id).expect_err("out-of-range protobuf route");
-            assert_eq!(err.kind(), ErrorKind::ClientError);
-            assert!(err.to_string().contains(&message), "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid route - ClientError: {message}")
+            );
         }
     }
 

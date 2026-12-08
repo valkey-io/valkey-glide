@@ -8188,11 +8188,9 @@ pub(super) mod refresh_task_resolution_tests {
         #[track_caller]
         fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, entry: &str) {
             let err = res.expect_err(&format!("slot 16384 should be rejected by {entry}"));
-            assert_eq!(err.kind(), ErrorKind::ClientError);
-            assert!(
-                err.to_string()
-                    .contains("Invalid slot ID: 16384. Slot ID must be between 0 and 16383"),
-                "{err}"
+            assert_eq!(
+                err.to_string(),
+                "Invalid route - ClientError: Invalid slot ID: 16384. Slot ID must be between 0 and 16383"
             );
         }
         assert_rejected(
