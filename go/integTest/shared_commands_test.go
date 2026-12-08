@@ -4172,6 +4172,33 @@ func (suite *GlideTestSuite) TestExpire() {
 	})
 }
 
+func (suite *GlideTestSuite) TestExpire_TTLOfOneMillionSecondsOrMore() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+	ttl := 1_000_000 * time.Second
+	expireCalls := map[string]func(client interfaces.BaseClientCommands, key string) (bool, error){
+		"Expire": func(client interfaces.BaseClientCommands, key string) (bool, error) {
+			return client.Expire(context.Background(), key, ttl)
+		},
+		"ExpireWithOptions": func(client interfaces.BaseClientCommands, key string) (bool, error) {
+			return client.ExpireWithOptions(context.Background(), key, ttl, constants.HasNoExpiry)
+		},
+	}
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		for name, expire := range expireCalls {
+			key := uuid.New().String()
+			suite.verifyOK(client.Set(context.Background(), key, "value"))
+
+			result, err := expire(client, key)
+			suite.NoError(err, name)
+			suite.True(result, name)
+
+			remaining, err := client.TTL(context.Background(), key)
+			suite.NoError(err, name)
+			suite.InDelta(1_000_000, remaining, 1, name)
+		}
+	})
+}
+
 func (suite *GlideTestSuite) TestExpire_KeyDoesNotExist() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		key := uuid.New().String()
