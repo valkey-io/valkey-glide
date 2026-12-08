@@ -8122,6 +8122,43 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[tokio::test]
+    async fn specific_node_routing_waits_across_superseded_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381";
+        core.conn_lock.write().slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let route = Route::new(0, SlotAddr::Master);
+
+        // Insert first in-progress refresh
+        insert_in_progress_refresh(&core, address, true);
+        let mut lookup = get_connection_by_specific_route(&core, route);
+        assert!((&mut lookup).now_or_never().is_none());
+
+        // A newer refresh supersedes the old one, which wakes the waiters before the new
+        // connection exists. The lookup keeps waiting for the newer refresh.
+        insert_in_progress_refresh(&core, address, false);
+        assert!(
+            (&mut lookup).now_or_never().is_none(),
+            "lookup should continue waiting for the superseding refresh"
+        );
+
+        // Complete the new refresh
+        complete_refresh(&core, address, 6381);
+        let (found_address, connection) = lookup
+            .await
+            .expect("connection found after superseding refresh");
+        assert_eq!(found_address, address);
+        assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
     async fn route_command_and_pipeline_reject_out_of_range_slot() {
         use crate::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
 
@@ -8225,43 +8262,6 @@ pub(super) mod refresh_task_resolution_tests {
                 .await,
             "route_pipeline with a per-command route",
         );
-    }
-
-    #[tokio::test]
-    async fn specific_node_routing_waits_across_superseded_refresh() {
-        use crate::cluster_routing::{Route, SlotAddr};
-        use futures::FutureExt;
-
-        let _guard = gated_test_guard().await;
-        let core = core_with_non_idempotent_resolver();
-        let address = "resolved-node:6381";
-        core.conn_lock.write().slot_map = SlotMap::new(
-            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
-            HashMap::new(),
-            ReadFromReplicaStrategy::AlwaysFromPrimary,
-        );
-        let route = Route::new(0, SlotAddr::Master);
-
-        // Insert first in-progress refresh
-        insert_in_progress_refresh(&core, address, true);
-        let mut lookup = get_connection_by_specific_route(&core, route);
-        assert!((&mut lookup).now_or_never().is_none());
-
-        // A newer refresh supersedes the old one, which wakes the waiters before the new
-        // connection exists. The lookup keeps waiting for the newer refresh.
-        insert_in_progress_refresh(&core, address, false);
-        assert!(
-            (&mut lookup).now_or_never().is_none(),
-            "lookup should continue waiting for the superseding refresh"
-        );
-
-        // Complete the new refresh
-        complete_refresh(&core, address, 6381);
-        let (found_address, connection) = lookup
-            .await
-            .expect("connection found after superseding refresh");
-        assert_eq!(found_address, address);
-        assert_eq!(connection.port, 6381);
     }
 
     /// A core whose single slot range is served by `address`, with no connection installed.
