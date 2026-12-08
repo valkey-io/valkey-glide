@@ -26,8 +26,8 @@ const MaxUint32 = math.MaxUint32
 
 // NodeAddress represents the address of a node: a host and port, or a Unix domain socket.
 type NodeAddress struct {
-	Host string // If not supplied, api.DefaultHost will be used.
-	Port int    // If not supplied, api.DefaultPort will be used.
+	Host string // If not supplied, [DefaultHost] is used.
+	Port int    // If not supplied, [DefaultPort] is used.
 	// UnixSocketPath is the absolute path of the server's Unix domain socket; when set, Host and Port
 	// are ignored. Standalone clients only; not supported with TLS, [NodeDiscoveryModeDiscoverAll],
 	// or mixed with TCP addresses. Leave it empty to connect over TCP to Host and Port.
