@@ -135,6 +135,7 @@ from tests.utils.utils import (
     assert_memory_stats_db_entry,
     assert_memory_stats_fields,
     assert_responses_in,
+    bgrewriteaof_with_retry,
     build_client_side_cache,
     check_function_list_response,
     check_function_stats_response,
@@ -5886,12 +5887,15 @@ class TestCommands:
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_bgrewriteaof(self, glide_client: TGlideClient):
         await wait_for_save_not_in_progress(glide_client)
-        result = await glide_client.bgrewriteaof()
+        result = await bgrewriteaof_with_retry(glide_client, glide_client.bgrewriteaof)
         assert_responses_in(result, BGREWRITEAOF_RESPONSES)
 
         if isinstance(glide_client, GlideClusterClient):
             await wait_for_save_not_in_progress(glide_client)
-            result = await glide_client.bgrewriteaof(route=PRIMARY_SLOT_ROUTE)
+            result = await bgrewriteaof_with_retry(
+                glide_client,
+                lambda: glide_client.bgrewriteaof(route=PRIMARY_SLOT_ROUTE),
+            )
             assert_responses_in(result, BGREWRITEAOF_RESPONSES)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])

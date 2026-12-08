@@ -102,6 +102,7 @@ from glide_shared.constants import (
     TFunctionStatsSingleNodeResponse,
     TResult,
 )
+from glide_shared.exceptions import RequestError
 from glide_shared.exceptions import TimeoutError as GlideTimeoutError
 from glide_shared.routes import AllNodes, ByAddressRoute, SlotKeyRoute, SlotType
 from glide_sync import GlideClient as SyncGlideClient
@@ -367,6 +368,10 @@ BGREWRITEAOF_RESPONSES = {
     "Background append only file rewriting scheduled",
 }
 
+# Server error for BGREWRITEAOF when the rewrite could not be started. It is transient,
+# e.g. while the server is still cleaning up after a previous background save.
+BGREWRITEAOF_FAILED_RESPONSE = "Can't execute an AOF background rewriting"
+
 # Expected server error response for BGSAVE CANCEL when no save is in progress.
 BGSAVE_NOT_CANCELLED_RESPONSE = (
     "Background saving is currently not in progress or scheduled"
@@ -595,6 +600,27 @@ async def wait_for_save_not_in_progress(client: TGlideClient) -> None:
     await wait_for(_check, "Timed out waiting for save to complete")
 
 
+async def bgrewriteaof_with_retry(
+    client: TGlideClient, command: Callable[[], Awaitable[Any]]
+) -> Any:
+    """Runs BGREWRITEAOF, retrying while the server cannot start the rewrite."""
+    result: Any = None
+
+    async def _attempt() -> bool:
+        nonlocal result
+        try:
+            result = await command()
+            return True
+        except RequestError as e:
+            if BGREWRITEAOF_FAILED_RESPONSE not in str(e):
+                raise
+            await wait_for_save_not_in_progress(client)
+            return False
+
+    await wait_for(_attempt, "Timed out waiting for BGREWRITEAOF to start")
+    return result
+
+
 def sync_wait_for_save_not_in_progress(client: TSyncGlideClient) -> None:
     """Waits until no save (RDB save or AOF rewrite) is in progress."""
 
@@ -602,6 +628,27 @@ def sync_wait_for_save_not_in_progress(client: TSyncGlideClient) -> None:
         return not _is_save_in_progress(client.info([InfoSection.PERSISTENCE]))
 
     sync_wait_for(_check, "Timed out waiting for save to complete")
+
+
+def sync_bgrewriteaof_with_retry(
+    client: TSyncGlideClient, command: Callable[[], Any]
+) -> Any:
+    """Runs BGREWRITEAOF, retrying while the server cannot start the rewrite."""
+    result: Any = None
+
+    def _attempt() -> bool:
+        nonlocal result
+        try:
+            result = command()
+            return True
+        except RequestError as e:
+            if BGREWRITEAOF_FAILED_RESPONSE not in str(e):
+                raise
+            sync_wait_for_save_not_in_progress(client)
+            return False
+
+    sync_wait_for(_attempt, "Timed out waiting for BGREWRITEAOF to start")
+    return result
 
 
 def _is_save_in_progress(result: Union[bytes, Dict[bytes, bytes]]) -> bool:

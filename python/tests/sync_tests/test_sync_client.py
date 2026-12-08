@@ -150,6 +150,7 @@ from tests.utils.utils import (
     round_values,
     run_sync_func_with_timeout_in_thread,
     set_new_acl_username_with_password,
+    sync_bgrewriteaof_with_retry,
     sync_check_if_server_version_lt,
     sync_get_info,
     sync_get_version,
@@ -6060,12 +6061,17 @@ class TestCommands:
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_bgrewriteaof(self, glide_sync_client: TGlideClient):
         sync_wait_for_save_not_in_progress(glide_sync_client)
-        result = glide_sync_client.bgrewriteaof()
+        result = sync_bgrewriteaof_with_retry(
+            glide_sync_client, glide_sync_client.bgrewriteaof
+        )
         assert_responses_in(result, BGREWRITEAOF_RESPONSES)
 
         if isinstance(glide_sync_client, GlideClusterClient):
             sync_wait_for_save_not_in_progress(glide_sync_client)
-            result = glide_sync_client.bgrewriteaof(route=PRIMARY_SLOT_ROUTE)
+            result = sync_bgrewriteaof_with_retry(
+                glide_sync_client,
+                lambda: glide_sync_client.bgrewriteaof(route=PRIMARY_SLOT_ROUTE),
+            )
             assert_responses_in(result, BGREWRITEAOF_RESPONSES)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
