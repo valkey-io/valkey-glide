@@ -37,7 +37,16 @@ public class UnixSocketTests {
     @SneakyThrows
     public static void startServer() {
         assumeTrue(!isWindows(), "Unix domain sockets are not supported on Windows");
-        server = new ValkeyCluster(false, false, 1, 0, null, null, false, true);
+        server =
+                new ValkeyCluster(
+                        /* tls */ false,
+                        /* clusterMode */ false,
+                        /* shardCount */ 1,
+                        /* replicaCount */ 0,
+                        /* loadModule */ null,
+                        /* addresses */ null,
+                        /* tlsAuthClients */ false,
+                        /* unixSocket */ true);
         socketPath = server.getNodesAddr().get(0).getUnixSocketPath();
     }
 
