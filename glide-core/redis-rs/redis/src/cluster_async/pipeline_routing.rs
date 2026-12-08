@@ -2,7 +2,6 @@ use crate::aio::ConnectionLike;
 use crate::cluster::ReadyToDialAddress;
 use crate::cluster_async::ClusterConnInner;
 use crate::cluster_async::Connect;
-use crate::cluster_routing::is_keyless_search_command;
 use crate::cluster_routing::Routable;
 use crate::cluster_routing::RoutingInfo;
 use crate::cluster_routing::SlotAddr;
@@ -729,7 +728,7 @@ where
     !container.route_uses_node_rotation(route)
         && Routable::command(cmd).map_or(true, |name| {
             RoutingInfo::is_key_routing_command(&name)
-                && !(search_coordinator && is_keyless_search_command(&name, cmd))
+                && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
         })
 }
 
