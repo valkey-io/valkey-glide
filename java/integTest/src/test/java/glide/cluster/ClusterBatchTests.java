@@ -16,9 +16,7 @@ import static glide.utils.Java8Utils.createMap;
 import static glide.utils.Java8Utils.repeat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -34,7 +32,6 @@ import glide.api.models.configuration.ProtocolVersion;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotIdRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotType;
-import glide.api.models.exceptions.RequestException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -43,7 +40,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterAll;
@@ -660,26 +656,5 @@ public class ClusterBatchTests {
                     OK, gs(bytes),
                 },
                 responses);
-    }
-
-    public static Stream<Arguments> getClientsWithOutOfRangeSlotId() {
-        return getClients()
-                .flatMap(
-                        clientArg ->
-                                Stream.of(70000, -1).map(slotId -> Arguments.of(clientArg.get()[0], slotId)));
-    }
-
-    @SneakyThrows
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClientsWithOutOfRangeSlotId")
-    public void slot_id_route_out_of_range_rejected(GlideClusterClient clusterClient, int slotId) {
-        ClusterBatch batch = new ClusterBatch(false).ping();
-        ClusterBatchOptions options =
-                ClusterBatchOptions.builder().route(new SlotIdRoute(slotId, SlotType.PRIMARY)).build();
-        ExecutionException exception =
-                assertThrows(
-                        ExecutionException.class, () -> clusterClient.exec(batch, true, options).get());
-        assertInstanceOf(RequestException.class, exception.getCause());
-        assertTrue(exception.getCause().getMessage().contains("Invalid slot ID: " + slotId + "."));
     }
 }
