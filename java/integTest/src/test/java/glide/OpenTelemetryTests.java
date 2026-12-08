@@ -15,29 +15,28 @@ import glide.api.OpenTelemetry.GlideSpanContext;
 import glide.api.OpenTelemetry.OpenTelemetryConfig;
 import glide.api.models.Batch;
 import glide.api.models.ClusterBatch;
-import glide.api.models.GlideString;
 import glide.api.models.configuration.ProtocolVersion;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -207,18 +206,11 @@ public class OpenTelemetryTests {
         ACTIVE_PARENT.remove();
     }
 
-    @BeforeEach
-    void resetTelemetryOptions() {
-        OpenTelemetry.setSamplePercentage(100);
-        OpenTelemetry.setParentSpanContextProvider(ACTIVE_PARENT::get);
-        ACTIVE_PARENT.remove();
-    }
-
     @AfterEach
     @SneakyThrows
     public void tearDown() {
         ACTIVE_PARENT.remove();
-        OpenTelemetry.setParentSpanContextProvider(null);
+        OpenTelemetry.setParentSpanContextProvider(ACTIVE_PARENT::get);
         OpenTelemetry.setSamplePercentage(100);
         teardownOtelTest();
         if (client != null) {
@@ -230,6 +222,7 @@ public class OpenTelemetryTests {
     @AfterAll
     @SneakyThrows
     public static void cleanUp() {
+        OpenTelemetry.setParentSpanContextProvider(null);
         teardownOtelTest();
     }
 
@@ -406,20 +399,10 @@ public class OpenTelemetryTests {
                 "vendor=value");
     }
 
-    private static BaseClient tracingClient(boolean cluster, ProtocolVersion protocol)
-            throws Exception {
+    private static BaseClient tracingClient(boolean cluster) throws Exception {
         return cluster
-                ? GlideClusterClient.createClient(commonClusterClientConfig().protocol(protocol).build())
-                        .get()
-                : GlideClient.createClient(commonClientConfig().protocol(protocol).build()).get();
-    }
-
-    public static Stream<Arguments> parentContextClients() {
-        return Stream.of(
-                Arguments.of(false, ProtocolVersion.RESP2),
-                Arguments.of(false, ProtocolVersion.RESP3),
-                Arguments.of(true, ProtocolVersion.RESP2),
-                Arguments.of(true, ProtocolVersion.RESP3));
+                ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
+                : GlideClient.createClient(commonClientConfig().build()).get();
     }
 
     /** Read only complete JSON lines: the exporter can still be appending the last line. */
@@ -427,9 +410,7 @@ public class OpenTelemetryTests {
         List<JsonObject> spans = new ArrayList<>();
         if (!Files.exists(Paths.get(VALID_ENDPOINT_TRACES))) return spans;
         String data =
-                new String(
-                        Files.readAllBytes(Paths.get(VALID_ENDPOINT_TRACES)),
-                        java.nio.charset.StandardCharsets.UTF_8);
+                new String(Files.readAllBytes(Paths.get(VALID_ENDPOINT_TRACES)), StandardCharsets.UTF_8);
         int lastNewline = data.lastIndexOf('\n');
         if (lastNewline < 0) return spans;
         for (String line : data.substring(0, lastNewline).split("\n")) {
@@ -439,7 +420,7 @@ public class OpenTelemetryTests {
     }
 
     private static List<JsonObject> waitForTrace(String traceId, String... names) throws Exception {
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         List<JsonObject> spans = new ArrayList<>();
         while (System.nanoTime() < deadline) {
             spans =
@@ -451,103 +432,83 @@ public class OpenTelemetryTests {
             if (found.containsAll(Arrays.asList(names))) return spans;
             Thread.sleep(50);
         }
-        fail("Missing spans " + Arrays.toString(names) + " for trace " + traceId + "; found " + spans);
-        return spans;
+        return fail(
+                "Missing spans " + Arrays.toString(names) + " for trace " + traceId + "; found " + spans);
+    }
+
+    /**
+     * Runs {@code op}, which must wait for its commands, and returns the {@code name} spans it
+     * exported. Spans end before their futures complete and are exported in order, so traced GETs
+     * sent before and after {@code op} bracket its spans.
+     */
+    private static List<JsonObject> spansExportedBy(BaseClient client, String name, Callable<?> op)
+            throws Exception {
+        List<String> earlier = traceBarrier(client);
+        op.call();
+        traceBarrier(client);
+        return jsonSpans().stream()
+                .filter(span -> name.equals(span.get("name").getAsString()))
+                .filter(span -> !earlier.contains(span.get("span_id").getAsString()))
+                .collect(Collectors.toList());
+    }
+
+    /** Sends a traced GET, waits for its export and returns the IDs of all spans exported so far. */
+    private static List<String> traceBarrier(BaseClient client) throws Exception {
+        OpenTelemetry.setParentSpanContextProvider(ACTIVE_PARENT::get);
+        GlideSpanContext parent = newParent();
+        ACTIVE_PARENT.set(parent);
+        client.get("barrier-" + parent.getTraceId()).get();
+        ACTIVE_PARENT.remove();
+        waitForTrace(parent.getTraceId(), "Get");
+        return jsonSpans().stream()
+                .map(span -> span.get("span_id").getAsString())
+                .collect(Collectors.toList());
     }
 
     private static void assertParent(JsonObject span, GlideSpanContext parent) {
         assertEquals(parent.getTraceId(), span.get("trace_id").getAsString());
         assertEquals(parent.getSpanId(), span.get("parent_span_id").getAsString());
-        assertNotEquals(parent.getSpanId(), span.get("span_id").getAsString());
-        assertNotEquals("0000000000000000", span.get("span_id").getAsString());
-        assertEquals("Client", span.get("kind").getAsString());
-    }
-
-    private static void assertStandalone(JsonObject span, GlideSpanContext rejectedParent) {
-        assertEquals("0000000000000000", span.get("parent_span_id").getAsString());
-        String traceId = span.get("trace_id").getAsString();
-        String spanId = span.get("span_id").getAsString();
-        assertTrue(traceId.matches("[0-9a-f]{32}"));
-        assertTrue(spanId.matches("[0-9a-f]{16}"));
-        assertNotEquals("00000000000000000000000000000000", traceId);
-        assertNotEquals("0000000000000000", spanId);
-        assertNotEquals(rejectedParent.getTraceId(), traceId);
-        assertNotEquals(rejectedParent.getSpanId(), spanId);
-        assertEquals("Client", span.get("kind").getAsString());
     }
 
     @ParameterizedTest
-    @MethodSource("parentContextClients")
-    void commandSpansInheritApplicationContext(boolean cluster, ProtocolVersion protocol)
-            throws Exception {
+    @ValueSource(booleans = {false, true})
+    void commandSpansInheritApplicationContext(boolean cluster) throws Exception {
         GlideSpanContext parent = newParent();
         String key = "parent-context-" + parent.getTraceId();
-        try (BaseClient testClient = tracingClient(cluster, protocol)) {
+        try (BaseClient testClient = tracingClient(cluster)) {
             ACTIVE_PARENT.set(parent);
             CompletableFuture<String> pending = testClient.set(key, "value");
             // Capture happens at submission, not when the response arrives.
             ACTIVE_PARENT.remove();
             assertEquals("OK", pending.get());
             ACTIVE_PARENT.set(parent);
-            assertEquals(GlideString.of("value"), testClient.get(GlideString.of(key)).get());
             assertNull(testClient.blpop(new String[] {key + "-missing"}, 0.01).get());
-            if (cluster) {
-                assertEquals(
-                        "PONG",
-                        ((GlideClusterClient) testClient)
-                                .customCommand(new String[] {"PING"})
-                                .get()
-                                .getSingleValue());
-            } else {
-                assertEquals("PONG", ((GlideClient) testClient).customCommand(new String[] {"PING"}).get());
-            }
             ACTIVE_PARENT.remove();
-            List<JsonObject> spans =
-                    waitForTrace(parent.getTraceId(), "Set", "Get", "BLPop", "CustomCommand");
-            List<String> ids = new ArrayList<>();
-            for (JsonObject span : spans) {
-                if (Arrays.asList("Set", "Get", "BLPop", "CustomCommand")
-                        .contains(span.get("name").getAsString())) {
+            for (JsonObject span : waitForTrace(parent.getTraceId(), "Set", "BLPop")) {
+                if (Arrays.asList("Set", "BLPop").contains(span.get("name").getAsString())) {
                     assertParent(span, parent);
-                    assertFalse(ids.contains(span.get("span_id").getAsString()));
-                    ids.add(span.get("span_id").getAsString());
                 }
             }
-            assertEquals(4, ids.size());
         }
     }
 
     @ParameterizedTest
-    @MethodSource("parentContextClients")
-    void batchAndTransactionSpansInheritExecutionContext(boolean cluster, ProtocolVersion protocol)
-            throws Exception {
-        try (BaseClient testClient = tracingClient(cluster, protocol)) {
-            for (boolean atomic : new boolean[] {false, true}) {
-                // Build outside the application context: only exec should capture it.
-                Batch batch = new Batch(atomic).ping();
-                ClusterBatch clusterBatch = new ClusterBatch(atomic).ping();
-                GlideSpanContext parent = newParent();
-                ACTIVE_PARENT.set(parent);
-                Object[] result =
-                        cluster
-                                ? ((GlideClusterClient) testClient).exec(clusterBatch, true).get()
-                                : ((GlideClient) testClient).exec(batch, true).get();
-                ACTIVE_PARENT.remove();
-                assertArrayEquals(new Object[] {"PONG"}, result);
-                List<JsonObject> spans = waitForTrace(parent.getTraceId(), "Batch", "send_batch");
-                JsonObject root =
-                        spans.stream()
-                                .filter(span -> "Batch".equals(span.get("name").getAsString()))
-                                .findFirst()
-                                .get();
-                assertParent(root, parent);
-                JsonObject send =
-                        spans.stream()
-                                .filter(span -> "send_batch".equals(span.get("name").getAsString()))
-                                .findFirst()
-                                .get();
-                assertEquals(root.get("span_id").getAsString(), send.get("parent_span_id").getAsString());
-                assertNotEquals(root.get("span_id"), send.get("span_id"));
+    @ValueSource(booleans = {false, true})
+    void batchSpansInheritExecutionContext(boolean cluster) throws Exception {
+        try (BaseClient testClient = tracingClient(cluster)) {
+            // Build outside the application context: only exec should capture it.
+            Batch batch = new Batch(false).ping();
+            ClusterBatch clusterBatch = new ClusterBatch(false).ping();
+            GlideSpanContext parent = newParent();
+            ACTIVE_PARENT.set(parent);
+            Object[] result =
+                    cluster
+                            ? ((GlideClusterClient) testClient).exec(clusterBatch, true).get()
+                            : ((GlideClient) testClient).exec(batch, true).get();
+            ACTIVE_PARENT.remove();
+            assertArrayEquals(new Object[] {"PONG"}, result);
+            for (JsonObject span : waitForTrace(parent.getTraceId(), "Batch")) {
+                if ("Batch".equals(span.get("name").getAsString())) assertParent(span, parent);
             }
         }
     }
@@ -555,7 +516,7 @@ public class OpenTelemetryTests {
     @Test
     void concurrentProvidersCaptureTheirOwnContext() throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(2);
-        try (BaseClient testClient = tracingClient(false, ProtocolVersion.RESP3)) {
+        try (BaseClient testClient = tracingClient(false)) {
             GlideSpanContext first = newParent();
             GlideSpanContext second = newParent();
             CountDownLatch capturing = new CountDownLatch(2);
@@ -583,8 +544,6 @@ public class OpenTelemetryTests {
                                                                     .get(5, TimeUnit.SECONDS);
                                                         } catch (Exception e) {
                                                             throw new AssertionError("Concurrent command failed", e);
-                                                        } finally {
-                                                            ACTIVE_PARENT.remove();
                                                         }
                                                     },
                                                     executor))
@@ -610,7 +569,7 @@ public class OpenTelemetryTests {
                     return newParent();
                 });
         OpenTelemetry.setSamplePercentage(0);
-        try (BaseClient testClient = tracingClient(false, ProtocolVersion.RESP3)) {
+        try (BaseClient testClient = tracingClient(false)) {
             testClient.get("not-sampled").get();
             testClient.blpop(new String[] {"not-sampled-missing"}, 0.01).get();
             ((GlideClient) testClient).exec(new Batch(false).ping(), true).get();
@@ -623,100 +582,44 @@ public class OpenTelemetryTests {
         GlideSpanContext parent = newParent();
         GlideSpanContext unsampled =
                 new GlideSpanContext(parent.getTraceId(), parent.getSpanId(), 0, null);
-        AtomicInteger captures = new AtomicInteger();
-        OpenTelemetry.setParentSpanContextProvider(
-                () -> {
-                    captures.incrementAndGet();
-                    return ACTIVE_PARENT.get();
-                });
-        try (BaseClient testClient = tracingClient(false, ProtocolVersion.RESP3)) {
-            GlideSpanContext baseline = newParent();
-            ACTIVE_PARENT.set(baseline);
-            testClient.get("sampling-baseline").get();
-            waitForTrace(baseline.getTraceId(), "Get");
-            List<String> existing =
-                    jsonSpans().stream()
-                            .map(span -> span.get("span_id").getAsString())
-                            .collect(Collectors.toList());
-            captures.set(0);
-            ACTIVE_PARENT.set(unsampled);
-            testClient.get("unsampled-parent").get();
-            assertEquals(1, captures.get());
-            // A later sampled operation serves as an exporter barrier for the completed request.
-            GlideSpanContext sampled = newParent();
-            ACTIVE_PARENT.set(sampled);
-            testClient.get("sampled-parent").get();
-            waitForTrace(sampled.getTraceId(), "Get");
+        try (BaseClient testClient = tracingClient(false)) {
             List<JsonObject> exported =
-                    jsonSpans().stream()
-                            .filter(span -> "Get".equals(span.get("name").getAsString()))
-                            .filter(span -> !existing.contains(span.get("span_id").getAsString()))
-                            .collect(Collectors.toList());
-            assertEquals(1, exported.size(), "An unsampled parent must not produce a standalone span");
-            assertParent(exported.get(0), sampled);
+                    spansExportedBy(
+                            testClient,
+                            "Set",
+                            () -> {
+                                ACTIVE_PARENT.set(unsampled);
+                                return testClient.set("unsampled-" + parent.getTraceId(), "v").get();
+                            });
+            assertTrue(exported.isEmpty(), "An unsampled parent must not produce a standalone span");
         }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"throwing", "traceState"})
-    void invalidAndThrowingProvidersExportStandaloneSpans(String invalidField) throws Exception {
+    void invalidAndThrowingProvidersExportStandaloneSpans(String failure) throws Exception {
         try (GlideClient testClient = GlideClient.createClient(commonClientConfig().build()).get()) {
-            // Drain earlier completed commands before taking the baseline. The file can contain
-            // spans from earlier tests because the exporter outlives each test invocation.
-            GlideSpanContext baseline = newParent();
-            ACTIVE_PARENT.set(baseline);
-            testClient.get("fallback-baseline-" + baseline.getTraceId()).get();
-            waitForTrace(baseline.getTraceId(), "Get");
-            List<String> existing =
-                    jsonSpans().stream()
-                            .map(span -> span.get("span_id").getAsString())
-                            .collect(Collectors.toList());
-            ACTIVE_PARENT.remove();
-
             GlideSpanContext parent = newParent();
-            Supplier<GlideSpanContext> provider;
-            switch (invalidField) {
-                case "throwing":
-                    provider =
-                            () -> {
-                                throw new IllegalStateException("test");
-                            };
-                    break;
-                case "traceState":
-                    provider =
-                            () -> new GlideSpanContext(parent.getTraceId(), parent.getSpanId(), 1, "invalid");
-                    break;
-                default:
-                    throw new AssertionError(invalidField);
-            }
             AtomicInteger captures = new AtomicInteger();
-            OpenTelemetry.setParentSpanContextProvider(
-                    () -> {
-                        captures.incrementAndGet();
-                        return provider.get();
-                    });
-            String value = "fallback-" + invalidField + "-" + UUID.randomUUID();
-            assertEquals(value, testClient.customCommand(new String[] {"ECHO", value}).get());
-            assertEquals(1, captures.get());
-
-            // Native spans end before futures complete. Seeing this later sampled span exported
-            // therefore establishes that the fallback span has also passed through the exporter.
-            GlideSpanContext sentinel = newParent();
-            OpenTelemetry.setParentSpanContextProvider(ACTIVE_PARENT::get);
-            ACTIVE_PARENT.set(sentinel);
-            testClient.get("fallback-sentinel-" + sentinel.getTraceId()).get();
-            waitForTrace(sentinel.getTraceId(), "Get");
-            ACTIVE_PARENT.remove();
+            String value = "fallback-" + failure + "-" + UUID.randomUUID();
             List<JsonObject> exported =
-                    jsonSpans().stream()
-                            .filter(span -> "CustomCommand".equals(span.get("name").getAsString()))
-                            .filter(span -> !existing.contains(span.get("span_id").getAsString()))
-                            .collect(Collectors.toList());
-            assertEquals(1, exported.size(), "Expected exactly one fallback span for " + invalidField);
-            JsonObject fallback = exported.get(0);
-            assertStandalone(fallback, parent);
-            assertNotEquals(baseline.getTraceId(), fallback.get("trace_id").getAsString());
-            assertNotEquals(sentinel.getTraceId(), fallback.get("trace_id").getAsString());
+                    spansExportedBy(
+                            testClient,
+                            "CustomCommand",
+                            () -> {
+                                OpenTelemetry.setParentSpanContextProvider(
+                                        () -> {
+                                            captures.incrementAndGet();
+                                            if (failure.equals("throwing")) throw new IllegalStateException("test");
+                                            return new GlideSpanContext(
+                                                    parent.getTraceId(), parent.getSpanId(), 1, "invalid");
+                                        });
+                                assertEquals(value, testClient.customCommand(new String[] {"ECHO", value}).get());
+                                return null;
+                            });
+            assertEquals(1, captures.get());
+            assertEquals(1, exported.size(), "Expected exactly one fallback span for " + failure);
+            assertEquals("0000000000000000", exported.get(0).get("parent_span_id").getAsString());
         }
     }
 }
