@@ -8,7 +8,7 @@ import lombok.NonNull;
 
 /**
  * Represents the address of a node in the cluster or in standalone installation: a host and port,
- * or a Unix domain socket.
+ * or a Unix domain socket (standalone clients only).
  *
  * @example
  *     <pre>{@code
