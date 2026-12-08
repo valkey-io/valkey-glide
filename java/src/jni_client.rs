@@ -83,11 +83,8 @@ static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 // NOTE: minimum 2 worker threads required for MultiplexedConnection (scope feature).
 // The connection's internal reader task must run concurrently with command sends.
 const DEFAULT_RUNTIME_WORKER_THREADS: usize = 1;
-/// Upper bound on an explicit `GLIDE_TOKIO_WORKER_THREADS` override. A wrong value
-/// must degrade to a bounded runtime, not an overflow: tokio's multi-thread build
-/// computes `max_blocking_threads + worker_threads` and sizes its worker vector by
-/// the count, both of which fail for very large values. Mirrors the sibling
-/// `GLIDE_SOCKET_LISTENER_WORKERS` cap (`glide-core/src/worker_pool.rs`).
+/// Upper bound on an explicit override, so a wrong value cannot overflow
+/// `worker_threads * 2` or tokio's thread sizing.
 const MAX_RUNTIME_WORKER_THREADS: usize = 64;
 const DEFAULT_CALLBACK_WORKER_THREADS: usize = 2;
 
@@ -134,11 +131,9 @@ fn take_timed_out_callback(callback_id: jlong) -> bool {
     registry.remove(&callback_id).is_some()
 }
 
-/// Resolve the shared runtime's worker count from `GLIDE_TOKIO_WORKER_THREADS`.
-/// An unparsable or absent value falls back to the default; `0` is raised to `1`
-/// because tokio's multi-thread builder fails on `worker_threads(0)`; an explicit
-/// value is honored up to [`MAX_RUNTIME_WORKER_THREADS`] and capped beyond it so a
-/// wrong value degrades to a bounded runtime instead of an overflow inside tokio.
+/// Parses a `GLIDE_TOKIO_WORKER_THREADS` value. Unset or unparsable gives the default, and the
+/// result is clamped to `1..=MAX_RUNTIME_WORKER_THREADS`, because tokio panics on
+/// `worker_threads(0)`, which aborts the JVM.
 fn resolve_worker_threads(env_value: Option<&str>) -> usize {
     env_value
         .and_then(|s| s.parse::<usize>().ok())
@@ -1124,7 +1119,6 @@ mod tests {
 
     #[test]
     fn worker_threads_zero_is_raised_to_one() {
-        // tokio panics on worker_threads(0), which aborts the JVM.
         assert_eq!(resolve_worker_threads(Some("0")), 1);
     }
 
