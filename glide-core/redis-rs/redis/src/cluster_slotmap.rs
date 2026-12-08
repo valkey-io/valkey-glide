@@ -1038,6 +1038,18 @@ mod tests_cluster_slotmap {
     }
 
     #[test]
+    fn test_slot_map_replica_required_stays_on_primary_for_always_from_primary() {
+        let slot_map = get_slot_map(ReadFromReplicaStrategy::AlwaysFromPrimary);
+        let route = Route::new(2001, SlotAddr::ReplicaRequired);
+        for _ in 0..4 {
+            assert_eq!(
+                slot_map.slot_addr_for_route(&route).unwrap(),
+                Arc::new("node3:6379".to_string())
+            );
+        }
+    }
+
+    #[test]
     fn test_get_slots_of_node() {
         let slot_map = get_slot_map(ReadFromReplicaStrategy::AlwaysFromPrimary);
         assert_eq!(
