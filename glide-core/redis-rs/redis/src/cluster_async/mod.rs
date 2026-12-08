@@ -151,7 +151,7 @@ fn no_fan_out_connections_error() -> RedisError {
 
 /// Rejects a route to a slot outside `0..SLOT_SIZE` before anything is sent: no node
 /// owns such a slot, so the request would otherwise go to an arbitrary node or retry
-/// until it times out.
+/// until it times out or runs out of retries.
 fn reject_out_of_range_slot(route: &SingleNodeRoutingInfo) -> RedisResult<()> {
     match route {
         SingleNodeRoutingInfo::SpecificNode(route)
