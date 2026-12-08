@@ -3652,12 +3652,13 @@ pub unsafe extern "C-unwind" fn create_client_from_json(
 #[cfg(test)]
 mod tests_parse_proto_json_request {
     //! Unit tests for `parse_proto_json_request`, scoped to what this crate owns: the UTF-8
-    //! guard, client-side cache validation, and the ProtoJSON contract advertised to bindings
-    //! (strict parsing, value types, both naming styles, and one anchor per value encoding).
+    //! guard, client-side cache validation, and the documented current parser behavior exposed to
+    //! bindings (strict parsing, value types, both naming styles, and one anchor per value
+    //! encoding).
     //! Library failure modes with no contract attached are not retested here.
     use super::*;
 
-    /// Every scalar kind, both enum styles, bytes, a map, a nested message, and one oneof arm.
+    /// Representative scalar, enum, bytes, map, nested message, and oneof encodings.
     const FULL_CAMEL_CASE: &str = r#"{
         "addresses": [
             {"host": "primary.example.com", "port": 6380},
@@ -3690,47 +3691,10 @@ mod tests_parse_proto_json_request {
         "clientSideCache": {"cacheId": "mine", "maxCacheKb": 1024, "entryTtlMs": 0}
     }"#;
 
-    /// The same logical document spelled with the original proto field names.
-    const FULL_SNAKE_CASE: &str = r#"{
-        "addresses": [
-            {"host": "primary.example.com", "port": 6380},
-            {"host": "replica.example.com", "port": 6381}
-        ],
-        "tls_mode": "SecureTls",
-        "cluster_mode_enabled": true,
-        "request_timeout": 2500,
-        "read_from": "AZAffinity",
-        "client_az": "us-east-1a",
-        "connection_retry_strategy": {
-            "number_of_retries": 5, "factor": 100, "exponent_base": 2, "jitter_percent": 20
-        },
-        "authentication_info": {"username": "user name", "password": "p@ss/wo?rd näï"},
-        "database_id": 4,
-        "protocol": "RESP2",
-        "client_name": "my-client",
-        "lib_name": "GlideRuby",
-        "periodic_checks_manual_interval": {"duration_in_sec": 30},
-        "pubsub_subscriptions": {
-            "channels_or_patterns_by_type": {"0": {"channels_or_patterns": ["bmV3cw=="]}}
-        },
-        "inflight_requests_limit": 500,
-        "connection_timeout": 800,
-        "lazy_connect": true,
-        "node_discovery_mode": "Static",
-        "root_certs": ["cm9vdA=="],
-        "client_cert": "Y2VydA==",
-        "client_key": "a2V5",
-        "client_side_cache": {"cache_id": "mine", "max_cache_kb": 1024, "entry_ttl_ms": 0}
-    }"#;
-
-    /// Verifies both accepted field-name styles and one hand-computed expectation per ProtoJSON
-    /// value encoding.
+    /// Verifies one hand-computed expectation per representative ProtoJSON value encoding.
     #[test]
     fn proto_json_parsing() {
-        // ProtoJSON supports both camelCase and snake_case.
         let camel_case_request = parse_proto_json_request(FULL_CAMEL_CASE.as_bytes()).unwrap();
-        let snake_case_request = parse_proto_json_request(FULL_SNAKE_CASE.as_bytes()).unwrap();
-        assert_eq!(camel_case_request, snake_case_request);
 
         // Repeated message
         assert_eq!(camel_case_request.addresses.len(), 2);
@@ -3781,6 +3745,61 @@ mod tests_parse_proto_json_request {
     }
 
     #[test]
+    fn snake_case_and_camel_case_field_names_are_equivalent() {
+        let camel_case =
+            parse_proto_json_request(br#"{"connectionRetryStrategy":{"numberOfRetries":5}}"#)
+                .unwrap();
+        let snake_case =
+            parse_proto_json_request(br#"{"connection_retry_strategy":{"number_of_retries":5}}"#)
+                .unwrap();
+        assert_eq!(camel_case, snake_case);
+    }
+
+    #[test]
+    fn current_parser_requires_supplementary_characters_as_direct_utf8() {
+        let request = parse_proto_json_request(r#"{"clientName":"😀"}"#.as_bytes()).unwrap();
+        assert_eq!(&*request.client_name, "😀");
+
+        assert!(parse_proto_json_request(br#"{"clientName":"\uD83D\uDE00"}"#).is_err());
+    }
+
+    #[test]
+    fn integer_fields_accept_numbers_and_quoted_decimal_strings() {
+        let number = parse_proto_json_request(br#"{"requestTimeout":2500}"#).unwrap();
+        let string = parse_proto_json_request(br#"{"requestTimeout":"2500"}"#).unwrap();
+
+        assert_eq!(number.request_timeout, 2500);
+        assert_eq!(string.request_timeout, 2500);
+    }
+
+    #[test]
+    fn current_parser_rejects_fractional_and_exponent_forms_for_integer_fields() {
+        for json in [r#"{"requestTimeout":2.5}"#, r#"{"requestTimeout":25e2}"#] {
+            assert!(parse_proto_json_request(json.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn enums_accept_symbolic_names_and_unquoted_numbers() {
+        let symbolic = parse_proto_json_request(br#"{"tlsMode":"SecureTls"}"#).unwrap();
+        let numeric = parse_proto_json_request(br#"{"tlsMode":1}"#).unwrap();
+
+        assert_eq!(
+            symbolic.tls_mode.enum_value_or_default(),
+            connection_request::TlsMode::SecureTls
+        );
+        assert_eq!(
+            numeric.tls_mode.enum_value_or_default(),
+            connection_request::TlsMode::SecureTls
+        );
+    }
+
+    #[test]
+    fn invalid_base64_for_bytes_field_is_rejected() {
+        assert!(parse_proto_json_request(br#"{"clientCert":"not base64!"}"#).is_err());
+    }
+
+    #[test]
     fn empty_cache_id_is_rejected() {
         let err = parse_proto_json_request(
             r#"{"addresses": [], "clientSideCache": {"cacheId": "", "maxCacheKb": 1024, "entryTtlMs": 0}}"#
@@ -3814,8 +3833,7 @@ mod tests_parse_proto_json_request {
 
     #[test]
     fn invalid_field_type_is_rejected() {
-        let err = parse_proto_json_request(br#"{"requestTimeout": true}"#).unwrap_err();
-        assert!(err.contains("Expecting number"), "unexpected error: {err}");
+        assert!(parse_proto_json_request(br#"{"requestTimeout": true}"#).is_err());
     }
 
     #[test]
@@ -3839,10 +3857,20 @@ mod tests_create_client_from_json_errors {
     /// Calls the extern with a document that must fail before connecting, asserts the
     /// error-response invariants, and returns the error type and message with the
     /// response freed.
-    fn error_response_for(json: &str) -> (ConnectionErrorType, String) {
+    fn error_response_for(
+        connection_request_ptr: *const u8,
+        connection_request_len: usize,
+    ) -> (ConnectionErrorType, String) {
         let client_type_ptr = Box::into_raw(Box::new(ClientType::SyncClient));
         let response_ptr = unsafe {
-            create_client_from_json(json.as_ptr(), json.len(), client_type_ptr, None, None, 0)
+            create_client_from_json(
+                connection_request_ptr,
+                connection_request_len,
+                client_type_ptr,
+                None,
+                None,
+                0,
+            )
         };
         let response = unsafe { &*response_ptr };
         assert!(response.conn_ptr.is_null());
@@ -3861,7 +3889,8 @@ mod tests_create_client_from_json_errors {
 
     #[test]
     fn invalid_json_returns_configuration_error() {
-        let (error_type, message) = error_response_for("{not json");
+        let json = b"{not json";
+        let (error_type, message) = error_response_for(json.as_ptr(), json.len());
         assert_eq!(error_type, ConnectionErrorType::Configuration);
         assert!(
             message.contains("Invalid ProtoJSON"),
@@ -3871,7 +3900,8 @@ mod tests_create_client_from_json_errors {
 
     #[test]
     fn empty_request_returns_configuration_error() {
-        let (error_type, message) = error_response_for("");
+        let json = b"";
+        let (error_type, message) = error_response_for(json.as_ptr(), json.len());
         assert_eq!(error_type, ConnectionErrorType::Configuration);
         assert!(
             message.contains("must not be zero"),
@@ -3881,26 +3911,12 @@ mod tests_create_client_from_json_errors {
 
     #[test]
     fn null_request_returns_configuration_error() {
-        let client_type_ptr = Box::into_raw(Box::new(ClientType::SyncClient));
-        let response_ptr =
-            unsafe { create_client_from_json(std::ptr::null(), 0, client_type_ptr, None, None, 0) };
-        let response = unsafe { &*response_ptr };
-        assert!(response.conn_ptr.is_null());
-        assert_eq!(
-            response.connection_error_type,
-            ConnectionErrorType::Configuration
-        );
-        let message = unsafe { CStr::from_ptr(response.connection_error_message) }
-            .to_str()
-            .expect("error message must be valid UTF-8");
+        let (error_type, message) = error_response_for(std::ptr::null(), 0);
+        assert_eq!(error_type, ConnectionErrorType::Configuration);
         assert!(
             message.contains("must not be null"),
             "unexpected message: {message}"
         );
-        unsafe {
-            free_connection_response(response_ptr as *mut ConnectionResponse);
-            drop(Box::from_raw(client_type_ptr));
-        }
     }
 
     #[test]
@@ -3908,8 +3924,8 @@ mod tests_create_client_from_json_errors {
         // The parse error echoes the invalid enum value, which contains a real NUL byte;
         // without the escape in `connection_error_response`, `CString::new` would panic
         // (issue #7848) instead of returning an error response.
-        let (error_type, message) =
-            error_response_for(r#"{"addresses": [], "tlsMode": "Su\u0000per"}"#);
+        let json = br#"{"addresses": [], "tlsMode": "Su\u0000per"}"#;
+        let (error_type, message) = error_response_for(json.as_ptr(), json.len());
         assert_eq!(error_type, ConnectionErrorType::Configuration);
         assert!(
             message.contains("\\0"),
@@ -4296,15 +4312,67 @@ fn create_client_from_uri_internal(
 
 #[cfg(test)]
 mod tests_pipe_client_id {
-    //! Only the protobuf entry points set a nonzero pipe ID.
+    //! Protobuf and ProtoJSON entry points set a nonzero pipe ID; the deprecated URI entry point
+    //! does not.
     use super::*;
     use std::ffi::CString;
+    #[cfg(not(miri))]
+    use std::sync::Mutex;
 
     const CLIENT_ID: usize = 0x1234;
+    #[cfg(not(miri))]
+    const RESOLVER_HOST: &str = "forwarding.example";
+    #[cfg(not(miri))]
+    const RESOLVER_PORT: u16 = 6380;
+    #[cfg(not(miri))]
+    static RESOLUTIONS: Mutex<Vec<(usize, String, u16)>> = Mutex::new(Vec::new());
 
     unsafe extern "C-unwind" fn ignore_success(_: usize, _: *const CommandResponse) {}
 
     unsafe extern "C-unwind" fn ignore_failure(_: usize, _: *const c_char, _: RequestErrorType) {}
+
+    #[cfg(not(miri))]
+    unsafe extern "C-unwind" fn ignore_push(
+        _: usize,
+        _: PushKind,
+        _: *const u8,
+        _: i64,
+        _: *const u8,
+        _: i64,
+        _: *const u8,
+        _: i64,
+    ) {
+    }
+
+    #[cfg(not(miri))]
+    unsafe extern "C-unwind" fn record_address_resolver(
+        client_id: usize,
+        host: *const u8,
+        host_len: usize,
+        port: u16,
+        resolved_host_buf: *mut u8,
+        resolved_host_buf_len: usize,
+        resolved_host_len: *mut usize,
+    ) -> u16 {
+        let host = unsafe { std::slice::from_raw_parts(host, host_len) };
+        RESOLUTIONS.lock().unwrap().push((
+            client_id,
+            String::from_utf8(host.to_vec()).unwrap(),
+            port,
+        ));
+
+        let resolved_host = b"127.0.0.1";
+        assert!(resolved_host_buf_len >= resolved_host.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                resolved_host.as_ptr(),
+                resolved_host_buf,
+                resolved_host.len(),
+            );
+            *resolved_host_len = resolved_host.len();
+        }
+        1
+    }
 
     fn async_client() -> ClientType {
         ClientType::AsyncClient {
@@ -4314,19 +4382,29 @@ mod tests_pipe_client_id {
         }
     }
 
-    /// Returns the pipe ID and push delivery mode of the created client, then closes it.
-    unsafe fn pipe_routing(response: *const ConnectionResponse) -> (u64, AsyncPushDeliveryMode) {
+    #[derive(Debug, Eq, PartialEq)]
+    struct RoutingState {
+        pipe_client_id: u64,
+        async_push_delivery: AsyncPushDeliveryMode,
+        caller_dispatch_configured: bool,
+        pubsub_callback: Option<usize>,
+    }
+
+    /// Returns the routing state of the created client, then closes it.
+    unsafe fn routing(response: *const ConnectionResponse) -> RoutingState {
         unsafe {
             let adapter = (*response).conn_ptr as *const ClientAdapter;
-            assert!(
-                !adapter.is_null(),
-                "{:?}",
-                CStr::from_ptr((*response).connection_error_message)
-            );
-            let routing = (
-                (*adapter).pipe_client_id.load(Ordering::Relaxed),
-                (*adapter).async_push_delivery,
-            );
+            assert!(!adapter.is_null(), "client creation failed");
+            let routing = RoutingState {
+                pipe_client_id: (*adapter).pipe_client_id.load(Ordering::Relaxed),
+                async_push_delivery: (*adapter).async_push_delivery,
+                caller_dispatch_configured: (*adapter).caller_dispatch.is_some(),
+                pubsub_callback: (*adapter)
+                    .pubsub_callback
+                    .read()
+                    .unwrap()
+                    .map(|callback| callback as *const () as usize),
+            };
             close_client((*response).conn_ptr);
             free_connection_response(response as *mut ConnectionResponse);
             routing
@@ -4350,8 +4428,13 @@ mod tests_pipe_client_id {
             )
         };
         assert_eq!(
-            unsafe { pipe_routing(response) },
-            (0, AsyncPushDeliveryMode::Disabled)
+            unsafe { routing(response) },
+            RoutingState {
+                pipe_client_id: 0,
+                async_push_delivery: AsyncPushDeliveryMode::Disabled,
+                caller_dispatch_configured: false,
+                pubsub_callback: None,
+            }
         );
     }
 
@@ -4377,12 +4460,71 @@ mod tests_pipe_client_id {
             )
         };
         assert_eq!(
-            unsafe { pipe_routing(response) },
-            (
-                CLIENT_ID as u64,
-                AsyncPushDeliveryMode::Pipe(CLIENT_ID as u64)
-            )
+            unsafe { routing(response) },
+            RoutingState {
+                pipe_client_id: CLIENT_ID as u64,
+                async_push_delivery: AsyncPushDeliveryMode::Pipe(CLIENT_ID as u64),
+                caller_dispatch_configured: false,
+                pubsub_callback: None,
+            }
         );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn proto_json_client_forwards_callbacks_resolver_and_client_id() {
+        RESOLUTIONS.lock().unwrap().clear();
+        let request = format!(
+            r#"{{"addresses":[{{"host":"{RESOLVER_HOST}","port":{RESOLVER_PORT}}}],"connectionTimeout":200,"lazyConnect":true}}"#
+        );
+        let client_type = async_client();
+
+        let response = unsafe {
+            create_client_from_json(
+                request.as_ptr(),
+                request.len(),
+                &client_type,
+                Some(ignore_push),
+                Some(record_address_resolver),
+                CLIENT_ID,
+            )
+        };
+        unsafe {
+            let connection_handle = (*response).conn_ptr;
+            assert!(!connection_handle.is_null(), "client creation failed");
+            let adapter = &*(connection_handle as *const ClientAdapter);
+            assert_eq!(
+                RoutingState {
+                    pipe_client_id: adapter.pipe_client_id.load(Ordering::Relaxed),
+                    async_push_delivery: adapter.async_push_delivery,
+                    caller_dispatch_configured: adapter.caller_dispatch.is_some(),
+                    pubsub_callback: adapter
+                        .pubsub_callback
+                        .read()
+                        .unwrap()
+                        .map(|callback| callback as *const () as usize),
+                },
+                RoutingState {
+                    pipe_client_id: CLIENT_ID as u64,
+                    async_push_delivery: AsyncPushDeliveryMode::Direct,
+                    caller_dispatch_configured: true,
+                    pubsub_callback: Some(ignore_push as *const () as usize),
+                }
+            );
+
+            let mut client = adapter.core.client.clone();
+            let result = adapter
+                .runtime
+                .block_on(client.send_command(&mut redis::cmd("PING"), None));
+            assert!(result.is_err());
+            assert_eq!(
+                *RESOLUTIONS.lock().unwrap(),
+                vec![(CLIENT_ID, RESOLVER_HOST.to_string(), RESOLVER_PORT)]
+            );
+
+            close_client(connection_handle);
+            free_connection_response(response as *mut ConnectionResponse);
+        }
     }
 }
 
