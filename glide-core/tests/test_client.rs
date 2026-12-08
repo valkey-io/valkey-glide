@@ -3209,7 +3209,7 @@ pub(crate) mod shared_client_tests {
                     };
 
                     assert!(
-                        result.iter().all(|r| matches!(r, Value::ServerError(e) if e.err_code() == "FatalReceiveError")
+                        result.iter().all(|r| matches!(r, Value::ServerError(e) if redis::RedisError::from(e.clone()).kind() == redis::ErrorKind::FatalReceiveError)
                             ),
                         "Not all responses are ServerError: {result:?}"
                     );
