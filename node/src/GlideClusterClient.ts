@@ -1035,8 +1035,9 @@ export class GlideClusterClient extends BaseClient {
      *   which are sent to multiple nodes by default. Set `route` to `"allNodes"` or `"allPrimaries"` to get a `Record`.
      * - The keys of a returned `Record`, including nested ones, are always strings. With {@link Decoder.Bytes} only the values are
      *   returned as `Buffer`s, and keys which are not valid UTF-8 are not preserved. For commands which return maps with binary keys,
-     *   use the typed command, such as {@link pubsubNumSub}, or a single-node `route` to get a {@link GlideRecord} with `Buffer` keys.
-     *   If replies from several nodes are needed, call each node separately with a `routeByAddress` route.
+     *   use the typed command if it preserves them, such as {@link pubsubNumSub}. Otherwise, use a single-node `route`, which returns
+     *   a {@link GlideRecord} with `Buffer` keys. If replies from several nodes are needed, call each node separately with a
+     *   `routeByAddress` route.
      *
      * @example
      * ```typescript
