@@ -959,8 +959,10 @@ mod tests {
         }
 
         assert_eq!(next_slot(&scanned_slots_map, 0), 5461);
-        // The skip loop searches from the slot it just marked.
-        assert_eq!(next_slot(&scanned_slots_map, 5460), 5461);
+        // The skip loop searches from each slot it marks.
+        for from in 5440..=5460 {
+            assert_eq!(next_slot(&scanned_slots_map, from), 5461, "from {from}");
+        }
 
         // Slot 5440 is the only unscanned slot in its word, and it is the word's bit 0.
         let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
