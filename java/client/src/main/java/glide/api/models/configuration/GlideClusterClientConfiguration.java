@@ -53,11 +53,12 @@ public class GlideClusterClientConfiguration extends BaseClientConfiguration {
     private final Integer recoveryRequestsQueueSize;
 
     /**
-     * Routes {@code FT.SEARCH} and {@code FT.AGGREGATE} to a random slot instead of the slot owned by
-     * the index, spreading queries across the shards of a cluster.
+     * Routes {@code FT.SEARCH}, {@code FT.AGGREGATE} and {@code FT.PROFILE} to a random slot instead
+     * of the slot owned by the index, spreading queries across the shards of a cluster.
      *
-     * <p>When {@code true}, these commands, without {@code WITHCURSOR}, are routed to a random slot.
-     * Only the slot changes; the configured {@code readFrom} still picks the node within that shard.
+     * <p>When {@code true}, these commands, without {@code WITHCURSOR} or {@code LOCALONLY}, are
+     * routed to a random slot. Only the slot changes; the configured {@code readFrom} still picks the
+     * node within that shard.
      *
      * <p>Requires the valkey-search coordinator (the module loaded with {@code --use-coordinator}) to
      * be running on every shard. Without it, queries fail with an {@code Index not found} error on
