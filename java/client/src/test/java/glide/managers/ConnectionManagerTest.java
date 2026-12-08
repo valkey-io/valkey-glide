@@ -741,10 +741,11 @@ public class ConnectionManagerTest {
                                 .build(),
                         "TLS is not supported over Unix domain sockets"),
                 Arguments.of(
-                        "mixed with TCP",
+                        "mixed with TCP, checked before DISCOVER_ALL",
                         GlideClientConfiguration.builder()
                                 .address(socketAddress())
                                 .address(NodeAddress.builder().build())
+                                .nodeDiscoveryMode(NodeDiscoveryMode.DISCOVER_ALL)
                                 .build(),
                         "Unix domain socket addresses cannot be combined with TCP addresses"),
                 Arguments.of(
@@ -757,15 +758,18 @@ public class ConnectionManagerTest {
                                 .build(),
                         "Unix domain socket path \"valkey.sock\" must be absolute"),
                 Arguments.of(
-                        "DISCOVER_ALL",
+                        "DISCOVER_ALL, checked before a relative path",
                         GlideClientConfiguration.builder()
-                                .address(socketAddress())
+                                .address(NodeAddress.builder().unixSocketPath("valkey.sock").build())
                                 .nodeDiscoveryMode(NodeDiscoveryMode.DISCOVER_ALL)
                                 .build(),
                         "DiscoverAll node discovery is not supported with Unix domain socket addresses"),
                 Arguments.of(
-                        "cluster mode",
-                        GlideClusterClientConfiguration.builder().address(socketAddress()).build(),
+                        "cluster mode, checked before mixed with TCP",
+                        GlideClusterClientConfiguration.builder()
+                                .address(socketAddress())
+                                .address(NodeAddress.builder().build())
+                                .build(),
                         "Unix domain socket addresses are not supported in cluster mode"));
     }
 
