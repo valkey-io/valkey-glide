@@ -766,8 +766,8 @@ public class ConnectionManagerTest {
                 Arguments.of(
                         "cluster mode, checked before mixed with TCP",
                         GlideClusterClientConfiguration.builder()
-                                .address(socketAddress())
                                 .address(NodeAddress.builder().build())
+                                .address(socketAddress())
                                 .build(),
                         "Unix domain socket addresses are not supported in cluster mode"));
     }
