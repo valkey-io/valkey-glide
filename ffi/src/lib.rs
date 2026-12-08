@@ -3185,8 +3185,8 @@ fn create_client_internal(
         ClientType::AsyncClient { .. } => {
             // Async clients need a background worker thread to drive the reactor
             // since the calling thread is owned by the foreign language's event loop.
-            // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads
-            // (default 1). More workers can help concurrent large-response workloads.
+            // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads.
+            // More workers can help concurrent large-response workloads.
             let worker_threads = glide_core::worker_pool::tokio_worker_threads();
             worker_runtime("Valkey-GLIDE thread", Some(worker_threads)).map_err(|err| {
                 let redis_error: redis::RedisError = err.into();
