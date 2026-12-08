@@ -804,6 +804,7 @@ export function isGlideRecord(obj?: unknown): boolean {
         Array.isArray(obj) &&
         obj.length > 0 &&
         typeof obj[0] === "object" &&
+        obj[0] !== null &&
         "key" in obj[0] &&
         "value" in obj[0]
     );
