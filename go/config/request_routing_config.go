@@ -80,7 +80,7 @@ type SlotIdRoute struct {
 
 // - slotType: Defines type of the node being addressed.
 // - slotId: Slot number. There are 16384 slots in a Valkey cluster, and each shard manages a slot range. Unless the slot is
-// known, it's better to route using [api.SlotTypePrimary]. A slot ID outside 0 to 16383 makes the request fail with an
+// known, it's better to route using [SlotTypePrimary]. A slot ID outside 0 to 16383 makes the request fail with an
 // error.
 func NewSlotIdRoute(slotType SlotType, slotId int32) *SlotIdRoute {
 	return &SlotIdRoute{SlotType: slotType, SlotID: slotId}
