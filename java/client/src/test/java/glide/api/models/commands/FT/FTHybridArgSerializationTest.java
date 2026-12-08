@@ -38,6 +38,14 @@ public class FTHybridArgSerializationTest {
                 FTHybridSearchArm.withYieldScoreAs("hello", "ss").toArgs());
     }
 
+    @Test
+    public void testSearchArm_yieldScoreAsConstructors() {
+        GlideString[] expected =
+                new GlideString[] {gs("SEARCH"), gs("hello"), gs("YIELD_SCORE_AS"), gs("ss")};
+        assertArrayEquals(expected, new FTHybridSearchArm("hello", gs("ss")).toArgs());
+        assertArrayEquals(expected, new FTHybridSearchArm(gs("hello"), gs("ss")).toArgs());
+    }
+
     // ---- FTHybridVsimArm ----
 
     @Test

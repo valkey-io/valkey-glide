@@ -825,7 +825,7 @@ public class FT {
      * @example
      *     <pre>{@code
      * Object[] result = FT.hybrid(client, "idx",
-     *         new FTHybridSearchArm(gs("hello world"), null, gs("ss")),
+     *         new FTHybridSearchArm(gs("hello world"), gs("ss")),
      *         FTHybridVsimArm.builder("vec", "$vec").k(10).yieldScoreAs("vs").build(),
      *         FTHybridOptions.builder()
      *             .params(Map.of("vec", gs(queryVectorBytes)))
@@ -928,7 +928,7 @@ public class FT {
      * @example
      *     <pre>{@code
      * Object[] page = FT.hybridWithCursor(client, "idx",
-     *         new FTHybridSearchArm(gs("hello world"), null, gs("ss")),
+     *         new FTHybridSearchArm(gs("hello world"), gs("ss")),
      *         FTHybridVsimArm.builder("vec", "$vec").k(10).yieldScoreAs("vs").build(),
      *         FTHybridOptions.builder()
      *             .params(Map.of("vec", gs(queryVectorBytes)))
