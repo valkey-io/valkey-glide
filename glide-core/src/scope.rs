@@ -1833,18 +1833,6 @@ pub fn get_parent_client(client_id: u64) -> Option<Client> {
     registry.get(&client_id).map(|e| e.value().clone())
 }
 
-/// The log line for an unresolved scope target, chosen so the log is not flooded.
-///
-/// A waiting acquire re-attempts every few milliseconds until its deadline, so an
-/// outage of a few seconds would otherwise produce hundreds of identical warnings
-/// per caller. The pool remembers the last cause it reported:
-/// a cause of a new kind is a warning, a repeat of the same kind is a debug line,
-/// and the acquire path clears the memory (with one debug line) once resolution
-/// succeeds again. Kind, not value: concurrent acquires for different unmapped
-/// slots (every slot, on a lazily connected cluster client before its first
-/// command) would otherwise flip the record on each retry and warn every time.
-/// Without any of this the borrower only ever sees "pool exhausted" while the
-/// slot stays uncovered.
 /// One debug line per closed idle connection the pool dropped under the lock.
 #[cfg(feature = "proto")]
 fn dropped_closed_logs(pool: &mut ScopePool) -> Vec<DeferredLog> {
@@ -1861,6 +1849,18 @@ fn dropped_closed_logs(pool: &mut ScopePool) -> Vec<DeferredLog> {
         .collect()
 }
 
+/// The log line for an unresolved scope target, chosen so the log is not flooded.
+///
+/// A waiting acquire re-attempts every few milliseconds until its deadline, so an
+/// outage of a few seconds would otherwise produce hundreds of identical warnings
+/// per caller. The pool remembers the last cause it reported:
+/// a cause of a new kind is a warning, a repeat of the same kind is a debug line,
+/// and the acquire path clears the memory (with one debug line) once resolution
+/// succeeds again. Kind, not value: concurrent acquires for different unmapped
+/// slots (every slot, on a lazily connected cluster client before its first
+/// command) would otherwise flip the record on each retry and warn every time.
+/// Without any of this the borrower only ever sees "pool exhausted" while the
+/// slot stays uncovered.
 #[cfg(feature = "proto")]
 fn unresolved_target_log(
     pool: &mut ScopePool,
