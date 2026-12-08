@@ -298,7 +298,7 @@ public class Main {
 
 ### Standalone Valkey over a Unix domain socket:
 
-A standalone client can connect through the server's Unix domain socket (its `unixsocket` setting, as an absolute path) instead of TCP. Unix domain sockets are not available on Windows, and are not supported in cluster mode, with TLS, with `NodeDiscoveryMode.DISCOVER_ALL`, or mixed with TCP addresses.
+A standalone client can connect through the server's Unix domain socket (its `unixsocket` setting, as an absolute path) instead of TCP. Unix domain sockets are not supported on Windows, in cluster mode, with TLS, with `NodeDiscoveryMode.DISCOVER_ALL`, or mixed with TCP addresses.
 
 ```java
 GlideClientConfiguration config =
