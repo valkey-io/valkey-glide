@@ -1021,7 +1021,7 @@ impl RoutingInfo {
             }
 
             // A slot past the last one has no owner: leave it unrouted, like one that does not
-            // parse, so the server reports it.
+            // parse, so the async client sends it to an arbitrary node and the server reports it.
             RouteBy::SecondArgSlot => r
                 .arg_idx(2)
                 .and_then(|arg| std::str::from_utf8(arg).ok())
