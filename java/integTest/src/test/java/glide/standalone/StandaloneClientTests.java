@@ -372,9 +372,8 @@ public class StandaloneClientTests {
         try {
             setNewAclUserPassword(adminClient, username, pwd);
 
-            // Create client with ACL user credentials. Pin the reconnect backoff so the attempt
-            // after the password update lands well inside the 5 s request timeout of the immediate
-            // auth, whatever the library default is.
+            // Create client with ACL user credentials. A short reconnect backoff keeps the
+            // reconnect inside the 5 s request timeout of the immediate auth below.
             GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
