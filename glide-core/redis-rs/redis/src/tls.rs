@@ -1,5 +1,5 @@
 use rustls::RootCertStore;
-use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::pem::{self, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::{Client, ConnectionAddr, ConnectionInfo, ErrorKind, RedisError, RedisResult};
@@ -88,10 +88,17 @@ pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<T
 
         // Parse private key using rustls-pki-types v1.9.0+ API
         let client_key = PrivateKeyDer::from_pem_slice(&client_key).map_err(|e| {
+            // These errors carry the input line, which here holds the key.
+            let detail = match e {
+                pem::Error::MissingSectionEnd { .. } | pem::Error::IllegalSectionStart { .. } => {
+                    "malformed PEM section, check the line breaks".to_string()
+                }
+                other => other.to_string(),
+            };
             RedisError::from((
                 ErrorKind::InvalidClientConfig,
                 "Failed to parse private key",
-                e.to_string(),
+                detail,
             ))
         })?;
 
@@ -243,5 +250,27 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidClientConfig, "{error}");
+    }
+
+    #[test]
+    fn private_key_parse_error_does_not_echo_the_key() {
+        // A key pasted without its line breaks, or with literal `\n`s.
+        for key in [
+            &b"-----BEGIN PRIVATE KEY-----SECRET-----END PRIVATE KEY-----"[..],
+            &b"-----BEGIN PRIVATE KEY-----\\nSECRET\\n-----END PRIVATE KEY-----\\n"[..],
+        ] {
+            let error = retrieve_tls_certificates(TlsCertificates {
+                client_tls: Some(ClientTlsConfig {
+                    client_cert: b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
+                        .to_vec(),
+                    client_key: key.to_vec(),
+                }),
+                root_cert: None,
+            })
+            .unwrap_err();
+            let secret = format!("{:?}", b"SECRET");
+            let secret = secret.trim_matches(['[', ']']);
+            assert!(!error.to_string().contains(secret), "{error}");
+        }
     }
 }
