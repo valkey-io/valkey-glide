@@ -47,7 +47,7 @@ import java.util.regex.Pattern;
  *             </ul>
  *         <li><b>flushIntervalMs</b>: (optional) Interval in milliseconds for flushing data to the
  *             collector. Must be a positive integer. Defaults to 5000ms if not specified.
- *         <li><b>parentSpanContextProvider</b>: (optional) Callback supplying application parent
+ *         <li><b>parentSpanContextProvider</b>: (optional) Callback returning the parent span
  *             context for sampled command and batch spans. See {@link
  *             OpenTelemetryConfig.Builder#parentSpanContextProvider(Supplier)}.
  *       </ul>
@@ -114,7 +114,7 @@ public class OpenTelemetry {
         private final String traceState;
 
         /**
-         * Creates a parent context. GLIDE never takes ownership of, or ends, the application span.
+         * Creates a parent span context.
          *
          * @param traceId Nonzero trace ID as 32 lowercase hexadecimal characters
          * @param spanId Nonzero span ID as 16 lowercase hexadecimal characters
@@ -181,13 +181,11 @@ public class OpenTelemetry {
             private Supplier<GlideSpanContext> parentSpanContextProvider;
 
             /**
-             * Sets the callback used to parent sampled GLIDE command and batch spans. The callback stays
-             * in Java; only its returned context fields cross JNI.
+             * Sets the callback that returns the parent span context for sampled command and batch spans.
              *
-             * <p>Propagation is opt-in. Applications supply their own OpenTelemetry Java API/SDK and
-             * configure it separately from GLIDE's native exporter. With that SDK configured and an
-             * existing GLIDE {@code client}, initialize GLIDE and submit commands inside an application
-             * span's scope:
+             * <p>Applications configure their own OpenTelemetry SDK, separately from GLIDE's exporter.
+             * With that SDK configured and an existing GLIDE {@code client}, the spans of commands sent
+             * inside an application span's scope in this example become children of that span:
              *
              * <pre>{@code
              * OpenTelemetry.init(OpenTelemetry.OpenTelemetryConfig.builder()
@@ -552,8 +550,7 @@ public class OpenTelemetry {
             throw new ConfigurationError(msg);
         }
 
-        // Retain only exporter/sampling settings, not the initialization callback. Otherwise
-        // replacing or clearing the active provider would keep the original callback alive.
+        // The stored config omits the callback so replacing or clearing the provider releases it.
         openTelemetryConfig =
                 OpenTelemetryConfig.builder()
                         .traces(config.getTraces())
@@ -567,24 +564,24 @@ public class OpenTelemetry {
     }
 
     /**
-     * Registers, replaces, or clears the parent context provider without reinitializing telemetry.
+     * Sets, replaces or clears the parent span context provider without reinitializing telemetry.
      *
-     * <p>The provider is process-global and applies to all GLIDE clients until replaced or cleared.
-     * Register it through the initialization config or with this method, before or after {@link
-     * #init(OpenTelemetryConfig)}. A provider in the config replaces any registered one when
-     * initialization succeeds; a config without one keeps it. Replacement or clearing affects
-     * subsequent captures; an already-captured callback may still finish executing.
+     * <p>The provider is process-global and applies to all GLIDE clients. Set it here or in the init
+     * config, before or after {@link #init(OpenTelemetryConfig)}. A successful {@code init} whose
+     * config has a provider replaces the current one; a config without one keeps it. Replacing or
+     * clearing applies to later commands; a command already being submitted may still call the old
+     * provider.
      *
      * <p>The provider runs synchronously on the submitting thread, once per sampled command or batch
-     * (at batch execution, not construction). Keep it lightweight and thread-safe: avoid I/O or
-     * expensive computation. Applications must propagate their own context across executor threads.
-     * Returning null or throwing an exception falls back to a standalone span. Java provider failures
-     * and invalid IDs/flags produce at most one warning per registration; repeated native
-     * context-validation warnings are rate-limited.
+     * (when the batch is executed, not when it is built). Keep it fast and thread-safe, with no I/O.
+     * Applications must carry their own context across executor threads. Returning null, returning an
+     * invalid context or throwing an exception falls back to a standalone span. Each registration
+     * logs at most one warning for a provider exception or invalid IDs or flags. Warnings for a
+     * tracestate the native parser rejects are rate-limited.
      *
-     * <p>The provider is not called when GLIDE's percentage sampling rejects an operation. A sampled
-     * parent does not override that decision. A valid unsampled parent is preserved, allowing the
-     * native OpenTelemetry sampler to honor its sampling flag.
+     * <p>The provider is not called for operations that GLIDE's sample percentage skips, and a
+     * sampled parent does not change that. A valid unsampled parent is still used, so the native
+     * sampler can honor its sampled flag.
      *
      * @param provider Callback returning the active parent context, or null to clear
      */

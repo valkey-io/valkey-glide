@@ -1162,8 +1162,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeak
     .unwrap_or(0)
 }
 
-/// Creates a span parented to an application's serialized context, falling back to a standalone
-/// span when the native OpenTelemetry implementation rejects the context.
+/// Creates a span under the given parent context, or a standalone span if parsing it fails.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeakedOtelSpanWithTraceContextNative<
     'local,

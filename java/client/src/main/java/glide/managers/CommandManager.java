@@ -890,7 +890,7 @@ public class CommandManager {
         }
     }
 
-    /** Capture context on the submitting thread, only for operations selected by GLIDE sampling. */
+    /** Call on the submitting thread so the provider sees the caller's current context. */
     private static long createSpan(String name) {
         if (!OpenTelemetry.shouldSample()) {
             return 0;

@@ -39,8 +39,9 @@ public class OpenTelemetryResolver {
     public static native long createLeakedOtelSpan(String spanName);
 
     /**
-     * Creates a span parented to an application's serialized context. Invalid context falls back to a
-     * standalone span with a warning. Ownership is the same as {@link #createLeakedOtelSpan(String)}.
+     * Creates a span under the given parent span context. A context the native parser rejects falls
+     * back to a standalone span with a rate-limited warning. Ownership is the same as {@link
+     * #createLeakedOtelSpan(String)}.
      *
      * @param spanName The command or batch span name
      * @param traceId Nonzero 32-character lowercase hexadecimal trace ID
@@ -55,6 +56,7 @@ public class OpenTelemetryResolver {
                 spanName, traceId, spanId, traceFlags, traceState);
     }
 
+    // Tests stub the public wrapper; Mockito cannot stub native methods.
     private static native long createLeakedOtelSpanWithTraceContextNative(
             String spanName, String traceId, String spanId, int traceFlags, String traceState);
 
