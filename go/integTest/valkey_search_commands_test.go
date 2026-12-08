@@ -1,5 +1,7 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+//lint:file-ignore SA1019 exercises deprecated search options and commands until their removal
+
 package integTest
 
 import (

@@ -996,7 +996,7 @@ func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *Clu
 	return config
 }
 
-// WithSearchCoordinator configures whether the client routes FT.SEARCH, FT.AGGREGATE and FT.PROFILE (without WITHCURSOR or
+// WithSearchCoordinator configures whether the client routes FT.SEARCH and FT.AGGREGATE (without WITHCURSOR or
 // LOCALONLY) to a random slot instead of the slot of the index name, so queries spread across shards. It changes only the
 // slot; the configured ReadFrom strategy still picks the node within that shard. Defaults to false.
 //

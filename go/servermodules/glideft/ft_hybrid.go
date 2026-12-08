@@ -4,9 +4,7 @@ package glideft
 
 import (
 	"context"
-	"strings"
 
-	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
 
@@ -25,8 +23,8 @@ const ftHybridCommand = "FT.HYBRID"
 //	searchArm - The text/tag/numeric query arm. See [options.FtHybridSearchArm].
 //	vsimArm   - The vector similarity search arm. See [options.FtHybridVsimArm].
 //	opts      - Optional arguments for the FT.HYBRID command, covering COMBINE, LOAD,
-//	            FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, LOCALONLY, TIMEOUT, PARAMS
-//	            and DIALECT. Pass nil to use defaults.
+//	            FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, TIMEOUT and PARAMS.
+//	            Pass nil to use defaults.
 //
 // Return value:
 //
@@ -119,23 +117,11 @@ func buildHybridArgs(
 	args := []string{ftHybridCommand, indexName}
 	args = append(args, searchArm.ToArgs()...)
 
-	generatedParamName := ""
-	generatedParamValue := ""
-	if vsimArm.IsParamReference() {
-		vsimArgs, err := vsimArm.ToArgs("")
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, vsimArgs...)
-	} else {
-		generatedParamName = "$" + strings.ReplaceAll(uuid.New().String(), "-", "")
-		generatedParamValue = string(vsimArm.Vector)
-		vsimArgs, err := vsimArm.ToArgs(generatedParamName)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, vsimArgs...)
+	vsimArgs, err := vsimArm.ToArgs()
+	if err != nil {
+		return nil, err
 	}
+	args = append(args, vsimArgs...)
 
 	if opts != nil && opts.Combine != nil {
 		combineArgs, err := opts.Combine.ToArgs()
@@ -149,11 +135,7 @@ func buildHybridArgs(
 	if tailOpts == nil {
 		tailOpts = &options.FtHybridOptions{}
 	}
-	generatedKeyWithoutDollar := ""
-	if generatedParamName != "" {
-		generatedKeyWithoutDollar = generatedParamName[1:]
-	}
-	tailArgs, err := tailOpts.ToArgs(generatedKeyWithoutDollar, generatedParamValue)
+	tailArgs, err := tailOpts.ToArgs()
 	if err != nil {
 		return nil, err
 	}

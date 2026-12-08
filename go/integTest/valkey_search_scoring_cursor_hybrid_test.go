@@ -96,7 +96,7 @@ func createHybridIndex(ctx context.Context, client *glide.ClusterClient, prefix 
 	return index
 }
 
-func (suite *GlideTestSuite) TestModuleFtSearchWithScoresAndScorer() {
+func (suite *GlideTestSuite) TestModuleFtSearchWithScores() {
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
 	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
@@ -118,7 +118,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithScoresAndScorer() {
 	time.Sleep(time.Second)
 
 	result, err := glideft.ClusterFtSearch(ctx, client, index, "hello",
-		&options.FtSearchOptions{WithScores: true, Scorer: "BM25STD"})
+		&options.FtSearchOptions{WithScores: true})
 	require.NoError(suite.T(), err)
 	assert.EqualValues(suite.T(), 2, result.TotalResults)
 	require.Len(suite.T(), result.Documents, 2)
@@ -148,8 +148,8 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithScoresAndWithSortKeysCombined
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewTextField("title").SetSortable(true),
-			options.NewNumericField("price").SetSortable(true),
+			options.NewTextField("title"),
+			options.NewNumericField("price"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	require.NoError(suite.T(), err)
@@ -282,31 +282,6 @@ func (suite *GlideTestSuite) TestModuleFtSearchPureVectorKnnWithScoresAndKnnAsAl
 	glideft.ClusterFtDropIndex(ctx, client, index)
 }
 
-func (suite *GlideTestSuite) TestModuleFtSearchScorerTfidfRejected() {
-	client := suite.defaultClusterClient()
-	ctx := context.Background()
-	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
-		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
-	}
-
-	prefix := "{ft-scorer-tfidf-" + uuid.New().String() + "}:"
-	index := prefix + "index"
-
-	_, err := glideft.ClusterFtCreate(ctx, client, index,
-		[]options.Field{options.NewTextField("title")},
-		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
-	require.NoError(suite.T(), err)
-	_, err = client.HSet(ctx, prefix+"1", map[string]string{"title": "hello world"})
-	require.NoError(suite.T(), err)
-	time.Sleep(time.Second)
-
-	_, err = glideft.ClusterFtSearch(ctx, client, index, "hello",
-		&options.FtSearchOptions{WithScores: true, Scorer: "TFIDF"})
-	assert.ErrorContains(suite.T(), err, "SCORER")
-
-	glideft.ClusterFtDropIndex(ctx, client, index)
-}
-
 func (suite *GlideTestSuite) TestModuleFtAggregateAddScoresSortableByScore() {
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
@@ -368,7 +343,7 @@ func (suite *GlideTestSuite) TestModuleFtAggregateTypedCursorPagedToExhaustion()
 	index := prefix + "index"
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
-		[]options.Field{options.NewNumericField("n").SetSortable(true)},
+		[]options.Field{options.NewNumericField("n")},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	require.NoError(suite.T(), err)
 	for i := 1; i <= 20; i++ {
@@ -425,7 +400,7 @@ func (suite *GlideTestSuite) TestModuleFtAggregateTypedCursorDelAndErrors() {
 	index := prefix + "index"
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
-		[]options.Field{options.NewNumericField("n").SetSortable(true)},
+		[]options.Field{options.NewNumericField("n")},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	require.NoError(suite.T(), err)
 	for i := 1; i <= 5; i++ {
@@ -469,7 +444,7 @@ func (suite *GlideTestSuite) TestModuleFtCursorAffinityPreferReplicaClient() {
 	index := prefix + "index"
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
-		[]options.Field{options.NewNumericField("n").SetSortable(true)},
+		[]options.Field{options.NewNumericField("n")},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	require.NoError(suite.T(), err)
 	for i := 1; i <= 20; i++ {
@@ -642,8 +617,8 @@ func (suite *GlideTestSuite) TestModuleFtHybridBasicQuery() {
 
 	rows, err := glideft.ClusterFtHybrid(ctx, client, index,
 		options.FtHybridSearchArm{Query: "hello"},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte(packFloat32Vector(1.0, 1.0)), K: intPtr(5)},
-		nil,
+		options.FtHybridVsimArm{Field: "vec", VectorParam: "$vec", K: intPtr(5)},
+		&options.FtHybridOptions{Params: []options.FtAggregateParam{{Key: "vec", Value: packFloat32Vector(1.0, 1.0)}}},
 	)
 	require.NoError(suite.T(), err)
 	assert.Len(suite.T(), rows, 2)
@@ -673,9 +648,10 @@ func (suite *GlideTestSuite) TestModuleFtHybridAggregateClauseFiltersPostFusionR
 
 	rows, err := glideft.ClusterFtHybrid(ctx, client, index,
 		options.FtHybridSearchArm{Query: hybridSearchQuery, YieldScoreAs: hybridSearchAlias},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte(packFloat32Vector(1.0, 1.0)), K: intPtr(5)},
+		options.FtHybridVsimArm{Field: "vec", VectorParam: "$vec", K: intPtr(5)},
 		&options.FtHybridOptions{
 			Clauses: []options.FtAggregateClause{&options.FtAggregateFilter{Expression: "@ss > 0"}},
+			Params:  []options.FtAggregateParam{{Key: "vec", Value: packFloat32Vector(1.0, 1.0)}},
 		},
 	)
 	require.NoError(suite.T(), err)
@@ -707,14 +683,14 @@ func (suite *GlideTestSuite) TestModuleFtHybridCombineMethodsFuseResults() {
 		suite.Run(tc.name, func() {
 			prefix := "{ft-hybrid-combine-" + uuid.New().String() + "}:"
 			index := createHybridIndex(ctx, client, prefix)
+			vec := packFloat32Vector(hybridQueryVector[0], hybridQueryVector[1])
 
 			rows, err := glideft.ClusterFtHybrid(ctx, client, index,
 				options.FtHybridSearchArm{Query: hybridSearchQuery, YieldScoreAs: hybridSearchAlias},
 				options.FtHybridVsimArm{
-					Field: "vec", Vector: []byte(packFloat32Vector(hybridQueryVector[0], hybridQueryVector[1])),
-					K: intPtr(5), YieldScoreAs: hybridVsimAlias,
+					Field: "vec", VectorParam: "$vec", K: intPtr(5), YieldScoreAs: hybridVsimAlias,
 				},
-				&options.FtHybridOptions{Combine: tc.combine},
+				&options.FtHybridOptions{Combine: tc.combine, Params: []options.FtAggregateParam{{Key: "vec", Value: vec}}},
 			)
 			require.NoError(suite.T(), err)
 			require.Len(suite.T(), rows, 2)
@@ -734,7 +710,7 @@ func (suite *GlideTestSuite) TestModuleFtHybridCombineMethodsFuseResults() {
 	}
 }
 
-func (suite *GlideTestSuite) TestModuleFtHybridVectorInlineBytesAndParamReference() {
+func (suite *GlideTestSuite) TestModuleFtHybridVectorParamReference() {
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
 	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
@@ -745,45 +721,24 @@ func (suite *GlideTestSuite) TestModuleFtHybridVectorInlineBytesAndParamReferenc
 	index := createHybridIndex(ctx, client, prefix)
 	vec := packFloat32Vector(hybridQueryVector[0], hybridQueryVector[1])
 
-	inlineRows, err := glideft.ClusterFtHybrid(ctx, client, index,
-		options.FtHybridSearchArm{Query: hybridSearchQuery},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte(vec), K: intPtr(1), YieldScoreAs: hybridVsimAlias},
-		nil,
-	)
-	require.NoError(suite.T(), err)
-
-	paramRows, err := glideft.ClusterFtHybrid(ctx, client, index,
+	rows, err := glideft.ClusterFtHybrid(ctx, client, index,
 		options.FtHybridSearchArm{Query: hybridSearchQuery},
 		options.FtHybridVsimArm{Field: "vec", VectorParam: "$myvec", K: intPtr(1), YieldScoreAs: hybridVsimAlias},
 		&options.FtHybridOptions{Params: []options.FtAggregateParam{{Key: "myvec", Value: vec}}},
 	)
 	require.NoError(suite.T(), err)
+	require.Len(suite.T(), rows, 2)
 
-	require.Len(suite.T(), inlineRows, 2)
-	require.Len(suite.T(), paramRows, 2)
-
-	inlineKeys := map[string]bool{}
-	for _, row := range inlineRows {
-		inlineKeys[fmt.Sprintf("%v", row["__key"])] = true
-	}
-	paramKeys := map[string]bool{}
-	for _, row := range paramRows {
-		paramKeys[fmt.Sprintf("%v", row["__key"])] = true
-	}
-	assert.Equal(suite.T(), inlineKeys, paramKeys)
-
-	for _, rows := range [][]map[string]any{inlineRows, paramRows} {
-		rowsWithVs := 0
-		var vsKey string
-		for _, row := range rows {
-			if _, ok := row[hybridVsimAlias]; ok {
-				rowsWithVs++
-				vsKey = fmt.Sprintf("%v", row["__key"])
-			}
+	rowsWithVs := 0
+	var vsKey string
+	for _, row := range rows {
+		if _, ok := row[hybridVsimAlias]; ok {
+			rowsWithVs++
+			vsKey = fmt.Sprintf("%v", row["__key"])
 		}
-		assert.Equal(suite.T(), 1, rowsWithVs, "k=1 should select exactly one document as the VSIM arm's own KNN match")
-		assert.Equal(suite.T(), prefix+hybridDocVectorWinner, vsKey)
 	}
+	assert.Equal(suite.T(), 1, rowsWithVs, "k=1 should select exactly one document as the VSIM arm's own KNN match")
+	assert.Equal(suite.T(), prefix+hybridDocVectorWinner, vsKey)
 
 	glideft.ClusterFtDropIndex(ctx, client, index)
 }
@@ -805,10 +760,10 @@ func (suite *GlideTestSuite) TestModuleFtHybridVsimFilterWithPolicy() {
 			rows, err := glideft.ClusterFtHybrid(ctx, client, index,
 				options.FtHybridSearchArm{Query: "nonexistentterm12345"},
 				options.FtHybridVsimArm{
-					Field: "vec", Vector: []byte(packFloat32Vector(1.0, 1.0)), K: intPtr(5),
+					Field: "vec", VectorParam: "$vec", K: intPtr(5),
 					Filter: &options.FtHybridVsimFilter{Expression: "@title:hello", Policy: policy},
 				},
-				nil,
+				&options.FtHybridOptions{Params: []options.FtAggregateParam{{Key: "vec", Value: packFloat32Vector(1.0, 1.0)}}},
 			)
 			require.NoError(suite.T(), err)
 			require.Len(suite.T(), rows, 1)
@@ -828,14 +783,20 @@ func (suite *GlideTestSuite) TestModuleFtHybridPerArmAndCombineYieldScoreAsColum
 
 	prefix := "{ft-hybrid-yieldscore-" + uuid.New().String() + "}:"
 	index := createHybridIndex(ctx, client, prefix)
+	vec := packFloat32Vector(hybridQueryVector[0], hybridQueryVector[1])
 
-	rows, err := glideft.ClusterFtHybrid(ctx, client, index,
+	rows, err := glideft.ClusterFtHybrid(
+		ctx,
+		client,
+		index,
 		options.FtHybridSearchArm{Query: hybridSearchQuery, YieldScoreAs: hybridSearchAlias},
 		options.FtHybridVsimArm{
-			Field: "vec", Vector: []byte(packFloat32Vector(hybridQueryVector[0], hybridQueryVector[1])),
-			K: intPtr(5), YieldScoreAs: hybridVsimAlias,
+			Field: "vec", VectorParam: "$vec", K: intPtr(5), YieldScoreAs: hybridVsimAlias,
 		},
-		&options.FtHybridOptions{Combine: &options.FtHybridRrf{YieldScoreAs: "fused"}},
+		&options.FtHybridOptions{
+			Combine: &options.FtHybridRrf{YieldScoreAs: "fused"},
+			Params:  []options.FtAggregateParam{{Key: "vec", Value: vec}},
+		},
 	)
 	require.NoError(suite.T(), err)
 	require.Len(suite.T(), rows, 2)
@@ -871,10 +832,16 @@ func (suite *GlideTestSuite) TestModuleFtHybridWithCursorPreferReplicaClientPage
 	require.NoError(suite.T(), err)
 
 	count := 1
-	rows, cursorID, err := glideft.ClusterFtHybridWithCursor(ctx, preferReplicaClient, index,
+	rows, cursorID, err := glideft.ClusterFtHybridWithCursor(
+		ctx,
+		preferReplicaClient,
+		index,
 		options.FtHybridSearchArm{Query: "*"},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte(packFloat32Vector(1.0, 1.0)), K: intPtr(5)},
-		&options.FtHybridOptions{WithCursor: &options.FtWithCursor{Count: &count}},
+		options.FtHybridVsimArm{Field: "vec", VectorParam: "$vec", K: intPtr(5)},
+		&options.FtHybridOptions{
+			WithCursor: &options.FtWithCursor{Count: &count},
+			Params:     []options.FtAggregateParam{{Key: "vec", Value: packFloat32Vector(1.0, 1.0)}},
+		},
 	)
 	require.NoError(suite.T(), err)
 
@@ -900,27 +867,6 @@ func (suite *GlideTestSuite) TestModuleFtHybridWithCursorPreferReplicaClientPage
 		prefix + hybridDocTextWinner:   true,
 		prefix + hybridDocVectorWinner: true,
 	}, seenKeys, "paging returned the right row COUNT but the wrong SET of keys")
-
-	glideft.ClusterFtDropIndex(ctx, client, index)
-}
-
-func (suite *GlideTestSuite) TestModuleFtHybridLocalOnlyAccepted() {
-	client := suite.defaultClusterClient()
-	ctx := context.Background()
-	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
-		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
-	}
-
-	prefix := "{ft-hybrid-localonly-" + uuid.New().String() + "}:"
-	index := createHybridIndex(ctx, client, prefix)
-
-	rows, err := glideft.ClusterFtHybrid(ctx, client, index,
-		options.FtHybridSearchArm{Query: "hello"},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte(packFloat32Vector(1.0, 1.0)), K: intPtr(5)},
-		&options.FtHybridOptions{LocalOnly: true},
-	)
-	require.NoError(suite.T(), err)
-	assert.Len(suite.T(), rows, 2)
 
 	glideft.ClusterFtDropIndex(ctx, client, index)
 }
@@ -953,8 +899,8 @@ func (suite *GlideTestSuite) TestModuleFtHybridWithoutKUsesEngineDefault() {
 
 	rows, err := glideft.ClusterFtHybrid(ctx, client, index,
 		options.FtHybridSearchArm{Query: "nonexistentterm12345"},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte(packFloat32Vector(1.0, 1.0))},
-		nil,
+		options.FtHybridVsimArm{Field: "vec", VectorParam: "$vec"},
+		&options.FtHybridOptions{Params: []options.FtAggregateParam{{Key: "vec", Value: packFloat32Vector(1.0, 1.0)}}},
 	)
 	require.NoError(suite.T(), err)
 	assert.Len(suite.T(), rows, 10, "the engine's own VSIM default when K is omitted is 10")
