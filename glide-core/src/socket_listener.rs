@@ -1372,12 +1372,18 @@ mod tests {
         for valid_slot in [0, 16383] {
             let mut routes = Routes::new();
             routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
-                slot_id: valid_slot,
+                slot_id: i32::from(valid_slot),
                 slot_type: EnumOrUnknown::new(SlotTypes::Primary),
                 ..Default::default()
             }));
             let res = get_route(Some(Box::new(routes)), None);
-            assert!(res.is_ok(), "slot {valid_slot} should be accepted");
+            assert_eq!(
+                res.expect("slot should be accepted"),
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(valid_slot, SlotAddr::Master))
+                )),
+                "slot {valid_slot}"
+            );
         }
     }
 }
