@@ -35,7 +35,6 @@ Release notes are published on [GitHub Releases](https://github.com/valkey-io/va
 * Go: return OK from FunctionKill and fix the flaky function kill tests ([#7949](https://github.com/valkey-io/valkey-glide/pull/7949))
 * Python: Reduce memory overhead of Trio futures ([#2742](https://github.com/valkey-io/valkey-glide/issues/2742))
 * Go: initialize pubsub handlers before client registration ([#7822](https://github.com/valkey-io/valkey-glide/pull/7822))
-* Core, Go, Java, Node, Python: discard closed scoped connections and say so in the scope error ([#7958](https://github.com/valkey-io/valkey-glide/pull/7958))
 * Core: reject empty commands, including inside batches, so they no longer shift later replies to the wrong request ([#7666](https://github.com/valkey-io/valkey-glide/issues/7666))
 * Core: handle groups named consumers in XINFO STREAM FULL ([#7781](https://github.com/valkey-io/valkey-glide/pull/7781))
 * Core: respect command option boundaries in reply conversion ([#7748](https://github.com/valkey-io/valkey-glide/pull/7748))
