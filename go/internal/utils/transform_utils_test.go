@@ -109,6 +109,8 @@ func TestDurationToSecondsString(t *testing.T) {
 		{1_000_000 * time.Second, "1000000"},
 		{-1_000_000 * time.Second, "-1000000"},
 		{1500 * time.Millisecond, "1.5"},
+		// d.Seconds() rounds this to a whole number, but d is not a whole number of seconds.
+		{16_777_216*time.Second + time.Nanosecond, "1.6777216e+07"},
 	}
 	for _, testCase := range testCases {
 		assert.Equal(t, testCase.expected, DurationToSecondsString(testCase.duration), testCase.duration)
