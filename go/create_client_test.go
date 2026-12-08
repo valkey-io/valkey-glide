@@ -147,8 +147,10 @@ func TestStandaloneEntryPoints_UnixSocketRejectedWithTLS(t *testing.T) {
 }
 
 func TestClusterEntryPoints_UnixSocketRejected(t *testing.T) {
+	// The TCP address also makes the list mixed, so this pins that the cluster check runs first, as in the core.
 	cfg := config.NewClusterClientConfiguration().
-		WithAddress(&config.NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"})
+		WithAddress(&config.NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"}).
+		WithAddress(&config.NodeAddress{Host: "localhost", Port: 6379})
 
 	entryPoints := map[string]func() error{
 		"NewClusterClient":     func() error { _, err := NewClusterClient(cfg); return err },
