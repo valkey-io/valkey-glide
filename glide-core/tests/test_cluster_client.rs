@@ -6,9 +6,8 @@ mod utilities;
 #[cfg(test)]
 mod cluster_client_tests {
     use std::collections::HashMap;
-    #[cfg(unix)]
-    use std::sync::Arc;
-    #[cfg(unix)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use crate::constants::{IP_ADDRESS_V4, IP_ADDRESS_V6};
@@ -20,20 +19,259 @@ mod cluster_client_tests {
         *,
     };
     use glide_core::{
-        client::Client,
+        client::{Client, ConnectionRequest, NodeAddress, PeriodicCheck},
         connection_request::{
             self, ProtocolVersion as GlideProtocolVersion, PubSubChannelsOrPatterns,
             PubSubSubscriptions, ReadFrom,
         },
     };
     use redis::{
-        InfoDict, RedisConnectionInfo, Value,
+        AddressResolver, InfoDict, RedisConnectionInfo, Value,
         cluster_routing::{
             MultipleNodeRoutingInfo, Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr,
         },
     };
     use rstest::rstest;
     use versions::Versioning;
+
+    const SEED_REFRESH_MARKER: &str = "{a}seed-refresh-marker";
+
+    #[derive(Debug)]
+    struct SwitchingSeedResolver {
+        target: Mutex<NodeAddress>,
+        seed_calls: AtomicUsize,
+    }
+
+    impl SwitchingSeedResolver {
+        fn switch_to(&self, seed: &NodeAddress) {
+            *self.target.lock().unwrap() = seed.clone();
+        }
+    }
+
+    impl AddressResolver for SwitchingSeedResolver {
+        fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+            if host == "managed.invalid" {
+                let target = self.target.lock().unwrap();
+                self.seed_calls.fetch_add(1, Ordering::SeqCst);
+                (target.host.clone(), target.port)
+            } else {
+                (host.to_owned(), port)
+            }
+        }
+    }
+
+    async fn seed_refresh_cluster(
+        tls_paths: Option<&TlsFilePaths>,
+        replicas: u16,
+    ) -> (RedisCluster, ConnectionRequest, Client) {
+        let cluster = match tls_paths {
+            Some(paths) => RedisCluster::new_with_tls(3, replicas, Some(paths.clone())),
+            None => RedisCluster::new(false, &None, Some(3), Some(replicas)),
+        };
+        let configuration = TestConfiguration {
+            cluster_mode: ClusterMode::Enabled,
+            use_tls: tls_paths.is_some(),
+            request_timeout: Some(2000),
+            root_certs: tls_paths
+                .map(TlsFilePaths::read_ca_cert_as_bytes)
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let request: ConnectionRequest =
+            create_connection_request(&cluster.get_server_addresses(), &configuration).into();
+        let observer = Client::new(request.clone(), None).await.unwrap();
+        (cluster, request, observer)
+    }
+
+    async fn seed_refresh_client(
+        mut request: ConnectionRequest,
+        refresh_from_seeds: bool,
+    ) -> (Client, Arc<SwitchingSeedResolver>) {
+        let resolver = Arc::new(SwitchingSeedResolver {
+            target: Mutex::new(request.addresses[0].clone()),
+            seed_calls: AtomicUsize::new(0),
+        });
+        // The synthetic seed is deliberately absent from the test certificate's SANs.
+        request.addresses = vec![NodeAddress {
+            host: "managed.invalid".into(),
+            port: 6379,
+            unix_socket_path: None,
+        }];
+        request.address_resolver = Some(resolver.clone());
+        request.refresh_topology_from_initial_nodes = refresh_from_seeds;
+        request.periodic_checks = Some(PeriodicCheck::ManualInterval(Duration::from_millis(100)));
+        (Client::new(request, None).await.unwrap(), resolver)
+    }
+
+    async fn seed_refresh_set(client: &mut Client, key: &str, value: &str) {
+        client
+            .send_command(redis::cmd("SET").arg(key).arg(value), None)
+            .await
+            .unwrap();
+    }
+
+    async fn seed_refresh_get(client: &mut Client, key: &str) -> Value {
+        client
+            .send_command(redis::cmd("GET").arg(key), None)
+            .await
+            .unwrap()
+    }
+
+    async fn wait_for_seed_refresh_marker(client: &mut Client, expected: &str, timeout: Duration) {
+        let expected = Value::BulkString(expected.as_bytes().to_vec().into());
+        tokio::time::timeout(timeout, async {
+            loop {
+                if client
+                    .send_command(redis::cmd("GET").arg(SEED_REFRESH_MARKER), None)
+                    .await
+                    .is_ok_and(|value| value == expected)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the unchanged client must reach the cluster with the expected marker");
+    }
+
+    /// Keep both clusters healthy while switching the original seed A → B → A.
+    /// Six nodes per cluster exercise the agreement threshold with a single seed query.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(Duration::from_secs(120))]
+    fn test_seed_refresh_switches_healthy_clusters(#[values(false, true)] tls: bool) {
+        block_on_all(async {
+            let tempdir = tempfile::tempdir().unwrap();
+            let tls_paths = tls.then(|| build_tls_file_paths(&tempdir));
+            let (_cluster_a, request_a, observer_a) =
+                seed_refresh_cluster(tls_paths.as_ref(), 1).await;
+            let (_cluster_b, request_b, observer_b) =
+                seed_refresh_cluster(tls_paths.as_ref(), 1).await;
+            let mut observers = [observer_a, observer_b];
+            let (mut client, resolver) = seed_refresh_client(request_a.clone(), true).await;
+            seed_refresh_set(&mut observers[0], SEED_REFRESH_MARKER, "A").await;
+            seed_refresh_set(&mut observers[1], SEED_REFRESH_MARKER, "B").await;
+            assert_eq!(
+                seed_refresh_get(&mut client, SEED_REFRESH_MARKER).await,
+                Value::BulkString(b"A".to_vec().into())
+            );
+
+            for (target, request, marker) in [(1, &request_b, "B"), (0, &request_a, "A")] {
+                resolver.switch_to(&request.addresses[0]);
+                // Replacing topology remains subject to the production refresh throttle.
+                wait_for_seed_refresh_marker(&mut client, marker, Duration::from_secs(45)).await;
+                // These hash tags cover all three primary-slot partitions.
+                for tag in ["a", "b", "c"] {
+                    let key = format!("{{{tag}}}seed-refresh-probe-{target}");
+                    seed_refresh_set(&mut client, &key, "probe").await;
+                    assert_eq!(
+                        seed_refresh_get(&mut observers[target], &key).await,
+                        Value::BulkString(b"probe".to_vec().into())
+                    );
+                    assert_eq!(
+                        seed_refresh_get(&mut observers[1 - target], &key).await,
+                        Value::Nil
+                    );
+                }
+            }
+        });
+    }
+
+    /// With periodic seed refresh disabled, complete loss of A still recovers through the seed.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_seed_refresh_recovers_after_outage(#[values(false, true)] tls: bool) {
+        block_on_all(async {
+            let tempdir = tempfile::tempdir().unwrap();
+            let tls_paths = tls.then(|| build_tls_file_paths(&tempdir));
+            let (cluster_a, request_a, mut observer_a) =
+                seed_refresh_cluster(tls_paths.as_ref(), 0).await;
+            let (_cluster_b, request_b, mut observer_b) =
+                seed_refresh_cluster(tls_paths.as_ref(), 0).await;
+            let (mut client, resolver) = seed_refresh_client(request_a.clone(), false).await;
+            seed_refresh_set(&mut observer_a, SEED_REFRESH_MARKER, "A").await;
+            seed_refresh_set(&mut observer_b, SEED_REFRESH_MARKER, "B").await;
+            assert_eq!(
+                seed_refresh_get(&mut client, SEED_REFRESH_MARKER).await,
+                Value::BulkString(b"A".to_vec().into())
+            );
+
+            resolver.switch_to(&request_b.addresses[0]);
+            drop(observer_a);
+            drop(cluster_a);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                for node in &request_a.addresses {
+                    loop {
+                        match tokio::net::TcpStream::connect((node.host.as_str(), node.port)).await
+                        {
+                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                                break;
+                            }
+                            Err(error) => panic!("unexpected error checking cluster A: {error}"),
+                            Ok(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("every listener on cluster A must close before checking recovery");
+            wait_for_seed_refresh_marker(&mut client, "B", Duration::from_secs(25)).await;
+        });
+    }
+
+    async fn wait_for_seed_resolutions(resolver: &SwitchingSeedResolver, minimum: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while resolver.seed_calls.load(Ordering::SeqCst) < minimum {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("periodic checks must re-evaluate the original seed");
+    }
+
+    async fn seed_accepted_connections(observer: &mut Client, seed: &NodeAddress) -> u64 {
+        let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: seed.host.clone(),
+            port: seed.port,
+        });
+        let info = observer
+            .send_command(redis::cmd("INFO").arg("STATS"), Some(route))
+            .await
+            .unwrap();
+        redis::from_owned_redis_value::<String>(info)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("total_connections_received:"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// Re-resolving an unchanged seed should reuse the existing connection.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_seed_refresh_reuses_steady_state_connection(#[values(false, true)] tls: bool) {
+        block_on_all(async {
+            let tempdir = tempfile::tempdir().unwrap();
+            let tls_paths = tls.then(|| build_tls_file_paths(&tempdir));
+            let (_cluster, request, mut observer) =
+                seed_refresh_cluster(tls_paths.as_ref(), 0).await;
+            let (_client, resolver) = seed_refresh_client(request.clone(), true).await;
+            wait_for_seed_resolutions(&resolver, 3).await;
+            let first_count = seed_accepted_connections(&mut observer, &request.addresses[0]).await;
+            let calls = resolver.seed_calls.load(Ordering::SeqCst);
+            // Include a connection validation interval as well as periodic topology checks.
+            wait_for_seed_resolutions(&resolver, calls + 40).await;
+            assert_eq!(
+                seed_accepted_connections(&mut observer, &request.addresses[0]).await,
+                first_count
+            );
+        });
+    }
 
     fn count_primary_or_replica(value: &str) -> (u16, u16) {
         if value.contains("role:master") {
