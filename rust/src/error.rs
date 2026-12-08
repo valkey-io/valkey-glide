@@ -269,6 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn connection_standalone_with_one_invalid_config_node_maps_to_configuration() {
+        use glide_core::client::StandaloneClientConnectionError as SCE;
+        let g = GlideError::from_connection_error(CE::Standalone(SCE::FailedConnection(vec![
+            (
+                Some("a:6379".to_string()),
+                RedisError::from((ErrorKind::IoError, "refused")),
+            ),
+            (
+                Some("b:6379".to_string()),
+                RedisError::from((ErrorKind::InvalidClientConfig, "no CA")),
+            ),
+            (
+                Some("c:6379".to_string()),
+                RedisError::from((ErrorKind::IoError, "refused")),
+            ),
+        ])));
+        assert!(matches!(g, GlideError::Configuration(_)));
+    }
+
+    #[test]
     fn connection_standalone_no_addresses_maps_to_configuration() {
         use glide_core::client::StandaloneClientConnectionError as SCE;
         let g = GlideError::from_connection_error(CE::Standalone(SCE::NoAddressesProvided));
