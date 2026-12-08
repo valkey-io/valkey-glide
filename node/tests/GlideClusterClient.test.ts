@@ -897,6 +897,37 @@ describe("GlideClusterClient", () => {
                             { route },
                         ),
                     ).toEqual({ [channel]: 0 });
+
+                    // `__proto__` is kept as a regular entry.
+                    const result = await client.customCommand(
+                        ["PUBSUB", "NUMSUB", "__proto__"],
+                        { route },
+                    );
+                    expect(Object.entries(result as object)).toEqual([
+                        ["__proto__", 0],
+                    ]);
+                },
+                TIMEOUT,
+            );
+
+            it(
+                "does not convert arrays which mix maps and other values",
+                async () => {
+                    const result = (await client.customCommand(
+                        ["EVAL", "return {{map={a=1}}, 42}", "0"],
+                        { route: "allPrimaries" },
+                    )) as Record<string, GlideReturnType>;
+                    // RESP2 has no map type, so the server sends a flat array.
+                    const map =
+                        protocol === ProtocolVersion.RESP3
+                            ? [{ key: "a", value: 1 }]
+                            : ["a", 1];
+
+                    expect(Object.keys(result).length).toBeGreaterThan(0);
+
+                    for (const value of Object.values(result)) {
+                        expect(value).toEqual([map, 42]);
+                    }
                 },
                 TIMEOUT,
             );
