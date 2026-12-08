@@ -113,6 +113,8 @@ func TestDurationToSecondsString(t *testing.T) {
 		{16_777_216*time.Second + time.Nanosecond, "1.6777216e+07"},
 	}
 	for _, testCase := range testCases {
-		assert.Equal(t, testCase.expected, DurationToSecondsString(testCase.duration), testCase.duration)
+		t.Run(testCase.duration.String(), func(t *testing.T) {
+			assert.Equal(t, testCase.expected, DurationToSecondsString(testCase.duration))
+		})
 	}
 }
