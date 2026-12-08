@@ -94,19 +94,15 @@ fn get_address_from_slot(
     };
     match read_from_replica {
         ReadFromReplicaStrategy::AlwaysFromPrimary => addrs.primary(),
+        // Replica-required routes stay in the replica rotation, even for strategies
+        // whose optional reads also rotate onto the primary.
+        _ if slot_addr == SlotAddr::ReplicaRequired => round_robin_replica(),
         ReadFromReplicaStrategy::RoundRobin => round_robin_replica(),
         ReadFromReplicaStrategy::AllNodes => round_robin_all_nodes(),
         // The slot map carries no AZ metadata, so fall back to the documented
         // behavior of these strategies when no local node is known.
         ReadFromReplicaStrategy::AZAffinity(_az) => round_robin_replica(),
         ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(_az) => round_robin_all_nodes(),
-        // Explicit replica routes stay in the replica rotation, matching this
-        // strategy's `lookup_route` behavior.
-        ReadFromReplicaStrategy::AZAffinityAllNodes(_az)
-            if slot_addr == SlotAddr::ReplicaRequired =>
-        {
-            round_robin_replica()
-        }
         ReadFromReplicaStrategy::AZAffinityAllNodes(_az) => round_robin_all_nodes(),
     }
 }
@@ -1016,24 +1012,29 @@ mod tests_cluster_slotmap {
     }
 
     #[test]
-    fn test_slot_map_az_affinity_all_nodes_replica_required_stays_on_replicas() {
-        let slot_map = get_slot_map(ReadFromReplicaStrategy::AZAffinityAllNodes(
-            "zone-a".to_string(),
-        ));
-        let route = Route::new(2001, SlotAddr::ReplicaRequired);
-        let mut addresses = vec![
-            slot_map.slot_addr_for_route(&route).unwrap(),
-            slot_map.slot_addr_for_route(&route).unwrap(),
-            slot_map.slot_addr_for_route(&route).unwrap(),
-        ];
-        addresses.sort();
-        assert_eq!(
-            addresses,
-            vec!["replica4:6379", "replica5:6379", "replica6:6379"]
-                .into_iter()
-                .map(|s| Arc::new(s.to_string()))
-                .collect::<Vec<_>>()
-        );
+    fn test_slot_map_replica_required_stays_on_replicas_when_optional_reads_include_the_primary() {
+        for strategy in [
+            ReadFromReplicaStrategy::AllNodes,
+            ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary("zone-a".to_string()),
+            ReadFromReplicaStrategy::AZAffinityAllNodes("zone-a".to_string()),
+        ] {
+            let slot_map = get_slot_map(strategy.clone());
+            let route = Route::new(2001, SlotAddr::ReplicaRequired);
+            let mut addresses = vec![
+                slot_map.slot_addr_for_route(&route).unwrap(),
+                slot_map.slot_addr_for_route(&route).unwrap(),
+                slot_map.slot_addr_for_route(&route).unwrap(),
+            ];
+            addresses.sort();
+            assert_eq!(
+                addresses,
+                vec!["replica4:6379", "replica5:6379", "replica6:6379"]
+                    .into_iter()
+                    .map(|s| Arc::new(s.to_string()))
+                    .collect::<Vec<_>>(),
+                "{strategy:?}"
+            );
+        }
     }
 
     #[test]
