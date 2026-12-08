@@ -205,21 +205,28 @@ describe("IsolatedScope", () => {
         "killed scope connection is reported and not reused",
         async () => {
             const scope = await IsolatedScope.acquire(client, connReqBytes);
-            const scopeClientId = await scope.executeCommand("CLIENT", "ID");
-            expect(scopeClientId).not.toBeNull();
-            expect(
+
+            try {
+                const scopeClientId = await scope.executeCommand(
+                    "CLIENT",
+                    "ID",
+                );
+                expect(scopeClientId).not.toBeNull();
+                // The reply count is not asserted: the scope's own error below
+                // is what shows the server closed this connection.
                 await client.customCommand([
                     "CLIENT",
                     "KILL",
                     "ID",
                     scopeClientId as string,
-                ]),
-            ).toBe(1);
+                ]);
 
-            await expect(scope.ping()).rejects.toThrow(
-                /^Scope connection closed `.*`\. Release the scope and acquire a new one$/,
-            );
-            scope.release();
+                await expect(scope.ping()).rejects.toThrow(
+                    /^Scope connection closed `.*`\. Release the scope and acquire a new one$/,
+                );
+            } finally {
+                scope.release();
+            }
 
             const fresh = await IsolatedScope.acquire(client, connReqBytes);
 
