@@ -49,8 +49,10 @@ pub struct GlideClusterClientConfiguration {
     /// `ConnectionRequest::root_certs`. Empty = use the system trust store.
     pub root_certs: Vec<Vec<u8>>,
     /// Client certificate + private key for **mutual TLS**. Set via
-    /// [`Self::client_identity`]. Needs TLS: with [`TlsConfig::NoTls`],
-    /// connecting fails with [`GlideError::Configuration`](crate::GlideError::Configuration).
+    /// [`Self::client_identity`]. A non-empty identity needs TLS: with
+    /// [`TlsConfig::NoTls`], connecting fails with
+    /// [`GlideError::Configuration`](crate::GlideError::Configuration).
+    /// It makes the client verify the server even with [`TlsConfig::InsecureTls`].
     pub client_identity: Option<ClientIdentity>,
 }
 

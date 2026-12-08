@@ -617,10 +617,14 @@ macro_rules! impl_common_config_builders {
                 self
             }
 
+            // TODO #8000: Keep `TlsConfig::InsecureTls` with a client identity in
+            // cluster mode.
             /// Set a client certificate + private key (both PEM) for **mutual TLS**.
             /// The server must be configured to require/verify client certificates.
-            /// Needs TLS: with [`TlsConfig::NoTls`], connecting fails with
-            /// [`GlideError::Configuration`](crate::GlideError::Configuration).
+            /// A non-empty identity needs TLS: with [`TlsConfig::NoTls`], connecting
+            /// fails with [`GlideError::Configuration`](crate::GlideError::Configuration).
+            /// In cluster mode it makes the client verify the server even with
+            /// [`TlsConfig::InsecureTls`].
             #[must_use]
             pub fn client_identity(
                 mut self,
