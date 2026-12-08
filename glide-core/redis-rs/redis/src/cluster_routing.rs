@@ -882,6 +882,13 @@ impl RoutingInfo {
         matches!(base_routing(cmd), RouteBy::AllNodes)
     }
 
+    /// Returns true if `cmd` is routed by a slot it takes as an argument, such as
+    /// CLUSTER COUNTKEYSINSLOT. Any node runs such a command on its own data or config, so a
+    /// node that does not own the slot gives a wrong answer instead of a MOVED error.
+    pub(crate) fn is_slot_argument_command(cmd: &[u8]) -> bool {
+        matches!(base_routing(cmd), RouteBy::SecondArgSlot)
+    }
+
     /// Returns true if the `cmd` is a key-based command that triggers MOVED errors.
     /// A key-based command is one that will be accepted only by the slot owner,
     /// while other nodes will respond with a MOVED error redirecting to the relevant primary owner.
