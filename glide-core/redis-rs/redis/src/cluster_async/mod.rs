@@ -8151,6 +8151,7 @@ pub(super) mod refresh_task_resolution_tests {
         let route = |slot| SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master));
         let routed_pipeline = |slot| {
             let mut pipeline = crate::Pipeline::new();
+            pipeline.add_command(cmd.clone());
             pipeline.add_command_with_route(cmd.clone(), route(slot));
             pipeline
         };
@@ -8179,7 +8180,7 @@ pub(super) mod refresh_task_resolution_tests {
             "route_pipeline should accept slot 16383"
         );
         assert!(
-            conn.route_pipeline(&routed_pipeline(16383), 0, 1, None, None)
+            conn.route_pipeline(&routed_pipeline(16383), 0, 2, None, None)
                 .await
                 .is_ok(),
             "route_pipeline should accept a per-command route to slot 16383"
@@ -8220,7 +8221,7 @@ pub(super) mod refresh_task_resolution_tests {
             "route_pipeline",
         );
         assert_rejected(
-            conn.route_pipeline(&routed_pipeline(16384), 0, 1, None, None)
+            conn.route_pipeline(&routed_pipeline(16384), 0, 2, None, None)
                 .await,
             "route_pipeline with a per-command route",
         );
