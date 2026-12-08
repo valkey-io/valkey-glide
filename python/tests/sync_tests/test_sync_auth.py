@@ -420,45 +420,28 @@ class TestSyncAuthCommands:
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_update_connection_password_connection_lost_before_password_update(
-        self, management_sync_client: TGlideClient, request, cluster_mode, protocol
+        self, glide_sync_client: TGlideClient, management_sync_client: TGlideClient
     ):
         """
         Test changing server password when connection is lost before password update.
-        Verifies that the reconnect loop picks up the password set with non-immediate re-auth,
-        so immediate re-authentication succeeds
+        Verifies that the reconnect loop uses the updated password, so immediate
+        re-authentication succeeds.
         """
-        # Use a fresh client (not pooled) since this test kills its connection. Pin the
-        # reconnect backoff so the attempt after the password update lands well inside
-        # the 5 s request timeout of the immediate auth, whatever the library default is.
-        test_client = create_sync_client(
-            request,
-            cluster_mode,
-            protocol=protocol,
-            request_timeout=5000,
-            reconnect_strategy=_AUTH_RECONNECT_STRATEGY,
+        glide_sync_client.set("test_key", "test_value")
+        config_set_new_password(glide_sync_client, NEW_PASSWORD)
+        sync_kill_connections_tolerant(management_sync_client)
+        # Wait for glide-core to detect dead connection and fail reconnect
+        # (reconnects with old/empty password, which server now rejects)
+        time.sleep(2)
+        result = glide_sync_client.update_connection_password(
+            NEW_PASSWORD, immediate_auth=False
         )
-        try:
-            test_client.set("test_key", "test_value")
-            config_set_new_password(test_client, NEW_PASSWORD)
-            sync_kill_connections_tolerant(management_sync_client)
-            # Wait for glide-core to detect dead connection and fail reconnect
-            # (reconnects with old/empty password, which server now rejects)
-            time.sleep(2)
-            result = test_client.update_connection_password(
-                NEW_PASSWORD, immediate_auth=False
-            )
-            assert result == OK
-            assert (
-                test_client.update_connection_password(
-                    NEW_PASSWORD, immediate_auth=True
-                )
-                == OK
-            )
-        finally:
-            try:
-                test_client.close()
-            except Exception:
-                pass
+        assert result == OK
+        # The fixture's short reconnect backoff keeps this call inside its 5 s timeout
+        result = glide_sync_client.update_connection_password(
+            NEW_PASSWORD, immediate_auth=True
+        )
+        assert result == OK
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
