@@ -66,7 +66,7 @@ mod compression_tests {
         let backend = ZstdBackend::new();
         let mut corrupted_data = create_header(0x01).to_vec();
         corrupted_data.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]); // Invalid compressed data
-        let result = backend.decompress(&corrupted_data, None);
+        let result = backend.decompress(&corrupted_data, DEFAULT_MAX_DECOMPRESSED_SIZE);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, CompressionError::DecompressionFailed { .. }));
@@ -77,7 +77,7 @@ mod compression_tests {
         // Scenario 6: Decompressing data without proper header (triggers DecompressionFailed)
         let backend = Lz4Backend::new();
         let invalid_data = b"not compressed data";
-        let result = backend.decompress(invalid_data, None);
+        let result = backend.decompress(invalid_data, DEFAULT_MAX_DECOMPRESSED_SIZE);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, CompressionError::DecompressionFailed { .. }));
@@ -167,11 +167,11 @@ mod compression_tests {
         assert_eq!(config.compression_level, Some(0));
         assert_eq!(config.min_compression_size, 64);
 
-        // Test disabled()
-        let config = CompressionConfig::disabled();
+        // Test with_enabled(false)
+        let config = CompressionConfig::new(CompressionBackendType::Zstd).with_enabled(false);
         assert!(!config.enabled);
         assert_eq!(config.backend, CompressionBackendType::Zstd);
-        assert_eq!(config.compression_level, None);
+        assert_eq!(config.compression_level, Some(3));
         assert_eq!(config.min_compression_size, 64);
 
         // Test with_compression_level()
@@ -190,10 +190,6 @@ mod compression_tests {
             .with_min_compression_size(512);
         assert_eq!(config.compression_level, Some(5));
         assert_eq!(config.min_compression_size, 512);
-
-        // Test default()
-        let config = CompressionConfig::default();
-        assert!(!config.enabled);
     }
 
     #[test]
@@ -236,7 +232,7 @@ mod compression_tests {
         assert!(config.should_compress(200)); // Above threshold
 
         // Test disabled config
-        let config = CompressionConfig::disabled();
+        let config = CompressionConfig::new(CompressionBackendType::Zstd).with_enabled(false);
         assert!(!config.should_compress(0));
         assert!(!config.should_compress(1000));
         assert!(!config.should_compress(1_000_000));
@@ -535,7 +531,9 @@ mod compression_tests {
         assert_eq!(extract_backend_id(&compressed), Some(0x01));
 
         // Test decompression
-        let decompressed = backend.decompress(&compressed, None).unwrap();
+        let decompressed = backend
+            .decompress(&compressed, DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap();
         assert_eq!(decompressed, original_data);
 
         // Test compression of very large data
@@ -547,13 +545,17 @@ mod compression_tests {
         assert_eq!(extract_backend_id(&compressed), Some(0x01));
 
         // Test decompression of very large data
-        let decompressed = backend.decompress(&compressed, None).unwrap();
+        let decompressed = backend
+            .decompress(&compressed, DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap();
         assert_eq!(decompressed, very_large_data.as_bytes());
 
         // Test with default level
         let compressed_default = backend.compress(original_data, None).unwrap();
         assert!(compressed_default.len() < original_data.len()); // Assert that it compresses
-        let decompressed_default = backend.decompress(&compressed_default, None).unwrap();
+        let decompressed_default = backend
+            .decompress(&compressed_default, DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap();
         assert_eq!(decompressed_default, original_data);
 
         // Test is_compressed on uncompressed data
@@ -579,7 +581,9 @@ mod compression_tests {
         assert_eq!(extract_backend_id(&compressed), Some(0x02));
 
         // Test decompression
-        let decompressed = backend.decompress(&compressed, None).unwrap();
+        let decompressed = backend
+            .decompress(&compressed, DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap();
         assert_eq!(decompressed, original_data);
 
         // Test compression of very large data
@@ -591,21 +595,27 @@ mod compression_tests {
         assert_eq!(extract_backend_id(&compressed), Some(0x02));
 
         // Test decompression of very large data
-        let decompressed = backend.decompress(&compressed, None).unwrap();
+        let decompressed = backend
+            .decompress(&compressed, DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap();
         assert_eq!(decompressed, very_large_data.as_bytes());
 
         // Test compression with high compression level
         let compressed_hc = backend.compress(original_data, Some(9)).unwrap();
         assert!(compressed_hc.len() > HEADER_SIZE);
         assert!(backend.is_compressed(&compressed_hc));
-        let decompressed_hc = backend.decompress(&compressed_hc, None).unwrap();
+        let decompressed_hc = backend
+            .decompress(&compressed_hc, DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap();
         assert_eq!(decompressed_hc, original_data);
 
         // Test compression with fast mode (negative level)
         let compressed_fast = backend.compress(original_data, Some(-5)).unwrap();
         assert!(compressed_fast.len() > HEADER_SIZE);
         assert!(backend.is_compressed(&compressed_fast));
-        let decompressed_fast = backend.decompress(&compressed_fast, None).unwrap();
+        let decompressed_fast = backend
+            .decompress(&compressed_fast, DEFAULT_MAX_DECOMPRESSED_SIZE)
+            .unwrap();
         assert_eq!(decompressed_fast, original_data);
 
         // Test that invalid compression level is rejected
@@ -973,7 +983,7 @@ mod compression_tests {
             backend: CompressionBackendType::Zstd,
             compression_level: None,
             min_compression_size: 64,
-            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            max_decompressed_size: DEFAULT_MAX_DECOMPRESSED_SIZE,
         };
         let disabled_manager = CompressionManager::new(backend, disabled_config).unwrap();
         assert_process_args_compatible(
@@ -1146,7 +1156,7 @@ mod compression_tests {
             backend: CompressionBackendType::Zstd,
             compression_level: None,
             min_compression_size: 64,
-            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            max_decompressed_size: DEFAULT_MAX_DECOMPRESSED_SIZE,
         };
         let disabled_backend = Box::new(ZstdBackend::new());
         let disabled_manager = CompressionManager::new(disabled_backend, disabled_config).unwrap();
@@ -1299,12 +1309,12 @@ mod compression_tests {
         let compressed = zstd_backend.compress(test_data, Some(3)).unwrap();
 
         // Decompression should succeed with a large enough limit
-        let result = zstd_backend.decompress(&compressed, Some(1024));
+        let result = zstd_backend.decompress(&compressed, 1024);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), test_data);
 
         // Decompression should fail with a too-small limit
-        let result = zstd_backend.decompress(&compressed, Some(10));
+        let result = zstd_backend.decompress(&compressed, 10);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, CompressionError::SizeLimitExceeded { .. }));
@@ -1314,18 +1324,18 @@ mod compression_tests {
         let compressed = lz4_backend.compress(test_data, None).unwrap();
 
         // Decompression should succeed with a large enough limit
-        let result = lz4_backend.decompress(&compressed, Some(1024));
+        let result = lz4_backend.decompress(&compressed, 1024);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), test_data);
 
         // Decompression should fail with a too-small limit (LZ4 validates before allocation)
-        let result = lz4_backend.decompress(&compressed, Some(10));
+        let result = lz4_backend.decompress(&compressed, 10);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, CompressionError::SizeLimitExceeded { .. }));
 
-        // Test with None limit (no limit) - use the correct backend (LZ4)
-        let result = lz4_backend.decompress(&compressed, None);
+        // Test with the default limit - use the correct backend (LZ4)
+        let result = lz4_backend.decompress(&compressed, DEFAULT_MAX_DECOMPRESSED_SIZE);
         assert!(result.is_ok());
     }
 
@@ -1333,27 +1343,22 @@ mod compression_tests {
     fn test_compression_config_max_decompressed_size() {
         // Test default config has max_decompressed_size set
         let config = CompressionConfig::new(CompressionBackendType::Zstd);
-        assert_eq!(
-            config.max_decompressed_size,
-            Some(DEFAULT_MAX_DECOMPRESSED_SIZE)
-        );
+        assert_eq!(config.max_decompressed_size, DEFAULT_MAX_DECOMPRESSED_SIZE);
 
         // Test disabled config also has max_decompressed_size set
-        let config = CompressionConfig::disabled();
-        assert_eq!(
-            config.max_decompressed_size,
-            Some(DEFAULT_MAX_DECOMPRESSED_SIZE)
-        );
+        let config = CompressionConfig::new(CompressionBackendType::Zstd).with_enabled(false);
+        assert_eq!(config.max_decompressed_size, DEFAULT_MAX_DECOMPRESSED_SIZE);
 
         // Test with_max_decompressed_size builder
         let config = CompressionConfig::new(CompressionBackendType::Zstd)
             .with_max_decompressed_size(Some(1024 * 1024)); // 1MB
-        assert_eq!(config.max_decompressed_size, Some(1024 * 1024));
+        assert_eq!(config.max_decompressed_size, 1024 * 1024);
 
         // Test with_max_decompressed_size builder with None.
-        let config =
-            CompressionConfig::new(CompressionBackendType::Zstd).with_max_decompressed_size(None);
-        assert_eq!(config.max_decompressed_size, None);
+        let config = CompressionConfig::new(CompressionBackendType::Zstd)
+            .with_max_decompressed_size(Some(1024))
+            .with_max_decompressed_size(None);
+        assert_eq!(config.max_decompressed_size, DEFAULT_MAX_DECOMPRESSED_SIZE);
     }
 
     #[test]
@@ -1770,7 +1775,7 @@ mod compression_tests {
         value.extend_from_slice(&2_000u32.to_le_bytes());
         value.extend_from_slice(b"zzzz");
 
-        let err = backend.decompress(&value, Some(1_000)).unwrap_err();
+        let err = backend.decompress(&value, 1_000).unwrap_err();
         assert!(
             matches!(err, CompressionError::DecompressionFailed { .. }),
             "expected DecompressionFailed, got {err:?}"
@@ -1790,7 +1795,9 @@ mod compression_tests {
             value.extend_from_slice(&claim.to_le_bytes());
             value.extend_from_slice(block);
 
-            let err = backend.decompress(&value, None).unwrap_err();
+            let err = backend
+                .decompress(&value, DEFAULT_MAX_DECOMPRESSED_SIZE)
+                .unwrap_err();
             assert!(
                 matches!(err, CompressionError::DecompressionFailed { .. }),
                 "claim {claim} over {block:02x?}: expected DecompressionFailed, got {err:?}"

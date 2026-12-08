@@ -245,9 +245,9 @@ pub type CompressionResult<T> = Result<T, CompressionError>;
 
 pub trait CompressionBackend: Send + Sync + fmt::Debug {
     fn compress(&self, data: &[u8], level: Option<i32>) -> CompressionResult<Vec<u8>>;
-    /// Decompress data with an optional size limit to prevent decompression bombs.
-    /// If max_size is Some and the decompressed data would exceed it, returns an error.
-    fn decompress(&self, data: &[u8], max_size: Option<usize>) -> CompressionResult<Vec<u8>>;
+    /// Decompress data with a size limit to prevent decompression bombs.
+    /// If the decompressed data would exceed `max_size`, returns an error.
+    fn decompress(&self, data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>>;
     fn is_compressed(&self, data: &[u8]) -> bool;
     fn backend_name(&self) -> &'static str;
     fn default_level(&self) -> Option<i32>;
@@ -314,8 +314,8 @@ pub struct CompressionConfig {
     pub compression_level: Option<i32>,
     pub min_compression_size: usize,
     /// Maximum allowed size for decompressed data to prevent decompression bombs.
-    /// If None, [`DEFAULT_MAX_DECOMPRESSED_SIZE`] is used.
-    pub max_decompressed_size: Option<usize>,
+    /// Defaults to [`DEFAULT_MAX_DECOMPRESSED_SIZE`].
+    pub max_decompressed_size: usize,
 }
 
 impl CompressionConfig {
@@ -325,18 +325,13 @@ impl CompressionConfig {
             backend,
             compression_level: backend.default_level(),
             min_compression_size: 64,
-            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            max_decompressed_size: DEFAULT_MAX_DECOMPRESSED_SIZE,
         }
     }
 
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            backend: CompressionBackendType::Zstd,
-            compression_level: None,
-            min_compression_size: 64,
-            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
-        }
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
 
     pub fn with_compression_level(mut self, level: Option<i32>) -> Self {
@@ -352,7 +347,7 @@ impl CompressionConfig {
     /// Set the maximum allowed decompressed size.
     /// If None, [`DEFAULT_MAX_DECOMPRESSED_SIZE`] is used.
     pub fn with_max_decompressed_size(mut self, size: Option<usize>) -> Self {
-        self.max_decompressed_size = size;
+        self.max_decompressed_size = size.unwrap_or(DEFAULT_MAX_DECOMPRESSED_SIZE);
         self
     }
 
@@ -372,12 +367,6 @@ impl CompressionConfig {
 
     pub fn should_compress(&self, data_size: usize) -> bool {
         self.enabled && data_size >= self.min_compression_size
-    }
-}
-
-impl Default for CompressionConfig {
-    fn default() -> Self {
-        Self::disabled()
     }
 }
 
@@ -516,11 +505,7 @@ impl CompressionManager {
 
         // Extract backend ID from header and route to appropriate backend
         if let Some(backend_id) = extract_backend_id(value) {
-            let max_size = Some(
-                self.config
-                    .max_decompressed_size
-                    .unwrap_or(DEFAULT_MAX_DECOMPRESSED_SIZE),
-            );
+            let max_size = self.config.max_decompressed_size;
 
             // If the data was compressed with our configured backend, use it
             // This respects the client's compression configuration
@@ -609,7 +594,7 @@ pub mod zstd_backend {
             Ok(result)
         }
 
-        fn decompress(&self, data: &[u8], max_size: Option<usize>) -> CompressionResult<Vec<u8>> {
+        fn decompress(&self, data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>> {
             if !self.is_compressed(data) {
                 return Err(CompressionError::decompression_failed(
                     self.backend_name(),
@@ -621,9 +606,22 @@ pub mod zstd_backend {
             let compressed_data = &data[HEADER_SIZE..];
 
             // Use streaming decompression with size limit to prevent decompression bombs
-            if let Some(max) = max_size {
-                use std::io::Read;
-                let mut decoder = zstd::Decoder::new(compressed_data).map_err(|e| {
+            use std::io::Read;
+            let mut decoder = zstd::Decoder::new(compressed_data).map_err(|e| {
+                CompressionError::decompression_failed(
+                    self.backend_name(),
+                    data.len(),
+                    e.to_string(),
+                )
+            })?;
+
+            // Read with a size limit
+            let mut decompressed = Vec::new();
+            let mut buffer = [0u8; 8192];
+            let mut total_read = 0usize;
+
+            loop {
+                let bytes_read = decoder.read(&mut buffer).map_err(|e| {
                     CompressionError::decompression_failed(
                         self.backend_name(),
                         data.len(),
@@ -631,50 +629,24 @@ pub mod zstd_backend {
                     )
                 })?;
 
-                // Read with a size limit
-                let mut decompressed = Vec::new();
-                let mut buffer = [0u8; 8192];
-                let mut total_read = 0usize;
-
-                loop {
-                    let bytes_read = decoder.read(&mut buffer).map_err(|e| {
-                        CompressionError::decompression_failed(
-                            self.backend_name(),
-                            data.len(),
-                            e.to_string(),
-                        )
-                    })?;
-
-                    if bytes_read == 0 {
-                        break;
-                    }
-
-                    total_read += bytes_read;
-                    if total_read > max {
-                        return Err(CompressionError::size_limit_exceeded(
-                            self.backend_name(),
-                            data.len(),
-                            total_read,
-                            max,
-                        ));
-                    }
-
-                    decompressed.extend_from_slice(&buffer[..bytes_read]);
+                if bytes_read == 0 {
+                    break;
                 }
 
-                Ok(decompressed)
-            } else {
-                // No size limit - use the simpler decode_all
-                let decompressed_data = zstd::decode_all(compressed_data).map_err(|e| {
-                    CompressionError::decompression_failed(
+                total_read += bytes_read;
+                if total_read > max_size {
+                    return Err(CompressionError::size_limit_exceeded(
                         self.backend_name(),
                         data.len(),
-                        e.to_string(),
-                    )
-                })?;
+                        total_read,
+                        max_size,
+                    ));
+                }
 
-                Ok(decompressed_data)
+                decompressed.extend_from_slice(&buffer[..bytes_read]);
             }
+
+            Ok(decompressed)
         }
 
         fn is_compressed(&self, data: &[u8]) -> bool {
@@ -802,7 +774,7 @@ pub mod lz4_backend {
             Ok(result)
         }
 
-        fn decompress(&self, data: &[u8], max_size: Option<usize>) -> CompressionResult<Vec<u8>> {
+        fn decompress(&self, data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>> {
             if !self.is_compressed(data) {
                 return Err(CompressionError::decompression_failed(
                     self.backend_name(),
@@ -847,14 +819,12 @@ pub mod lz4_backend {
 
             // Validate size against max_decompressed_size BEFORE allocation
             // This prevents decompression bombs where a malicious header claims a huge size
-            if let Some(max) = max_size
-                && original_size_u32 as usize > max
-            {
+            if original_size_u32 as usize > max_size {
                 return Err(CompressionError::size_limit_exceeded(
                     self.backend_name(),
                     data.len(),
                     original_size_u32 as usize,
-                    max,
+                    max_size,
                 ));
             }
 
