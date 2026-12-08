@@ -2689,6 +2689,12 @@ func (suite *GlideTestSuite) TestModuleFtAggregateCountDistinctishAndQuantileRed
 	require.NoError(suite.T(), err)
 	defer glideft.FtDropIndex(ctx, client, index)
 
+	_, err = client.CustomCommand(ctx, []string{"FT.SEARCH", index, "*", "INKEYS", "0"})
+	if err != nil && classifyInkeysProbeError(err.Error()) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+	require.NoError(suite.T(), err, "search 1.3 capability probe got an unexpected error")
+
 	for i, color := range []string{"red", "blue", "red", "green", "blue"} {
 		_, err = client.HSet(ctx, fmt.Sprintf("%s%d", prefix, i),
 			map[string]string{"color": color, "price": strconv.Itoa((i + 1) * 10)})

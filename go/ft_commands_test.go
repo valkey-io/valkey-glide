@@ -788,7 +788,9 @@ func Example_clusterFtAggregateCountDistinctishAndQuantile() {
 	if err != nil {
 		fmt.Println("Glide example failed with an error: ", err)
 	}
-	fmt.Println(rows[0]["colors"], rows[0]["median_price"])
+	if len(rows) > 0 {
+		fmt.Println(rows[0]["colors"], rows[0]["median_price"])
+	}
 
 	glideft.ClusterFtDropIndex(ctx, client, index)
 
