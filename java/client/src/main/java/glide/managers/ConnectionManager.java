@@ -764,7 +764,8 @@ public class ConnectionManager {
      */
     public static void validateUnixSocketAddresses(BaseClientConfiguration configuration) {
         List<glide.api.models.configuration.NodeAddress> addresses = configuration.getAddresses();
-        if (addresses.stream().noneMatch(address -> address.getUnixSocketPath() != null)) {
+        if (addresses.stream()
+                .noneMatch(address -> address != null && address.getUnixSocketPath() != null)) {
             return;
         }
         if (configuration instanceof GlideClusterClientConfiguration) {
