@@ -17,6 +17,12 @@ inputs:
             Default is 8001, resulting in ports 8001-8006.
         required: false
         default: "8001"
+    image:
+        description: >
+            Override the Docker image tag. Leave unset in CI: the default
+            image is pinned and changes only through a reviewed pull request.
+        required: false
+        default: ""
 
 runs:
     using: composite
@@ -24,13 +30,16 @@ runs:
         - name: Determine Docker image
           id: docker-image
           shell: bash
+          env:
+              IMAGE_OVERRIDE: ${{ inputs.image }}
           run: |
               # Pinned to a specific patch tag (ships ValkeyJSON 1.0.3) instead of
               # the floating ":9.1" tag, so a future bundle rebuild cannot silently
               # change module behavior and break unrelated PRs. Bump deliberately in
               # a reviewed PR when adopting a newer module. See GHSA-q7rf-74qm-hr9g.
-              IMAGE="valkey/valkey-bundle:9.1.3"
-              echo "image=$IMAGE" >> $GITHUB_OUTPUT
+              DEFAULT_IMAGE="valkey/valkey-bundle:9.1.3"
+              IMAGE="${IMAGE_OVERRIDE:-$DEFAULT_IMAGE}"
+              echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
               echo "Using Docker image: $IMAGE"
 
         - name: Pull Docker image
@@ -48,12 +57,22 @@ runs:
           run: |
               echo "=== Starting standalone Valkey server with modules on port 6389 ==="
 
+              CONF_DIR="${RUNNER_TEMP:-/tmp}/valkey-modules-conf"
+              mkdir -p "$CONF_DIR"
+              STANDALONE_CONF="${CONF_DIR}/standalone.conf"
+              {
+                echo "port 6389"
+                echo "bind 127.0.0.1 -::1"
+                echo "protected-mode no"
+                echo "save \"\""
+                echo "enable-debug-command yes"
+                echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
+              } > "$STANDALONE_CONF"
+
+              docker rm -f valkey-modules-standalone >/dev/null 2>&1 || true
               docker run -d --name valkey-modules-standalone --network host \
-                "$IMAGE" valkey-server \
-                --port 6389 \
-                --enable-debug-command yes \
-                --protected-mode no \
-                --save ""
+                -v "${STANDALONE_CONF}:/tmp/valkey.conf" \
+                "$IMAGE" valkey-server /tmp/valkey.conf
 
               # Wait for ready
               READY=false
@@ -86,23 +105,31 @@ runs:
               echo "=== Starting Valkey cluster with modules on ports ${PORT_START}-${PORT_END} ==="
 
               MAJOR=$(echo "$ENGINE_VERSION" | cut -d. -f1)
-              EXTRA_ARGS=""
-              if [ "$MAJOR" -ge 9 ]; then
-                EXTRA_ARGS="--cluster-databases 16"
-              fi
+              CONF_DIR="${RUNNER_TEMP:-/tmp}/valkey-modules-conf"
+              mkdir -p "$CONF_DIR"
 
               for port in $(seq $PORT_START $PORT_END); do
+                NODE_CONF="${CONF_DIR}/cluster-${port}.conf"
+                {
+                  echo "port ${port}"
+                  echo "bind 127.0.0.1 -::1"
+                  echo "protected-mode no"
+                  echo "save \"\""
+                  echo "enable-debug-command yes"
+                  echo "cluster-enabled yes"
+                  echo "cluster-config-file nodes-${port}.conf"
+                  echo "cluster-node-timeout 5000"
+                  echo "appendonly no"
+                  if [ "$MAJOR" -ge 9 ]; then
+                    echo "cluster-databases 16"
+                  fi
+                  echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
+                } > "$NODE_CONF"
+
+                docker rm -f "valkey-modules-cluster-${port}" >/dev/null 2>&1 || true
                 docker run -d --name "valkey-modules-cluster-${port}" --network host \
-                  "$IMAGE" valkey-server \
-                  --port "$port" \
-                  --cluster-enabled yes \
-                  --cluster-config-file "nodes-${port}.conf" \
-                  --cluster-node-timeout 5000 \
-                  --appendonly no \
-                  --protected-mode no \
-                  --enable-debug-command yes \
-                  --save "" \
-                  $EXTRA_ARGS
+                  -v "${NODE_CONF}:/tmp/valkey.conf" \
+                  "$IMAGE" valkey-server /tmp/valkey.conf
               done
 
               # Wait for all nodes
@@ -156,7 +183,29 @@ runs:
               PORT_START=${CLUSTER_PORT_START:-8001}
               PORT_END=$((PORT_START + 5))
               echo "=== Module server verification ==="
+
+              check_modules() {
+                local label="$1"
+                local port="$2"
+                local versions
+                versions=$(valkey-cli -p "$port" MODULE LIST | awk '
+                  $0=="name" { getline name }
+                  $0=="ver"  { getline ver; print name, ver }
+                ')
+                echo "${label} (port ${port}) loaded modules (name version):"
+                echo "${versions}"
+
+                for mod in search json bf ldap; do
+                  if ! echo "${versions}" | grep -q "^${mod} "; then
+                    echo "ERROR: ${label} (port ${port}) is missing the '${mod}' module"
+                    exit 1
+                  fi
+                done
+              }
+
               echo "Standalone with modules (6389): $(valkey-cli -p 6389 PING)"
-              for port in $(seq $PORT_START $PORT_END); do
-                echo "Cluster with modules node $port: $(valkey-cli -p $port PING)"
+              check_modules "Standalone" 6389
+              for port in $(seq "$PORT_START" "$PORT_END"); do
+                echo "Cluster with modules node $port: $(valkey-cli -p "$port" PING)"
+                check_modules "Cluster node" "$port"
               done

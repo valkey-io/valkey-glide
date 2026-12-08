@@ -5,12 +5,13 @@ description = "Valkey GLIDE Sync client. Supports Valkey and Redis OSS."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 dependencies = [
-    # ⚠️  Note: If you add a dependency here, make sure to also add it to glide-sync/requirements.txt
+    # ⚠️  Note: If you add a base dependency here, make sure to also add it to glide-sync/requirements.txt
     # Once issue https://github.com/aboutcode-org/python-inspector/issues/197 is resolved, the requirements.txt file can be removed.
     "cffi>=1.0.0",
     "typing-extensions>=4.8.0",
     "protobuf>=3.20",
 ]
+
 classifiers = [
     "Topic :: Database",
     "Topic :: Utilities",
@@ -19,7 +20,18 @@ classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: Implementation :: PyPy",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
+
+[project.optional-dependencies]
+otel = ["opentelemetry-api>=1.6.0"]
 
 [build-system]
 requires = [
@@ -37,7 +49,7 @@ packages = ["glide_sync", "glide_sync.sync_commands"]
 RELEASE_MODE = "1"
 
 [tool.cibuildwheel]
-build = "cp313-*"
+build = "cp315-*"
 skip = "*-musllinux* *i686* *i386*"
 enable = ["pypy"]
 before-build = """
@@ -99,3 +111,7 @@ else
     exit 1
 fi
 """
+
+[tool.cibuildwheel.windows]
+# Rust and protoc are installed on the runner before cibuildwheel starts.
+before-build = ""

@@ -24,7 +24,6 @@ bytes = "1"
 dashmap = "~6.2.1"
 napi = { version = "3.5", default-features = false, features = ["napi8"] }
 napi-derive = "3.5"
-num_cpus = "1.16"
 num-bigint = { version = "0.4", optional = true }
 num-traits = "0.2"
 parking_lot = "0.12"
@@ -40,6 +39,9 @@ tikv-jemallocator = { version = "0.7", features = ["disable_initial_exec_tls"] }
 [build-dependencies]
 napi-build = "2"
 
+
+[dev-dependencies]
+napi = { version = "=3.12.4", default-features = false, features = ["dyn-symbols", "napi8"] }
 
 [profile.release]
 opt-level = 3         # Optimize for performance

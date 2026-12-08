@@ -1,33 +1,24 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 import sys
-from typing import List
+import uuid
+from typing import Iterator, List
 
 import pytest
+from glide_shared.exceptions import RequestError
 
 from tests.sync_tests.conftest import create_sync_client
 from tests.utils.cluster import ValkeyCluster
+from tests.utils.cluster_skip_guard import (
+    fail_session_on_unexpected_cluster_skips,
+    record_cluster_skip_report,
+    reset_unexpected_cluster_skips,
+)
+from tests.utils.ft_test_helpers import parse_emulate_release_level
 from tests.utils.utils import sync_check_if_server_version_lt
-
-DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 6379
 
 
 def pytest_addoption(parser):
-    parser.addoption(
-        "--host",
-        default=DEFAULT_HOST,
-        action="store",
-        help="Server host endpoint, defaults to `%(default)s`",
-    )
-
-    parser.addoption(
-        "--port",
-        default=DEFAULT_PORT,
-        action="store",
-        help="Server port, defaults to `%(default)s`",
-    )
-
     parser.addoption(
         "--tls",
         default=False,
@@ -96,6 +87,15 @@ def pytest_addoption(parser):
     )
 
     parser.addoption(
+        "--unix-socket",
+        default=False,
+        action="store_true",
+        help="Run the standalone tests over Unix domain sockets with TCP disabled (--port 0) "
+        "and no replicas. Cluster mode tests and tests marked requires_tcp are "
+        "skipped. Not with --tls or existing endpoints.",
+    )
+
+    parser.addoption(
         "--mock-pubsub",
         default=False,
         action="store_true",
@@ -124,10 +124,24 @@ def parse_endpoints(endpoints_str: str) -> List[List[str]]:
         raise ValueError("Invalid endpoints format: " + str(e))
 
 
-def create_clusters(tls, load_module, cluster_endpoints, standalone_endpoints):
+def create_clusters(
+    tls, load_module, cluster_endpoints, standalone_endpoints, unix_socket=False
+):
     """
     Create Valkey clusters based on the provided options.
     """
+    if unix_socket:
+        # Cluster, TLS and replication tests are skipped in this mode.
+        pytest.standalone_cluster = ValkeyCluster(
+            tls=False,
+            cluster_mode=False,
+            shard_count=1,
+            replica_count=0,
+            load_module=load_module,
+            unix_socket=True,
+        )
+        return
+
     if cluster_endpoints or standalone_endpoints:
         # Endpoints were passed by the caller, not creating clusters internally
         if cluster_endpoints:
@@ -211,7 +225,33 @@ def call_before_all_pytests(request):
         "asyncio",
     )
 
-    create_clusters(tls, load_module, cluster_endpoints, standalone_endpoints)
+    create_clusters(
+        tls,
+        load_module,
+        cluster_endpoints,
+        standalone_endpoints,
+        request.config.getoption("--unix-socket"),
+    )
+
+
+def pytest_configure(config):
+    if config.getoption("--unix-socket") and (
+        config.getoption("--tls")
+        or config.getoption("--cluster-endpoints")
+        or config.getoption("--standalone-endpoints")
+    ):
+        raise pytest.UsageError(
+            "--unix-socket can't be combined with --tls, --cluster-endpoints or "
+            "--standalone-endpoints"
+        )
+
+
+def pytest_sessionstart(session):
+    reset_unexpected_cluster_skips()
+
+
+def pytest_runtest_logreport(report):
+    record_cluster_skip_report(report)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -219,6 +259,7 @@ def pytest_sessionfinish(session, exitstatus):
     Called after whole test run finished, right before
     returning the exit status to the system.
     """
+    fail_session_on_unexpected_cluster_skips(session)
     for attr in (
         "valkey_cluster",
         "standalone_cluster",
@@ -237,10 +278,24 @@ def pytest_collection_modifyitems(config, items):
     """
     Modify collected test items.
 
-    This function checks if cluster or standalone endpoints are provided. If so, it checks if the test requires
+    With --unix-socket, it skips cluster mode tests and tests marked requires_tcp.
+    If cluster or standalone endpoints are provided, it checks if the test requires
     cluster mode and skips it accordingly.
     """
+    unix_socket = config.getoption("--unix-socket")
     for item in items:
+        if (
+            unix_socket
+            and "cluster_mode" in item.fixturenames
+            and item.callspec.params.get("cluster_mode") is True
+        ):
+            item.add_marker(
+                pytest.mark.skip(reason="Cluster mode doesn't support Unix sockets")
+            )
+            continue
+        if unix_socket and item.get_closest_marker("requires_tcp"):
+            item.add_marker(pytest.mark.skip(reason="Test requires a TCP address"))
+            continue
         if config.getoption("--cluster-endpoints") or config.getoption(
             "--standalone-endpoints"
         ):
@@ -336,6 +391,88 @@ def skip_if_version_below(request):
             client.close()
 
 
+def _probe_search_1_3_capability(client) -> bool:
+    probe_index = f"__glide_search_1_3_probe_{uuid.uuid4()}"
+    try:
+        client.custom_command(["FT.CREATE", probe_index, "SCHEMA", "title", "TEXT"])
+    except RequestError as e:
+        raise RuntimeError(
+            "search 1.3 capability probe could not create a test index "
+            f"(is the search module loaded at all?): {e}"
+        ) from e
+    try:
+        client.custom_command(["FT.SEARCH", probe_index, "*", "INKEYS", "0"])
+        return True
+    except RequestError as e:
+        if "Unexpected" in str(e) and "INKEYS" in str(e):
+            return False
+        raise RuntimeError(
+            f"search 1.3 capability probe got an unexpected error: {e}"
+        ) from e
+    finally:
+        try:
+            client.custom_command(["FT.DROPINDEX", probe_index])
+        except RequestError:
+            client.custom_command(["FT.DROPINDEX", probe_index])
+
+
+@pytest.fixture(scope="session")
+def search_1_3_capability(request) -> bool:
+    use_cluster_mode = bool(
+        request.config.getoption("--cluster-endpoints")
+        or getattr(pytest, "valkey_cluster", None) is not None
+    )
+    client = create_sync_client(request, use_cluster_mode)
+    try:
+        return _probe_search_1_3_capability(client)
+    finally:
+        client.close()
+
+
+@pytest.fixture(scope="session")
+def emulate_release_level(request, search_1_3_capability: bool) -> str:
+    """Session-scoped ``search.emulate-release`` level, read with ``CONFIG GET``.
+
+    Skips when the module is pre-1.3. Raises when a 1.3-capable module returns a
+    reply that cannot be parsed, so a parsing fault is never reported as a skip.
+    The level is read from one deployment, so every deployment in a session must
+    share the same level.
+    """
+    if not search_1_3_capability:
+        pytest.skip(
+            reason="search module is present but pre-1.3; "
+            "search.emulate-release does not exist on this module."
+        )
+    use_cluster_mode = bool(
+        request.config.getoption("--cluster-endpoints")
+        or getattr(pytest, "valkey_cluster", None) is not None
+    )
+    client = create_sync_client(request, use_cluster_mode)
+    try:
+        raw = client.custom_command(["CONFIG", "GET", "search.emulate-release"])
+        level = parse_emulate_release_level(raw)
+        if level is None:
+            raise RuntimeError(
+                "search module reports 1.3-capable, but CONFIG GET "
+                f"search.emulate-release returned an unparseable reply: {raw!r}"
+            )
+        return level
+    finally:
+        client.close()
+
+
+@pytest.fixture(autouse=True)
+def _apply_requires_search_1_3(request):
+    if request.node.get_closest_marker("requires_search_1_3"):
+        if not request.getfixturevalue("search_1_3_capability"):
+            pytest.skip(
+                reason="search module is present but pre-1.3 (INKEYS probe "
+                "rejected with 'Unexpected argument `INKEYS`'); this test "
+                "exercises a valkey-search 1.3 feature and is skipped with "
+                "an attributed reason rather than silently."
+            )
+
+
 @pytest.fixture(scope="session")
 def valkey_mtls_cluster(request) -> ValkeyCluster:
     """
@@ -386,6 +523,24 @@ def valkey_mtls_cluster_cluster(request) -> ValkeyCluster:
         replica_count=1,
         tls_auth_clients=True,
     )
+
+
+@pytest.fixture(scope="session")
+def unix_socket_path(request) -> Iterator[str]:
+    """The socket of a standalone node with TCP disabled."""
+    if request.config.getoption("--cluster-endpoints") or request.config.getoption(
+        "--standalone-endpoints"
+    ):
+        pytest.skip(reason="Unix socket tests require an internally-created server")
+    cluster = ValkeyCluster(
+        tls=False,
+        cluster_mode=False,
+        shard_count=1,
+        replica_count=0,
+        unix_socket=True,
+    )
+    yield cluster.unix_socket_paths[0]
+    del cluster
 
 
 @pytest.fixture

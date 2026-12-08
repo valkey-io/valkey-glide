@@ -11,7 +11,7 @@ use crate::error::GlideError;
 use crate::executor::CommandExecutor;
 use crate::pipeline::dispatch_pipeline;
 use crate::pipeline_options::PipelineOptions;
-use crate::routes::Route;
+use crate::routes::{MultiNodeRoute, Route};
 use crate::value::FromValkeyValue;
 use crate::{ValkeyFuture, ValkeyResult, ValkeyValue};
 use async_trait::async_trait;
@@ -167,6 +167,7 @@ async fn run_pipeline(
     let reply = dispatch_pipeline(core, pipeline, routing, raise_on_error, options).await?;
     match reply {
         ValkeyValue::Array(items) => Ok(items),
+        // TODO #7672: Return `None` for a transaction aborted by `WATCH`, not an empty `Vec`.
         ValkeyValue::Nil => Ok(Vec::new()),
         other => unreachable!("unexpected pipeline reply from Valkey: {other:?}"),
     }
@@ -261,6 +262,8 @@ impl GlideClient {
         try_recv_pubsub_message(&self.pubsub_rx).await
     }
 
+    // TODO #7672: Return `ValkeyResult<Option<Vec<ValkeyValue>>>`
+    // with `None` for a transaction aborted by `WATCH`.
     /// Execute a [`crate::pipeline::Pipeline`] with GLIDE execution options
     /// (per-call timeout, pipeline retry policy) and return the raw per-command
     /// replies. Build with [`crate::pipe()`]; `.atomic()` pipelines run as a
@@ -307,6 +310,7 @@ impl GlideClient {
 
 #[async_trait]
 impl CommandExecutor for GlideClient {
+    // TODO #7699: Create a span for each sampled command and attach it with `Cmd::set_span`.
     async fn execute_command(
         &self,
         mut cmd: Cmd,
@@ -373,12 +377,58 @@ impl GlideClusterClient {
         ValkeyValue::from_redis(value)
     }
 
+    /// Get server information from several nodes, keeping the replies of the
+    /// nodes that answered when other nodes fail (`INFO` with partial results).
+    ///
+    /// Sends `INFO` with `sections` (the default sections when empty) to
+    /// `route`, or to all primaries when `route` is `None`, and returns each
+    /// target node's reply or error, keyed by node address.
+    pub async fn info_with_partial_results(
+        &self,
+        sections: &[crate::commands::options::InfoSection],
+        route: Option<MultiNodeRoute>,
+    ) -> ValkeyResult<std::collections::HashMap<String, ValkeyResult<String>>> {
+        let route = match route.unwrap_or_default() {
+            MultiNodeRoute::AllNodes => Route::AllNodes,
+            MultiNodeRoute::AllPrimaries => Route::AllPrimaries,
+        };
+        let mut cmd = crate::cmd::cmd("INFO").with_arg(sections);
+        cmd.as_redis_mut().set_allow_partial_results(true);
+        let routing = route.to_routing_info(Some(cmd.as_redis()));
+        let mut client = self.inner.clone();
+        let value = client
+            .send_command(cmd.as_redis_mut(), Some(routing))
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        let Value::Map(entries) = value else {
+            return Err(GlideError::Request(format!(
+                "unexpected INFO reply: {value:?}"
+            )));
+        };
+        entries
+            .into_iter()
+            .map(|(address, reply)| {
+                let address = String::from_owned_valkey_value(ValkeyValue::from_redis(address)?)?;
+                let reply = match reply {
+                    Value::ServerError(err) => Err(GlideError::from_redis_error(err.into())),
+                    reply => {
+                        ValkeyValue::from_redis(reply).and_then(String::from_owned_valkey_value)
+                    }
+                };
+                Ok((address, reply))
+            })
+            .collect()
+    }
+
+    // TODO #7672: Return `ValkeyResult<Option<Vec<ValkeyValue>>>`
+    // with `None` for a transaction aborted by `WATCH`.
     /// Execute a [`crate::Pipeline`] with GLIDE execution options,
     /// optionally routed. See [`crate::GlideClient::exec`].
     pub async fn exec(
         &self,
         pipeline: &crate::pipeline::Pipeline,
         raise_on_error: bool,
+        // TODO #7673: Accept only single-node routes.
         route: Option<Route>,
         options: &PipelineOptions,
     ) -> ValkeyResult<Vec<ValkeyValue>> {
@@ -415,6 +465,10 @@ impl GlideClusterClient {
     ///
     /// Unlike standalone `SCAN`, the cluster scan is coordinated by `glide-core`
     /// across all shards using an opaque cursor.
+    ///
+    /// Each iteration is bounded by the client's request timeout. After a timeout,
+    /// retry with the same cursor to resume. If an iteration keeps timing out, use a
+    /// smaller `count` or a longer request timeout.
     pub async fn cluster_scan(
         &self,
         cursor: &ClusterScanCursor,
@@ -474,6 +528,7 @@ impl GlideClusterClient {
 
 #[async_trait]
 impl CommandExecutor for GlideClusterClient {
+    // TODO #7699: Create a span for each sampled command and attach it with `Cmd::set_span`.
     async fn execute_command(
         &self,
         mut cmd: Cmd,
@@ -493,8 +548,9 @@ impl CommandExecutor for GlideClusterClient {
 
 macro_rules! impl_async_command {
     ($ty:ty) => {
-        impl crate::commands::core::AsyncCommands for $ty {
-            fn glide_send_command<'a>(&'a self, mut cmd: Cmd) -> ValkeyFuture<'a, ValkeyValue> {
+        #[::sealed::sealed]
+        impl crate::commands::core::CommandDispatch for $ty {
+            fn glide_dispatch_command<'a>(&'a self, mut cmd: Cmd) -> ValkeyFuture<'a, ValkeyValue> {
                 let mut client = self.inner.clone();
                 Box::pin(async move {
                     let value = client
