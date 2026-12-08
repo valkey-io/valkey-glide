@@ -299,6 +299,14 @@ public class CommandTests {
     }
 
     @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    @SneakyThrows
+    public void custom_command_ping_binary(GlideClusterClient clusterClient) {
+        ClusterValue<Object> data = clusterClient.customCommand(new GlideString[] {gs("ping")}).get();
+        assertEquals(gs("PONG"), data.getSingleValue());
+    }
+
+    @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClientsWithOutOfRangeSlotId")
     @SneakyThrows
     public void custom_command_rejects_out_of_range_slot_id(
@@ -315,14 +323,6 @@ public class CommandTests {
                         + slotId
                         + ". Slot ID must be between 0 and 16383",
                 exception.getCause().getMessage());
-    }
-
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClients")
-    @SneakyThrows
-    public void custom_command_ping_binary(GlideClusterClient clusterClient) {
-        ClusterValue<Object> data = clusterClient.customCommand(new GlideString[] {gs("ping")}).get();
-        assertEquals(gs("PONG"), data.getSingleValue());
     }
 
     @ParameterizedTest(autoCloseArguments = false)
