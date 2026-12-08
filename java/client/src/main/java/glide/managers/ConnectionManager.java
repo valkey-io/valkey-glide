@@ -756,12 +756,11 @@ public class ConnectionManager {
     /**
      * Rejects Unix domain socket misconfigurations before connecting, with the core's rules and
      * messages. {@code MonitorClient} connects only to the first address, so this is its only
-     * mixed-address check. The core also rejects paths that are too long or contain a NUL byte, and
-     * every socket address on Windows.
+     * mixed-address check. The core also rejects paths that are too long or contain a NUL byte.
      *
      * @throws ConfigurationError if a Unix domain socket address is used in cluster mode, mixed with
-     *     TCP addresses, with {@link NodeDiscoveryMode#DISCOVER_ALL}, with a relative path, or with
-     *     TLS.
+     *     TCP addresses, with {@link NodeDiscoveryMode#DISCOVER_ALL}, on Windows, with a relative
+     *     path, or with TLS.
      */
     public static void validateUnixSocketAddresses(BaseClientConfiguration configuration) {
         List<glide.api.models.configuration.NodeAddress> addresses = configuration.getAddresses();
@@ -781,6 +780,9 @@ public class ConnectionManager {
                         == NodeDiscoveryMode.DISCOVER_ALL) {
             throw new ConfigurationError(
                     "DiscoverAll node discovery is not supported with Unix domain socket addresses");
+        }
+        if (System.getProperty("os.name", "").startsWith("Windows")) {
+            throw new ConfigurationError("Unix domain sockets are not supported on this platform");
         }
         for (glide.api.models.configuration.NodeAddress address : addresses) {
             // A relative path would resolve against the working directory at each reconnect.

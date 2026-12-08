@@ -59,7 +59,8 @@ public class MonitorClient implements AutoCloseable {
      * @throws IllegalArgumentException if IAM authentication is configured. The monitor native ABI
      *     does not support IAM authentication.
      * @throws glide.api.models.exceptions.ConfigurationError if a Unix domain socket address has a
-     *     relative path, is mixed with TCP addresses, or is used with TLS or {@code DISCOVER_ALL}.
+     *     relative path, is mixed with TCP addresses, or is used on Windows, with TLS or with {@code
+     *     DISCOVER_ALL}.
      */
     public static MonitorClient create(@NonNull GlideClientConfiguration config)
             throws ConnectionException {
@@ -76,7 +77,8 @@ public class MonitorClient implements AutoCloseable {
      * @throws IllegalArgumentException if IAM authentication is configured. The monitor native ABI
      *     does not support IAM authentication.
      * @throws glide.api.models.exceptions.ConfigurationError if a Unix domain socket address has a
-     *     relative path, is mixed with TCP addresses, or is used with TLS or {@code DISCOVER_ALL}.
+     *     relative path, is mixed with TCP addresses, or is used on Windows, with TLS or with {@code
+     *     DISCOVER_ALL}.
      */
     public static MonitorClient create(
             @NonNull GlideClientConfiguration config, Consumer<MonitorMsg> callback)

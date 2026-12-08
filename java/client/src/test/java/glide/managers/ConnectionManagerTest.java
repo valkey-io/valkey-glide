@@ -32,6 +32,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -756,6 +759,7 @@ public class ConnectionManagerTest {
 
     /** Each Unix domain socket misconfiguration is rejected with the core's exact message. */
     @ParameterizedTest(name = "{0}")
+    @DisabledOnOs(OS.WINDOWS)
     @MethodSource("unixSocketMisconfigurations")
     void validateUnixSocketAddresses_rejectsMisconfiguration(
             String label, BaseClientConfiguration config, String message) {
@@ -763,6 +767,16 @@ public class ConnectionManagerTest {
                 assertThrows(
                         ConfigurationError.class, () -> ConnectionManager.validateUnixSocketAddresses(config));
         assertEquals(message, error.getMessage());
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void validateUnixSocketAddresses_rejectsEveryAddressOnWindows() {
+        ConfigurationError error =
+                assertThrows(
+                        ConfigurationError.class,
+                        () -> ConnectionManager.validateUnixSocketAddresses(socketConfig(SOCKET_PATH)));
+        assertEquals("Unix domain sockets are not supported on this platform", error.getMessage());
     }
 
     @Test
@@ -775,15 +789,13 @@ public class ConnectionManagerTest {
     }
 
     @Test
-    void clientPoolCreate_rejectsUnixSocketWithTls() {
+    void clientPoolCreate_throwsSynchronouslyForUnixSocketMisconfiguration() {
         ClientPoolConfig poolConfig =
                 ClientPoolConfig.builder()
                         .clientConfig(
                                 GlideClientConfiguration.builder().address(socketAddress()).useTLS(true).build())
                         .build();
 
-        ConfigurationError error =
-                assertThrows(ConfigurationError.class, () -> ClientPool.create(poolConfig));
-        assertTrue(error.getMessage().contains("TLS"), error.getMessage());
+        assertThrows(ConfigurationError.class, () -> ClientPool.create(poolConfig));
     }
 }
