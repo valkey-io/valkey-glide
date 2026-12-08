@@ -8,6 +8,7 @@ import connection_request.ConnectionRequestOuterClass.ProtocolVersion;
 import connection_request.ConnectionRequestOuterClass.TlsMode;
 import glide.api.models.commands.MonitorMsg;
 import glide.api.models.configuration.GlideClientConfiguration;
+import glide.api.models.configuration.NodeAddress;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ConnectionException;
 import glide.internal.GlideNativeBridge;
@@ -178,7 +179,7 @@ public class MonitorClient implements AutoCloseable {
                 glide.internal.ClientLibraryNameResolver.resolve(
                         config.getLibName(), config.getClientInfoTag()));
 
-        for (glide.api.models.configuration.NodeAddress addr : config.getAddresses()) {
+        for (NodeAddress addr : config.getAddresses()) {
             builder.addAddresses(ConnectionManager.toProtobufAddress(addr));
         }
 
