@@ -77,6 +77,7 @@ public final class Logger {
      *     [DEFAULT, ERROR, WARN, INFO, DEBUG, TRACE, OFF]</code>. To turn off logging completely, set
      *     the level to {@link Level#OFF}.
      * @param fileName The target of the logs will be the file mentioned.
+     * @throws IllegalArgumentException if the provided log file path cannot be initialized.
      */
     public static void init(@NonNull Level level, String fileName) {
         if (loggerLevel == null) {
@@ -91,6 +92,7 @@ public final class Logger {
      * console.
      *
      * @param fileName The target of the logs will be the file mentioned.
+     * @throws IllegalArgumentException if the provided log file path cannot be initialized.
      */
     public static void init(@NonNull String fileName) {
         init(Level.DEFAULT, fileName);

@@ -11,6 +11,7 @@ mod tests {
     use rand::{Rng, distributions::Alphanumeric};
     use std::{
         fs::{read_dir, read_to_string, remove_dir_all},
+        io::ErrorKind,
         path::Path,
     };
     const FILE_DIRECTORY: &str = "glide-logs";
@@ -148,7 +149,11 @@ mod tests {
     }
 
     fn clean() -> Result<(), std::io::Error> {
-        remove_dir_all(FILE_DIRECTORY)
+        match remove_dir_all(FILE_DIRECTORY) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn after_all() {

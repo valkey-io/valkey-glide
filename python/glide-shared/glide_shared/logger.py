@@ -81,6 +81,9 @@ class Logger:
                 To turn off logging completely, set the level to Level.OFF.
             file_name (Optional[str]): If provided the target of the logs will be the file mentioned.
                 Otherwise, logs will be printed to the console.
+
+        Raises:
+            LoggerError: If the provided log file path cannot be initialized.
         """
         if cls._instance is None:
             cls._instance = cls(level, file_name)
@@ -161,5 +164,8 @@ class Logger:
                 To turn off logging completely, set the level to OFF.
             file_name (Optional[str]): If provided the target of the logs will be the file mentioned.
                 Otherwise, logs will be printed to the console.
+
+        Raises:
+            LoggerError: If the provided log file path cannot be initialized.
         """
         Logger._instance = cls(level, file_name)
