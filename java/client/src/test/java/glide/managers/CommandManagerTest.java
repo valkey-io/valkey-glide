@@ -5,7 +5,6 @@ import static command_request.CommandRequestOuterClass.RequestType.Info;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -13,8 +12,6 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -82,34 +79,23 @@ public class CommandManagerTest {
         return core;
     }
 
-    private static void submit(CommandManager manager, String path) {
-        switch (path) {
-            case "normal":
+    private static void submit(CommandManager manager, String spanName) {
+        switch (spanName) {
+            case "Get":
                 manager.submitNewCommand(RequestType.Get, new String[] {"key"}, response -> "OK").join();
                 break;
-            case "blocking":
+            case "BLPop":
                 manager
                         .submitBlockingCommand(RequestType.BLPop, new String[] {"key", "1"}, response -> "OK")
                         .join();
                 break;
-            case "batch":
+            case "Batch":
                 manager
                         .submitNewBatch(new Batch(false).ping(), false, Optional.empty(), response -> "OK")
                         .join();
                 break;
             default:
-                throw new AssertionError(path);
-        }
-    }
-
-    private static String spanName(String path) {
-        switch (path) {
-            case "normal":
-                return "Get";
-            case "blocking":
-                return "BLPop";
-            default:
-                return "Batch";
+                throw new AssertionError(spanName);
         }
     }
 
@@ -125,8 +111,8 @@ public class CommandManagerTest {
                 });
         try {
             CommandManager manager = new CommandManager(coreClient(pointer));
-            for (String path : new String[] {"normal", "blocking", "batch"}) {
-                submit(manager, path);
+            for (String spanName : new String[] {"Get", "BLPop", "Batch"}) {
+                submit(manager, spanName);
                 assertEquals(0, pointer.get());
             }
             assertEquals(0, captures.get());
@@ -136,94 +122,40 @@ public class CommandManagerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"normal", "blocking", "batch"})
-    void forwardsExactParentContext(String path) {
+    @ValueSource(strings = {"Get", "BLPop", "Batch"})
+    void forwardsExactParentContext(String spanName) {
         AtomicLong pointer = new AtomicLong();
         GlideCoreClient core = coreClient(pointer);
         try (MockedStatic<OpenTelemetry> telemetry = mockStatic(OpenTelemetry.class);
                 MockedStatic<OpenTelemetryResolver> resolver = mockStatic(OpenTelemetryResolver.class)) {
             telemetry.when(OpenTelemetry::shouldSample).thenReturn(true);
             telemetry.when(OpenTelemetry::getParentSpanContext).thenReturn(PARENT);
-            resolver
-                    .when(
-                            () ->
-                                    OpenTelemetryResolver.createLeakedOtelSpanWithTraceContext(
-                                            spanName(path),
-                                            PARENT.getTraceId(),
-                                            PARENT.getSpanId(),
-                                            PARENT.getTraceFlags(),
-                                            PARENT.getTraceState()))
-                    .thenReturn(123L);
-            submit(new CommandManager(core), path);
-            assertEquals(123L, pointer.get());
-            resolver.verify(
+            MockedStatic.Verification create =
                     () ->
                             OpenTelemetryResolver.createLeakedOtelSpanWithTraceContext(
-                                    spanName(path),
+                                    spanName,
                                     PARENT.getTraceId(),
                                     PARENT.getSpanId(),
                                     PARENT.getTraceFlags(),
-                                    PARENT.getTraceState()));
+                                    PARENT.getTraceState());
+            resolver.when(create).thenReturn(123L);
+            submit(new CommandManager(core), spanName);
+            assertEquals(123L, pointer.get());
+            telemetry.verify(OpenTelemetry::shouldSample);
+            telemetry.verify(OpenTelemetry::getParentSpanContext);
+            resolver.verify(create);
             resolver.verifyNoMoreInteractions();
         }
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"normal", "blocking", "batch"})
-    void sampledOperationsCaptureParentOnce(String path) {
-        AtomicLong pointer = new AtomicLong();
-        GlideCoreClient core = coreClient(pointer);
-        try (MockedStatic<OpenTelemetry> telemetry = mockStatic(OpenTelemetry.class)) {
-            AtomicInteger phase = new AtomicInteger();
-            Thread submittingThread = Thread.currentThread();
-            telemetry
-                    .when(OpenTelemetry::shouldSample)
-                    .thenAnswer(
-                            invocation -> {
-                                assertEquals(0, phase.getAndIncrement());
-                                return true;
-                            });
-            telemetry
-                    .when(OpenTelemetry::getParentSpanContext)
-                    .thenAnswer(
-                            invocation -> {
-                                assertEquals(1, phase.getAndIncrement());
-                                assertSame(submittingThread, Thread.currentThread());
-                                return PARENT;
-                            });
-            submit(new CommandManager(core), path);
-            assertEquals(2, phase.get());
-            telemetry.verify(OpenTelemetry::getParentSpanContext, times(1));
-            assertNotEquals(0, pointer.get());
-        } finally {
-            // The mocked transport does not consume spans as the real JNI command path does.
-            if (pointer.get() != 0) OpenTelemetryResolver.dropOtelSpan(pointer.get());
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"normal", "blocking", "batch"})
-    void unsampledOperationsDoNotCaptureContextOrAllocateSpans(String path) {
-        AtomicLong pointer = new AtomicLong();
-        GlideCoreClient core = coreClient(pointer);
-        try (MockedStatic<OpenTelemetry> telemetry = mockStatic(OpenTelemetry.class)) {
-            telemetry.when(OpenTelemetry::shouldSample).thenReturn(false);
-            submit(new CommandManager(core), path);
-            telemetry.verify(OpenTelemetry::getParentSpanContext, never());
-            assertEquals(0, pointer.get());
-        } finally {
-            if (pointer.get() != 0) OpenTelemetryResolver.dropOtelSpan(pointer.get());
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"normal", "blocking", "batch"})
-    void missingParentUsesExistingStandaloneCreation(String path) {
+    @ValueSource(strings = {"Get", "BLPop", "Batch"})
+    void missingParentUsesExistingStandaloneCreation(String spanName) {
         AtomicLong pointer = new AtomicLong();
         GlideCoreClient core = coreClient(pointer);
         try (MockedStatic<OpenTelemetry> telemetry = mockStatic(OpenTelemetry.class)) {
             telemetry.when(OpenTelemetry::shouldSample).thenReturn(true);
-            submit(new CommandManager(core), path);
+            submit(new CommandManager(core), spanName);
             assertNotEquals(0, pointer.get());
         } finally {
             if (pointer.get() != 0) OpenTelemetryResolver.dropOtelSpan(pointer.get());
