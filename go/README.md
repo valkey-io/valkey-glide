@@ -141,7 +141,7 @@ func main() {
 
 ### Unix Domain Socket Example:
 
-A standalone client can connect through the server's Unix domain socket (its `unixsocket` setting, as an absolute path) instead of TCP. Unix domain sockets are not supported in cluster mode, with TLS, with `NodeDiscoveryModeDiscoverAll`, or mixed with TCP addresses.
+A standalone client can connect through the server's Unix domain socket (its `unixsocket` setting, as an absolute path) instead of TCP. Unix domain sockets are not supported in cluster mode, with TLS, with `config.NodeDiscoveryModeDiscoverAll`, or mixed with TCP addresses.
 
 ```go
 config := config.NewClientConfiguration().
