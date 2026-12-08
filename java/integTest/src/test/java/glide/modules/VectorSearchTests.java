@@ -551,10 +551,12 @@ public class VectorSearchTests {
         Assumptions.assumeTrue(
                 ValkeySearchLiveTests.probeInkeysSupport(client),
                 "bare * query needs valkey-search 1.3 or later");
-        Assumptions.assumeFalse(
-                ValkeySearchLiveTests.checkVersionLt(
-                        ValkeySearchLiveTests.getEmulateReleaseLevel(client), "1.3.0"),
-                "JSON GROUPBY returns the JSON path as the key below search.emulate-release 1.3.0");
+        GlideString conditionKey =
+                gs(
+                        ValkeySearchLiveTests.checkVersionLt(
+                                        ValkeySearchLiveTests.getEmulateReleaseLevel(client), "1.3.0")
+                                ? "$.condition"
+                                : "condition");
         String prefixBicycles = "{bicycles}:";
         String indexBicycles = prefixBicycles + UUID.randomUUID();
 
@@ -665,9 +667,9 @@ public class VectorSearchTests {
         assertDeepEquals(
                 new HashSet<>(
                         Arrays.asList(
-                                createMap(gs("condition"), gs("new"), gs("bicycles"), gs("5")),
-                                createMap(gs("condition"), gs("used"), gs("bicycles"), gs("4")),
-                                createMap(gs("condition"), gs("refurbished"), gs("bicycles"), gs("1")))),
+                                createMap(conditionKey, gs("new"), gs("bicycles"), gs("5")),
+                                createMap(conditionKey, gs("used"), gs("bicycles"), gs("4")),
+                                createMap(conditionKey, gs("refurbished"), gs("bicycles"), gs("1")))),
                 new HashSet<>(Arrays.asList(aggreg)));
     }
 
@@ -772,8 +774,8 @@ public class VectorSearchTests {
         Thread.sleep(DATA_PROCESSING_TIMEOUT); // let server digest the data and update index
 
         // FT.AGGREGATE idx:movie * LOAD * APPLY ceil(@rating) as r_rating GROUPBY 1 @genre REDUCE
-        // COUNT 0 AS nb_of_movies REDUCE SUM 1 votes AS nb_of_votes REDUCE AVG 1 r_rating AS avg_rating
-        // SORTBY 4 @avg_rating DESC @nb_of_votes DESC
+        // COUNT 0 AS nb_of_movies REDUCE SUM 1 @votes AS nb_of_votes REDUCE AVG 1 @r_rating AS
+        // avg_rating SORTBY 4 @avg_rating DESC @nb_of_votes DESC
         FTAggregateOptions options =
                 FTAggregateOptions.builder()
                         .loadAll()
