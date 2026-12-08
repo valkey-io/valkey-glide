@@ -636,6 +636,10 @@ where
     let scan_state = match scan_state_cursor.state_from_wrapper() {
         Some(state) => state,
         None => match ScanState::initiate_scan(&core, allow_non_covered_slots).await {
+            // No slot is covered, so there is no node to send SCAN to.
+            Ok(state) if state.scan_status == ScanStateStage::Finished => {
+                return Ok((ScanStateRC::create_finished(), Vec::new()));
+            }
             Ok(state) => state,
             Err(err) => {
                 // Early return if initiating the scan fails
@@ -907,6 +911,28 @@ mod tests {
 
         complete_refresh(&core, address, 6381);
         scan.await.expect("SCAN sent once the node reconnected");
+    }
+
+    #[tokio::test]
+    async fn scan_with_no_covered_slot_skips_topology_checks() {
+        use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
+        use futures::FutureExt;
+
+        // The core's slot map is empty, so no slot is covered and there is no node to
+        // scan. A topology refresh is in progress, so a topology check would wait for it.
+        let core = core_with_non_idempotent_resolver();
+        let _refresh = core.topology_refresh_lock.lock().await;
+        let args = ClusterScanArgs::builder()
+            .allow_non_covered_slots(true)
+            .build();
+
+        let (cursor, keys) = cluster_scan(core.clone(), args)
+            .now_or_never()
+            .expect("the scan should finish without checking the topology")
+            .unwrap();
+
+        assert!(cursor.is_finished());
+        assert!(keys.is_empty());
     }
 
     #[tokio::test]
