@@ -379,7 +379,8 @@ where
 {
     let mut pipelines_per_node = NodePipelineMap::new();
     let mut response_policies = HashMap::new();
-    // Once a slot of the batch has no connected owner, the node each slot was sent to by key.
+    // Once a slot of the batch had no connected owner, the node each slot's primary was reached at
+    // by key.
     let mut node_by_slot = None;
 
     if let Some(route) = route {
@@ -514,7 +515,8 @@ fn command_routing(
 /// - `core`: The core object responsible for managing connections and routing logic.
 /// - `index`: The position of the command in the overall pipeline.
 /// - `batch`: The pipeline being mapped.
-/// - `node_by_slot`: The node each slot was sent to by key, once a slot had no connected owner.
+/// - `node_by_slot`: Once a slot of the batch had no connected owner, the node each slot's primary
+///   was reached at by key.
 async fn handle_pipeline_single_node_routing<C>(
     pipeline_map: &mut NodePipelineMap<C>,
     cmd: Arc<Cmd>,
@@ -584,7 +586,8 @@ where
 ///   - `Route`: The specific route for the slot.
 ///   - `Vec<usize>`: Indices of the keys within the command that map to this slot.
 /// - `batch`: The pipeline being mapped.
-/// - `node_by_slot`: The node each slot was sent to by key, once a slot had no connected owner.
+/// - `node_by_slot`: Once a slot of the batch had no connected owner, the node each slot's primary
+///   was reached at by key.
 async fn handle_pipeline_multi_slot_routing<C>(
     pipelines_by_connection: &mut NodePipelineMap<C>,
     core: Core<C>,
