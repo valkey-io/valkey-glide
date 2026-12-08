@@ -743,10 +743,11 @@ public class ConnectionManagerTest {
                                 .build(),
                         "Unix domain socket addresses cannot be combined with TCP addresses"),
                 Arguments.of(
-                        "empty later path",
+                        "empty later path, with STATIC discovery",
                         GlideClientConfiguration.builder()
                                 .address(socketAddress())
                                 .address(NodeAddress.builder().unixSocketPath("").build())
+                                .nodeDiscoveryMode(NodeDiscoveryMode.STATIC)
                                 .build(),
                         "Unix domain socket path \"\" must be absolute"),
                 Arguments.of(
