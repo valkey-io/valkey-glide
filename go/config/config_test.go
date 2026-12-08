@@ -390,10 +390,6 @@ func TestNodeAddress(t *testing.T) {
 		{NodeAddress{Port: 1234}, &protobuf.NodeAddress{Host: DefaultHost, Port: 1234}},
 		{NodeAddress{Host: "host", Port: 1234}, &protobuf.NodeAddress{Host: "host", Port: 1234}},
 		{
-			NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"},
-			&protobuf.NodeAddress{UnixSocketPath: proto.String("/run/valkey/valkey.sock")},
-		},
-		{
 			NodeAddress{Host: "host", Port: 1234, UnixSocketPath: "/run/valkey/valkey.sock"},
 			&protobuf.NodeAddress{UnixSocketPath: proto.String("/run/valkey/valkey.sock")},
 		},
@@ -406,6 +402,20 @@ func TestNodeAddress(t *testing.T) {
 			assert.Equal(t, parameter.expected, result)
 		})
 	}
+}
+
+func TestConfig_UnixSocketAddressesAccepted(t *testing.T) {
+	config := NewClientConfiguration().
+		WithAddress(&NodeAddress{UnixSocketPath: "/run/valkey/primary.sock"}).
+		WithAddress(&NodeAddress{UnixSocketPath: "/run/valkey/replica.sock"})
+
+	request, err := config.ToProtobuf()
+
+	require.NoError(t, err)
+	assert.Equal(t, []*protobuf.NodeAddress{
+		{UnixSocketPath: proto.String("/run/valkey/primary.sock")},
+		{UnixSocketPath: proto.String("/run/valkey/replica.sock")},
+	}, request.Addresses)
 }
 
 func TestConfig_UnixSocketRejectedWithTLS(t *testing.T) {
