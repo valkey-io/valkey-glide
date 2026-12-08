@@ -17,25 +17,8 @@ from tests.utils.cluster_skip_guard import (
 from tests.utils.ft_test_helpers import parse_emulate_release_level
 from tests.utils.utils import sync_check_if_server_version_lt
 
-DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 6379
-
 
 def pytest_addoption(parser):
-    parser.addoption(
-        "--host",
-        default=DEFAULT_HOST,
-        action="store",
-        help="Server host endpoint, defaults to `%(default)s`",
-    )
-
-    parser.addoption(
-        "--port",
-        default=DEFAULT_PORT,
-        action="store",
-        help="Server port, defaults to `%(default)s`",
-    )
-
     parser.addoption(
         "--tls",
         default=False,

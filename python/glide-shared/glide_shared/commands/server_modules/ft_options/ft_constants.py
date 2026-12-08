@@ -31,7 +31,6 @@ class FtCreateKeywords:
     SCHEMA = "SCHEMA"
     AS = "AS"
     SORTABLE = "SORTABLE"
-    UNF = "UNF"
     FILTER = "FILTER"
     ON = "ON"
     PREFIX = "PREFIX"
@@ -58,7 +57,6 @@ class FtCreateKeywords:
     WITHSUFFIXTRIE = "WITHSUFFIXTRIE"
     NOSUFFIXTRIE = "NOSUFFIXTRIE"
     WEIGHT = "WEIGHT"
-    NOHL = "NOHL"
 
 
 class FtSearchKeywords:
@@ -141,10 +139,8 @@ class FtHybridKeywords:
     RANGE = "RANGE"
     K = "K"
     EF_RUNTIME = "EF_RUNTIME"
-    SHARD_K_RATIO = "SHARD_K_RATIO"
     FILTER = "FILTER"
     POLICY = "POLICY"
-    BATCH_SIZE = "BATCH_SIZE"
     COMBINE = "COMBINE"
     RRF = "RRF"
     LINEAR = "LINEAR"

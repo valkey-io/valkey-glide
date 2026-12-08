@@ -248,14 +248,13 @@ func TestFtHybridVsimArmToArgs_KEmitsKnnBlock(t *testing.T) {
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "KNN", "2", "K", "5"}, args)
 }
 
-func TestFtHybridVsimArmToArgs_EfRuntimeAndShardKRatio(t *testing.T) {
+func TestFtHybridVsimArmToArgs_KAndEfRuntime(t *testing.T) {
 	k, ef := 5, 100
-	ratio := 0.5
-	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q", K: &k, EfRuntime: &ef, ShardKRatio: &ratio}
+	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q", K: &k, EfRuntime: &ef}
 	args, err := a.ToArgs("")
 	assert.NoError(t, err)
 	assert.Equal(t, []string{
-		"VSIM", "@vec", "$q", "KNN", "6", "K", "5", "EF_RUNTIME", "100", "SHARD_K_RATIO", "0.5",
+		"VSIM", "@vec", "$q", "KNN", "4", "K", "5", "EF_RUNTIME", "100",
 	}, args)
 }
 
@@ -323,29 +322,14 @@ func TestFtHybridVsimFilterToArgs_PolicyForcesCountedForm(t *testing.T) {
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "FILTER", "3", "@title:hello", "POLICY", "ADHOC"}, args)
 }
 
-func TestFtHybridVsimFilterToArgs_BatchSizeRequiresPolicyBatches(t *testing.T) {
-	batchSize := 10
+func TestFtHybridVsimFilterToArgs_PolicyBatches(t *testing.T) {
 	a := &FtHybridVsimArm{
 		Field: "vec", VectorParam: "$q",
-		Filter: &FtHybridVsimFilter{Expression: "@title:hello", BatchSize: &batchSize},
-	}
-	_, err := a.ToArgs("")
-	assert.ErrorContains(t, err, "BatchSize requires Policy")
-}
-
-func TestFtHybridVsimFilterToArgs_PolicyBatchesWithBatchSize(t *testing.T) {
-	batchSize := 10
-	a := &FtHybridVsimArm{
-		Field: "vec", VectorParam: "$q",
-		Filter: &FtHybridVsimFilter{
-			Expression: "@title:hello", Policy: constants.HybridFilterPolicyBatches, BatchSize: &batchSize,
-		},
+		Filter: &FtHybridVsimFilter{Expression: "@title:hello", Policy: constants.HybridFilterPolicyBatches},
 	}
 	args, err := a.ToArgs("")
 	assert.NoError(t, err)
-	assert.Equal(t, []string{
-		"VSIM", "@vec", "$q", "FILTER", "5", "@title:hello", "POLICY", "BATCHES", "BATCH_SIZE", "10",
-	}, args)
+	assert.Equal(t, []string{"VSIM", "@vec", "$q", "FILTER", "3", "@title:hello", "POLICY", "BATCHES"}, args)
 }
 
 func TestFtHybridRrfToArgs_Bare(t *testing.T) {

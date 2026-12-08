@@ -1251,7 +1251,7 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 
 	// Nothing to kill
 	_, err = client.FunctionKill(context.Background())
-	assert.Error(suite.T(), err)
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
 
 	// Load the lib
@@ -1264,12 +1264,18 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 	require.NoError(suite.T(), err)
 	defer testClient.Close()
 
-	// Channel to signal when function is killed
-	killed := make(chan bool)
+	// Valkey holds the FUNCTION KILL reply until busy-reply-threshold (5 s by default),
+	// so the kill client needs a request timeout above it too.
+	killClient, err := suite.client(testConfig)
+	require.NoError(suite.T(), err)
+	defer killClient.Close()
 
-	// Start a goroutine to kill the function
+	// Start a goroutine to kill the function; read its last kill result only after killDone closes.
+	var killResult string
+	var killErr error
+	killDone := make(chan struct{})
 	go func() {
-		defer close(killed)
+		defer close(killDone)
 		timeout := time.After(4 * time.Second)
 		killTicker := time.NewTicker(100 * time.Millisecond) // interval of 100ms for kill attempts
 		defer killTicker.Stop()
@@ -1277,36 +1283,38 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 		for {
 			select {
 			case <-timeout:
-				killed <- false
 				return
 			case <-killTicker.C:
-				if readOnly {
-					result, err = client.FunctionKill(context.Background())
-					if err == nil {
-						return
-					}
-				} else {
-					result, err = client.FunctionKill(context.Background())
-					if err != nil && strings.Contains(strings.ToLower(err.Error()), "unkillable") {
-						return
-					}
+				killResult, killErr = killClient.FunctionKill(context.Background())
+				if readOnly && killErr == nil {
+					return
 				}
-
+				if !readOnly && killErr != nil && strings.Contains(strings.ToLower(killErr.Error()), "unkillable") {
+					return
+				}
 			}
 		}
 	}()
 
 	// Call the function - this should block until killed and return a script kill error
 	_, err = testClient.FCallWithKeysAndArgs(context.Background(), funcName, []string{key}, []string{})
+	<-killDone
 	if readOnly {
-		assert.Error(suite.T(), err)
+		require.Error(suite.T(), err)
 		assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "script killed"))
+		assert.NoError(suite.T(), killErr)
+		assert.Equal(suite.T(), "OK", killResult)
 	} else {
 		assert.NoError(suite.T(), err)
+		assert.Error(suite.T(), killErr)
+		assert.True(suite.T(), killErr != nil && strings.Contains(strings.ToLower(killErr.Error()), "unkillable"))
 	}
 
-	// Wait for the function to complete
-	time.Sleep(6 * time.Second)
+	// Wait for the server to be idle again
+	require.Eventually(suite.T(), func() bool {
+		_, err := killClient.FunctionKill(context.Background())
+		return err != nil && strings.Contains(strings.ToLower(err.Error()), "notbusy")
+	}, 10*time.Second, 100*time.Millisecond)
 }
 
 func (suite *GlideTestSuite) TestLongTimeoutFunctionKillNoWrite() {

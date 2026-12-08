@@ -2659,82 +2659,312 @@ pub(crate) mod scope_pool_tests {
     pub(crate) struct TestServer {
         child: Child,
         pub(crate) port: u16,
+        log: tempfile::NamedTempFile,
     }
 
     impl TestServer {
-        pub(crate) fn start() -> Self {
-            let port = get_available_port();
-            // Use `redis-server` to match the integration harness
-            // (tests/utilities/mod.rs): it's present on every CI engine version,
-            // whereas `valkey-server` is absent on pre-rename legs (6.2).
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "127.0.0.1",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server for regression test");
-            Self { child, port }
+        pub(crate) async fn start() -> Self {
+            Self::start_on(std::net::Ipv4Addr::LOCALHOST.into(), None).await
         }
 
-        /// Like [`start`], but as a replica of the server on `primary_port`.
-        fn start_replica_of(primary_port: u16) -> Self {
-            let port = get_available_port();
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "127.0.0.1",
-                    "--replicaof",
-                    "127.0.0.1",
-                    &primary_port.to_string(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server replica for regression test");
-            Self { child, port }
+        async fn start_replica_of(primary_port: u16) -> Self {
+            Self::start_on(std::net::Ipv4Addr::LOCALHOST.into(), Some(primary_port)).await
         }
 
-        /// Like [`start`], but binds the server to the IPv6 loopback `::1`.
-        fn start_ipv6() -> Self {
-            let port = get_available_port();
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "::1",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server (::1) for regression test");
-            Self { child, port }
+        async fn start_ipv6() -> Self {
+            Self::start_on(std::net::Ipv6Addr::LOCALHOST.into(), None).await
         }
+
+        async fn start_on(host: std::net::IpAddr, primary_port: Option<u16>) -> Self {
+            Self::start_with(host, || {
+                let addr = SocketAddr::new(host, get_available_port());
+                let mut cmd = Command::new("redis-server");
+                if let Some(port) = primary_port {
+                    cmd.args(["--replicaof", "127.0.0.1", &port.to_string()]);
+                }
+                Self::spawn(addr, &mut cmd)
+            })
+            .await
+            .unwrap_or_else(|message| panic!("{message}"))
+        }
+
+        fn spawn(addr: SocketAddr, cmd: &mut Command) -> Self {
+            let log = tempfile::NamedTempFile::new().expect("create Redis startup log");
+            cmd.args([
+                "--port",
+                &addr.port().to_string(),
+                "--daemonize",
+                "no",
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--bind",
+                &addr.ip().to_string(),
+            ])
+            .arg("--logfile")
+            .arg(log.path());
+            let child = cmd
+                .stdout(Stdio::from(log.reopen().unwrap()))
+                .stderr(Stdio::from(log.reopen().unwrap()))
+                .spawn()
+                .expect("spawn redis-server for pool test");
+            Self {
+                child,
+                port: addr.port(),
+                log,
+            }
+        }
+
+        async fn start_with(
+            host: std::net::IpAddr,
+            mut spawn: impl FnMut() -> Self,
+        ) -> Result<Self, String> {
+            const ATTEMPTS: usize = 5;
+            for attempt in 1..=ATTEMPTS {
+                let mut server = spawn();
+                let addr = SocketAddr::new(host, server.port);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                match server.wait_for_owner(addr, deadline).await {
+                    Ok(()) => return Ok(server),
+                    Err(problem) => {
+                        let log = server.failure_log(&problem, deadline).await;
+                        let collision = matches!(problem, StartupFailure::WrongOwner(_))
+                            || log.contains("Address already in use");
+                        if !collision || attempt == ATTEMPTS {
+                            return Err(format!(
+                                "Redis startup at {addr}, attempt {attempt}: {problem}\n{log}"
+                            ));
+                        }
+                        eprintln!(
+                            "Retrying Redis startup at {addr} after collision on attempt {attempt}: {problem}\n{log}"
+                        );
+                    }
+                }
+            }
+            unreachable!("the last failed startup attempt returns an error")
+        }
+
+        async fn failure_log(
+            &mut self,
+            problem: &StartupFailure,
+            deadline: tokio::time::Instant,
+        ) -> String {
+            use tokio::time::{Duration, Instant, sleep_until};
+
+            // A foreign server can reject the probe before our child reports its bind failure.
+            if matches!(problem, StartupFailure::Probe(_)) {
+                while Instant::now() < deadline
+                    && self
+                        .child
+                        .try_wait()
+                        .expect("check Redis child status")
+                        .is_none()
+                {
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+                }
+            }
+            std::fs::read_to_string(self.log.path()).expect("read Redis startup log")
+        }
+
+        async fn wait_for_owner(
+            &mut self,
+            addr: SocketAddr,
+            deadline: tokio::time::Instant,
+        ) -> Result<(), StartupFailure> {
+            use tokio::time::{Duration, Instant, sleep, timeout_at};
+            let client = redis::Client::open(format!("redis://{addr}")).unwrap();
+            loop {
+                if let Some(status) = self.child.try_wait().expect("check Redis child status") {
+                    return Err(StartupFailure::Exited(status));
+                }
+                let probe = async {
+                    let mut connection = client
+                        .get_multiplexed_async_connection_with_timeouts(
+                            Duration::from_millis(200),
+                            Duration::from_millis(200),
+                            Default::default(),
+                        )
+                        .await?;
+                    redis::cmd("INFO")
+                        .arg("SERVER")
+                        .query_async::<_, redis::InfoDict>(&mut connection)
+                        .await
+                };
+                match timeout_at(deadline, probe).await {
+                    Ok(Ok(info)) => {
+                        let pid = info
+                            .get::<u32>("process_id")
+                            .expect("INFO SERVER has a process_id");
+                        if pid == self.child.id() {
+                            return Ok(());
+                        }
+                        return Err(StartupFailure::WrongOwner(pid));
+                    }
+                    Ok(Err(err)) if transient_probe_error(&err) && Instant::now() < deadline => {
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                    Ok(Err(err)) => return Err(StartupFailure::Probe(err)),
+                    Err(_) => return Err(StartupFailure::Timeout),
+                }
+            }
+        }
+    }
+
+    fn transient_probe_error(err: &redis::RedisError) -> bool {
+        err.is_io_error()
+            || err.is_connection_dropped()
+            || err.kind() == redis::ErrorKind::BusyLoadingError
+    }
+
+    mod startup_tests {
+        use super::*;
+        use socket2::{Domain, Socket, Type};
+        use std::net::Ipv4Addr;
+
+        fn occupy_port() -> (Socket, u16) {
+            // Reserve the port without listening so a readiness probe gets an immediate refusal.
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            socket
+                .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+                .unwrap();
+            let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+            (socket, port)
+        }
+
+        fn spawn(port: u16) -> TestServer {
+            TestServer::spawn(
+                (Ipv4Addr::LOCALHOST, port).into(),
+                &mut Command::new("redis-server"),
+            )
+        }
+
+        #[test]
+        fn retries_only_transient_probe_errors() {
+            use redis::ErrorKind::{
+                BusyLoadingError, FatalReceiveError, FatalSendError, ResponseError,
+            };
+            for kind in [BusyLoadingError, FatalReceiveError, FatalSendError] {
+                assert!(transient_probe_error(&(kind, "probe").into()));
+            }
+            assert!(transient_probe_error(
+                &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()
+            ));
+            assert!(!transient_probe_error(&(ResponseError, "probe").into()));
+        }
+
+        #[tokio::test]
+        async fn retries_an_occupied_port() {
+            let (_occupied, first) = occupy_port();
+            let mut ports = [first, get_available_port()].into_iter();
+            let server =
+                TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || spawn(ports.next().unwrap()))
+                    .await
+                    .unwrap();
+            assert_ne!(server.port, first);
+        }
+
+        #[tokio::test]
+        async fn rejects_a_foreign_owner() {
+            let owner = TestServer::start().await;
+            let mut child = Some(TestServer::start().await);
+            let mut attempts = 0;
+            let server = TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || {
+                attempts += 1;
+                if let Some(mut child) = child.take() {
+                    // Probe the foreign server while the spawned child is still alive.
+                    child.port = owner.port;
+                    child
+                } else {
+                    spawn(get_available_port())
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(attempts, 2);
+            assert_ne!(server.port, owner.port);
+        }
+
+        #[tokio::test]
+        async fn noauth_before_child_bind_preserves_collision_diagnostic() {
+            use tokio::time::{Duration, Instant};
+
+            let owner = TestServer::start().await;
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, owner.port));
+            let mut connection = redis::Client::open(format!("redis://{addr}"))
+                .unwrap()
+                .get_multiplexed_async_connection(Default::default())
+                .await
+                .unwrap();
+            redis::cmd("CONFIG")
+                .arg("SET")
+                .arg("requirepass")
+                .arg("fixture-password")
+                .query_async::<_, ()>(&mut connection)
+                .await
+                .unwrap();
+
+            // Redis reads its configuration from stdin before attempting to bind.
+            // Holding the pipe open forces the foreign server to answer the probe first.
+            let mut child = TestServer::spawn(
+                addr,
+                Command::new("redis-server").arg("-").stdin(Stdio::piped()),
+            );
+            let config = child.child.stdin.take().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let failure = child.wait_for_owner(addr, deadline).await.unwrap_err();
+            assert!(
+                matches!(&failure, StartupFailure::Probe(err) if err.code() == Some("NOAUTH")),
+                "{failure}"
+            );
+            assert!(child.child.try_wait().unwrap().is_none());
+
+            let (log, ()) = tokio::join!(biased;
+                child.failure_log(&failure, deadline),
+                async { drop(config) },
+            );
+            assert!(log.contains("Address already in use"), "{failure}\n{log}");
+        }
+
+        #[tokio::test]
+        async fn stops_after_five_collisions() {
+            let (_occupied, port) = occupy_port();
+            let mut attempts = 0;
+            let result = TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || {
+                attempts += 1;
+                spawn(port)
+            })
+            .await;
+            assert_eq!(attempts, 5);
+            assert!(result.err().unwrap().contains("Address already in use"));
+        }
+
+        #[tokio::test]
+        async fn invalid_configuration_fails_on_first_attempt() {
+            let mut attempts = 0;
+            let result = TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || {
+                attempts += 1;
+                TestServer::spawn(
+                    (Ipv4Addr::LOCALHOST, get_available_port()).into(),
+                    Command::new("redis-server").args(["--invalid-pool-test-option", "yes"]),
+                )
+            })
+            .await;
+            assert_eq!(attempts, 1);
+            assert!(result.err().unwrap().contains("invalid-pool-test-option"));
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    enum StartupFailure {
+        #[error("child exited with {0}")]
+        Exited(std::process::ExitStatus),
+        #[error("another Redis process ({0}) owns the address")]
+        WrongOwner(u32),
+        #[error("readiness probe failed: {0}")]
+        Probe(redis::RedisError),
+        #[error("timed out waiting for Redis")]
+        Timeout,
     }
 
     /// Pick a port that is currently free on both IPv4 and IPv6, mirroring the
@@ -2743,10 +2973,21 @@ pub(crate) mod scope_pool_tests {
     /// without `--test-threads=1`); bind-checking avoids that and cross-process
     /// collisions on a shared runner. `valkey-server`'s `--port` needs a concrete
     /// port, so binding to port 0 and reading it back is not an option here.
+    /// Ports are drawn below Linux's ephemeral range (32768-60999), and each port is handed out
+    /// at most once per process, because the servers are spawned without waiting for them to bind.
     fn get_available_port() -> u16 {
+        use once_cell::sync::Lazy;
+        use rand::Rng;
         use socket2::{Domain, Socket, Type};
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        static HANDED_OUT: Lazy<Mutex<HashSet<u16>>> = Lazy::new(Default::default);
+        let mut handed_out = HANDED_OUT.lock().unwrap();
         for _ in 0..100 {
-            let port = rand::random::<u16>().max(6379);
+            let port = rand::thread_rng().gen_range(10000..32768);
+            if handed_out.contains(&port) {
+                continue;
+            }
             let sock4 = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
             if sock4
                 .bind(
@@ -2772,6 +3013,7 @@ pub(crate) mod scope_pool_tests {
             {
                 continue;
             }
+            handed_out.insert(port);
             return port;
         }
         panic!("failed to find an available port for the test server");
@@ -2784,34 +3026,6 @@ pub(crate) mod scope_pool_tests {
         }
     }
 
-    pub(crate) async fn wait_for_server_ready(port: u16) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Ok(client) = redis::Client::open(format!("redis://127.0.0.1:{port}")) {
-                let opts = redis::GlideConnectionOptions {
-                    #[cfg(feature = "rdma")]
-                    rdma_fabric: None,
-                    push_sender: None,
-                    disconnect_notifier: None,
-                    discover_az: false,
-                    connection_timeout: Some(std::time::Duration::from_millis(200)),
-                    connection_retry_strategy: None,
-                    tcp_nodelay: true,
-                    pubsub_synchronizer: None,
-                    iam_token_provider: None,
-                    cert_params_provider: None,
-                };
-                if client.get_multiplexed_async_connection(opts).await.is_ok() {
-                    return;
-                }
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("valkey-server did not become ready in time");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
-
     /// End-to-end regression test for the #6898 fix: releasing a scope whose
     /// connection had `CLIENT SETNAME` applied must clear the name before the
     /// connection is handed back out, otherwise the name leaks to the next
@@ -2821,8 +3035,7 @@ pub(crate) mod scope_pool_tests {
     /// command, not misclassification).
     #[tokio::test]
     async fn release_clears_client_name_set_during_the_scope() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3059,8 +3272,7 @@ pub(crate) mod scope_pool_tests {
     /// configured name, empty if none".
     #[tokio::test]
     async fn release_resets_client_name_to_configured_name() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3206,8 +3418,7 @@ pub(crate) mod scope_pool_tests {
     /// there and passes with the fix.
     #[tokio::test]
     async fn reused_connection_keeps_parent_runtime_database() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         // Configured database is 2; the "parent runtime database" we drive acquire with is 3.
         let configured_db: u32 = 2;
@@ -3350,8 +3561,7 @@ pub(crate) mod scope_pool_tests {
     /// landed on database 1 and the key on database 3 was invisible.
     #[tokio::test]
     async fn release_restores_runtime_baseline_after_scope_select() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let configured_db: u32 = 1;
         let runtime_db: u32 = 3;
@@ -3489,8 +3699,7 @@ pub(crate) mod scope_pool_tests {
     /// so a key written on db 5 lands on a connection still pointing at db 3.
     #[tokio::test]
     async fn idle_connection_follows_parent_database_change() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3618,8 +3827,7 @@ pub(crate) mod scope_pool_tests {
     /// pops first, so an acquire at db 5 could hand out the db-3 connection.
     #[tokio::test]
     async fn pool_prefers_a_matching_database_connection_over_a_mixed_one() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3762,8 +3970,7 @@ pub(crate) mod scope_pool_tests {
     /// = 0) on reuse/idle, so the tracker read 0 regardless of the connection's real db.
     #[tokio::test]
     async fn tracked_selected_db_matches_the_connection_across_acquire_and_release() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3862,8 +4069,7 @@ pub(crate) mod scope_pool_tests {
     /// looping on the broken one.
     #[tokio::test]
     async fn failed_resync_discards_the_connection_and_reclaims_the_slot() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3940,8 +4146,7 @@ pub(crate) mod scope_pool_tests {
     /// A-B: the pre-fix `Ok(Ok(_)) => {}` arm swallowed the error and seated it (idle == 1).
     #[tokio::test]
     async fn failed_initialization_select_seats_no_connection_and_reclaims_the_slot() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         // database_id 200 is out of range on a default-16-db server, so the init SELECT
         // is rejected by the server.
@@ -4008,8 +4213,7 @@ pub(crate) mod scope_pool_tests {
     /// A-B: the pre-fix `matches!(cleanup_result, Ok(Ok(_)))` check re-idled it (idle == 1).
     #[tokio::test]
     async fn failed_cleanup_select_discards_the_connection_and_reclaims_the_slot() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -4108,8 +4312,7 @@ pub(crate) mod scope_pool_tests {
     /// dispatch-failure direction.
     #[tokio::test]
     async fn batch_select_moves_current_database_after_successful_dispatch() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let mut client = {
             let mut request = crate::client::ConnectionRequest::default();
@@ -4187,8 +4390,7 @@ pub(crate) mod scope_pool_tests {
     #[tokio::test]
     async fn release_restores_db_when_current_database_underreports() {
         use redis::FromRedisValue as _;
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let mut client = {
             let mut request = crate::client::ConnectionRequest::default();
@@ -4251,8 +4453,7 @@ pub(crate) mod scope_pool_tests {
     /// discarded the connection here.
     #[tokio::test]
     async fn reset_ignores_discard_without_multi_even_when_multi_flag_set() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let mut client = {
             let mut request = crate::client::ConnectionRequest::default();
@@ -4330,8 +4531,7 @@ pub(crate) mod scope_pool_tests {
             (true, &["CLIENT", "REPLY", "OFF"], false),
         ];
         for (read_only, command, reused) in cases {
-            let server = TestServer::start();
-            wait_for_server_ready(server.port).await;
+            let server = TestServer::start().await;
 
             let mut request = request_for(&[server.port]);
             request.read_only = read_only;
@@ -4361,10 +4561,8 @@ pub(crate) mod scope_pool_tests {
     /// client wherever it landed. A-B: re-idled before the reset caught replicas.
     #[tokio::test]
     async fn release_discards_a_replica_left_unusable() {
-        let primary = TestServer::start();
-        let replica = TestServer::start_replica_of(primary.port);
-        wait_for_server_ready(primary.port).await;
-        wait_for_server_ready(replica.port).await;
+        let primary = TestServer::start().await;
+        let replica = TestServer::start_replica_of(primary.port).await;
 
         for (read_only, command, reused) in [
             (false, &["PING"][..], true),
@@ -4402,10 +4600,8 @@ pub(crate) mod scope_pool_tests {
     /// with SELECT.
     #[tokio::test]
     async fn release_reuses_a_client_while_a_replica_is_down() {
-        let primary = TestServer::start();
-        let replica = TestServer::start_replica_of(primary.port);
-        wait_for_server_ready(primary.port).await;
-        wait_for_server_ready(replica.port).await;
+        let primary = TestServer::start().await;
+        let replica = TestServer::start_replica_of(primary.port).await;
 
         let mut request = request_for(&[primary.port, replica.port]);
         request.read_from = Some(crate::client::ReadFrom::PreferReplica);
@@ -4469,8 +4665,8 @@ pub(crate) mod scope_pool_tests {
     /// DISCARD and failed on its `NOPERM`.
     #[tokio::test]
     async fn release_reuses_a_client_without_transaction_permission() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
+
         let request = acl_user_request(server.port, "notx", &["+@all", "-@transaction"]).await;
         let mut client = crate::client::Client::new(request, None)
             .await
@@ -4492,8 +4688,8 @@ pub(crate) mod scope_pool_tests {
     /// MULTI open when a denied release DISCARD counted as benign.
     #[tokio::test]
     async fn release_discards_a_client_whose_discard_was_denied() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
+
         let request = acl_user_request(server.port, "nodisc", &["+@all", "-discard"]).await;
         let mut client = crate::client::Client::new(request, None)
             .await
@@ -4520,8 +4716,8 @@ pub(crate) mod scope_pool_tests {
     /// which doesn't unwatch without an open MULTI.
     #[tokio::test]
     async fn release_unwatches_a_watch_without_multi() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
+
         let mut client = crate::client::Client::new(request_for(&[server.port]), None)
             .await
             .expect("client connects");
@@ -4568,8 +4764,8 @@ pub(crate) mod scope_pool_tests {
     #[tokio::test]
     async fn release_keeps_a_client_whose_breaker_is_open() {
         for sent in [None, Some("MULTI"), Some("WATCH")] {
-            let server = TestServer::start();
-            wait_for_server_ready(server.port).await;
+            let server = TestServer::start().await;
+
             let mut request = request_for(&[server.port]);
             request.client_circuit_breaker = Some(crate::client::ClientCircuitBreakerConfig {
                 window_size_ms: 60_000,
@@ -4609,8 +4805,8 @@ pub(crate) mod scope_pool_tests {
     /// BLPOP still blocking it.
     #[tokio::test]
     async fn release_discards_a_client_with_a_blocking_command_in_flight() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
+
         let client = crate::client::Client::new(request_for(&[server.port]), None)
             .await
             .expect("client connects");
@@ -4649,8 +4845,8 @@ pub(crate) mod scope_pool_tests {
     #[tokio::test]
     async fn release_discards_a_client_whose_blocking_command_timed_out() {
         for sent in ["command", "pipeline", "transaction"] {
-            let server = TestServer::start();
-            wait_for_server_ready(server.port).await;
+            let server = TestServer::start().await;
+
             let mut client = crate::client::Client::new(request_for(&[server.port]), None)
                 .await
                 .expect("client connects");
@@ -4724,8 +4920,8 @@ pub(crate) mod scope_pool_tests {
     /// the breaker check.
     #[tokio::test]
     async fn breaker_refused_multi_and_watch_are_not_tracked() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
+
         let mut request = request_for(&[server.port]);
         request.client_circuit_breaker = Some(crate::client::ClientCircuitBreakerConfig {
             window_size_ms: 60_000,
@@ -4762,8 +4958,8 @@ pub(crate) mod scope_pool_tests {
     #[tokio::test]
     async fn release_reuses_a_client_after_an_inflight_refused_command() {
         for args in [&["MONITOR"][..], &["RESET"], &["CLIENT", "REPLY", "OFF"]] {
-            let server = TestServer::start();
-            wait_for_server_ready(server.port).await;
+            let server = TestServer::start().await;
+
             let mut client = crate::client::Client::new(request_for(&[server.port]), None)
                 .await
                 .expect("client connects");
@@ -4797,8 +4993,8 @@ pub(crate) mod scope_pool_tests {
     #[tokio::test]
     async fn release_reuses_a_read_only_client_after_a_rejected_multi() {
         for command in ["MULTI", "WATCH"] {
-            let server = TestServer::start();
-            wait_for_server_ready(server.port).await;
+            let server = TestServer::start().await;
+
             let mut request = request_for(&[server.port]);
             request.read_only = true;
             let mut client = crate::client::Client::new(request, None)
@@ -4830,8 +5026,8 @@ pub(crate) mod scope_pool_tests {
     #[tokio::test]
     async fn release_reuses_a_read_only_client_after_a_rejected_multi_pipeline() {
         for command in ["MULTI", "WATCH"] {
-            let server = TestServer::start();
-            wait_for_server_ready(server.port).await;
+            let server = TestServer::start().await;
+
             let mut request = request_for(&[server.port]);
             request.read_only = true;
             let mut client = crate::client::Client::new(request, None)
@@ -4873,8 +5069,7 @@ pub(crate) mod scope_pool_tests {
     /// before the scope opens on db 0, so only a working glue path yields a db-4 scope.
     #[tokio::test]
     async fn acquire_scope_outcome_reads_the_parent_runtime_db_and_retries_to_reuse() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -5094,37 +5289,7 @@ pub(crate) mod scope_pool_tests {
     /// `try_acquire` below panics.
     #[tokio::test]
     async fn scope_opens_against_ipv6_standalone_target() {
-        let server = TestServer::start_ipv6();
-
-        // Readiness probe. A bracketed URL here is fine — this is the harness, not
-        // the code under test.
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                if let Ok(client) = redis::Client::open(format!("redis://[::1]:{}", server.port)) {
-                    let opts = redis::GlideConnectionOptions {
-                        #[cfg(feature = "rdma")]
-                        rdma_fabric: None,
-                        push_sender: None,
-                        disconnect_notifier: None,
-                        discover_az: false,
-                        connection_timeout: Some(std::time::Duration::from_millis(200)),
-                        connection_retry_strategy: None,
-                        tcp_nodelay: true,
-                        pubsub_synchronizer: None,
-                        iam_token_provider: None,
-                        cert_params_provider: None,
-                    };
-                    if client.get_multiplexed_async_connection(opts).await.is_ok() {
-                        break;
-                    }
-                }
-                if std::time::Instant::now() > deadline {
-                    panic!("::1 server did not become ready in time");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
+        let server = TestServer::start_ipv6().await;
 
         // Both accepted IPv6 spellings must seat a connection. The bracketed form is
         // the cluster-vs-standalone asymmetry the standalone bracket-trim closes.

@@ -148,15 +148,6 @@ class Field(ABC):
         return args
 
 
-def _append_sortable_unf_args(
-    args: List[TEncodable], sortable: bool, unf: bool
-) -> None:
-    if sortable:
-        args.append(FtCreateKeywords.SORTABLE)
-        if unf:
-            args.append(FtCreateKeywords.UNF)
-
-
 class TextField(Field):
     """
     Field contains any blob of data.
@@ -171,7 +162,6 @@ class TextField(Field):
         withsuffixtrie: bool = False,
         nosuffixtrie: bool = False,
         sortable: bool = False,
-        unf: bool = False,
     ):
         """
         Initialize a new TextField instance.
@@ -187,19 +177,12 @@ class TextField(Field):
             nosuffixtrie (bool): If set, disables the suffix trie for the field.
                 Mutually exclusive with ``withsuffixtrie``.
             sortable (bool): If set, the field value can be used for sorting.
-            unf (bool): If set, keeps the sorted value in its original (un-normalized) form, e.g.
-                preserving case for TEXT/TAG fields that would otherwise be lowercased for sorting.
-                Requires ``sortable=True``; raises ``ValueError`` otherwise. Available since Valkey 9.1.0
-                and Valkey Search 1.3.0.
         """
-        if unf and not sortable:
-            raise ValueError("unf requires sortable=True.")
         super().__init__(name, FieldType.TEXT, alias, sortable)
         self.nostem = nostem
         self.weight = weight
         self.withsuffixtrie = withsuffixtrie
         self.nosuffixtrie = nosuffixtrie
-        self.unf = unf
 
     def to_args(self) -> List[TEncodable]:
         args = super().to_args()
@@ -211,7 +194,8 @@ class TextField(Field):
             args.append(FtCreateKeywords.WITHSUFFIXTRIE)
         elif self.nosuffixtrie:
             args.append(FtCreateKeywords.NOSUFFIXTRIE)
-        _append_sortable_unf_args(args, self.sortable, self.unf)
+        if self.sortable:
+            args.append(FtCreateKeywords.SORTABLE)
         return args
 
 
@@ -231,7 +215,6 @@ class TagField(Field):
         separator: Optional[TEncodable] = None,
         case_sensitive: bool = False,
         sortable: bool = False,
-        unf: bool = False,
     ):
         """
         Initialize a new TagField instance.
@@ -244,17 +227,10 @@ class TagField(Field):
             case_sensitive (bool): Preserve the original letter cases of tags. If set to False, characters are converted to
                 lowercase by default.
             sortable (bool): If set, the field value can be used for sorting.
-            unf (bool): If set, keeps the sorted value in its original (un-normalized) form, e.g.
-                preserving case for TEXT/TAG fields that would otherwise be lowercased for sorting.
-                Requires ``sortable=True``; raises ``ValueError`` otherwise. Available since Valkey 9.1.0
-                and Valkey Search 1.3.0.
         """
-        if unf and not sortable:
-            raise ValueError("unf requires sortable=True.")
         super().__init__(name, FieldType.TAG, alias, sortable)
         self.separator = separator
         self.case_sensitive = case_sensitive
-        self.unf = unf
 
     def to_args(self) -> List[TEncodable]:
         args = super().to_args()
@@ -262,7 +238,8 @@ class TagField(Field):
             args.extend([FtCreateKeywords.SEPARATOR, self.separator])
         if self.case_sensitive:
             args.append(FtCreateKeywords.CASESENSITIVE)
-        _append_sortable_unf_args(args, self.sortable, self.unf)
+        if self.sortable:
+            args.append(FtCreateKeywords.SORTABLE)
         return args
 
 
@@ -276,7 +253,6 @@ class NumericField(Field):
         name: TEncodable,
         alias: Optional[TEncodable] = None,
         sortable: bool = False,
-        unf: bool = False,
     ):
         """
         Initialize a new NumericField instance.
@@ -285,20 +261,13 @@ class NumericField(Field):
             name (TEncodable): The name of the numeric field.
             alias (Optional[TEncodable]): An alias for the field.
             sortable (bool): If set, the field value can be used for sorting.
-            unf (bool): If set, keeps the sorted value in its original (un-normalized) form. NUMERIC
-                fields are never normalized for sorting, so this has no observable effect beyond
-                emitting the keyword. It is accepted here for API symmetry with TEXT/TAG. Requires
-                ``sortable=True``; raises ``ValueError`` otherwise. Available since Valkey 9.1.0 and
-                Valkey Search 1.3.0.
         """
-        if unf and not sortable:
-            raise ValueError("unf requires sortable=True.")
         super().__init__(name, FieldType.NUMERIC, alias, sortable)
-        self.unf = unf
 
     def to_args(self) -> List[TEncodable]:
         args = super().to_args()
-        _append_sortable_unf_args(args, self.sortable, self.unf)
+        if self.sortable:
+            args.append(FtCreateKeywords.SORTABLE)
         return args
 
 
@@ -511,7 +480,6 @@ class FtCreateOptions:
         punctuation: Optional[TEncodable] = None,
         filter: Optional[TEncodable] = None,
         score_field: Optional[TEncodable] = None,
-        no_highlight: bool = False,
     ):
         """
         Initialize the FT.CREATE optional fields.
@@ -544,10 +512,6 @@ class FtCreateOptions:
                 `search.emulate-release` is 1.3.0 or later. Below that level the pair is omitted and
                 `default_score` reports the literal string "1". The scoring behavior is unaffected; only
                 FT.INFO's reporting is gated. Available since Valkey 9.1.0 and Valkey Search 1.3.0.
-            no_highlight (bool): Emits NOHL. valkey-search does not support highlighting, so the token
-                is accepted and the match result is discarded. The token is not stored for FT.INFO to
-                report. Implemented for wire compatibility with RediSearch clients. Available since Valkey
-                9.1.0 and Valkey Search 1.3.0.
         """
         self.data_type = data_type
         self.prefixes = prefixes
@@ -562,7 +526,6 @@ class FtCreateOptions:
         self.punctuation = punctuation
         self.filter = filter
         self.score_field = score_field
-        self.no_highlight = no_highlight
 
     def _validate_options(self) -> None:
         """Validate mutually exclusive options."""
@@ -621,6 +584,4 @@ class FtCreateOptions:
             args.extend([FtCreateKeywords.FILTER, self.filter])
         if self.score_field is not None:
             args.extend([FtCreateKeywords.SCORE_FIELD, self.score_field])
-        if self.no_highlight:
-            args.append(FtCreateKeywords.NOHL)
         return args

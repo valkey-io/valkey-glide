@@ -63,13 +63,12 @@ public class FTHybridOptions {
 
     /**
      * Restricts the query to the local shard rather than fanning out across the cluster. This is a
-     * valkey-search extension not present in RediSearch's FT.HYBRID. LOCALONLY is accepted anywhere
-     * in this tail BEFORE PARAMS (including after DIALECT or a LOAD clause) but is rejected
-     * ("Unexpected argument `LOCALONLY`") once PARAMS has been parsed, regardless of what follows
-     * PARAMS. {@link #toArgs} always emits it before {@code params} and {@code clauses} (PARAMS
-     * follows it once any LOAD and TIMEOUT arguments have been emitted, when the merged params map is
-     * non-empty), so this restriction is handled transparently regardless of the order its own
-     * arguments were given in.
+     * valkey-search extension to FT.HYBRID. LOCALONLY is accepted anywhere in this tail BEFORE PARAMS
+     * (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument `LOCALONLY`")
+     * once PARAMS has been parsed, regardless of what follows PARAMS. {@link #toArgs} always emits it
+     * before {@code params} and {@code clauses} (PARAMS follows it once any LOAD and TIMEOUT
+     * arguments have been emitted, when the merged params map is non-empty), so this restriction is
+     * handled transparently regardless of the order its own arguments were given in.
      */
     @Builder.Default private final boolean localOnly = false;
 
