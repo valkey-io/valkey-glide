@@ -27,6 +27,39 @@ func (suite *GlideTestSuite) TestTlsMonitorReceivesCommands() {
 	suite.assertMonitorReceivesSet(suite.monitorClientConfig(), suite.defaultClient())
 }
 
+// TestUnixSocketMonitorReceivesCommands runs MONITOR over a Unix domain socket. The server has no TCP port, and
+// MONITOR reports the SET's client address as unix:<path>, so both the client and the monitor use the socket.
+func (suite *GlideTestSuite) TestUnixSocketMonitorReceivesCommands() {
+	socketPath, clusterFolder := startUnixSocketServer(suite)
+	defer stopDedicatedValkeyServer(suite, clusterFolder)
+	client, err := glide.NewClient(unixSocketClientConfig(socketPath))
+	require.NoError(suite.T(), err)
+	defer client.Close()
+
+	line := suite.assertMonitorReceivesSet(unixSocketClientConfig(socketPath), client)
+	suite.Equal("unix:"+socketPath, line.ClientAddr)
+}
+
+// startUnixSocketServer starts a standalone server that listens only on a Unix domain socket
+// (`--port 0`), so a connected client must be using it. It returns the socket path and the
+// cluster folder to pass to stopDedicatedValkeyServer.
+func startUnixSocketServer(suite *GlideTestSuite) (string, string) {
+	output := runClusterManager(suite, []string{"start", "--unix-socket", "-r", "0"}, false)
+	clusterFolder := extractClusterFolder(suite, output)
+	for _, line := range strings.Split(output, "\n") {
+		if socketPath, found := strings.CutPrefix(line, "UNIX_SOCKETS="); found {
+			return strings.TrimSpace(socketPath), clusterFolder
+		}
+	}
+	stopDedicatedValkeyServer(suite, clusterFolder)
+	suite.T().Fatal("cluster_manager.py printed no UNIX_SOCKETS line")
+	return "", ""
+}
+
+func unixSocketClientConfig(socketPath string) *config.ClientConfiguration {
+	return plaintextClientConfigFor(config.NodeAddress{UnixSocketPath: socketPath})
+}
+
 // assertMonitorReceivesSet opens a monitor client with monitorConfig, checks that a SET sent through client
 // shows up in its output and returns that line.
 func (suite *GlideTestSuite) assertMonitorReceivesSet(
