@@ -667,7 +667,7 @@ where
     found
 }
 
-pub(crate) fn is_keyless_search_command<R>(cmd: &[u8], r: &R) -> bool
+fn is_keyless_search_command<R>(cmd: &[u8], r: &R) -> bool
 where
     R: Routable + ?Sized,
 {
