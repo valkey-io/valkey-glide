@@ -9,6 +9,7 @@ import {
     describe,
     expect,
     it,
+    jest,
 } from "@jest/globals";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -25,6 +26,7 @@ import {
     FlushMode,
     FunctionRestorePolicy,
     GlideClient,
+    GlideClientConfiguration,
     GlideRecord,
     GlideString,
     InfoOptions,
@@ -298,6 +300,105 @@ describe("GlideClient", () => {
                 // Restore the logger configured in tests/setup.ts.
                 Logger.setLoggerConfig("error", "log.log");
                 killer.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    // A RESP3 client subscribed to `channel`, with no callback, so pushes
+    // that reach JS stay queued until read.
+    const createSubscriber = (channel: string) =>
+        GlideClient.createClient({
+            ...getClientConfigurationOption(
+                cluster.getAddresses(),
+                ProtocolVersion.RESP3,
+            ),
+            pubsubSubscriptions: {
+                channelsAndPatterns: {
+                    [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                        new Set([channel]),
+                },
+            },
+        });
+
+    it(
+        "tracking_invalidate_push_not_queued",
+        async () => {
+            const channel = getRandomKey();
+            client = await createSubscriber(channel);
+            const writer = await GlideClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+
+            try {
+                const key = getRandomKey();
+                await client.customCommand(["CLIENT", "TRACKING", "ON"]);
+                await client.get(key);
+                // Sends an Invalidate push to `client`.
+                await writer.set(key, "value");
+                // The message reaches `client` after the Invalidate push.
+                await waitFor(
+                    async () => (await writer.publish("after", channel)) > 0,
+                    "client did not subscribe",
+                );
+                // Count every push that reached the queue, up to the message.
+                let queued = 0;
+                await waitFor(async () => {
+                    queued += client["pendingPushNotification"].length;
+                    const msg = client.tryGetPubSubMessage();
+                    queued -= client["pendingPushNotification"].length;
+                    return msg !== null;
+                }, "message was not delivered");
+
+                expect(queued).toEqual(1);
+            } finally {
+                writer.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "close_frees_unread_pushes",
+        async () => {
+            const channel = getRandomKey();
+            client = await createSubscriber(channel);
+            const writer = await GlideClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            const native = jest.requireActual<{
+                freeLeakedValue: (high: number, low: number) => void;
+            }>("../build-ts/native");
+            const freeSpy = jest.spyOn(native, "freeLeakedValue");
+
+            try {
+                await waitFor(
+                    async () => (await writer.publish("unread", channel)) > 0,
+                    "client did not subscribe",
+                );
+                await waitFor(
+                    async () => client["pendingPushNotification"].length > 0,
+                    "message was not queued",
+                );
+                const [{ respPointer }] = client["pendingPushNotification"];
+
+                client.close();
+
+                const { high, low } = respPointer as {
+                    high: number;
+                    low: number;
+                };
+                expect(freeSpy).toHaveBeenCalledWith(high, low);
+                expect(client["pendingPushNotification"]).toHaveLength(0);
+            } finally {
+                freeSpy.mockRestore();
+                writer.close();
             }
         },
         TIMEOUT,
