@@ -57,6 +57,19 @@ pub(crate) fn inner_build_with_tls(
 
 /// Retrieve TLS connection parameters from certificates.
 ///
+/// Describes a PEM parse error. Two variants carry an input line, which can
+/// hold a private key (for example a certificate and key in one PEM), so they
+/// get a fixed text instead.
+fn pem_error_detail(e: pem::Error) -> String {
+    match e {
+        pem::Error::MissingSectionEnd { .. } | pem::Error::IllegalSectionStart { .. } => {
+            "malformed PEM section: a BEGIN or END line is missing, mismatched or not on its own line"
+                .to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Parses the provided TLS certificates and returns connection parameters
 /// that can be used to establish secure connections.
 pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<TlsConnParams> {
@@ -76,7 +89,7 @@ pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<T
             RedisError::from((
                 ErrorKind::InvalidClientConfig,
                 "Failed to parse certificate",
-                e.to_string(),
+                pem_error_detail(e),
             ))
         })?;
         if client_cert_chain.is_empty() {
@@ -88,17 +101,10 @@ pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<T
 
         // Parse private key using rustls-pki-types v1.9.0+ API
         let client_key = PrivateKeyDer::from_pem_slice(&client_key).map_err(|e| {
-            // These errors carry the input line, which here holds the key.
-            let detail = match e {
-                pem::Error::MissingSectionEnd { .. } | pem::Error::IllegalSectionStart { .. } => {
-                    "malformed PEM section, check the line breaks".to_string()
-                }
-                other => other.to_string(),
-            };
             RedisError::from((
                 ErrorKind::InvalidClientConfig,
                 "Failed to parse private key",
-                detail,
+                pem_error_detail(e),
             ))
         })?;
 
@@ -119,7 +125,7 @@ pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<T
                 RedisError::from((
                     ErrorKind::InvalidClientConfig,
                     "Failed to parse root certificate",
-                    e.to_string(),
+                    pem_error_detail(e),
                 ))
             })?;
             if root_cert_store.add(cert.to_owned()).is_err() {
@@ -253,24 +259,52 @@ mod tests {
     }
 
     #[test]
-    fn private_key_parse_error_does_not_echo_the_key() {
-        // A key pasted without its line breaks, or with literal `\n`s.
-        for key in [
-            &b"-----BEGIN PRIVATE KEY-----SECRET-----END PRIVATE KEY-----"[..],
-            &b"-----BEGIN PRIVATE KEY-----\\nSECRET\\n-----END PRIVATE KEY-----\\n"[..],
+    fn pem_parse_error_does_not_echo_the_key() {
+        let cert = b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+        // A certificate and key in one PEM, with literal `\n`s for its line breaks.
+        let bundle = &b"-----BEGIN CERTIFICATE-----\\nAA==\\n-----END CERTIFICATE-----\\n-----BEGIN PRIVATE KEY-----\\nSECRET\\n-----END PRIVATE KEY-----\\n"[..];
+        let identity = |client_cert: &[u8], client_key: &[u8]| {
+            Some(ClientTlsConfig {
+                client_cert: client_cert.to_vec(),
+                client_key: client_key.to_vec(),
+            })
+        };
+        for (client_tls, root_cert, field) in [
+            // A key pasted without its line breaks, or with literal `\n`s.
+            (
+                identity(
+                    cert,
+                    b"-----BEGIN PRIVATE KEY-----SECRET-----END PRIVATE KEY-----",
+                ),
+                None,
+                "private key",
+            ),
+            (
+                identity(
+                    cert,
+                    b"-----BEGIN PRIVATE KEY-----\\nSECRET\\n-----END PRIVATE KEY-----\\n",
+                ),
+                None,
+                "private key",
+            ),
+            (identity(bundle, bundle), None, "certificate"),
+            (None, Some(bundle.to_vec()), "root certificate"),
         ] {
             let error = retrieve_tls_certificates(TlsCertificates {
-                client_tls: Some(ClientTlsConfig {
-                    client_cert: b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n"
-                        .to_vec(),
-                    client_key: key.to_vec(),
-                }),
-                root_cert: None,
+                client_tls,
+                root_cert,
             })
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
+            let prefix =
+                format!("Failed to parse {field} - InvalidClientConfig: malformed PEM section");
+            assert!(error.starts_with(&prefix), "{error}");
             let secret = format!("{:?}", b"SECRET");
             let secret = secret.trim_matches(['[', ']']);
-            assert!(!error.to_string().contains(secret), "{error}");
+            assert!(
+                !error.contains("SECRET") && !error.contains(secret),
+                "{error}"
+            );
         }
     }
 }
