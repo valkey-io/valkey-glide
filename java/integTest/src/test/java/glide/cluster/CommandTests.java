@@ -253,7 +253,8 @@ public class CommandTests {
         return getClients()
                 .flatMap(
                         clientArg ->
-                                Stream.of(70000, -1).map(slotId -> Arguments.of(clientArg.get()[0], slotId)));
+                                Stream.of(16384, 70000, -1)
+                                        .map(slotId -> Arguments.of(clientArg.get()[0], slotId)));
     }
 
     public static Stream<Arguments> getClientsAndPrefixes() {
@@ -308,7 +309,12 @@ public class CommandTests {
                         ExecutionException.class,
                         () -> clusterClient.customCommand(new String[] {"PING"}, route).get());
         assertInstanceOf(RequestException.class, exception.getCause());
-        assertTrue(exception.getCause().getMessage().contains("Invalid slot ID: " + slotId + "."));
+        // The "Routing error" prefix shows the JNI check rejected it, before glide-core admission.
+        assertEquals(
+                "Routing error - ClientError: Invalid route - ClientError: Invalid slot ID: "
+                        + slotId
+                        + ". Slot ID must be between 0 and 16383",
+                exception.getCause().getMessage());
     }
 
     @ParameterizedTest(autoCloseArguments = false)
