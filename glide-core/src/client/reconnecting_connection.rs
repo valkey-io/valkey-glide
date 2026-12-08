@@ -123,6 +123,9 @@ struct ConnectionBackend {
     connection_info: RwLock<redis::Client>,
     /// Once this flag is set, the internal connection needs no longer try to reconnect to the server, because all the outer clients were dropped.
     client_dropped_flagged: AtomicBool,
+    /// Notified by [`ReconnectingConnection::kill`], so a reconnect probing its new
+    /// connection closes it instead of waiting for the probe's reply.
+    kill_notify: Notify,
     /// Optional handle to the IAM token cache for refreshing the password before reconnection.
     iam_token_handle: Option<IAMTokenHandle>,
     /// Optional handle to the reloaded mTLS certificate cache for refreshing the
@@ -442,6 +445,7 @@ impl ReconnectingConnection {
             connection_info: RwLock::new(connection_info),
             connection_available_signal: ManualResetEvent::new(true),
             client_dropped_flagged: AtomicBool::new(false),
+            kill_notify: Notify::new(),
             iam_token_handle,
             cert_material_handle,
         };
@@ -475,13 +479,28 @@ impl ReconnectingConnection {
     }
 
     pub(super) fn mark_as_dropped(&self) {
-        // Update the telemetry for each connection that is dropped. A dropped connection
-        // will not be re-connected, so update the telemetry here
-        Telemetry::decr_total_connections(1);
-        self.inner
+        let was_dropped = self
+            .inner
             .backend
             .client_dropped_flagged
-            .store(true, Ordering::Relaxed)
+            .swap(true, Ordering::Relaxed);
+        if !was_dropped {
+            // Update the telemetry for each connection that is dropped. A dropped connection
+            // will not be re-connected, so update the telemetry here
+            Telemetry::decr_total_connections(1);
+        }
+    }
+
+    /// Marks the connection dropped and closes its socket now, without waiting for
+    /// replies in flight, so the server drops a command blocked on it.
+    pub(super) fn kill(&self) {
+        self.mark_as_dropped();
+        if let ConnectionState::Connected(connection) = &*self.inner.state.lock().unwrap() {
+            connection.kill();
+        }
+        self.inner.backend.kill_notify.notify_waiters();
+        // Wake sends waiting for a reconnect that will not happen, so they fail.
+        self.inner.backend.connection_available_signal.set();
     }
 
     pub(super) async fn try_get_connection(&self) -> Option<GlideConnection> {
@@ -510,6 +529,12 @@ impl ReconnectingConnection {
             if let Some(connection) = self.try_get_connection().await {
                 return Ok(connection);
             }
+            if self.is_dropped() {
+                return Err(RedisError::from((
+                    redis::ErrorKind::ClientError,
+                    "Client was closed while waiting for a connection",
+                )));
+            }
         }
     }
 
@@ -517,6 +542,10 @@ impl ReconnectingConnection {
     ///
     /// This function spawns a task to perform the reconnection in the background
     pub(super) fn reconnect(&self, reason: ReconnectReason) {
+        // Before the telemetry decrement: `mark_as_dropped` already made it.
+        if self.is_dropped() {
+            return;
+        }
         {
             let mut guard = self.inner.state.lock().unwrap();
             if matches!(*guard, ConnectionState::Reconnecting) {
@@ -557,7 +586,9 @@ impl ReconnectingConnection {
 
                 if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
                     log_debug("reconnect", "reconnect stopped after client was dropped");
-                    // Client was dropped, reconnection attempts can stop
+                    // Client was dropped, reconnection attempts can stop. Wake the
+                    // sends waiting for this reconnect, so they fail.
+                    conn.backend.connection_available_signal.set();
                     return;
                 }
 
@@ -594,23 +625,39 @@ impl ReconnectingConnection {
 
                 if let Ok(connection) =
                     get_multiplexed_connection(&client, &connection_options).await
-                    && connection
-                        .send_packed_command(&redis::cmd("PING"))
-                        .await
-                        .is_ok()
                 {
-                    {
-                        let mut guard = conn.state.lock().unwrap();
-                        log_debug("reconnect", "completed successfully");
-                        conn.backend.connection_available_signal.set();
-                        // Publish to the lock-free mirror in the same critical
-                        // section as the state.
-                        conn.live.store(Some(Arc::new(connection.clone())));
-                        *guard = ConnectionState::Connected(connection);
-                    }
+                    let ping = redis::cmd("PING");
+                    let probe = tokio::select! {
+                        biased;
+                        _ = conn.backend.kill_notify.notified() => None,
+                        result = connection.send_packed_command(&ping) => Some(result),
+                    };
+                    match probe {
+                        Some(Err(_)) => connection.kill(),
+                        // `None` is killed mid-probe: the dropped check below closes it.
+                        None | Some(Ok(_)) => {
+                            {
+                                let mut guard = conn.state.lock().unwrap();
+                                // Under the lock `kill` takes after setting the flag, so a
+                                // kill that found `Reconnecting` is seen here.
+                                if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
+                                    drop(guard);
+                                    connection.kill();
+                                    conn.backend.connection_available_signal.set();
+                                    return;
+                                }
+                                log_debug("reconnect", "completed successfully");
+                                conn.backend.connection_available_signal.set();
+                                // Publish to the lock-free mirror in the same critical
+                                // section as the state.
+                                conn.live.store(Some(Arc::new(connection.clone())));
+                                *guard = ConnectionState::Connected(connection);
+                            }
 
-                    Telemetry::incr_total_connections(1);
-                    return;
+                            Telemetry::incr_total_connections(1);
+                            return;
+                        }
+                    }
                 }
 
                 // The attempt failed. Stop if nobody owns the connection anymore,

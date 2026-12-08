@@ -2176,6 +2176,8 @@ mod cluster_async {
     }
 
     impl Connect for ErrorConnection {
+        fn kill(&self) {}
+
         fn connect<'a, T>(
             info: T,
             response_timeout: std::time::Duration,
@@ -4763,6 +4765,8 @@ mod cluster_async {
     struct NoAskingOptInConnection(MockConnection);
 
     impl Connect for NoAskingOptInConnection {
+        fn kill(&self) {}
+
         fn connect<'a, T>(
             info: T,
             response_timeout: Duration,

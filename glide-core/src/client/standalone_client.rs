@@ -1157,6 +1157,14 @@ impl StandaloneClient {
         result
     }
 
+    /// Closes every node's socket now, without waiting for replies in flight, so the
+    /// server drops a command blocked on it. Sends then fail and no node reconnects.
+    pub fn kill(&self) {
+        for node in self.inner.nodes.iter() {
+            node.kill();
+        }
+    }
+
     pub async fn send_command(&mut self, cmd: &redis::Cmd) -> RedisResult<Value> {
         let name = Routable::command(cmd);
         self.send_command_with_name(cmd, name.as_deref()).await

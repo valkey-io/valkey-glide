@@ -147,6 +147,8 @@ pub struct MockConnection {
 
 #[cfg(feature = "cluster-async")]
 impl cluster_async::Connect for MockConnection {
+    fn kill(&self) {}
+
     // `req_packed_command` splits off the `ASKING` prefix and drops its reply.
     // `req_packed_commands` never sees `ASKING`: it hands the handler the pipeline's own
     // commands from `offset`, and for an atomic pipeline `offset` is `len + 1`, so it answers

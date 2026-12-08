@@ -480,6 +480,17 @@ pub enum ClientWrapper {
     Lazy(Box<LazyClient>),
 }
 
+impl ClientWrapper {
+    /// Closes the sockets now; see [`StandaloneClient::kill`] and [`ClusterConnection::kill`].
+    fn kill(&self) {
+        match self {
+            ClientWrapper::Standalone(client) => client.kill(),
+            ClientWrapper::Cluster { client, .. } => client.kill(),
+            ClientWrapper::Lazy(_) => {}
+        }
+    }
+}
+
 /// A client wrapper that defers connection until the first command is executed.
 #[derive(Clone)]
 pub struct LazyClient {
@@ -4316,25 +4327,31 @@ impl Client {
     }
 
     /// Mark this client discarded by its pool: every clone's later sends fail
-    /// with [`ErrorKind::ClientClosed`]. Sends already in flight complete.
+    /// with [`ErrorKind::ClientClosed`].
     ///
-    /// Also drops the connection for every clone, so a borrower's handle that
-    /// still holds a clone does not keep the socket open. A send in flight keeps
-    /// its own clone of the connection until it returns.
+    /// Also closes its sockets, so sends in flight fail and the server drops a
+    /// command blocked on them, and drops the connection for every clone.
     pub fn mark_pool_discarded(&self) {
         self.pool_discarded.store(true, Ordering::Release);
+        // Kill before the swap: a sender's clone of the wrapper keeps the
+        // connection, and `try_write` fails while one is being taken.
+        if let Ok(wrapper) = self.internal_client.try_read() {
+            wrapper.kill();
+        }
         let closed = || {
             ClientWrapper::Lazy(Box::new(LazyClient {
                 config: ConnectionRequest::default(),
                 push_sender: None,
             }))
         };
+        // The replaced wrapper is killed too: the `try_read` above fails while a
+        // writer (lazy init, an `update_stored_*`) holds or waits for the lock.
         let internal_client = self.internal_client.clone();
         if let Ok(mut wrapper) = internal_client.try_write() {
-            *wrapper = closed();
+            std::mem::replace(&mut *wrapper, closed()).kill();
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                *internal_client.write().await = closed();
+                std::mem::replace(&mut *internal_client.write().await, closed()).kill();
             });
         } else {
             // Outside a runtime (e.g. a binding thread destroying the pool while
@@ -4342,7 +4359,7 @@ impl Client {
             // disposal never blocks the caller.
             std::thread::spawn(move || {
                 futures::executor::block_on(async {
-                    *internal_client.write().await = closed();
+                    std::mem::replace(&mut *internal_client.write().await, closed()).kill();
                 });
             });
         }
