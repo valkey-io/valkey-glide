@@ -784,7 +784,7 @@ public class ConnectionManagerTest {
         assertEquals(message, error.getMessage());
     }
 
-    /** A config with a null address still fails when the request is built, as before Unix sockets. */
+    /** The check lets a null address through, so building the request fails as before. */
     @Test
     void validateUnixSocketAddresses_leavesNullAddressToRequestBuilding() {
         assertDoesNotThrow(
