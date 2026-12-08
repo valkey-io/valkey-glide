@@ -71,70 +71,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_commands_follow_their_slots_fallback_node_after_the_owner_reconnects() {
-        // "bar" is in slot A, whose owner has no connection, so the batch sends it to the only
-        // connected node. While the batch waits for slot B's owner to reconnect, slot A's owner
-        // reconnects too. The batch's later read of "bar" must still follow its write to the
-        // fallback node, or it would run on the owner before the write bounces there (#7950).
-        // An SPUBLISH for slot A in between goes to the owner, as it is not routed by key, and
-        // must not move the slot's fallback node.
-        let (owner_a, owner_b, fallback) = (
+    async fn batch_commands_for_a_slot_stay_on_one_node_while_the_batch_waits() {
+        // The batch waits for slot B's owner to reconnect. Meanwhile slot A, whose write the batch
+        // already mapped, changes node: its owner reconnects after the write went to the only
+        // connected node, or a MOVED for other traffic moves it off its connected owner. The
+        // batch's later read of "bar" must still follow its write, or it would run on the new node
+        // before the write bounces there (#7950). An SPUBLISH for slot A in between goes to the
+        // slot's current owner, as it is not routed by key, and must not move the slot's node.
+        let (owner_a, owner_b, other) = (
             "resolved-node:6380",
             "resolved-node:6381",
             "resolved-node:6382",
         );
-        for multi_key in [false, true] {
-            let core = core_with_non_idempotent_resolver();
-            core.conn_lock.write().container = ConnectionsContainer::new(
-                SlotMap::new(
-                    vec![
-                        Slot::new(0, 8191, owner_a.to_owned(), vec![]),
-                        Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
-                        Slot::new(13000, 16383, fallback.to_owned(), vec![]),
-                    ],
-                    HashMap::new(),
+        for owner_a_connected in [false, true] {
+            for multi_key in [false, true] {
+                let case =
+                    format!("owner_a_connected: {owner_a_connected}, multi_key: {multi_key}");
+                let core = core_with_non_idempotent_resolver();
+                core.conn_lock.write().container = ConnectionsContainer::new(
+                    SlotMap::new(
+                        vec![
+                            Slot::new(0, 8191, owner_a.to_owned(), vec![]),
+                            Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
+                            Slot::new(13000, 16383, other.to_owned(), vec![]),
+                        ],
+                        HashMap::new(),
+                        ReadFromReplicaStrategy::AlwaysFromPrimary,
+                    ),
+                    ConnectionsMap(DashMap::new()),
                     ReadFromReplicaStrategy::AlwaysFromPrimary,
-                ),
-                ConnectionsMap(DashMap::new()),
-                ReadFromReplicaStrategy::AlwaysFromPrimary,
-                0,
-            );
-            complete_refresh(&core, fallback, 6382);
-            insert_in_progress_refresh(&core, owner_b, false);
+                    0,
+                );
+                complete_refresh(&core, other, 6382);
+                if owner_a_connected {
+                    complete_refresh(&core, owner_a, 6380);
+                }
+                insert_in_progress_refresh(&core, owner_b, false);
 
-            // Slots: "bar" 5061, "foo" 12182, "x" 16287.
-            let mut pipeline = crate::pipe();
-            if multi_key {
-                pipeline.cmd("MSET").arg(&["bar", "1", "x", "1"]);
-            } else {
-                pipeline.cmd("SET").arg("bar").arg("1");
-            }
-            pipeline.cmd("SET").arg("foo").arg("1");
-            pipeline.cmd("SPUBLISH").arg("bar").arg("1");
-            if multi_key {
-                pipeline.cmd("MGET").arg(&["bar", "x"]);
-            } else {
-                pipeline.cmd("GET").arg("bar");
-            }
-            let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
-            assert!(
-                (&mut mapping).now_or_never().is_none(),
-                "multi_key: {multi_key}: the batch waits for slot B's owner"
-            );
-            complete_refresh(&core, owner_a, 6380);
-            complete_refresh(&core, owner_b, 6381);
-            let (pipelines, _) = mapping
-                .await
-                .unwrap_or_else(|(_, err)| panic!("multi_key: {multi_key}: {err:?}"));
+                // Slots: "bar" 5061, "foo" 12182, "x" 16287.
+                let mut pipeline = crate::pipe();
+                if multi_key {
+                    pipeline.cmd("MSET").arg(&["bar", "1", "x", "1"]);
+                } else {
+                    pipeline.cmd("SET").arg("bar").arg("1");
+                }
+                pipeline.cmd("SET").arg("foo").arg("1");
+                pipeline.cmd("SPUBLISH").arg("bar").arg("1");
+                if multi_key {
+                    pipeline.cmd("MGET").arg(&["bar", "x"]);
+                } else {
+                    pipeline.cmd("GET").arg("bar");
+                }
+                let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
+                assert!(
+                    (&mut mapping).now_or_never().is_none(),
+                    "{case}: the batch waits for slot B's owner"
+                );
+                if owner_a_connected {
+                    ClusterConnInner::update_upon_moved_error(
+                        core.clone(),
+                        5061,
+                        Arc::new(other.to_owned()),
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    complete_refresh(&core, owner_a, 6380);
+                }
+                complete_refresh(&core, owner_b, 6381);
+                let (pipelines, _) = mapping
+                    .await
+                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
 
-            // The read is the batch's command 3.
-            let read_on_owner = pipelines
-                .get(owner_a)
-                .is_some_and(|node| node.command_indices.iter().any(|(index, ..)| *index == 3));
-            assert!(
-                !read_on_owner,
-                "multi_key: {multi_key}: the read of slot A went to its owner"
-            );
+                // The write is the batch's command 0 and the read its command 3.
+                let nodes_of = |command: usize| {
+                    let mut nodes: Vec<_> = pipelines
+                        .iter()
+                        .filter(|(_, node)| {
+                            node.command_indices
+                                .iter()
+                                .any(|(index, ..)| *index == command)
+                        })
+                        .map(|(address, _)| address.as_str())
+                        .collect();
+                    nodes.sort_unstable();
+                    nodes
+                };
+                assert_eq!(
+                    nodes_of(3),
+                    nodes_of(0),
+                    "{case}: the read left its write's nodes"
+                );
+            }
         }
     }
 }
@@ -278,8 +306,8 @@ where
 {
     let mut pipelines_per_node = NodePipelineMap::new();
     let mut response_policies = HashMap::new();
-    // The node each slot with no connected owner was sent to in this batch.
-    let mut fallback_by_slot = HashMap::new();
+    // Once a slot of the batch has no connected owner, the node each slot was sent to by key.
+    let mut node_by_slot = HashMap::new();
 
     if let Some(route) = route {
         // If we have a route, we will use it to route the commands to the given route, instead of finding the route for each command.
@@ -323,7 +351,7 @@ where
                         route.into(),
                         core.clone(),
                         index,
-                        &mut fallback_by_slot,
+                        &mut node_by_slot,
                     )
                     .await?;
                 }
@@ -382,7 +410,7 @@ where
                                 cmd.clone(),
                                 index,
                                 slots,
-                                &mut fallback_by_slot,
+                                &mut node_by_slot,
                             )
                             .await?;
                         }
@@ -405,36 +433,21 @@ where
 /// - `routing`: The single-node routing information, which determines how the command is routed.
 /// - `core`: The core object responsible for managing connections and routing logic.
 /// - `index`: The position of the command in the overall pipeline.
-/// - `fallback_by_slot`: The node each slot with no connected owner was sent to in this batch.
+/// - `node_by_slot`: The node each slot was sent to by key, once a slot had no connected owner.
 async fn handle_pipeline_single_node_routing<C>(
     pipeline_map: &mut NodePipelineMap<C>,
     cmd: Arc<Cmd>,
     routing: InternalSingleNodeRouting<C>,
     core: Core<C>,
     index: usize,
-    fallback_by_slot: &mut HashMap<u16, String>,
+    node_by_slot: &mut HashMap<u16, String>,
 ) -> Result<(), (OperationTarget, RedisError)>
 where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
     if let InternalSingleNodeRouting::SpecificNode(route) = routing {
-        let conn = if follows_fallback(fallback_by_slot, &route) {
-            None
-        } else {
-            core.conn_lock.read().connection_for_route(&route)
-        };
-        let (address, conn) = if let Some((address, conn)) = conn {
-            (address, conn.await)
-        } else {
-            connection_for_slot_without_owner(
-                pipeline_map,
-                fallback_by_slot,
-                route,
-                core,
-                cmd.clone(),
-            )
-            .await?
-        };
+        let (address, conn) =
+            connection_for_batch_route(pipeline_map, node_by_slot, route, core, &cmd).await?;
         add_command_to_node_pipeline_map(
             pipeline_map,
             address,
@@ -479,39 +492,30 @@ where
 /// - `slots`: A vector containing routing information. Each entry includes:
 ///   - `Route`: The specific route for the slot.
 ///   - `Vec<usize>`: Indices of the keys within the command that map to this slot.
-/// - `fallback_by_slot`: The node each slot with no connected owner was sent to in this batch.
+/// - `node_by_slot`: The node each slot was sent to by key, once a slot had no connected owner.
 async fn handle_pipeline_multi_slot_routing<C>(
     pipelines_by_connection: &mut NodePipelineMap<C>,
     core: Core<C>,
     cmd: Arc<Cmd>,
     index: usize,
     slots: Vec<(Route, Vec<usize>)>,
-    fallback_by_slot: &mut HashMap<u16, String>,
+    node_by_slot: &mut HashMap<u16, String>,
 ) -> Result<(), (OperationTarget, RedisError)>
 where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
     // inner_index is used to keep track of the index of the sub-commands in the multi slot routing info vector.
     for (inner_index, (route, indices)) in slots.iter().enumerate() {
-        let conn = if follows_fallback(fallback_by_slot, route) {
-            None
-        } else {
-            core.conn_lock.read().connection_for_route(route)
-        };
         // create the sub-command for the slot
         let new_cmd = Arc::new(command_for_multi_slot_indices(cmd.as_ref(), indices.iter()));
-        let (address, conn) = if let Some((address, conn)) = conn {
-            (address, conn.await)
-        } else {
-            connection_for_slot_without_owner(
-                pipelines_by_connection,
-                fallback_by_slot,
-                *route,
-                core.clone(),
-                new_cmd.clone(),
-            )
-            .await?
-        };
+        let (address, conn) = connection_for_batch_route(
+            pipelines_by_connection,
+            node_by_slot,
+            *route,
+            core.clone(),
+            &new_cmd,
+        )
+        .await?;
         add_command_to_node_pipeline_map(
             pipelines_by_connection,
             address,
@@ -526,35 +530,34 @@ where
     Ok(())
 }
 
-/// Whether an earlier command of the batch sent `route`'s slot to a fallback node, so a later
-/// command for the slot follows it there even if the owner has reconnected since, and the
-/// slot's commands keep their order. A batch that used no fallback node only checks that the
-/// map is empty.
-fn follows_fallback(fallback_by_slot: &HashMap<u16, String>, route: &Route) -> bool {
-    !fallback_by_slot.is_empty() && fallback_by_slot.contains_key(&route.slot())
-}
-
-/// Returns the node for a batch command whose slot has no connected owner, or whose slot an
-/// earlier command of the batch sent to a fallback node.
+/// Returns the node for a batch command routed to `route`'s slot.
 ///
-/// As for a single command, the first such command for a slot waits for a reconnect to the owner
-/// that is in progress, then goes to a random node, whose MOVED reply updates the slot map. The
-/// batch's later commands for that slot go to the same node, so they run there in order, or all
-/// bounce with MOVED and are retried in order, and a read never misses an earlier write (#7950).
-async fn connection_for_slot_without_owner<C>(
+/// While every slot the batch meets has a connected owner, this is one lookup of that owner.
+/// When a slot has none, the command waits, as a single command does, for a reconnect to the
+/// owner that is in progress, then goes to a random node, whose MOVED reply updates the slot map.
+/// From then on the batch records the node each slot was sent to by key, starting with the
+/// commands already mapped, and sends the slot's later commands there, even if the slot map
+/// changes while the batch waits. A slot's commands so run on one node in order, or all bounce
+/// with MOVED and are retried in order, and a read never misses an earlier write (#7950).
+async fn connection_for_batch_route<C>(
     pipeline_map: &NodePipelineMap<C>,
-    fallback_by_slot: &mut HashMap<u16, String>,
+    node_by_slot: &mut HashMap<u16, String>,
     route: Route,
     core: Core<C>,
-    cmd: Arc<Cmd>,
+    cmd: &Arc<Cmd>,
 ) -> Result<(String, C), (OperationTarget, RedisError)>
 where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
-    // `get_connection` keeps a command that is not routed by key on the slot's owner.
-    let by_key = Routable::command(cmd.as_ref())
-        .map_or(true, |name| RoutingInfo::is_key_routing_command(&name));
-    if let Some((address, context)) = fallback_by_slot
+    if node_by_slot.is_empty() {
+        let conn = core.conn_lock.read().connection_for_route(&route);
+        if let Some((address, conn)) = conn {
+            return Ok((address, conn.await));
+        }
+        record_mapped_slots(pipeline_map, node_by_slot);
+    }
+    let by_key = is_routed_by_key(cmd);
+    if let Some((address, context)) = node_by_slot
         .get(&route.slot())
         .filter(|_| by_key)
         .and_then(|address| pipeline_map.get_key_value(address))
@@ -564,14 +567,38 @@ where
     let (address, conn) = ClusterConnInner::get_connection(
         InternalSingleNodeRouting::SpecificNode(route),
         core,
-        Some(cmd),
+        Some(cmd.clone()),
     )
     .await
     .map_err(|err| (OperationTarget::NotFound, err))?;
     if by_key {
-        fallback_by_slot.insert(route.slot(), address.clone());
+        node_by_slot.insert(route.slot(), address.clone());
     }
     Ok((address, conn))
+}
+
+/// Records the node of each slot that the batch's mapped commands were sent to by key.
+fn record_mapped_slots<C>(
+    pipeline_map: &NodePipelineMap<C>,
+    node_by_slot: &mut HashMap<u16, String>,
+) {
+    for (address, context) in pipeline_map {
+        for cmd in context.pipeline.cmd_iter() {
+            if let Some(SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) =
+                RoutingInfo::for_routable(cmd.as_ref())
+            {
+                if is_routed_by_key(cmd) {
+                    node_by_slot.insert(route.slot(), address.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Whether `cmd` is routed by its keys. `get_connection` keeps a command that is not, such as
+/// SPUBLISH, on its slot's owner, so the batch neither records nor reuses a node for it.
+fn is_routed_by_key(cmd: &Cmd) -> bool {
+    Routable::command(cmd).map_or(true, |name| RoutingInfo::is_key_routing_command(&name))
 }
 
 /// Collects and sends pending requests for the given pipeline map, and waits for their responses.
