@@ -758,6 +758,10 @@ public class ConnectionManager {
      * messages. {@code MonitorClient} connects only to the first address, so this is its only
      * mixed-address check. The core also rejects paths that are too long or contain a NUL byte.
      *
+     * <p>Called synchronously from {@code BaseClient.createClient}, {@code ClientPool.create} and
+     * {@code MonitorClient.create}, so callers get a {@link ConfigurationError} directly instead of
+     * the core's rejection surfacing later as a connection failure.
+     *
      * @throws ConfigurationError if a Unix domain socket address is used in cluster mode, mixed with
      *     TCP addresses, with {@link NodeDiscoveryMode#DISCOVER_ALL}, on Windows, with a relative
      *     path, or with TLS.
