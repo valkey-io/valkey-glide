@@ -10,7 +10,12 @@ interface BaseField {
     name: GlideString;
     /** An alias for field. */
     alias?: GlideString;
-    /** If set, the field value can be used for sorting. Applies to TEXT, TAG, and NUMERIC fields. */
+    /**
+     * If set, the field value can be used for sorting. Applies to TEXT, TAG, and NUMERIC fields.
+     *
+     * @deprecated `SORTABLE` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `SORTABLE` in the next major release.
+     */
     sortable?: boolean;
 }
 
@@ -22,7 +27,12 @@ export type TextField = BaseField & {
     type: "TEXT";
     /** If set, disables stemming when indexing the field. */
     nostem?: boolean;
-    /** Declares the importance of this field when calculating result accuracy. Default is 1. */
+    /**
+     * Declares the importance of this field when calculating result accuracy. Default is 1.
+     *
+     * @deprecated `WEIGHT` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `WEIGHT` in the next major release.
+     */
     weight?: number;
     /**
      * If set, keeps a suffix trie for the field to optimize contains and suffix queries.
@@ -161,6 +171,9 @@ export interface FtCreateOptions {
     /**
      * If set, stores term offsets for document fields.
      * Mutually exclusive with `noOffsets`.
+     *
+     * @deprecated `WITHOFFSETS` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `WITHOFFSETS` in the next major release.
      */
     withOffsets?: boolean;
     /**
@@ -225,7 +238,12 @@ export type FtAggregateOptions = {
     inorder?: boolean;
     /** Specifies a slop value for proximity matching of terms. */
     slop?: number;
-    /** The query dialect version to use. */
+    /**
+     * The query dialect version to use.
+     *
+     * @deprecated `DIALECT` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `DIALECT` in the next major release.
+     */
     dialect?: number;
     /**
      * If set, exposes the relevance score as a pipeline field named `__score` (valkey-search
@@ -235,13 +253,6 @@ export type FtAggregateOptions = {
      * "DESC" }` placed in `clauses`).
      */
     addScores?: boolean;
-    /**
-     * The scoring function used to compute `__score` and rank results (valkey-search 1.3.0).
-     * `"BM25STD"` is the only value currently registered and selectable; any other value is
-     * rejected by the server. Has no visible effect unless combined with `addScores: true` (or
-     * inspected indirectly via a SORTBY on `__score`).
-     */
-    scorer?: GlideString;
     /**
      * Requests a paged reply instead of the whole result set at once. See {@link FtWithCursor}.
      * The reply shape becomes a two-element array of `[rows, cursorId]`, where `rows` is this
@@ -512,7 +523,12 @@ export type FtSearchOptions = {
      * The document entries in the result will have empty value arrays. */
     nocontent?: boolean;
 
-    /** Query dialect version. Only dialect 2 is currently supported in valkey-search. */
+    /**
+     * Query dialect version. Only dialect 2 is currently supported in valkey-search.
+     *
+     * @deprecated `DIALECT` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `DIALECT` in the next major release.
+     */
     dialect?: number;
 
     /** If set, stemming is not applied to text terms in the query. */
@@ -564,14 +580,6 @@ export type FtSearchOptions = {
      * different shape from either flag alone.
      */
     withScores?: boolean;
-
-    /**
-     * The scoring function used to rank results (valkey-search 1.3.0). `"BM25STD"` is the only
-     * value currently registered and selectable; any other value is rejected by the server. Has
-     * no visible effect unless combined with `withScores: true` (or inspected indirectly via
-     * `sortby`).
-     */
-    scorer?: GlideString;
 } & (
     | {
           /**
@@ -654,12 +662,6 @@ export interface FtHybridSearchArm {
      */
     query: GlideString;
     /**
-     * The scoring function used to rank this arm's results (valkey-search 1.3.0). `"BM25STD"`
-     * is the only value currently registered and selectable; any other value is rejected by the
-     * server.
-     */
-    scorer?: GlideString;
-    /**
      * Exposes this arm's score under the given column name, reachable from an APPLY expression,
      * a SORTBY property, a GROUPBY/REDUCE expression, and {@link FtHybridCombine}'s FUNCTION
      * variant's `expr`. Confirmed live: this alias cannot itself be named inside a
@@ -675,35 +677,19 @@ export interface FtHybridSearchArm {
  * The VSIM arm of an {@link GlideFt.hybrid | FT.HYBRID} query: a vector similarity search against
  * a vector field, run alongside the SEARCH arm and fused with it.
  *
- * The query vector can be given two ways:
- * - As raw bytes (a `Buffer`) or any other `GlideString`: the client generates an internal `$`-
- *   prefixed PARAMS entry under the hood and references it on the wire. Confirmed live:
- *   FT.HYBRID's VSIM clause has no wire-level inline vector literal at all -- the parameter
- *   token must start with `$` or the server rejects it outright ("VSIM: vector parameter must
- *   start with '$'"), so an auto-generated PARAMS entry is the only way to offer a "just pass
- *   the bytes" call shape.
- * - As an explicit `$name` string: the caller manages their own entry in
- *   {@link FtHybridOptions.params}, exactly like `FtSearchOptions.params`/`FtAggregateOptions.params`
- *   already work for every other PARAMS-driven query.
- *
- * Only a `string` starting with `$` is treated as a parameter reference. A `Buffer` is always
- * raw vector data, even if its first byte is `0x24` (`$`) -- a raw vector's packed binary
- * representation is arbitrary and can legitimately start with that byte by coincidence; treating
- * a `Buffer` the same way as a `string` here would misclassify that vector as a parameter
- * reference, skip generating the internal PARAMS entry, and send the raw vector bytes in the
- * parameter-reference position, which the server cannot resolve.
+ * The query vector is passed by reference: `vector` is a `$name` string, and the caller supplies
+ * the vector bytes in {@link FtHybridOptions.params} under that name, exactly like
+ * `FtSearchOptions.params`/`FtAggregateOptions.params` work for every other PARAMS-driven query.
+ * The server rejects a VSIM vector that does not start with `$`.
  */
 export interface FtHybridVsimArm {
     /** The vector field's identifier, without the leading `@` (added automatically). */
     field: GlideString;
     /**
-     * The query vector, either as raw bytes/any `GlideString` (an internal PARAMS entry is
-     * generated automatically) or as an explicit `$name` string referencing an entry the caller
-     * has placed in {@link FtHybridOptions.params}. A `string` starting with `$` is always
-     * treated as a parameter reference, never as literal vector bytes; a `Buffer` is always raw
-     * vector data regardless of its first byte.
+     * A `$name` string referencing the entry the caller has placed in
+     * {@link FtHybridOptions.params}.
      */
-    vector: GlideString;
+    vector: string;
     /**
      * The number of nearest neighbours to return. Confirmed live: optional on the wire --
      * omitting the whole KNN block (which happens when `k` and `efRuntime` are both unset)
@@ -844,16 +830,6 @@ export type FtHybridOptions = {
      * Requests a paged reply. See {@link FtWithCursor}.
      */
     withCursor?: FtWithCursor;
-    /**
-     * Restricts the query to the local shard rather than fanning out across the cluster. This is
-     * a valkey-search extension. Confirmed live: LOCALONLY is accepted anywhere in this tail
-     * BEFORE PARAMS (including after DIALECT or a LOAD clause) but is rejected ("Unexpected
-     * argument `LOCALONLY`") once PARAMS has been parsed, regardless of what follows PARAMS.
-     * `GlideFt.hybrid` always emits it before `params` and `clauses` (PARAMS always follows it
-     * immediately), so this restriction is handled transparently regardless of the order its own
-     * arguments were given in.
-     */
-    localOnly?: boolean;
     /** Overrides the timeout parameter of the module, in milliseconds. */
     timeout?: number;
     /**
@@ -863,18 +839,9 @@ export type FtHybridOptions = {
      * substitutes only inside a KNN vector clause (`*=>[KNN k @v $vec]`), not in ordinary
      * predicates: `@tag:{$t}` silently matches the literal text `$t` rather than substituting,
      * and `@num:[$lo $hi]` or a bare `$term` raise a parse error. Confirmed live against
-     * valkey-search 1.3.0-rc2 and in `src/commands/ft_hybrid_parser.cc`. If
-     * {@link FtHybridVsimArm.vector} in the same call is given raw vector bytes rather than an
-     * explicit `$name` string, an internally generated entry is merged into this mapping
-     * automatically -- a name collision with a caller-supplied entry here raises an `Error`
-     * rather than silently overwriting either one.
+     * valkey-search 1.3.0-rc2 and in `src/commands/ft_hybrid_parser.cc`.
      */
     params?: GlideRecord<GlideString>;
-    /**
-     * The query dialect version to use. FT.HYBRID is fixed at dialect 2 server-side (confirmed
-     * in source); passing any other value is rejected by the server.
-     */
-    dialect?: number;
 } & (
     | {
           /** List of fields to load from the index, either a plain identifier or a {@link LoadField} for an aliased entry. */

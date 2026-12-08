@@ -2,8 +2,6 @@
  * Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
  */
 
-import { randomUUID } from "crypto";
-
 import {
     convertGlideRecordToRecord,
     Decoder,
@@ -100,13 +98,12 @@ export class GlideFt {
      *  });
      *
      * // Create a text search index with all options:
-     * // Note: noStopWords/stopWords are mutually exclusive;
-     * // withOffsets/noOffsets are mutually exclusive.
+     * // Note: noStopWords/stopWords are mutually exclusive.
      * await GlideFt.create(client, "text_idx", [
-     *     { type: "TEXT", name: "title", sortable: true, nostem: true,
+     *     { type: "TEXT", name: "title", nostem: true,
      *       withsuffixtrie: true },
-     *     { type: "NUMERIC", name: "price", sortable: true },
-     *     { type: "TAG", name: "category", sortable: true },
+     *     { type: "NUMERIC", name: "price" },
+     *     { type: "TAG", name: "category" },
      * ], {
      *     dataType: "HASH",
      *     prefixes: ["product:"],
@@ -114,7 +111,6 @@ export class GlideFt {
      *     language: "english",
      *     skipInitialScan: true,
      *     minStemSize: 4,
-     *     withOffsets: true,
      *     stopWords: ["the", "a", "is"],
      *     punctuation: ".,;!?",
      * });
@@ -457,7 +453,7 @@ export class GlideFt {
      *
      * // Aggregate with all query flags:
      * const result12 = await GlideFt.aggregate(client, "myIndex", "@score:[20 +inf]",
-     *     { loadAll: true, verbatim: true, inorder: true, slop: 1, dialect: 2 });
+     *     { loadAll: true, verbatim: true, inorder: true, slop: 1 });
      * ```
      */
     static async aggregate(
@@ -599,8 +595,8 @@ export class GlideFt {
      * @param searchArm - The text/tag/numeric query arm. See {@link FtHybridSearchArm}.
      * @param vsimArm - The vector similarity search arm. See {@link FtHybridVsimArm}.
      * @param options - (Optional) Additional parameters for the command, covering COMBINE,
-     *     LOAD, FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, LOCALONLY, TIMEOUT,
-     *     PARAMS and DIALECT. See {@link FtHybridOptions} and {@link DecoderOption}.
+     *     LOAD, FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, TIMEOUT
+     *     and PARAMS. See {@link FtHybridOptions} and {@link DecoderOption}.
      * @returns An array containing a mapping of field name and associated value for each
      *     matching document, after both arms' results have been fused and any clauses in
      *     `options` applied. With no LOAD clause in `options` (the default), each mapping
@@ -632,7 +628,8 @@ export class GlideFt {
      *     client,
      *     "idx",
      *     { query: "hello world" },
-     *     { field: "vec", vector: queryVectorBytes, k: 10 },
+     *     { field: "vec", vector: "$query_vec", k: 10 },
+     *     { params: [{ key: "query_vec", value: queryVectorBytes }] },
      * );
      * // Output: [{ key: "__key", value: "d1" }, { key: "__score", value: "0.014925" }], ...
      *
@@ -641,11 +638,12 @@ export class GlideFt {
      *     client,
      *     "idx",
      *     { query: "hello world", yieldScoreAs: "ss" },
-     *     { field: "vec", vector: queryVectorBytes, k: 10, yieldScoreAs: "vs" },
+     *     { field: "vec", vector: "$query_vec", k: 10, yieldScoreAs: "vs" },
      *     {
      *         combine: { method: "RRF", constant: 60 },
      *         loadFields: ["title"],
      *         withCursor: { count: 10 },
+     *         params: [{ key: "query_vec", value: queryVectorBytes }],
      *     },
      * );
      * ```
@@ -674,25 +672,13 @@ export class GlideFt {
         const args: GlideString[] = ["FT.HYBRID", indexName];
         args.push(..._addFtHybridSearchArm(searchArm));
 
-        let generatedVsimParam:
-            { name: GlideString; value: GlideString } | undefined;
-
-        if (_isVsimParamReference(vsimArm.vector)) {
-            args.push(..._addFtHybridVsimArm(vsimArm, vsimArm.vector));
-        } else {
-            const generatedName = `$${randomUUID().replace(/-/g, "")}`;
-            generatedVsimParam = {
-                name: generatedName.slice(1),
-                value: vsimArm.vector,
-            };
-            args.push(..._addFtHybridVsimArm(vsimArm, generatedName));
-        }
+        args.push(..._addFtHybridVsimArm(vsimArm, vsimArm.vector));
 
         if (options?.combine) {
             args.push(..._addFtHybridCombine(options.combine));
         }
 
-        args.push(..._addFtHybridOptions(options, generatedVsimParam));
+        args.push(..._addFtHybridOptions(options));
 
         return _handleCustomCommand(client, args, options) as Promise<
             FtAggregateReturnType | FtCursorReturnType
@@ -759,6 +745,9 @@ export class GlideFt {
      *     consistency: "CONSISTENT",
      * });
      * ```
+     *
+     * @deprecated `FT.EXPLAIN` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.EXPLAIN` in the next major release.
      */
     static async info(
         client: GlideClient | GlideClusterClient,
@@ -801,6 +790,9 @@ export class GlideFt {
      * const result = GlideFt.explain(client, "myIndex", "@price:[0 10]");
      * console.log(result); // Output: "Field {\n\tprice\n\t0\n\t10\n}"
      * ```
+     *
+     * @deprecated `FT.EXPLAINCLI` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.EXPLAINCLI` in the next major release.
      */
     static explain(
         client: GlideClient | GlideClusterClient,
@@ -925,9 +917,11 @@ export class GlideFt {
      *     withsortkeys: true,
      *     shardScope: "ALLSHARDS",
      *     consistency: "CONSISTENT",
-     *     dialect: 2,
      * });
      * ```
+     *
+     * @deprecated `FT.PROFILE` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.PROFILE` in the next major release.
      */
     static async search(
         client: GlideClient | GlideClusterClient,
@@ -974,6 +968,9 @@ export class GlideFt {
      * // result[0] contains `FT.SEARCH` response with the given query
      * // result[1] contains profiling data as a `Record<string, number>`
      * ```
+     *
+     * @deprecated `FT.PROFILE` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.PROFILE` in the next major release.
      */
     static async profileSearch(
         client: GlideClient | GlideClusterClient,
@@ -1041,6 +1038,9 @@ export class GlideFt {
      * // result[0] contains `FT.AGGREGATE` response with the given query
      * // result[1] contains profiling data as a `Record<string, number>`
      * ```
+     *
+     * @deprecated `FT.ALIASADD` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.ALIASADD` in the next major release.
      */
     static async profileAggregate(
         client: GlideClient | GlideClusterClient,
@@ -1085,6 +1085,9 @@ export class GlideFt {
      * // Example usage of FT.ALIASADD to add an alias for an index.
      * await GlideFt.aliasadd(client, "index", "alias"); // "OK"
      * ```
+     *
+     * @deprecated `FT.ALIASDEL` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.ALIASDEL` in the next major release.
      */
     static async aliasadd(
         client: GlideClient | GlideClusterClient,
@@ -1109,6 +1112,9 @@ export class GlideFt {
      * // Example usage of FT.ALIASDEL to delete an existing alias.
      * await GlideFt.aliasdel(client, "alias"); // "OK"
      * ```
+     *
+     * @deprecated `FT.ALIASUPDATE` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.ALIASUPDATE` in the next major release.
      */
     static async aliasdel(
         client: GlideClient | GlideClusterClient,
@@ -1133,6 +1139,9 @@ export class GlideFt {
      * // Example usage of FT.ALIASUPDATE to update an alias to point to a different index.
      * await GlideFt.aliasupdate(client, "newAlias", "index"); // "OK"
      * ```
+     *
+     * @deprecated `FT._ALIASLIST` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT._ALIASLIST` in the next major release.
      */
     static async aliasupdate(
         client: GlideClient | GlideClusterClient,
@@ -1169,13 +1178,8 @@ export class GlideFt {
     }
 }
 
-function _isVsimParamReference(vector: GlideString): boolean {
-    return typeof vector === "string" && vector.startsWith("$");
-}
-
 function _addFtHybridSearchArm(arm: FtHybridSearchArm): GlideString[] {
     const args: GlideString[] = ["SEARCH", arm.query];
-    if (arm.scorer !== undefined) args.push("SCORER", arm.scorer);
     if (arm.yieldScoreAs !== undefined)
         args.push("YIELD_SCORE_AS", arm.yieldScoreAs);
     return args;
@@ -1296,13 +1300,8 @@ function _addFtHybridCombine(
 
 function _addFtHybridOptions(
     options: FtHybridOptions | undefined,
-    generatedVsimParam?: { name: GlideString; value: GlideString },
 ): GlideString[] {
     const args: GlideString[] = [];
-
-    if (options?.localOnly) {
-        args.push("LOCALONLY");
-    }
 
     if (options?.loadAll) {
         args.push("LOAD", "*");
@@ -1314,44 +1313,16 @@ function _addFtHybridOptions(
         args.push("TIMEOUT", options.timeout.toString());
     }
 
-    const paramEntries: { key: GlideString; value: GlideString }[] = (
-        options?.params ?? []
-    ).map((p) => ({ key: p.key, value: p.value }));
-
-    if (generatedVsimParam) {
-        const keyAsString = (k: GlideString) =>
-            Buffer.isBuffer(k) ? k.toString() : k;
-        const collision = paramEntries.some(
-            (p) => keyAsString(p.key) === generatedVsimParam!.name,
-        );
-
-        if (collision) {
-            throw new Error(
-                `Generated VSIM parameter name '${generatedVsimParam.name}' collides with ` +
-                    "an entry already present in params; rename the caller-supplied params entry.",
-            );
-        }
-
-        paramEntries.push({
-            key: generatedVsimParam.name,
-            value: generatedVsimParam.value,
-        });
-    }
-
-    if (paramEntries.length > 0) {
+    if (options?.params && options.params.length > 0) {
         args.push(
             "PARAMS",
-            (paramEntries.length * 2).toString(),
-            ...paramEntries.flatMap((p) => [p.key, p.value]),
+            (options.params.length * 2).toString(),
+            ...options.params.flatMap((p) => [p.key, p.value]),
         );
     }
 
     args.push(..._addAggregateClauses(options?.clauses));
     args.push(..._addWithCursor(options?.withCursor));
-
-    if (options?.dialect !== undefined) {
-        args.push("DIALECT", options.dialect.toString());
-    }
 
     return args;
 }
@@ -1384,7 +1355,6 @@ function _addFtAggregateOptions(options?: FtAggregateOptions): GlideString[] {
     args.push(..._addAggregateClauses(options.clauses));
 
     if (options.addScores) args.push("ADDSCORES");
-    if (options.scorer !== undefined) args.push("SCORER", options.scorer);
 
     args.push(..._addWithCursor(options.withCursor));
 
@@ -1600,10 +1570,6 @@ function _addFtSearchOptions(options?: FtSearchOptions): GlideString[] {
 
     if (options.withScores) {
         args.push("WITHSCORES");
-    }
-
-    if (options.scorer !== undefined) {
-        args.push("SCORER", options.scorer);
     }
 
     // DIALECT
