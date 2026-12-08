@@ -55,8 +55,6 @@ pub(crate) fn inner_build_with_tls(
     Ok(Client { connection_info })
 }
 
-/// Retrieve TLS connection parameters from certificates.
-///
 /// Describes a PEM parse error. Two variants carry an input line, which can
 /// hold a private key (for example a certificate and key in one PEM), so they
 /// get a fixed text instead.
@@ -70,6 +68,8 @@ fn pem_error_detail(e: pem::Error) -> String {
     }
 }
 
+/// Retrieve TLS connection parameters from certificates.
+///
 /// Parses the provided TLS certificates and returns connection parameters
 /// that can be used to establish secure connections.
 pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<TlsConnParams> {
