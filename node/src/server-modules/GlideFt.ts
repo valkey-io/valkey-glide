@@ -745,9 +745,6 @@ export class GlideFt {
      *     consistency: "CONSISTENT",
      * });
      * ```
-     *
-     * @deprecated `FT.EXPLAIN` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `FT.EXPLAIN` in the next major release.
      */
     static async info(
         client: GlideClient | GlideClusterClient,
@@ -791,8 +788,8 @@ export class GlideFt {
      * console.log(result); // Output: "Field {\n\tprice\n\t0\n\t10\n}"
      * ```
      *
-     * @deprecated `FT.EXPLAINCLI` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `FT.EXPLAINCLI` in the next major release.
+     * @deprecated `FT.EXPLAIN` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.EXPLAIN` in the next major release.
      */
     static explain(
         client: GlideClient | GlideClusterClient,
@@ -822,6 +819,9 @@ export class GlideFt {
      * const result = GlideFt.explaincli(client, "myIndex", "@price:[0 10]");
      * console.log(result); // Output: ["Field {", "price", "0", "10", "}"]
      * ```
+     *
+     * @deprecated `FT.EXPLAINCLI` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.EXPLAINCLI` in the next major release.
      */
     static explaincli(
         client: GlideClient | GlideClusterClient,
@@ -919,9 +919,6 @@ export class GlideFt {
      *     consistency: "CONSISTENT",
      * });
      * ```
-     *
-     * @deprecated `FT.PROFILE` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `FT.PROFILE` in the next major release.
      */
     static async search(
         client: GlideClient | GlideClusterClient,
@@ -1039,8 +1036,8 @@ export class GlideFt {
      * // result[1] contains profiling data as a `Record<string, number>`
      * ```
      *
-     * @deprecated `FT.ALIASADD` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `FT.ALIASADD` in the next major release.
+     * @deprecated `FT.PROFILE` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.PROFILE` in the next major release.
      */
     static async profileAggregate(
         client: GlideClient | GlideClusterClient,
@@ -1086,8 +1083,8 @@ export class GlideFt {
      * await GlideFt.aliasadd(client, "index", "alias"); // "OK"
      * ```
      *
-     * @deprecated `FT.ALIASDEL` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `FT.ALIASDEL` in the next major release.
+     * @deprecated `FT.ALIASADD` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.ALIASADD` in the next major release.
      */
     static async aliasadd(
         client: GlideClient | GlideClusterClient,
@@ -1113,8 +1110,8 @@ export class GlideFt {
      * await GlideFt.aliasdel(client, "alias"); // "OK"
      * ```
      *
-     * @deprecated `FT.ALIASUPDATE` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `FT.ALIASUPDATE` in the next major release.
+     * @deprecated `FT.ALIASDEL` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.ALIASDEL` in the next major release.
      */
     static async aliasdel(
         client: GlideClient | GlideClusterClient,
@@ -1140,8 +1137,8 @@ export class GlideFt {
      * await GlideFt.aliasupdate(client, "newAlias", "index"); // "OK"
      * ```
      *
-     * @deprecated `FT._ALIASLIST` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `FT._ALIASLIST` in the next major release.
+     * @deprecated `FT.ALIASUPDATE` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT.ALIASUPDATE` in the next major release.
      */
     static async aliasupdate(
         client: GlideClient | GlideClusterClient,
@@ -1168,6 +1165,9 @@ export class GlideFt {
      * console.log(result); // Output:
      * //[{"key": "alias1", "value": "index1"}, {"key": "alias2", "value": "index2"}]
      * ```
+     *
+     * @deprecated `FT._ALIASLIST` is deprecated and will be removed in the next major release.
+     * TODO #8014: Remove `FT._ALIASLIST` in the next major release.
      */
     static async aliaslist(
         client: GlideClient | GlideClusterClient,

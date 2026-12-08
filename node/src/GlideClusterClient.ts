@@ -292,7 +292,7 @@ export type GlideClusterClientConfiguration = BaseClientConfiguration & {
     recoveryRequestsQueueSize?: number;
 
     /**
-     * Routes `FT.SEARCH` and `FT.AGGREGATE` to a random slot so that queries are
+     * Routes `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot so that queries are
      * spread across the shards of a cluster, instead of always going to the shard that owns the
      * index slot.
      *
