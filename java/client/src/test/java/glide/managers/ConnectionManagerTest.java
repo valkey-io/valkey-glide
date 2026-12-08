@@ -749,7 +749,12 @@ public class ConnectionManagerTest {
                                 .build(),
                         "Unix domain socket addresses cannot be combined with TCP addresses"),
                 Arguments.of(
-                        "empty path", socketConfig(""), "Unix domain socket path \"\" must be absolute"),
+                        "empty later path",
+                        GlideClientConfiguration.builder()
+                                .address(socketAddress())
+                                .address(NodeAddress.builder().unixSocketPath("").build())
+                                .build(),
+                        "Unix domain socket path \"\" must be absolute"),
                 Arguments.of(
                         "relative path, checked before TLS",
                         GlideClientConfiguration.builder()
