@@ -1445,10 +1445,10 @@ func (suite *GlideTestSuite) TestModuleFtAggregateBicyclesStandalone() {
 	}
 	client := suite.defaultClient()
 	ctx := context.Background()
-	if !suite.probeSearchInKeysSupportCluster(ctx, suite.defaultClusterClient()) {
+	if !suite.probeSearchInKeysSupportStandalone(ctx, client) {
 		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
 	}
-	if checkVersionLt(suite.getEmulateReleaseLevel(ctx, suite.defaultClusterClient()), "1.3.0") {
+	if checkVersionLt(suite.getEmulateReleaseLevelStandalone(ctx, client), "1.3.0") {
 		suite.T().Skip("JSON GROUPBY keys use field aliases only at emulate-release >= 1.3.0")
 	}
 
@@ -1504,7 +1504,7 @@ func (suite *GlideTestSuite) TestModuleFtAggregateMoviesStandalone() {
 	}
 	client := suite.defaultClient()
 	ctx := context.Background()
-	if !suite.probeSearchInKeysSupportCluster(ctx, suite.defaultClusterClient()) {
+	if !suite.probeSearchInKeysSupportStandalone(ctx, client) {
 		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
 	}
 
@@ -2428,15 +2428,31 @@ func classifyBfloat16SimdCapabilityError(msg string) bool {
 func (suite *GlideTestSuite) probeSearchInKeysSupportCluster(
 	ctx context.Context, client *glide.ClusterClient,
 ) bool {
+	return suite.probeSearchInKeysSupport(ctx, func(ctx context.Context, args []string) error {
+		_, err := client.CustomCommand(ctx, args)
+		return err
+	})
+}
+
+func (suite *GlideTestSuite) probeSearchInKeysSupportStandalone(ctx context.Context, client *glide.Client) bool {
+	return suite.probeSearchInKeysSupport(ctx, func(ctx context.Context, args []string) error {
+		_, err := client.CustomCommand(ctx, args)
+		return err
+	})
+}
+
+func (suite *GlideTestSuite) probeSearchInKeysSupport(
+	ctx context.Context, run func(context.Context, []string) error,
+) bool {
 	probeIndex := "__glide_search_inkeys_probe_" + uuid.New().String()
-	_, err := client.CustomCommand(ctx, []string{"FT.CREATE", probeIndex, "SCHEMA", "title", "TEXT"})
+	err := run(ctx, []string{"FT.CREATE", probeIndex, "SCHEMA", "title", "TEXT"})
 	require.NoError(
 		suite.T(), err,
 		"search 1.3 capability probe could not create a test index (is the search module loaded at all?)",
 	)
 	defer func() {
-		if _, dropErr := client.CustomCommand(ctx, []string{"FT.DROPINDEX", probeIndex}); dropErr != nil {
-			_, retryErr := client.CustomCommand(ctx, []string{"FT.DROPINDEX", probeIndex})
+		if dropErr := run(ctx, []string{"FT.DROPINDEX", probeIndex}); dropErr != nil {
+			retryErr := run(ctx, []string{"FT.DROPINDEX", probeIndex})
 			require.NoError(
 				suite.T(), retryErr,
 				"search 1.3 capability probe could not clean up its own test index %q after one retry", probeIndex,
@@ -2444,7 +2460,7 @@ func (suite *GlideTestSuite) probeSearchInKeysSupportCluster(
 		}
 	}()
 
-	_, err = client.CustomCommand(ctx, []string{"FT.SEARCH", probeIndex, "*", "INKEYS", "0"})
+	err = run(ctx, []string{"FT.SEARCH", probeIndex, "*", "INKEYS", "0"})
 	if err == nil {
 		return true
 	}
@@ -2520,7 +2536,17 @@ func (suite *GlideTestSuite) getEmulateReleaseLevel(ctx context.Context, client 
 	} else {
 		unwrapped = reply.SingleValue()
 	}
-	level, ok := parseEmulateReleaseLevel(unwrapped)
+	return suite.requireEmulateReleaseLevel(unwrapped)
+}
+
+func (suite *GlideTestSuite) getEmulateReleaseLevelStandalone(ctx context.Context, client *glide.Client) string {
+	reply, err := client.CustomCommand(ctx, []string{"CONFIG", "GET", "search.emulate-release"})
+	require.NoError(suite.T(), err, "CONFIG GET search.emulate-release failed on a 1.3-capable module")
+	return suite.requireEmulateReleaseLevel(reply)
+}
+
+func (suite *GlideTestSuite) requireEmulateReleaseLevel(configGetReply any) string {
+	level, ok := parseEmulateReleaseLevel(configGetReply)
 	if !ok {
 		suite.FailNow("search.emulate-release could not be parsed from a 1.3-capable module's CONFIG GET reply")
 	}
