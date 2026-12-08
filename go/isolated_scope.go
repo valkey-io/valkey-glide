@@ -353,7 +353,7 @@ func (client *Client) getConnectionRequest() (*protobuf.ConnectionRequest, error
 	if client.clientConfig == nil {
 		return nil, errors.New("client configuration not available for scoped connections")
 	}
-	return client.clientConfig.ToProtobuf()
+	return connectionRequest(client.clientConfig)
 }
 
 // ScopedConnection acquires an isolated execution scope from the cluster client.
@@ -423,7 +423,7 @@ func (client *ClusterClient) getConnectionRequest() (*protobuf.ConnectionRequest
 	if client.clientConfig == nil {
 		return nil, errors.New("client configuration not available for scoped connections")
 	}
-	return client.clientConfig.ToProtobuf()
+	return connectionRequest(client.clientConfig)
 }
 
 // slotForKey computes the Redis cluster hash slot for a key (CRC16 mod 16384).

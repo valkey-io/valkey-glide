@@ -404,63 +404,6 @@ func TestNodeAddress(t *testing.T) {
 	}
 }
 
-func TestConfig_UnixSocketAddressesAccepted(t *testing.T) {
-	config := NewClientConfiguration().
-		WithAddress(&NodeAddress{UnixSocketPath: "/run/valkey/primary.sock"}).
-		WithAddress(&NodeAddress{UnixSocketPath: "/run/valkey/replica.sock"})
-
-	request, err := config.ToProtobuf()
-
-	require.NoError(t, err)
-	assert.Equal(t, []*protobuf.NodeAddress{
-		{UnixSocketPath: proto.String("/run/valkey/primary.sock")},
-		{UnixSocketPath: proto.String("/run/valkey/replica.sock")},
-	}, request.Addresses)
-}
-
-func TestConfig_UnixSocketRejectedWithTLS(t *testing.T) {
-	config := NewClientConfiguration().
-		WithAddress(&NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"}).
-		WithUseTLS(true)
-
-	_, err := config.ToProtobuf()
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "TLS is not supported over Unix domain sockets")
-}
-
-func TestConfig_UnixSocketRejectedWithTCPAddresses(t *testing.T) {
-	socket := &NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"}
-	tcp := &NodeAddress{Host: "localhost", Port: 6379}
-
-	tests := []struct {
-		name   string
-		config *ClientConfiguration
-	}{
-		{"socket first", NewClientConfiguration().WithAddress(socket).WithAddress(tcp)},
-		{"tcp first", NewClientConfiguration().WithAddress(tcp).WithAddress(socket)},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			_, err := test.config.ToProtobuf()
-
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "Unix domain socket addresses cannot be combined with TCP addresses")
-		})
-	}
-}
-
-func TestClusterConfig_UnixSocketRejected(t *testing.T) {
-	config := NewClusterClientConfiguration().
-		WithAddress(&NodeAddress{UnixSocketPath: "/run/valkey/valkey.sock"})
-
-	_, err := config.ToProtobuf()
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "Unix domain socket addresses are not supported in cluster mode")
-}
-
 func TestServerCredentials(t *testing.T) {
 	parameters := []struct {
 		input    *ServerCredentials

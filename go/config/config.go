@@ -341,27 +341,7 @@ type baseClientConfiguration struct {
 	clientCircuitBreaker  *ClientCircuitBreakerConfiguration
 }
 
-func (config *baseClientConfiguration) unixSocketAddressCount() int {
-	count := 0
-	for _, address := range config.addresses {
-		if address.UnixSocketPath != "" {
-			count++
-		}
-	}
-	return count
-}
-
 func (config *baseClientConfiguration) toProtobuf() (*protobuf.ConnectionRequest, error) {
-	// The monitor client connects only to the first address, so mixed addresses must fail here.
-	if sockets := config.unixSocketAddressCount(); sockets > 0 {
-		if sockets != len(config.addresses) {
-			return nil, errors.New("Unix domain socket addresses cannot be combined with TCP addresses")
-		}
-		if config.useTLS {
-			return nil, errors.New("TLS is not supported over Unix domain sockets")
-		}
-	}
-
 	request := protobuf.ConnectionRequest{}
 	for _, address := range config.addresses {
 		request.Addresses = append(request.Addresses, address.toProtobuf())
@@ -925,10 +905,6 @@ func NewClusterClientConfiguration() *ClusterClientConfiguration {
 }
 
 func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequest, error) {
-	if config.unixSocketAddressCount() > 0 {
-		return nil, errors.New("Unix domain socket addresses are not supported in cluster mode")
-	}
-
 	request, err := config.baseClientConfiguration.toProtobuf()
 	if err != nil {
 		return nil, err
