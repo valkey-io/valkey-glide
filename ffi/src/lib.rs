@@ -3507,7 +3507,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
-///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
+///   - `search_coordinator`: Route cluster `FT.SEARCH` and `FT.AGGREGATE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)

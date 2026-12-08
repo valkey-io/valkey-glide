@@ -31,6 +31,7 @@ pub(crate) enum ExpectedReturnType<'a> {
     FTSearchWithSortKeysReturnType,
     FTSearchWithScoresReturnType,
     FTSearchWithScoresAndSortKeysReturnType,
+    // TODO #8014: Remove FTProfileReturnType in the next major release.
     FTProfileReturnType(&'a Option<ExpectedReturnType<'a>>),
     FTCursorWrappedReturnType(&'a Option<ExpectedReturnType<'a>>),
     FTInfoReturnType,
@@ -1318,30 +1319,6 @@ pub(crate) fn convert_to_expected_type(
                  6) HASH
                  7) key_prefixes
                  8) 1) "blog:post:"
-                 9) fields
-                10) 1) 1) identifier
-                       2) category
-                       3) field_name
-                       4) category
-                       5) type
-                       6) TAG
-                       7) option
-                       8)
-                    2) 1) identifier
-                       2) vec
-                       3) field_name
-                       4) VEC
-                       5) type
-                       6) VECTOR
-                       7) option
-                       8)
-                       9) vector_params
-                      10)  1) algorithm
-                           2) HNSW
-                           3) data_type
-                           4) FLOAT32
-                           5) dimension
-                           6) (integer) 2
                 ...
 
             Converting response to
@@ -1350,57 +1327,14 @@ pub(crate) fn convert_to_expected_type(
                 3# "key_type" => "HASH"
                 4# "key_prefixes" =>
                    1) "blog:post:"
-                5# "fields" =>
-                   1) 1# "identifier" => "category"
-                      2# "field_name" => "category"
-                      3# "type" => "TAG"
-                      4# "option" => ""
-                   2) 1# "identifier" => "vec"
-                      2# "field_name" => "VEC"
-                      3# "type" => "TAVECTORG"
-                      4# "option" => ""
-                      5# "vector_params" =>
-                         1# "algorithm" => "HNSW"
-                         2# "data_type" => "FLOAT32"
-                         3# "dimension" => 2
                 ...
 
             Map keys (odd array elements) are simple strings, not bulk strings.
             */
-            Value::Array(_) => {
-                let Value::Map(mut map) = convert_to_expected_type(value, Some(ExpectedReturnType::Map {
-                    key_type: &None,
-                    value_type: &None,
-                }))? else { unreachable!() };
-                let Some(fields_pair) = map.iter_mut().find(|(key, _)| {
-                    *key == Value::SimpleString("fields".into())
-                }) else { return Ok(Value::Map(map)) };
-                let (fields_key, fields_value) = std::mem::replace(fields_pair, (Value::Nil, Value::Nil));
-                let Value::Array(fields) = fields_value else {
-                    return Err((
-                        ErrorKind::TypeError,
-                        "Response couldn't be converted for FT.INFO",
-                        format!("(`fields` was {:?})", get_value_type(&fields_value)),
-                    ).into());
-                };
-                let fields = fields.into_iter().map(|field| {
-                    let Value::Map(mut field_params) = convert_to_expected_type(field, Some(ExpectedReturnType::Map {
-                        key_type: &None,
-                        value_type: &None,
-                    }))? else { unreachable!() };
-                    let Some(vector_params_pair) = field_params.iter_mut().find(|(key, _)| {
-                        *key == Value::SimpleString("vector_params".into())
-                    }) else { return Ok(Value::Map(field_params)) };
-                    let (vector_params_key, vector_params_value) = std::mem::replace(vector_params_pair, (Value::Nil, Value::Nil));
-                    let _ = std::mem::replace(vector_params_pair, (vector_params_key, convert_to_expected_type(vector_params_value, Some(ExpectedReturnType::Map {
-                        key_type: &None,
-                        value_type: &None,
-                    }))?));
-                    Ok(Value::Map(field_params))
-                }).collect::<RedisResult<Vec<Value>>>()?;
-                let _ = std::mem::replace(fields_pair, (fields_key, Value::Array(fields)));
-                Ok(Value::Map(map))
-            },
+            Value::Array(_) => convert_to_expected_type(value, Some(ExpectedReturnType::Map {
+                key_type: &None,
+                value_type: &None,
+            })),
             _ => Err((
                 ErrorKind::TypeError,
                 "Response couldn't be converted for FT.INFO",
@@ -2232,12 +2166,11 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
             &Some(ExpectedReturnType::ClientTrackingInfoReturnType),
             Some(&is_array),
         )),
-        b"HGETALL" | b"FT.CONFIG GET" | b"FT._ALIASLIST" | b"HELLO" => {
-            Some(ExpectedReturnType::Map {
-                key_type: &None,
-                value_type: &None,
-            })
-        }
+        // TODO #8014: Remove the FT._ALIASLIST conversion in the next major release.
+        b"HGETALL" | b"FT._ALIASLIST" | b"HELLO" => Some(ExpectedReturnType::Map {
+            key_type: &None,
+            value_type: &None,
+        }),
         b"CONFIG GET" => Some(ExpectedReturnType::SingleOrMultiNode(
             &Some(ExpectedReturnType::Map {
                 key_type: &None,
@@ -5302,6 +5235,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(converted, Value::Array(vec![]));
+    }
+
+    #[test]
+    fn ft_info_array_reply_converts_to_map_and_leaves_fields_untouched() {
+        let field = Value::Array(vec![
+            Value::SimpleString("identifier".into()),
+            Value::SimpleString("vec".into()),
+            Value::SimpleString("vector_params".into()),
+            Value::Array(vec![
+                Value::SimpleString("algorithm".into()),
+                Value::SimpleString("HNSW".into()),
+            ]),
+        ]);
+        let fields = Value::Array(vec![field]);
+        let reply = Value::Array(vec![
+            Value::SimpleString("index_name".into()),
+            Value::BulkString(b"idx".to_vec().into()),
+            Value::SimpleString("fields".into()),
+            fields.clone(),
+        ]);
+        let converted =
+            convert_to_expected_type(reply, Some(ExpectedReturnType::FTInfoReturnType)).unwrap();
+        assert_eq!(
+            converted,
+            Value::Map(vec![
+                (
+                    Value::SimpleString("index_name".into()),
+                    Value::BulkString(b"idx".to_vec().into())
+                ),
+                (Value::SimpleString("fields".into()), fields),
+            ])
+        );
+    }
+
+    #[test]
+    fn ft_config_get_has_no_map_conversion() {
+        assert!(expected_type_for_cmd(redis::cmd("FT.CONFIG").arg("GET").arg("*")).is_none());
     }
 
     #[test]

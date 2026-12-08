@@ -617,6 +617,7 @@ impl ResponsePolicy {
             | b"WATCH" | b"RESET" | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
 
             b"KEYS"
+            // TODO #8014: Remove FT._ALIASLIST in the next major release.
             | b"FT._ALIASLIST"
             | b"FT._LIST"
             | b"MGET"
@@ -671,12 +672,8 @@ fn is_keyless_search_command<R>(cmd: &[u8], r: &R) -> bool
 where
     R: Routable + ?Sized,
 {
-    if has_search_flag(r, b"LOCALONLY") {
-        return false;
-    }
-    cmd.eq_ignore_ascii_case(b"FT.PROFILE")
-        || ((cmd.eq_ignore_ascii_case(b"FT.SEARCH") || cmd.eq_ignore_ascii_case(b"FT.AGGREGATE"))
-            && !has_cursor_option(r))
+    (cmd.eq_ignore_ascii_case(b"FT.SEARCH") || cmd.eq_ignore_ascii_case(b"FT.AGGREGATE"))
+        && !has_cursor_option(r)
 }
 
 enum RouteBy {
@@ -730,6 +727,7 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"DEBUG"
         | b"FLUSHALL"
         | b"FLUSHDB"
+        // TODO #8014: Remove FT._ALIASLIST in the next major release.
         | b"FT._ALIASLIST"
         | b"FT._LIST"
         | b"FUNCTION DELETE"
@@ -1191,11 +1189,14 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
             | b"EXPIRETIME"
             | b"FCALL_RO"
             | b"FT.AGGREGATE"
+            // TODO #8014: Remove FT.EXPLAIN and FT.EXPLAINCLI in the next major release.
             | b"FT.EXPLAIN"
             | b"FT.EXPLAINCLI"
             | b"FT.INFO"
+            // TODO #8014: Remove FT.PROFILE in the next major release.
             | b"FT.PROFILE"
             | b"FT.SEARCH"
+            // TODO #8014: Remove FT._ALIASLIST in the next major release.
             | b"FT._ALIASLIST"
             | b"FT._LIST"
             | b"FUNCTION DUMP"
@@ -2605,15 +2606,6 @@ mod tests_routing {
     }
 
     #[test]
-    fn test_ft_profile_routes_to_random_slot() {
-        assert_routes_to_random_replica_optional_slots(|| {
-            let mut c = cmd("FT.PROFILE");
-            c.arg("myindex").arg("SEARCH").arg("QUERY").arg("*");
-            c
-        });
-    }
-
-    #[test]
     fn test_ft_aggregate_without_withcursor_routes_to_random_slot() {
         assert_routes_to_random_replica_optional_slots(|| {
             let mut c = cmd("FT.AGGREGATE");
@@ -2627,7 +2619,6 @@ mod tests_routing {
         for (name, args) in [
             ("FT.SEARCH", vec!["myindex", "*"]),
             ("FT.AGGREGATE", vec!["myindex", "*"]),
-            ("FT.PROFILE", vec!["myindex", "SEARCH", "QUERY", "*"]),
         ] {
             let mut c = cmd(name);
             for arg in &args {
@@ -2740,35 +2731,30 @@ mod tests_routing {
         }
     }
     #[test]
-    fn test_localonly_search_keeps_index_slot_route_with_search_coordinator() {
-        let cases: [(&str, &[&str]); 4] = [
-            ("FT.SEARCH", &["myindex", "*", "LOCALONLY"]),
-            ("FT.AGGREGATE", &["myindex", "*", "LOCALONLY"]),
-            (
-                "FT.PROFILE",
-                &["myindex", "SEARCH", "QUERY", "*", "LOCALONLY"],
-            ),
-            ("FT.SEARCH", &["myindex", "*", "INKEYS", "1", "LOCALONLY"]),
-        ];
-        for (name, args) in cases {
-            let mut c = cmd(name);
-            for a in args {
-                c.arg(*a);
-            }
-            assert!(!RoutingInfo::is_keyless_search_query(&c), "{name} {args:?}");
-            let routing = RoutingInfo::for_routable_with_search_coordinator(&c, true);
-            let expected_slot = crate::cluster_topology::get_slot(b"myindex");
-            match routing {
-                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
-                    assert_eq!(route.slot(), expected_slot, "{name} {args:?}");
-                }
-                other => panic!("{name} {args:?}: expected index slot route, got {other:?}"),
-            }
+    fn test_localonly_search_routes_to_random_slot_with_search_coordinator() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            assert_routes_to_random_replica_optional_slots(|| {
+                let mut c = cmd(name);
+                c.arg("myindex").arg("*").arg("LOCALONLY");
+                c
+            });
         }
-        let mut c = cmd("FT.SEARCH");
-        c.arg("myindex").arg("@t:{LOCALONLY}");
-        assert!(RoutingInfo::is_keyless_search_query(&c));
     }
+
+    #[test]
+    fn test_ft_profile_routes_by_index_slot_with_search_coordinator() {
+        let mut c = cmd("FT.PROFILE");
+        c.arg("myindex").arg("SEARCH").arg("QUERY").arg("*");
+        assert!(!RoutingInfo::is_keyless_search_query(&c));
+        let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+        match RoutingInfo::for_routable_with_search_coordinator(&c, true) {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                assert_eq!(route.slot(), expected_slot);
+            }
+            other => panic!("expected index slot route, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_ft_info_still_routes_by_index_slot() {
         let mut c = cmd("FT.INFO");
@@ -2806,7 +2792,7 @@ mod tests_routing {
         };
         assert!(search("FT.SEARCH", &[]));
         assert!(search("FT.AGGREGATE", &[]));
-        assert!(search("FT.PROFILE", &[]));
+        assert!(!search("FT.PROFILE", &[]));
         assert!(!search("FT.SEARCH", &["WITHCURSOR"]));
         assert!(!search("FT.AGGREGATE", &["WITHCURSOR"]));
         assert!(!search("FT.INFO", &[]));

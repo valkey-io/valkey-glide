@@ -4,7 +4,7 @@
 
 ### Features
 
-* FFI, Go, Java, Node, Python: expose the `search_coordinator` connection option to spread `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` across cluster shards ([#7907](https://github.com/valkey-io/valkey-glide/pull/7907))
+* FFI, Go, Java, Node, Python: expose the `search_coordinator` connection option to spread `FT.SEARCH` and `FT.AGGREGATE` across cluster shards ([#7907](https://github.com/valkey-io/valkey-glide/pull/7907))
 * Core: opt-in per-node results for multi-node commands ([#7751](https://github.com/valkey-io/valkey-glide/pull/7751))
 * Core: per-node partial results in the redis-rs cluster fan-out ([#7819](https://github.com/valkey-io/valkey-glide/pull/7819))
 * Rust: info_with_partial_results for the cluster client ([#7752](https://github.com/valkey-io/valkey-glide/pull/7752))
@@ -23,7 +23,7 @@
 * Core: Standalone non-atomic batches of only read-only commands follow the client's `ReadFrom` setting instead of always running on the primary. Transactions, batches sent while a raw `MULTI` is open, and batches with a command that writes, changes connection or server state, uses a cursor, or is sent to every node when run on its own (`SELECT`, `CLIENT SETNAME`, `CONFIG SET`, `SLOWLOG GET`, `SCAN`, ...) still run on the primary, as do batches with `HTTL`, `HPTTL`, `HEXPIRETIME` or `HPEXPIRETIME` (see [#7703](https://github.com/valkey-io/valkey-glide/issues/7703)). Other read-only admin commands, such as `CONFIG GET` and `INFO`, can read from a replica ([#7486](https://github.com/valkey-io/valkey-glide/issues/7486))
 * Core: With a replica `ReadFrom`, a standalone batch `SELECT` or `RESET` ran on the primary only, so replica reads kept returning the previous database. The client now selects the database on each replica in the background, and reads skip a replica until it has ([#7486](https://github.com/valkey-io/valkey-glide/issues/7486))
 * Core/FFI: Add opt-in RDMA transfers to and from CUDA device memory, with no copy through host memory, enabled by `RdmaConfig.device_memory` ([#7609](https://github.com/valkey-io/valkey-glide/pull/7609))
-* Core: add a `search_coordinator` option to route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
+* Core: add a `search_coordinator` option to route cluster `FT.SEARCH` and `FT.AGGREGATE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
 * Java: build batch commands once from the JNI arrays instead of copying each argument through jni-rs ([#7866](https://github.com/valkey-io/valkey-glide/pull/7866))
 * Node, Python, Java, Go: return per-node info results from a dedicated infoWithPartialResults, as NodeResult entries in Java (Reply or Failure, with match) and Go ([#7948](https://github.com/valkey-io/valkey-glide/pull/7948))
 

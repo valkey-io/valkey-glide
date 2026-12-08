@@ -6214,11 +6214,6 @@ mod pipeline_routing_tests {
             .arg("*")
             .cmd("FT.AGGREGATE")
             .arg("idx")
-            .arg("*")
-            .cmd("FT.PROFILE")
-            .arg("idx")
-            .arg("SEARCH")
-            .arg("QUERY")
             .arg("*");
         pipeline
     }

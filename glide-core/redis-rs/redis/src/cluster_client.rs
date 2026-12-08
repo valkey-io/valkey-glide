@@ -661,7 +661,7 @@ impl ClusterClientBuilder {
     }
 
     /// Declares that the search module on every shard runs with its coordinator, so any
-    /// shard can serve `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE`. When true, those
+    /// shard can serve `FT.SEARCH` and `FT.AGGREGATE`. When true, those
     /// queries are routed to a random shard instead of the shard owning the index name.
     pub fn search_coordinator(mut self, present: bool) -> ClusterClientBuilder {
         self.builder_params.search_coordinator = present;
