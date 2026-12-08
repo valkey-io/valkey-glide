@@ -310,6 +310,42 @@ class TestFtAggregateReducerUnitTests:
         reducer = FtAggregateReducer.random_sample("@score", 0)
         assert reducer.to_args() == ["REDUCE", "RANDOM_SAMPLE", "2", "@score", "0"]
 
+    def test_count_distinctish(self):
+        reducer = FtAggregateReducer.count_distinctish("@user")
+        assert reducer.to_args() == ["REDUCE", "COUNT_DISTINCTISH", "1", "@user"]
+
+    def test_count_distinctish_with_name(self):
+        reducer = FtAggregateReducer.count_distinctish("@user", name="unique_users")
+        assert reducer.to_args() == [
+            "REDUCE",
+            "COUNT_DISTINCTISH",
+            "1",
+            "@user",
+            "AS",
+            "unique_users",
+        ]
+
+    def test_quantile(self):
+        reducer = FtAggregateReducer.quantile("@latency", 0.95)
+        assert reducer.to_args() == ["REDUCE", "QUANTILE", "2", "@latency", "0.95"]
+
+    def test_quantile_with_name(self):
+        reducer = FtAggregateReducer.quantile("@latency", 0.5, name="median")
+        assert reducer.to_args() == [
+            "REDUCE",
+            "QUANTILE",
+            "2",
+            "@latency",
+            "0.5",
+            "AS",
+            "median",
+        ]
+
+    @pytest.mark.parametrize("quantile", [0, 1, 0.0, 1.0])
+    def test_quantile_bounds_are_emitted(self, quantile):
+        reducer = FtAggregateReducer.quantile("@latency", quantile)
+        assert reducer.to_args()[4] == str(quantile)
+
     def test_name_empty_string_is_not_omitted(self):
         reducer = FtAggregateReducer("COUNT", [], name="")
         assert reducer.to_args() == ["REDUCE", "COUNT", "0", "AS", ""]
