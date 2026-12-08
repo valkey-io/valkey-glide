@@ -8,6 +8,7 @@ import static glide.utils.ArrayTransformUtils.toGlideStringArray;
 import glide.api.BaseClient;
 import glide.api.commands.servermodules.FT;
 import glide.api.models.GlideString;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -663,6 +664,46 @@ public class FTAggregateOptions {
              */
             public static Reducer randomSample(@NonNull String field, int size, @NonNull String name) {
                 return new Reducer("RANDOM_SAMPLE", new String[] {field, Integer.toString(size)}, name);
+            }
+
+            /**
+             * Creates a <code>COUNT_DISTINCTISH</code> reducer, which returns the approximate number of
+             * distinct values of <code>field</code> in a group, using HyperLogLog with a standard error
+             * of about 0.81%. It uses at most about 12KB of memory per group, so it is preferred over
+             * <code>COUNT_DISTINCT</code> for large groups. <code>nil</code> values are excluded.
+             * Requires valkey-search 1.3.0 or later.
+             *
+             * @param field The property whose distinct values are counted.
+             * @param name User defined property name for the reducer.
+             * @return A new {@link Reducer} instance configured as <code>COUNT_DISTINCTISH</code>.
+             */
+            public static Reducer countDistinctish(@NonNull String field, @NonNull String name) {
+                return new Reducer("COUNT_DISTINCTISH", new String[] {field}, name);
+            }
+
+            /**
+             * Creates a <code>QUANTILE</code> reducer, which returns an approximation of the value of
+             * <code>field</code> at the given quantile in a group. <code>0</code> returns the smallest
+             * value and <code>1</code> the largest. <code>nil</code>, <code>NaN</code> and non-numeric
+             * values are ignored, and a group with no remaining numeric value yields <code>nan</code>.
+             * Requires valkey-search 1.3.0 or later.
+             *
+             * @param field The property whose values are measured.
+             * @param quantile The quantile to return, from <code>0</code> to <code>1</code> inclusive.
+             * @param name User defined property name for the reducer.
+             * @return A new {@link Reducer} instance configured as <code>QUANTILE</code>.
+             * @throws IllegalArgumentException if <code>quantile</code> is <code>NaN</code> or outside
+             *     the range <code>0</code> to <code>1</code>.
+             */
+            public static Reducer quantile(@NonNull String field, double quantile, @NonNull String name) {
+                if (!(quantile >= 0.0 && quantile <= 1.0)) {
+                    throw new IllegalArgumentException("quantile: value must be between 0 and 1.");
+                }
+
+                return new Reducer(
+                        "QUANTILE",
+                        new String[] {field, BigDecimal.valueOf(quantile).stripTrailingZeros().toPlainString()},
+                        name);
             }
         }
     }
