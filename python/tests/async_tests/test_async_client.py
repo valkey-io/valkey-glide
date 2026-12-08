@@ -12021,7 +12021,7 @@ class TestScripts:
         writing_script = Script("""
             redis.call('SET', KEYS[1], 'value')
             local start = redis.call('TIME')[1]
-            while redis.call('TIME')[1] - start < 3 do
+            while redis.call('TIME')[1] - start < 6 do
                 redis.call('SET', KEYS[1], 'value')
             end
         """)
