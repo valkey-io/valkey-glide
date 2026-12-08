@@ -724,12 +724,6 @@ public class ConnectionManagerTest {
         assertEquals(6380, address.getPort());
     }
 
-    private static GlideClientConfiguration socketConfig(String path) {
-        return GlideClientConfiguration.builder()
-                .address(NodeAddress.builder().unixSocketPath(path).build())
-                .build();
-    }
-
     static Stream<Arguments> unixSocketMisconfigurations() {
         return Stream.of(
                 Arguments.of(
@@ -805,7 +799,9 @@ public class ConnectionManagerTest {
         ConfigurationError error =
                 assertThrows(
                         ConfigurationError.class,
-                        () -> ConnectionManager.validateUnixSocketAddresses(socketConfig(SOCKET_PATH)));
+                        () ->
+                                ConnectionManager.validateUnixSocketAddresses(
+                                        GlideClientConfiguration.builder().address(socketAddress()).build()));
         assertEquals("Unix domain sockets are not supported on this platform", error.getMessage());
     }
 
