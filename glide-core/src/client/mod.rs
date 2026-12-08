@@ -8160,6 +8160,12 @@ mod tests {
         ];
         for (name, request) in cases {
             match Client::new(request, None).await {
+                Err(ConnectionError::Configuration(message)) if name == "zero refresh interval" => {
+                    assert_eq!(
+                        message,
+                        "IAM authentication requires a refresh interval of at least 1 and less than 43200 seconds, got 0"
+                    )
+                }
                 Err(ConnectionError::Configuration(message)) => assert!(
                     message.starts_with("IAM authentication requires"),
                     "{name}: {message}"
