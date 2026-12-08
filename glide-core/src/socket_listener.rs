@@ -1348,16 +1348,20 @@ mod tests {
     use crate::command_request::{Routes, SlotIdRoute, SlotTypes};
     use protobuf::EnumOrUnknown;
 
+    fn slot_id_route(slot_id: i32) -> Result<Option<RoutingInfo>, ClientUsageError> {
+        let mut routes = Routes::new();
+        routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
+            slot_id,
+            slot_type: EnumOrUnknown::new(SlotTypes::Primary),
+            ..Default::default()
+        }));
+        get_route(Some(Box::new(routes)), None)
+    }
+
     #[test]
     fn get_route_rejects_out_of_range_slot_ids() {
         for invalid_slot in [-1, 16384, 70000] {
-            let mut routes = Routes::new();
-            routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
-                slot_id: invalid_slot,
-                slot_type: EnumOrUnknown::new(SlotTypes::Primary),
-                ..Default::default()
-            }));
-            let res = get_route(Some(Box::new(routes)), None);
+            let res = slot_id_route(invalid_slot);
             let expected =
                 format!("Invalid slot ID: {invalid_slot}. Slot ID must be between 0 and 16383");
             assert!(
@@ -1370,15 +1374,8 @@ mod tests {
     #[test]
     fn get_route_accepts_valid_slot_ids() {
         for valid_slot in [0, 16383] {
-            let mut routes = Routes::new();
-            routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
-                slot_id: i32::from(valid_slot),
-                slot_type: EnumOrUnknown::new(SlotTypes::Primary),
-                ..Default::default()
-            }));
-            let res = get_route(Some(Box::new(routes)), None);
             assert_eq!(
-                res.expect("slot should be accepted"),
+                slot_id_route(i32::from(valid_slot)).expect("slot should be accepted"),
                 Some(RoutingInfo::SingleNode(
                     SingleNodeRoutingInfo::SpecificNode(Route::new(valid_slot, SlotAddr::Master))
                 )),
