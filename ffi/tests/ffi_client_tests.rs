@@ -1256,7 +1256,7 @@ fn a_device_region_refuses_compute_and_stays_usable() {
     let handshake = format!("*1\r\n${}\r\n{address}\r\n", address.len());
     let listener = TcpListener::bind("127.0.0.1:0").expect("binds a local port");
     let port = listener.local_addr().unwrap().port();
-    let (seen, commands) = std::sync::mpsc::channel();
+    let (rdma_commands_tx, rdma_commands_rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().expect("accepts the client");
         socket
@@ -1267,7 +1267,7 @@ fn a_device_region_refuses_compute_and_stays_usable() {
             let args = Vec::<Vec<u8>>::from_redis_value(&command).expect("command arguments");
             let name = args.first().expect("command name").to_ascii_uppercase();
             if name.starts_with(b"BLOB.RDMA_") {
-                seen.send(name.clone()).unwrap();
+                rdma_commands_tx.send(name.clone()).unwrap();
             }
             let reply = match name.as_slice() {
                 b"HELLO" => "%2\r\n$5\r\nproto\r\n:3\r\n$4\r\nrole\r\n$6\r\nmaster\r\n",
@@ -1325,7 +1325,13 @@ fn a_device_region_refuses_compute_and_stays_usable() {
         // Keep the allocation alive until the fabric releases it, even when
         // a transfer fails and leaves the memory parked or leaked.
         let memory = Box::into_raw(Box::new([0u8; 4096]));
-        let registration = register_rdma_system_region_for_tests(client, memory.cast(), 4096);
+        let zero_length_registration =
+            register_rdma_system_as_device_for_tests(client, memory.cast(), 0);
+        let zero_length_error = read_error((*zero_length_registration).error_message);
+        assert!((*zero_length_registration).region.is_null());
+        free_rdma_registration(zero_length_registration);
+
+        let registration = register_rdma_system_as_device_for_tests(client, memory.cast(), 4096);
         let region = (*registration).region;
         let registration_error = read_error((*registration).error_message);
         free_rdma_registration(registration);
@@ -1358,7 +1364,7 @@ fn a_device_region_refuses_compute_and_stays_usable() {
         };
 
         let compute = set(RdmaSetChecksumMode::Compute);
-        let requests_after_compute: Vec<_> = commands.try_iter().collect();
+        let requests_after_compute: Vec<_> = rdma_commands_rx.try_iter().collect();
         let known = set(RdmaSetChecksumMode::Known);
         let get = take_result(rdma_get(client, key.as_ptr(), key.len(), region, 0, 64));
 
@@ -1371,6 +1377,10 @@ fn a_device_region_refuses_compute_and_stays_usable() {
         free_rdma_memory_hold(hold);
         server.join().expect("mock server finishes");
 
+        assert_eq!(
+            zero_length_error.as_deref(),
+            Some("cannot register 0 bytes")
+        );
         assert!(registration_error.is_none(), "{registration_error:?}");
         let (error, closed, _) = compute;
         let error = error.expect("Compute is refused for device memory");
@@ -1391,7 +1401,7 @@ fn a_device_region_refuses_compute_and_stays_usable() {
             "GET returns the mock receipt"
         );
         assert_eq!(
-            commands.try_iter().collect::<Vec<_>>(),
+            rdma_commands_rx.try_iter().collect::<Vec<_>>(),
             [
                 b"BLOB.RDMA_HELLO".to_vec(),
                 b"BLOB.RDMA_SET".to_vec(),

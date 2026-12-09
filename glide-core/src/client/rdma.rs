@@ -325,7 +325,7 @@ impl Client {
     /// The same as [`Self::register_rdma_region_raw`].
     #[cfg(feature = "rdma-tcp-dev")]
     #[doc(hidden)]
-    pub unsafe fn register_rdma_system_region_raw(
+    pub unsafe fn register_rdma_system_as_device_raw(
         &self,
         memory: std::ptr::NonNull<[u8]>,
         owner: impl Send + 'static,

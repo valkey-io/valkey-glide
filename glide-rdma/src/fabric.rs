@@ -189,6 +189,11 @@ impl RdmaFabric {
             config.clone(),
             Arc::downgrade(&fabric.inner),
         ));
+        #[cfg(test)]
+        {
+            drop(groups);
+            tests::after_group_unlock();
+        }
         Ok(fabric)
     }
 
@@ -652,8 +657,19 @@ pub(crate) mod tests {
     use crate::config::{FabricConfig, Provider};
     use crate::error::RdmaError;
     use crate::progress::ProgressDriver;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    thread_local! {
+        static AFTER_GROUP_UNLOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn after_group_unlock() {
+        if let Some(callback) = AFTER_GROUP_UNLOCK.take() {
+            callback();
+        }
+    }
 
     impl RdmaFabric {
         /// How many distinct peer addresses the address vector currently holds.
@@ -874,6 +890,23 @@ pub(crate) mod tests {
         drop((first, second));
         // Held weakly, so the group opens afresh, even with another configuration.
         RdmaFabric::open_in_group(a, &FabricConfig::new(Provider::Tcp)).expect("opens");
+    }
+
+    #[test]
+    fn opening_one_group_does_not_keep_another_groups_fabric_alive() {
+        let loopback = FabricConfig::new(Provider::Tcp).with_bind("127.0.0.1");
+        let (group, other) = ("fabric-test-reopen", "fabric-test-reopen-other");
+        let original = RdmaFabric::open_in_group(group, &loopback).expect("opens");
+
+        // Run after `other` releases the registry lock, while any temporary
+        // holders from that lookup would still be alive.
+        AFTER_GROUP_UNLOCK.set(Some(Box::new(move || {
+            drop(original);
+            RdmaFabric::open_in_group(group, &FabricConfig::new(Provider::Tcp))
+                .expect("reopens with a different configuration");
+        })));
+        RdmaFabric::open_in_group(other, &loopback).expect("opens the other group");
+        assert!(AFTER_GROUP_UNLOCK.take().is_none(), "checked the reopen");
     }
 
     /// A failed close keeps the fabric open for good, so the group must not hand it

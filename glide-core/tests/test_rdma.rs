@@ -1312,7 +1312,7 @@ mod dma_tests {
         let (_peer, mock) = server_answering_reads(&["*2\r\n:8\r\n:1\r\n"]);
         let mut client = rdma_client_against(&mock).await;
         let (memory, owner, released) = foreign_memory();
-        let buffer = unsafe { client.register_rdma_system_region_raw(memory, owner) }
+        let buffer = unsafe { client.register_rdma_system_as_device_raw(memory, owner) }
             .expect("registers as a device region");
 
         let (buffer, receipt) = succeeded(
@@ -1323,8 +1323,10 @@ mod dma_tests {
         assert_eq!(receipt.bytes_written, 8);
         assert_eq!(receipt.checksum, 1, "the server's checksum, as it sent it");
 
+        let fabric = buffer.fabric().clone();
         drop(buffer);
-        assert!(freed_promptly(&released).await);
+        fabric.wait_for_closes();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
         unsafe { free_foreign_memory(memory) };
     }
 
@@ -1341,7 +1343,7 @@ mod dma_tests {
         let mock = ServerMock::new_with_command_scripts(primary_responses(), scripts);
         let mut client = rdma_client_against(&mock).await;
         let (memory, owner, released) = foreign_memory();
-        let buffer = unsafe { client.register_rdma_system_region_raw(memory, owner) }
+        let buffer = unsafe { client.register_rdma_system_as_device_raw(memory, owner) }
             .expect("registers as a device region");
 
         let (buffer, ()) = succeeded(
@@ -1357,8 +1359,10 @@ mod dma_tests {
             "a device set",
         );
 
+        let fabric = buffer.fabric().clone();
         drop(buffer);
-        assert!(freed_promptly(&released).await);
+        fabric.wait_for_closes();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
         unsafe { free_foreign_memory(memory) };
     }
 
