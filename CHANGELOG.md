@@ -83,6 +83,7 @@
 
 ### Changes
 
+* Java: remove the unreleased valkey-search options that valkey-search does not support (`FT.HYBRID` `DIALECT`, `SCORER`, `LOCALONLY`, raw-bytes `VSIM` vector options and the `FT.HYBRID` overload without options), and deprecate the released RediSearch-only ones (`DIALECT` on `FT.SEARCH` and `FT.AGGREGATE`, `WITHOFFSETS`, `SORTABLE`, `WEIGHT`, `FT.PROFILE`, `FT.EXPLAIN`, `FT.EXPLAINCLI` and `FT.ALIAS*`) ([#8086](https://github.com/valkey-io/valkey-glide/pull/8086))
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
 * Core: cluster single-node fast path from the caller's task, off while server-assisted client-side caching is on ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
 
