@@ -299,7 +299,7 @@ export type GlideClusterClientConfiguration = BaseClientConfiguration & {
      * - **Default**: `false` – search commands use the default index-slot routing.
      *
      * @remarks
-     * Queries sent with `WITHCURSOR` or `LOCALONLY` are not affected and keep their default
+     * Queries sent with `WITHCURSOR` are not affected and keep their default
      * routing. Only the slot changes; the configured `readFrom` strategy still picks the node
      * within that shard.
      *
