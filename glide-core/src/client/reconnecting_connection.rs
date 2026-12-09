@@ -145,13 +145,14 @@ enum ConnectionState {
 
 struct InnerReconnectingConnection {
     state: Mutex<ConnectionState>,
-    /// Lock-free mirror of `state` for the command path: `Some(conn)` exactly while
-    /// `state` is `Connected(conn)`. Every write to `state` updates this in the same
-    /// critical section (`InnerReconnectingConnection::new` and the two
-    /// transitions in `reconnect`), so a load after a transition sees it. A reader
-    /// that loaded the connection just before `reconnect` keeps using that `Arc`
-    /// for its one send, the same window as the per-command clone this replaces
-    /// (the send fails on the dead connection and is reported as before). It lets
+    /// Lock-free mirror of `state` for the command path: `Some(conn)` only while
+    /// `state` is `Connected(conn)`; `kill` empties it and leaves `state` `Connected`.
+    /// Written in the same critical section as `state` (`InnerReconnectingConnection::new`,
+    /// the two transitions in `reconnect`, and `kill`), so a load after a transition
+    /// sees it. A reader that loaded the connection just before `reconnect` keeps
+    /// using that `Arc` for its one send, the same window as the per-command clone
+    /// this replaces (the send fails on the dead connection and is reported as
+    /// before). It lets
     /// [`ReconnectingConnection::get_shared_connection`] skip the
     /// `ManualResetEvent` wait, the `state` mutex and the `GlideConnection` clone
     /// on every command.
@@ -561,7 +562,12 @@ impl ReconnectingConnection {
             self.inner.backend.connection_available_signal.reset();
             // Clear the lock-free mirror in the same critical section as the state.
             self.inner.live.store(None);
-            *guard = ConnectionState::Reconnecting;
+            // Dropping it isn't enough: the driver keeps the socket open under a blocked command.
+            if let ConnectionState::Connected(old) =
+                std::mem::replace(&mut *guard, ConnectionState::Reconnecting)
+            {
+                old.kill();
+            }
         };
         log_debug("reconnect", "starting");
 

@@ -377,6 +377,161 @@ mod standalone_client_tests {
         });
     }
 
+    /// A reconnect closes the connection it replaces, so a command blocked on that
+    /// socket doesn't outlive it. The proxy stops forwarding the first connection's
+    /// requests, which fills its send channel until a send fails and reconnects with
+    /// the socket still open. A-B: without the kill in `reconnect`, the `BLPOP` stays.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_reconnect_closes_outgoing_socket() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let server_addr = match server.get_client_addr() {
+                redis::ConnectionAddr::Tcp(host, port) => format!("{host}:{port}"),
+                other => panic!("unexpected server address {other:?}"),
+            };
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+
+            // Forwards every connection; the first one's client-to-server direction
+            // pauses while `stalled` is true.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = listener.local_addr().unwrap().port();
+            let (stall_tx, stall_rx) = tokio::sync::watch::channel(false);
+            let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+            let proxy = tokio::spawn(async move {
+                for n in 0..u32::MAX {
+                    let (mut inbound, _) = listener.accept().await.unwrap();
+                    let mut outbound = tokio::net::TcpStream::connect(server_addr.clone())
+                        .await
+                        .unwrap();
+                    let mut stall_rx = stall_rx.clone();
+                    accepted_tx.send(()).unwrap();
+                    tokio::spawn(async move {
+                        if n > 0 {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            return;
+                        }
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let (mut in_read, mut in_write) = inbound.into_split();
+                        let (mut out_read, mut out_write) = outbound.into_split();
+                        let replies = tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut out_read, &mut in_write).await;
+                        });
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            while *stall_rx.borrow_and_update() {
+                                if stall_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                            match in_read.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => {
+                                    if out_write.write_all(&buf[..read]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // Dropping the write half sends FIN, so the server closes its side.
+                        drop(out_write);
+                        replies.abort();
+                    });
+                }
+            });
+
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(
+                    "127.0.0.1".to_string(),
+                    proxy_port,
+                )],
+                &TestConfiguration {
+                    request_timeout: Some(10_000),
+                    ..Default::default()
+                },
+            );
+            let client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            accepted_rx.recv().await.expect("the initial connection");
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: server.get_client_addr(),
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            let blpop_count = |list: &str| list.lines().filter(|l| l.contains("cmd=blpop")).count();
+
+            let mut blocked_client = client.clone();
+            let blocked = tokio::spawn(async move {
+                let mut blpop = redis::Cmd::new();
+                blpop.arg("BLPOP").arg("reconnect_outgoing_key").arg(0);
+                blocked_client.send_command(&blpop).await
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let list: String = redis::cmd("CLIENT")
+                    .arg("LIST")
+                    .query_async(&mut admin)
+                    .await
+                    .unwrap();
+                if blpop_count(&list) == 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the BLPOP never blocked: {list}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+
+            // Fill the socket and the send channel until a send fails and reconnects.
+            stall_tx.send(true).unwrap();
+            let value = vec![b'x'; 256 * 1024];
+            let senders: Vec<_> = (0..200)
+                .map(|_| {
+                    let mut client = client.clone();
+                    let mut set = redis::Cmd::new();
+                    set.arg("SET").arg("reconnect_outgoing_filler").arg(&value);
+                    tokio::spawn(async move { client.send_command(&set).await })
+                })
+                .collect();
+            tokio::time::timeout(std::time::Duration::from_secs(10), accepted_rx.recv())
+                .await
+                .expect("the client reconnects")
+                .expect("the reconnect's dial");
+            // Let the old socket drain, so only a close can end the BLPOP.
+            stall_tx.send(false).unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let list: String = redis::cmd("CLIENT")
+                    .arg("LIST")
+                    .query_async(&mut admin)
+                    .await
+                    .unwrap();
+                if blpop_count(&list) == 0 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the replaced connection still blocks on BLPOP: {list}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            blocked.abort();
+            for sender in senders {
+                sender.abort();
+            }
+            proxy.abort();
+        });
+    }
+
     fn get_mock_addresses(mocks: &[ServerMock]) -> Vec<redis::ConnectionAddr> {
         mocks.iter().flat_map(|mock| mock.get_addresses()).collect()
     }
