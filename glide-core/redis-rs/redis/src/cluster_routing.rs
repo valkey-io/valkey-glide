@@ -131,14 +131,6 @@ impl MultipleNodeRoutingInfo {
     }
 }
 
-impl ResponsePolicy {
-    /// Whether the reply to a command with `response_policy` sent to several nodes maps each
-    /// node's address to that node's reply, as for the `Special` response policy or none.
-    pub(crate) fn keys_replies_by_node(response_policy: Option<ResponsePolicy>) -> bool {
-        matches!(response_policy, None | Some(ResponsePolicy::Special))
-    }
-}
-
 /// Takes a routable and an iterator of indices, which is assued to be created from`MultipleNodeRoutingInfo::MultiSlot`,
 /// and returns a command with the arguments matching the indices.
 pub fn command_for_multi_slot_indices<'a, 'b>(
@@ -602,6 +594,12 @@ where
 }
 
 impl ResponsePolicy {
+    /// Whether the reply to a command with `response_policy` sent to several nodes maps each
+    /// node's address to that node's reply, as for the `Special` response policy or none.
+    pub(crate) fn keys_replies_by_node(response_policy: Option<ResponsePolicy>) -> bool {
+        matches!(response_policy, None | Some(ResponsePolicy::Special))
+    }
+
     /// Parse the command for the matching response policy.
     pub fn for_command(cmd: &[u8]) -> Option<ResponsePolicy> {
         match cmd {

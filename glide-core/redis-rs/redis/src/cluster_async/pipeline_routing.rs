@@ -611,15 +611,12 @@ impl BatchRouting<'_> {
     where
         C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
     {
-        let Self {
-            batch,
-            search_coordinator,
-            node_by_slot,
-        } = self;
-        let node_by_slot = node_by_slot.get_or_insert_with(|| {
-            mapped_slot_nodes(batch, *search_coordinator, pipeline_map, &core)
-        });
-        let follows = follows_slot_node(cmd, &route, *search_coordinator, &core.conn_lock.read());
+        if self.node_by_slot.is_none() {
+            self.node_by_slot = Some(self.mapped_slot_nodes(pipeline_map, &core));
+        }
+        let follows =
+            follows_slot_node(cmd, &route, self.search_coordinator, &core.conn_lock.read());
+        let node_by_slot = self.node_by_slot.get_or_insert_with(HashMap::new);
         if let Some((address, context)) = node_by_slot
             .get(&route.slot())
             .filter(|_| follows)
@@ -651,6 +648,43 @@ impl BatchRouting<'_> {
             node_by_slot.insert(route.slot(), address.clone());
         }
         Ok((address, conn))
+    }
+
+    /// The node each slot's primary was reached at by the batch's mapped commands.
+    fn mapped_slot_nodes<C>(
+        &self,
+        pipeline_map: &NodePipelineMap<C>,
+        core: &Core<C>,
+    ) -> HashMap<u16, String>
+    where
+        C: Clone,
+    {
+        // Routing the commands hashes their keys, so it runs before the connections lock is taken.
+        let routed: Vec<_> = pipeline_map
+            .iter()
+            .flat_map(|(address, context)| {
+                context
+                    .pipeline
+                    .cmd_iter()
+                    .zip(&context.command_indices)
+                    .filter_map(
+                        move |(cmd, (index, ..))| match self.command_routing(*index, cmd) {
+                            SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) => {
+                                Some((route, cmd, address))
+                            }
+                            _ => None,
+                        },
+                    )
+            })
+            .collect();
+        let container = core.conn_lock.read();
+        routed
+            .into_iter()
+            .filter(|(route, cmd, _)| {
+                follows_slot_node(cmd, route, self.search_coordinator, &container)
+            })
+            .map(|(route, _, address)| (route.slot(), address.clone()))
+            .collect()
     }
 }
 
@@ -757,48 +791,6 @@ where
         );
     }
     Ok(())
-}
-
-/// The node each slot's primary was reached at by the batch's mapped commands.
-fn mapped_slot_nodes<C>(
-    batch: &Pipeline,
-    search_coordinator: bool,
-    pipeline_map: &NodePipelineMap<C>,
-    core: &Core<C>,
-) -> HashMap<u16, String>
-where
-    C: Clone,
-{
-    let batch_routing = BatchRouting {
-        batch,
-        search_coordinator,
-        node_by_slot: None,
-    };
-    // Routing the commands hashes their keys, so it runs before the connections lock is taken.
-    let routed: Vec<_> = pipeline_map
-        .iter()
-        .flat_map(|(address, context)| {
-            let batch_routing = &batch_routing;
-            context
-                .pipeline
-                .cmd_iter()
-                .zip(&context.command_indices)
-                .filter_map(move |(cmd, (index, ..))| {
-                    match batch_routing.command_routing(*index, cmd) {
-                        SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) => {
-                            Some((route, cmd, address))
-                        }
-                        _ => None,
-                    }
-                })
-        })
-        .collect();
-    let container = core.conn_lock.read();
-    routed
-        .into_iter()
-        .filter(|(route, cmd, _)| follows_slot_node(cmd, route, search_coordinator, &container))
-        .map(|(route, _, address)| (route.slot(), address.clone()))
-        .collect()
 }
 
 /// Whether `cmd`, sent by `route`, reaches its slot's primary and is redirected with MOVED by every
