@@ -811,23 +811,23 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void config_reset_stat(GlideClusterClient clusterClient) {
-        // Ensure some network activity has occurred to guarantee valueBefore > 0
-        clusterClient.info(new Section[] {STATS}).get();
-        clusterClient.info(new Section[] {STATS}).get();
-
+        // Other clients keep adding to the stats after the reset, such as a replica sending
+        // REPLCONF ACK every second. Pin one node and count commands so 100 PINGs outweigh them.
         ClusterValue<String> data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        final String firstNodeAddress = getFirstKeyFromMultiValue(data);
-        String firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueBefore = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        final ByAddressRoute route = new ByAddressRoute(getFirstKeyFromMultiValue(data));
 
-        String result = clusterClient.configResetStat().get();
+        for (int i = 0; i < 100; i++) {
+            clusterClient.ping(route).get();
+        }
+
+        String firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueBefore = getValueFromInfo(firstNodeInfo, "total_commands_processed");
+
+        String result = clusterClient.configResetStat(route).get();
         assertEquals(OK, result);
 
-        data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueAfter = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueAfter = getValueFromInfo(firstNodeInfo, "total_commands_processed");
 
         assertTrue(
                 valueAfter < valueBefore,
