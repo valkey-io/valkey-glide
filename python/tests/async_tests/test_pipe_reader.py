@@ -262,6 +262,14 @@ def test_orphaned_frames_free_native_memory(
     pipe._c_parse_response.assert_not_called()
 
 
+def test_async_package_builds_one_ffi_instance():
+    from glide import _ffi_instance
+
+    # Script and ClusterScanCursor use this instance; building a second one
+    # parses the whole cdef again at import.
+    assert pipe._ASYNC_FFI is _ffi_instance._ASYNC_FFI
+
+
 def test_client_registry_does_not_keep_clients_alive():
     client = pipe.BaseClient(Mock(rdma=None))
     pipe._client_registry[7] = client
