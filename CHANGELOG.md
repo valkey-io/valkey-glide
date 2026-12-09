@@ -20,7 +20,7 @@
 * Core: use atomics for telemetry instead of shared lock ([#7497](https://github.com/valkey-io/valkey-glide/pull/7497))
 * Go: Add valkey-search 1.3 support, including scoring, cursors, and `FT.HYBRID` ([#7380](https://github.com/valkey-io/valkey-glide/pull/7380))
 * Python/CI: Add experimental Windows AMD64 (CPython 3.9–3.14) and ARM64 (CPython 3.11–3.14) wheel builds for the async and sync clients, including Windows FFI width fixes and a threaded async response-pipe reader. Wheels remain build-only CI artifacts; Windows integration coverage is required before PyPI publishing ([#6826](https://github.com/valkey-io/valkey-glide/pull/6826)).
-* Core: Standalone non-atomic batches of only read-only commands follow the client's `ReadFrom` setting instead of always running on the primary. Transactions, batches sent while a raw `MULTI` is open, and batches with a command that writes, changes connection or server state, uses a cursor, or is sent to every node when run on its own (`SELECT`, `CLIENT SETNAME`, `CONFIG SET`, `SLOWLOG GET`, `SCAN`, ...) still run on the primary, as do batches with `HTTL`, `HPTTL`, `HEXPIRETIME` or `HPEXPIRETIME` (see [#7703](https://github.com/valkey-io/valkey-glide/issues/7703)). Other read-only admin commands, such as `CONFIG GET` and `INFO`, can read from a replica ([#7486](https://github.com/valkey-io/valkey-glide/issues/7486))
+* Core: Standalone non-atomic batches of only read-only commands follow the client's `ReadFrom` setting instead of always running on the primary. Transactions, batches sent while a raw `MULTI` is open, and batches with a command that writes, changes connection or server state, uses a cursor, or is sent to every node when run on its own (`SELECT`, `CLIENT SETNAME`, `CONFIG SET`, `SLOWLOG GET`, `SCAN`, ...) still run on the primary. Other read-only admin commands, such as `CONFIG GET` and `INFO`, can read from a replica ([#7486](https://github.com/valkey-io/valkey-glide/issues/7486))
 * Core: With a replica `ReadFrom`, a standalone batch `SELECT` or `RESET` ran on the primary only, so replica reads kept returning the previous database. The client now selects the database on each replica in the background, and reads skip a replica until it has ([#7486](https://github.com/valkey-io/valkey-glide/issues/7486))
 * Core/FFI: Add opt-in RDMA transfers to and from CUDA device memory, with no copy through host memory, enabled by `RdmaConfig.device_memory` ([#7609](https://github.com/valkey-io/valkey-glide/pull/7609))
 * Core: add a `search_coordinator` option to route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
@@ -29,6 +29,7 @@
 
 ### Fixes
 
+* Core: treat hash field TTL reads as read-only and allow transactions in read-only scopes ([#8049](https://github.com/valkey-io/valkey-glide/pull/8049))
 * Core: Apply the default decompressed size limit (512MB) when not set ([#8071](https://github.com/valkey-io/valkey-glide/pull/8071))
 * All: bump serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#8045](https://github.com/valkey-io/valkey-glide/pull/8045))
 * Go: initialize pubsub handlers before client registration ([#7822](https://github.com/valkey-io/valkey-glide/pull/7822))
