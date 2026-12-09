@@ -176,6 +176,12 @@ export namespace GlideClusterClientConfiguration {
         channelsAndPatterns: Partial<Record<PubSubChannelModes, Set<string>>>;
 
         /**
+         * Decoder for incoming Pub/Sub messages. This does not affect command responses or
+         * subscription acknowledgements. Defaults to the client's `defaultDecoder`.
+         */
+        decoder?: Decoder;
+
+        /**
          * Optional callback to accept the incoming messages.
          */
         /* eslint-disable-next-line @typescript-eslint/no-explicit-any */

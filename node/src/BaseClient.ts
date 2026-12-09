@@ -1601,6 +1601,7 @@ export class BaseClient {
     protected readonly availableCallbackSlots: number[] = [];
     protected isClosed = false;
     protected defaultDecoder = Decoder.String;
+    private pubsubMessageDecoder = Decoder.String;
     private readonly pubsubFutures: [PromiseFunction, ErrorFunction][] = [];
     private pendingPushNotification: response.Response[] = [];
     private config: BaseClientConfiguration;
@@ -1614,6 +1615,9 @@ export class BaseClient {
         options: GlideClusterClientConfiguration | GlideClientConfiguration,
         configuration: connection_request.IConnectionRequest,
     ) {
+        this.pubsubMessageDecoder =
+            options.pubsubSubscriptions?.decoder ?? this.defaultDecoder;
+
         if (options.pubsubSubscriptions) {
             // TODO #7683: Remove if redundant once glide-core rejects Pub/Sub with RESP2.
             if (options.protocol == ProtocolVersion.RESP2) {
@@ -2462,7 +2466,7 @@ export class BaseClient {
         const responsePointer = pushNotification.respPointer;
         let nextPushNotificationValue: Record<string, unknown>;
         const isStringDecoder =
-            (decoder ?? this.defaultDecoder) === Decoder.String;
+            (decoder ?? this.pubsubMessageDecoder) === Decoder.String;
 
         if (responsePointer) {
             nextPushNotificationValue =

@@ -597,7 +597,7 @@ describe("PubSub", () => {
     );
 
     /**
-     * Tests the basic happy path for exact PUBSUB functionality with binary.
+     * Tests the basic happy path for exact PUBSUB functionality with binary messages.
      *
      * This test covers the basic PUBSUB flow using three different methods:
      * Async, Sync, and Callback. It verifies that a message published to a
@@ -615,7 +615,7 @@ describe("PubSub", () => {
 
             try {
                 const channel = getRandomKey() as GlideString;
-                const message = getRandomKey() as GlideString;
+                const message = Buffer.from([0xff, 0xfe, 0x00]);
                 const options = getOptions(clusterMode);
                 let context: PubSubMsg[] | null = null;
                 let callback;
@@ -640,29 +640,30 @@ describe("PubSub", () => {
                         callback,
                         context,
                     );
+                    pubSub.decoder = Decoder.Bytes;
                     [listeningClient, publishingClient] = await createClients(
                         clusterMode,
                         options,
                         getOptions(clusterMode),
                         pubSub,
                         undefined,
-                        Decoder.Bytes,
                     );
                 } else {
                     // For Lazy/Blocking modes, create client without subscriptions, then subscribe dynamically
+                    const pubSub = createPubSubSubscription(
+                        clusterMode,
+                        {},
+                        {},
+                        callback,
+                        context,
+                    );
+                    pubSub.decoder = Decoder.Bytes;
                     [listeningClient, publishingClient] = await createClients(
                         clusterMode,
                         options,
                         getOptions(clusterMode),
-                        createPubSubSubscription(
-                            clusterMode,
-                            {},
-                            {},
-                            callback,
-                            context,
-                        ),
+                        pubSub,
                         undefined,
-                        Decoder.Bytes,
                     );
 
                     // Subscribe dynamically based on subscription method
@@ -673,12 +674,13 @@ describe("PubSub", () => {
                     );
                 }
 
-                // For binary tests, skip subscription state verification since Decoder.Bytes
-                // affects how channels are returned from GET_SUBSCRIPTIONS.
-                // Instead, just wait a bit for subscriptions to be established.
+                // In lazy mode, wait for the async subscription to settle before publishing.
                 if (subscriptionMethod === Mode.Lazy) {
                     await new Promise((resolve) => setTimeout(resolve, 1000));
                 }
+
+                // The Pub/Sub decoder must not change how ordinary commands are decoded.
+                expect(await listeningClient.ping()).toBe("PONG");
 
                 const result = await publishingClient.publish(message, channel);
 
@@ -693,9 +695,7 @@ describe("PubSub", () => {
                     0,
                 );
 
-                expect(pubsubMessage!.message).toEqual(
-                    Buffer.from(String(message)),
-                );
+                expect(pubsubMessage!.message).toEqual(message);
                 expect(pubsubMessage!.channel).toEqual(
                     Buffer.from(String(channel)),
                 );
