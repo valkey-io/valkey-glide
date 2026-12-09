@@ -163,27 +163,31 @@ mod tests {
     #[tokio::test]
     async fn batch_write_goes_to_its_primary_after_a_read_of_its_slot_went_elsewhere() {
         // A batch reads "bar" from a node other than its slot's primary: a replica, under a
-        // read-from-replica strategy, or the node the read was routed to by address. Slot B then
-        // has no connected owner, so the batch keeps each slot's later commands on one node. The
-        // batch's later write of "bar" must still go to its slot's primary; the read's node would
-        // answer it with MOVED.
+        // read-from-replica strategy, or the node the read was routed to by address. Slot B has
+        // no connected owner, so the batch keeps each slot's later commands on one node, from
+        // before the read or from the read on. The batch's later write of "bar" must still go to
+        // its slot's primary; the read's node would answer it with MOVED.
         let (primary_a, replica_a, owner_b, other) = (
             "resolved-node:6380",
             "resolved-node:6383",
             "resolved-node:6381",
             "resolved-node:6382",
         );
-        for (strategy, read_route) in [
-            (ReadFromReplicaStrategy::RoundRobin, None),
+        for (strategy, read_route, read_after_fallback) in [
+            (ReadFromReplicaStrategy::RoundRobin, None, false),
+            (ReadFromReplicaStrategy::RoundRobin, None, true),
             (
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
                 Some(SingleNodeRoutingInfo::ByAddress {
                     host: "resolved-node".to_owned(),
                     port: 6382,
                 }),
+                false,
             ),
         ] {
-            let case = format!("{strategy:?}, read route: {read_route:?}");
+            let case = format!(
+                "{strategy:?}, read route: {read_route:?}, after fallback: {read_after_fallback}"
+            );
             let core = core_with_slots(
                 vec![
                     Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
@@ -198,19 +202,25 @@ mod tests {
 
             // Slots: "bar" 5061, "foo" 12182.
             let mut pipeline = crate::pipe();
+            if read_after_fallback {
+                pipeline.cmd("SET").arg("foo").arg("1");
+            }
             let read = crate::cmd("GET").arg("bar").clone();
             match read_route {
                 Some(route) => pipeline.add_command_with_route(read, route),
                 None => pipeline.add_command(read),
             };
-            pipeline.cmd("SET").arg("foo").arg("1");
+            if !read_after_fallback {
+                pipeline.cmd("SET").arg("foo").arg("1");
+            }
             pipeline.cmd("SET").arg("bar").arg("1");
             let (pipelines, _) = map_pipeline_to_nodes(&pipeline, core, None)
                 .await
                 .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
 
+            let read_index = usize::from(read_after_fallback);
             assert_ne!(
-                nodes_of(&pipelines, 0),
+                nodes_of(&pipelines, read_index),
                 [primary_a],
                 "{case}: the read's node"
             );
@@ -228,25 +238,22 @@ mod tests {
         // goes to a random node, and its later read of "bar", routed to the primary, follows the
         // write. Under a read-from-replica strategy the replica was sent READONLY, so it would
         // answer the read itself while it redirects the write, and the read would miss the
-        // write. Both go to another primary, which redirects them in order. With no primary
-        // connected they stay on the replica, as on main, and without READONLY the replica
-        // redirects both, so they go to whichever node the batch fell back to. The random node is
-        // drawn anew for each mapping, so the batch is mapped many times.
+        // write. Both go to another primary, which redirects them in order. Without READONLY the
+        // replica redirects both, so they go to whichever node the batch fell back to. The random
+        // node is drawn anew for each mapping, so the batch is mapped many times.
         let (primary_a, replica_a, other) = (
             "resolved-node:6380",
             "resolved-node:6383",
             "resolved-node:6382",
         );
-        for (strategy, other_connected, expected) in [
-            (ReadFromReplicaStrategy::RoundRobin, true, vec![other]),
-            (ReadFromReplicaStrategy::RoundRobin, false, vec![replica_a]),
+        for (strategy, expected) in [
+            (ReadFromReplicaStrategy::RoundRobin, vec![other]),
             (
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
-                true,
                 vec![other, replica_a],
             ),
         ] {
-            let case = format!("{strategy:?}, other primary connected: {other_connected}");
+            let case = format!("{strategy:?}");
             let core = core_with_slots(
                 vec![
                     Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
@@ -254,9 +261,8 @@ mod tests {
                 ],
                 strategy,
             );
-            complete_refresh(&core, replica_a, 6383);
-            if other_connected {
-                complete_refresh(&core, other, 6382);
+            for (address, port) in [(replica_a, 6383), (other, 6382)] {
+                complete_refresh(&core, address, port);
             }
 
             // Slot: "bar" 5061.
@@ -638,8 +644,10 @@ impl BatchRouting<'_> {
     /// slot's primary was reached at, starting with the commands already mapped, and sends the
     /// slot's later commands for its primary there, even if the slot map changes while the batch
     /// waits. Under a replica read strategy that node is a primary when one is connected, as a
-    /// replica answers its slot's reads itself. A slot's primary commands so run on one node in order, or all bounce with MOVED and are
-    /// retried in order, and a read from the primary never misses an earlier write (#7950).
+    /// replica answers its slot's reads itself. A slot's primary commands so run on one node in
+    /// order, or all bounce with MOVED and are retried in order, and a read from the primary never
+    /// misses an earlier write, unless no primary is connected under a replica read strategy
+    /// (#7950).
     async fn fallback_node<C>(
         &mut self,
         pipeline_map: &NodePipelineMap<C>,
@@ -842,12 +850,12 @@ where
 }
 
 /// Whether `cmd`, sent to its slot's primary, is redirected with MOVED by every other node, so the
-/// batch records and reuses its slot's node. `get_connection` keeps a command
-/// that is not routed by key, such as SPUBLISH, on its slot's owner. A command routed by a slot
-/// argument, such as CLUSTER COUNTKEYSINSLOT, looks the slot's current owner up too, as another
-/// node would answer it from its own data instead of with MOVED, and so does a command with no keys
-/// to route by, such as a script called with no keys and added with its own route. A keyless search
-/// query under `search_coordinator` goes to a random slot.
+/// batch records and reuses its slot's node. `get_connection` keeps a command that is not routed
+/// by key, such as SPUBLISH, on its slot's owner. A command routed by a slot argument, such as
+/// CLUSTER COUNTKEYSINSLOT, looks the slot's current owner up too, as another node would answer it
+/// from its own data instead of with MOVED, and so does a command with no keys to route by, such
+/// as a script called with no keys and added with its own route. A keyless search query under
+/// `search_coordinator` goes to a random slot.
 fn follows_slot_node(cmd: &Cmd, search_coordinator: bool) -> bool {
     Routable::command(cmd).map_or(true, |name| {
         RoutingInfo::is_key_routing_command(&name)
