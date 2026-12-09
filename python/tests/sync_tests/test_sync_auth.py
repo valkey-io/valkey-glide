@@ -420,37 +420,28 @@ class TestSyncAuthCommands:
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_update_connection_password_connection_lost_before_password_update(
-        self, management_sync_client: TGlideClient, request, cluster_mode, protocol
+        self, glide_sync_client: TGlideClient, management_sync_client: TGlideClient
     ):
         """
         Test changing server password when connection is lost before password update.
-        Verifies that the client will not be able to reach the inner core and return an error
-        on immediate re-authentication, but will succeed with non-immediate re-auth
+        Verifies that the reconnect loop uses the updated password, so immediate
+        re-authentication succeeds.
         """
-        # Use a fresh client (not pooled) since this test kills and expects it to stay dead
-        test_client = create_sync_client(
-            request, cluster_mode, protocol=protocol, request_timeout=5000
+        glide_sync_client.set("test_key", "test_value")
+        config_set_new_password(glide_sync_client, NEW_PASSWORD)
+        sync_kill_connections_tolerant(management_sync_client)
+        # Wait for glide-core to detect dead connection and fail reconnect
+        # (reconnects with old/empty password, which server now rejects)
+        time.sleep(2)
+        result = glide_sync_client.update_connection_password(
+            NEW_PASSWORD, immediate_auth=False
         )
-        try:
-            test_client.set("test_key", "test_value")
-            config_set_new_password(test_client, NEW_PASSWORD)
-            sync_kill_connections_tolerant(management_sync_client)
-            # Wait for glide-core to detect dead connection and fail reconnect
-            # (reconnects with old/empty password, which server now rejects)
-            time.sleep(2)
-            result = test_client.update_connection_password(
-                NEW_PASSWORD, immediate_auth=False
-            )
-            assert result == OK
-            with pytest.raises(RequestError):
-                test_client.update_connection_password(
-                    NEW_PASSWORD, immediate_auth=True
-                )
-        finally:
-            try:
-                test_client.close()
-            except Exception:
-                pass
+        assert result == OK
+        # The fixture's short reconnect backoff keeps this call inside its 5 s timeout
+        result = glide_sync_client.update_connection_password(
+            NEW_PASSWORD, immediate_auth=True
+        )
+        assert result == OK
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -607,10 +598,13 @@ class TestSyncAuthCommands:
         value = acl_glide_sync_client.get("new_key")
         assert value == b"new_value"
 
-    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_update_connection_password_reconnection_with_immediate_auth_with_acl_user(
-        self, acl_glide_sync_client: TGlideClient, management_sync_client: TGlideClient
+        self,
+        acl_glide_sync_client: TGlideClient,
+        management_sync_client: TGlideClient,
+        cluster_mode: bool,
     ):
         """
         Test replacing connection password with immediate re-authentication.
@@ -618,9 +612,12 @@ class TestSyncAuthCommands:
         1. Upon disconnection (which is caused by the user deletion), the client succeeds in re-authentication
             with the correct password.
         2. The client remains operational after re-authentication
-        This test is relevant only for cluster mode - in standalone, reconnection will fail and new requests for
-        the server won't be served.
         """
+        reconnect_timeout = (
+            _CLUSTER_RECONNECT_TIMEOUT_SEC
+            if cluster_mode
+            else _STANDALONE_RECONNECT_TIMEOUT_SEC
+        )
         assert delete_acl_username_and_password(management_sync_client, USERNAME) == 1
         set_new_acl_username_with_password(
             management_sync_client, USERNAME, NEW_PASSWORD
@@ -648,7 +645,7 @@ class TestSyncAuthCommands:
         sync_wait_for(
             _immediate_auth,
             "Client did not accept immediate-auth after reconnect",
-            timeout=_CLUSTER_RECONNECT_TIMEOUT_SEC,
+            timeout=reconnect_timeout,
         )
 
         # Verify client is authenticated
@@ -664,37 +661,10 @@ class TestSyncAuthCommands:
         sync_wait_for(
             _set_succeeds,
             "Client did not serve commands after immediate-auth",
-            timeout=_CLUSTER_RECONNECT_TIMEOUT_SEC,
+            timeout=reconnect_timeout,
         )
         value = acl_glide_sync_client.get("test_key")
         assert value == b"test_value"
-
-    @pytest.mark.parametrize("cluster_mode", [False])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_update_connection_password_connection_lost_before_password_update_acl_user(
-        self, acl_glide_sync_client: TGlideClient, management_sync_client: TGlideClient
-    ):
-        """
-        Test replacing connection password with immediate re-authentication.
-        Verifies that:
-        1. Upon disconnection (which is caused by the user deletion), the client succeeds in updating the password
-        with non-immediate auth (this is an internal operation not requiring a server connection).
-        2. Trying to connect with immediate authentication fails due to reconnection attempts with the previous password.
-        This test is relevant only for standalone - in standalone, reconnection will fail and new requests for
-        the server won't be served.
-        """
-        assert delete_acl_username_and_password(management_sync_client, USERNAME) == 1
-        set_new_acl_username_with_password(
-            management_sync_client, USERNAME, NEW_PASSWORD
-        )
-
-        # ensure client disconnection
-        time.sleep(2)
-
-        with pytest.raises(RequestError):
-            acl_glide_sync_client.update_connection_password(
-                NEW_PASSWORD, immediate_auth=True
-            )
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
