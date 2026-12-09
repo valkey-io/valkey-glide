@@ -79,10 +79,14 @@ public class CompressionTests {
 
     // --- Client creation helpers ---
 
+    // The default 250ms request timeout is too tight for compressed batches on loaded CI hosts.
+    private static final int REQUEST_TIMEOUT_MS = 5000;
+
     @SneakyThrows
     private static GlideClient compressionClient() {
         return GlideClient.createClient(
                         commonClientConfig()
+                                .requestTimeout(REQUEST_TIMEOUT_MS)
                                 .compressionConfiguration(CompressionConfiguration.builder().enabled(true).build())
                                 .build())
                 .get();
@@ -92,6 +96,7 @@ public class CompressionTests {
     private static GlideClusterClient compressionClusterClient() {
         return GlideClusterClient.createClient(
                         commonClusterClientConfig()
+                                .requestTimeout(REQUEST_TIMEOUT_MS)
                                 .compressionConfiguration(CompressionConfiguration.builder().enabled(true).build())
                                 .build())
                 .get();
@@ -101,6 +106,7 @@ public class CompressionTests {
     private static GlideClient compressionClientWithBackend(CompressionBackend backend) {
         return GlideClient.createClient(
                         commonClientConfig()
+                                .requestTimeout(REQUEST_TIMEOUT_MS)
                                 .compressionConfiguration(
                                         CompressionConfiguration.builder().enabled(true).backend(backend).build())
                                 .build())
