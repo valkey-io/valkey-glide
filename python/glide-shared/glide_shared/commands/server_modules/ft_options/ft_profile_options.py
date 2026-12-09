@@ -125,9 +125,9 @@ class FtProfileOptions:
         limited: Optional[bool],
     ):
         warnings.warn(_FT_PROFILE_OPTIONS_DEPRECATION, DeprecationWarning, stacklevel=3)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            return cls(query, query_type, query_options, limited)
+        instance = object.__new__(cls)
+        cls.__init__(instance, query, query_type, query_options, limited)
+        return instance
 
     def to_args(self) -> List[TEncodable]:
         """
