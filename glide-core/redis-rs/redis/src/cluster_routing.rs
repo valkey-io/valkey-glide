@@ -1214,21 +1214,18 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
             | b"GETRANGE"
             | b"HELLO"
             | b"HEXISTS"
+            | b"HEXPIRETIME"
             | b"HGET"
             | b"HGETALL"
-            // Hash field-expiration reads (Valkey 8.1): they only inspect
-            // per-field TTL metadata, so they are safe for read-only clients
-            // and for replica routing, like the HGET family above.
-            | b"HEXPIRETIME"
-            | b"HPEXPIRETIME"
-            | b"HPTTL"
-            | b"HTTL"
             | b"HKEYS"
             | b"HLEN"
             | b"HMGET"
+            | b"HPEXPIRETIME"
+            | b"HPTTL"
             | b"HRANDFIELD"
             | b"HSCAN"
             | b"HSTRLEN"
+            | b"HTTL"
             | b"HVALS"
             | b"JSON.ARRINDEX"
             | b"JSON.ARRLEN"
@@ -2480,6 +2477,10 @@ mod tests_routing {
         assert!(is_readonly_cmd(b"SENTINEL CKQUORUM"));
         assert!(is_readonly_cmd(b"PSUBSCRIBE"));
         assert!(is_readonly_cmd(b"PUNSUBSCRIBE"));
+        assert!(is_readonly_cmd(b"HTTL"));
+        assert!(is_readonly_cmd(b"HPTTL"));
+        assert!(is_readonly_cmd(b"HEXPIRETIME"));
+        assert!(is_readonly_cmd(b"HPEXPIRETIME"));
 
         assert!(!is_readonly_cmd(b"SENTINEL FAILOVER"));
 
