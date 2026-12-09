@@ -7027,6 +7027,110 @@ mod cluster_async {
         }
     }
 
+    /// Sends a non-atomic batch of `GET foo` and `command` through a two-primary
+    /// mock cluster. The first command the mock receives fails the whole batch
+    /// with an ambiguous I/O error. Returns the result and the number of batch
+    /// commands the mock received (startup commands not counted).
+    fn query_batch_after_one_io_error(
+        name: &'static str,
+        command: redis::Cmd,
+    ) -> (RedisResult<Vec<Value>>, usize) {
+        let requests = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let requests = requests.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    match requests.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(ambiguous_io_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        let mut batch = redis::pipe();
+        batch.get("foo").add_command(command);
+        let result = runtime.block_on(batch.query_async::<_, Vec<Value>>(&mut connection));
+        (result, requests.load(atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_with_graph_write_is_not_retried_after_an_io_error() {
+        let name = "test_async_cluster_batch_with_graph_write_is_not_retried_after_an_io_error";
+        let (result, received) = query_batch_after_one_io_error(
+            name,
+            cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
+        );
+        // The server may have applied the write before the error, so the batch
+        // is not sent again and the error goes back to the caller. A non-atomic
+        // batch gives each command the node's error, so it fails with code `IoError`.
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), Some("IoError"), "{err:?}");
+        assert_eq!(received, 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_with_graph_read_is_retried_after_an_io_error() {
+        let name = "test_async_cluster_batch_with_graph_read_is_retried_after_an_io_error";
+        let (result, received) = query_batch_after_one_io_error(
+            name,
+            cmd("GRAPH.RO_QUERY").arg("foo").arg("RETURN 1").clone(),
+        );
+        assert_eq!(result, Ok(vec![Value::Okay, Value::Okay]));
+        // The failed attempt, then both commands again.
+        assert_eq!(received, 3);
+    }
+
+    /// A batch split across nodes is resent per node: the node that got only
+    /// `GET` is sent it again, and the node that got the graph write is not.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_resends_only_the_node_without_a_graph_write() {
+        let name = "test_async_cluster_batch_resends_only_the_node_without_a_graph_write";
+        let gets = Arc::new(atomic::AtomicUsize::new(0));
+        let graph_writes = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let gets = gets.clone();
+                let graph_writes = graph_writes.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    if contains_slice(cmd, b"GRAPH.QUERY") {
+                        graph_writes.fetch_add(1, atomic::Ordering::SeqCst);
+                        return Err(Ok(Value::Okay));
+                    }
+                    match gets.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(ambiguous_io_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        // `bar` (slot 5061) is on the first node, `foo` (slot 12182) on the second.
+        let mut batch = redis::pipe();
+        batch
+            .get("bar")
+            .add_command(cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone());
+        let result = runtime.block_on(batch.query_async::<_, Vec<Value>>(&mut connection));
+        assert_eq!(result, Ok(vec![Value::Okay, Value::Okay]));
+        assert_eq!(gets.load(atomic::Ordering::SeqCst), 2);
+        assert_eq!(graph_writes.load(atomic::Ordering::SeqCst), 1);
+    }
+
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_graph_write_is_retried_after_tryagain() {

@@ -1221,6 +1221,14 @@ mod resend_unsafe_tests {
     }
 
     #[test]
+    fn an_rdma_transfer_in_a_pipeline_is_resend_unsafe() {
+        let mut pipe = crate::pipe();
+        pipe.get("k")
+            .add_command(crate::cmd("BLOB.RDMA_SET").arg("k").clone());
+        assert!(pipeline(pipe).resend_unsafe());
+    }
+
+    #[test]
     fn reads_are_resend_safe_alone_or_in_a_pipeline() {
         let graph_read = || {
             crate::cmd("GRAPH.RO_QUERY")
