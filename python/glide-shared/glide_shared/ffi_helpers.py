@@ -5,6 +5,7 @@
 import contextvars
 import os
 import threading
+import warnings
 import weakref
 from contextlib import contextmanager
 from enum import IntEnum
@@ -135,7 +136,7 @@ class _CredentialProviderCallbackOwner:
 _unclosed_monitor_callbacks: list[Any] = []
 
 
-def close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
+def _close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
     """Close the native client of a monitor client dropped without close().
 
     The core calls ``callback`` until the native close returns, so the close
@@ -145,17 +146,27 @@ def close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
     """
     if create_pid != os.getpid():
         return
+    # finally: under -W error::ResourceWarning the warning raises, and a
+    # finalizer does not run twice, so the monitor would never close.
     try:
-        threading.Thread(
-            target=_close_monitor_client,
-            args=(lib, core_client, callback),
-            name="glide-monitor-cleanup",
-            daemon=True,
-        ).start()
-    except RuntimeError:
-        # No thread to close on: the monitor stays open, so its callback
-        # must live for the rest of the process.
-        _unclosed_monitor_callbacks.append(callback)
+        warnings.warn(
+            "MonitorClient was garbage-collected without being closed; closing "
+            "its connection. Close it, or use it in a with block.",
+            ResourceWarning,
+            stacklevel=2,
+        )
+    finally:
+        try:
+            threading.Thread(
+                target=_close_monitor_client,
+                args=(lib, core_client, callback),
+                name="glide-monitor-cleanup",
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            # No thread to close on: the monitor stays open, so its callback
+            # must live for the rest of the process.
+            _unclosed_monitor_callbacks.append(callback)
 
 
 def _close_monitor_client(lib, core_client, _callback) -> None:

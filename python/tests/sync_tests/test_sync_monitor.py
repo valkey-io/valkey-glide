@@ -2,6 +2,8 @@
 
 import gc
 import time
+import warnings
+import weakref
 from typing import List, Optional
 
 import pytest
@@ -93,32 +95,84 @@ class TestMonitorSync:
             monitor.close()
 
     @pytest.mark.skip_if_version_below("7.2.0")
-    def test_monitor_dropped_without_close_is_closed(self, request) -> None:
-        """The collector may free a monitor dropped without close(); its
-        connection must be closed so the core stops calling its callback."""
+    @pytest.mark.parametrize(
+        "collection", ["warning-reported", "warning-raised", "inside-monitor-callback"]
+    )
+    def test_monitor_dropped_without_close_is_closed(
+        self, request, collection: str
+    ) -> None:
+        """A monitor dropped without close() and freed by the collector has its
+        connection closed, so the core stops calling its callback. That holds
+        when its ResourceWarning raises, and when the collection runs inside
+        another monitor's callback, on that monitor's own thread."""
         config = create_sync_client_config(
             request, cluster_mode=False, lib_name="dropped-sync-monitor"
         )
         assert isinstance(config, GlideClientConfiguration)
-        monitor = MonitorClient.create(config)
-        monitor.cycle = monitor  # type: ignore[attr-defined]  # only gc frees it
-        del monitor
-        gc.collect()
+        trigger_config = create_sync_client_config(request, cluster_mode=False)
+        assert isinstance(trigger_config, GlideClientConfiguration)
         observer = create_sync_client(request, cluster_mode=False)
+        trigger: Optional[MonitorClient] = None
+        dropped: Optional["weakref.ReferenceType[MonitorClient]"] = None
+        trigger_lines: List[MonitorMsg] = []
+
+        def _collect_while_dropped_lives(msg: MonitorMsg) -> None:
+            trigger_lines.append(msg)
+            # Another callback can hold the dropped client for a moment, so
+            # collect again on each line until it is gone.
+            if dropped is not None and dropped() is not None:
+                gc.collect()
+
+        def _trigger_got_a_new_line(seen: int) -> bool:
+            observer.ping()
+            return len(trigger_lines) > seen
+
+        def _monitor_is_gone() -> bool:
+            # MONITOR does not show CLIENT LIST; the PING gives the trigger a line.
+            observer.ping()
+            client_list = observer.custom_command(["CLIENT", "LIST"])
+            assert isinstance(client_list, bytes)
+            return not _client_list_contains_monitor(
+                client_list, "dropped-sync-monitor"
+            )
+
+        gc.disable()  # only the collection chosen below may free the monitor
         try:
-
-            def _monitor_is_gone() -> bool:
-                client_list = observer.custom_command(["CLIENT", "LIST"])
-                assert isinstance(client_list, bytes)
-                return not _client_list_contains_monitor(
-                    client_list, "dropped-sync-monitor"
+            monitor = MonitorClient.create(config)
+            monitor.cycle = monitor  # type: ignore[attr-defined]  # only gc frees it
+            dropped = weakref.ref(monitor)
+            del monitor
+            if collection == "inside-monitor-callback":
+                trigger = MonitorClient.create(
+                    trigger_config, callback=_collect_while_dropped_lives
                 )
-
+            else:
+                # Under "error" the warning raises inside the finalizer and goes
+                # to sys.unraisablehook, so only the closed connection shows the
+                # close still ran.
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter(
+                        "always" if collection == "warning-reported" else "error",
+                        ResourceWarning,
+                    )
+                    gc.collect()
+                if collection == "warning-reported":
+                    assert any(issubclass(w.category, ResourceWarning) for w in caught)
             sync_wait_for(
                 _monitor_is_gone,
                 "A monitor client dropped without close() kept its connection",
             )
+            if trigger is not None:
+                # The close ran off the trigger's thread, so the trigger still works.
+                seen = len(trigger_lines)
+                sync_wait_for(
+                    lambda: _trigger_got_a_new_line(seen),
+                    "The monitor whose callback ran the collection stopped working",
+                )
         finally:
+            gc.enable()
+            if trigger is not None:
+                trigger.close()
             observer.close()
 
     @pytest.mark.parametrize("cluster_mode", [False])

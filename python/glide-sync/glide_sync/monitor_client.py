@@ -12,7 +12,7 @@ from glide_shared.commands.core_options import MonitorMsg
 from glide_shared.config import GlideClientConfiguration
 from glide_shared.connection_request import _create_sync_connection_request
 from glide_shared.exceptions import ConfigurationError, get_connection_error_class
-from glide_shared.ffi_helpers import close_dropped_monitor
+from glide_shared.ffi_helpers import _close_dropped_monitor
 
 
 class MonitorClient:
@@ -144,7 +144,7 @@ class MonitorClient:
         instance._lib.free_connection_response(client_response)
         instance._finalizer = weakref.finalize(
             instance,
-            close_dropped_monitor,
+            _close_dropped_monitor,
             instance._lib,
             instance._core_client,
             _monitor_callback,
