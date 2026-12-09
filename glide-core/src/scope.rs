@@ -275,58 +275,17 @@ pub async fn execute_scope_command(
     }
     let mut conn = entry.lock().await;
 
-    // Captured before the gate below and before the update under it, which
-    // clears multi_active on the very command that closes the transaction
-    // (EXEC/DISCARD); the post-update state would attempt AUTH while the server
-    // is still in the old mode.
-    let multi_active_before_command = conn.state.multi_active;
-
-    // Read-only gate (before any state tracking, so a rejected command leaves
-    // the scope untouched — see PR #7761).
-    //
-    // Transaction-control commands (WATCH/MULTI/EXEC/DISCARD/UNWATCH) carry no
-    // data; whether a transaction is safe to run depends on the commands
-    // queued between MULTI and EXEC, each of which is still gated individually
-    // below. They also cannot simply be added to `is_readonly_cmd`: that list
-    // is also the replica-routing predicate, and marking EXEC read-only would
-    // route transactions to replicas. So they are exempted here, in the scope
-    // path only (#7703 follow-up: read-only scopes must be able to run
-    // transactions of reads).
-    //
-    // A write rejected while a MULTI is open must not leave a half-queued
-    // transaction that a later EXEC would commit (the server's queue lacks
-    // the rejected command, so EXEC commits the rest instead of EXECABORTing).
-    // The cross-slot check below lets queued commands through for exactly that
-    // reason, but a write can never be sent, read-only or not: DISCARD the
-    // transaction before failing, so the scope is left clean and a subsequent
-    // EXEC gets "no MULTI" from the server instead of committing a partial
-    // queue.
+    // Before any state tracking, so a rejected command leaves the tracked state untouched.
     if let Some(c) = client {
-        let is_transaction_control = matches!(
-            cmd_name.as_bytes(),
-            b"WATCH" | b"MULTI" | b"EXEC" | b"DISCARD" | b"UNWATCH"
-        );
-        if !is_transaction_control {
-            if let Err(e) = c.reject_write_in_read_only(&cmd) {
-                if multi_active_before_command {
-                    let mut discard = Cmd::new();
-                    discard.arg("DISCARD");
-                    // Best-effort: the failure is the rejected write, not the
-                    // discard; update the tracked state either way so release
-                    // does not attempt AUTH/DISCARD against a closed server
-                    // transaction.
-                    let _ = conn.connection.send_packed_command(&discard).await;
-                    update_state_for_command(&mut conn.state, "DISCARD", &[]);
-                }
-                return Err(e);
-            }
-        }
+        reject_write_in_read_only_scope(c, &mut conn, cmd_name, &cmd).await?;
     }
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    // (multi_active_before_command is captured above, before the read-only
-    // gate: the gate's auto-DISCARD may have already cleared it.)
+    // Captured before the update below, which clears multi_active on the very
+    // command that closes the transaction (EXEC/DISCARD); the post-update state
+    // would attempt AUTH while the server is still in the old mode.
+    let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
     update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
 
@@ -429,6 +388,48 @@ pub async fn execute_scope_command(
     }
 
     result
+}
+
+/// The read-only gate of a read-only standalone parent, applied to a scope.
+///
+/// The transaction commands carry no data, so they pass, and each command queued
+/// between MULTI and EXEC is gated on its own. They cannot join `is_readonly_cmd`
+/// instead: that list also routes commands to replicas, and a read-only EXEC would
+/// send transactions there.
+///
+/// A write rejected while a MULTI is open never reaches the server, so EXEC would
+/// commit the rest of the queue. The scope sends a GET with no key in its place:
+/// the server refuses it before queueing it, and that refusal flags the transaction,
+/// so EXEC fails with the server's own EXECABORT, as if it had refused the write.
+/// Outside a transaction that refusal changes nothing.
+async fn reject_write_in_read_only_scope(
+    client: &Client,
+    conn: &mut ScopedConnection,
+    cmd_name: &str,
+    cmd: &Cmd,
+) -> RedisResult<()> {
+    if ["WATCH", "MULTI", "EXEC", "DISCARD", "UNWATCH"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(cmd_name))
+    {
+        return Ok(());
+    }
+    let Err(rejected) = client.reject_write_in_read_only(cmd) else {
+        return Ok(());
+    };
+    if conn.state.multi_active {
+        let ScopedConnection {
+            connection,
+            last_auth_generation,
+            ..
+        } = conn;
+        // The reply is the refusal. With no reply the GET is still ahead of any EXEC
+        // on this connection, so the server flags the transaction before it runs EXEC.
+        let _ = client
+            .send_command_on_connection(&redis::cmd("GET"), connection, last_auth_generation, true)
+            .await;
+    }
+    Err(rejected)
 }
 
 /// Whether a failed blocking command may have left a server-side waiter armed or the

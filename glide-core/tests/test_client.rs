@@ -2075,6 +2075,104 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A scope of a read-only standalone client runs a transaction of reads, with
+    /// transaction-control commands in any letter case.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_runs_transaction_of_reads() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, _, mut checker) = read_only_scope(&key).await;
+            checker
+                .client
+                .send_command(cmd("SET").arg(&key).arg("value"), None)
+                .await
+                .unwrap();
+            let k = || vec![key.clone().into_bytes()];
+            assert_eq!(scope.send("watch", &mut k()).await, Ok(Value::Okay));
+            assert_eq!(scope.send("unwatch", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            assert_eq!(
+                scope.send("get", &mut k()).await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            assert_eq!(
+                scope.send("exec", &mut []).await,
+                Ok(Value::Array(vec![Value::BulkString(
+                    b"value".to_vec().into()
+                )]))
+            );
+            scope.release();
+        });
+    }
+
+    /// A write rejected inside MULTI aborts the transaction the way the server
+    /// does for a command it refuses to queue: later commands that pass the gate
+    /// still queue, and EXEC fails with the server's own EXECABORT, running nothing.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_write_aborts_transaction() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, parent_err, mut checker) = read_only_scope(&key).await;
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            let rejected = scope
+                .send("SET", &mut [key.into_bytes(), b"v".to_vec()])
+                .await
+                .expect_err("rejected");
+            assert_eq!(rejected.to_string(), parent_err.to_string());
+            assert_eq!(
+                scope
+                    .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
+                    .await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
+
+            // The server's own EXECABORT, for a command it refused to queue.
+            checker
+                .client
+                .send_command(&mut cmd("MULTI"), None)
+                .await
+                .unwrap();
+            let _ = checker.client.send_command(&mut cmd("GET"), None).await;
+            let server_err = checker
+                .client
+                .send_command(&mut cmd("EXEC"), None)
+                .await
+                .expect_err("the server aborts the transaction");
+            assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
+            assert_eq!(err.to_string(), server_err.to_string());
+
+            assert_eq!(
+                scope.send("CLIENT", &mut [b"GETNAME".to_vec()]).await,
+                Ok(Value::Nil),
+                "the transaction must be closed with nothing queued run"
+            );
+            scope.release();
+        });
+    }
+
+    /// DISCARD after a write rejected inside MULTI discards the transaction.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_discard_after_rejected_write() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope(&key).await;
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            scope
+                .send("SET", &mut [key.into_bytes(), b"v".to_vec()])
+                .await
+                .expect_err("rejected");
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
+            scope.release();
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
