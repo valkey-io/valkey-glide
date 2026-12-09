@@ -9,14 +9,16 @@ description: >
 inputs:
     image:
         description: >
-            FalkorDB Docker image. Pin it by version tag or digest, so that an
-            image rebuild cannot change what a PR is tested against.
+            FalkorDB Docker image. Pin it by version tag, so that a new release
+            cannot change what a PR is tested against. A tag pins the version,
+            not the image: it can be pushed again when the image is rebuilt.
+            Only a digest pins the exact image.
         required: true
     valkey-image:
         description: >
             Optional Valkey image whose valkey-server runs instead of the
             FalkorDB image's own, with the same FalkorDB module. Pin it by
-            version tag.
+            version tag, as for image.
         required: false
         default: ""
 
