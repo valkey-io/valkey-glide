@@ -3394,13 +3394,7 @@ fn connection_response(
     result: Result<*const ClientAdapter, CreateClientError>,
 ) -> *const ConnectionResponse {
     let response = match result {
-        Err(err) => ConnectionResponse {
-            conn_ptr: std::ptr::null(),
-            connection_error_message: CString::into_raw(
-                CString::new(err.message).expect("Couldn't convert error message to CString"),
-            ),
-            connection_error_type: err.error_type,
-        },
+        Err(err) => connection_error_response(err),
         Ok(client) => ConnectionResponse {
             conn_ptr: client as *const c_void,
             connection_error_message: std::ptr::null(),
@@ -3408,6 +3402,39 @@ fn connection_response(
         },
     };
     Box::into_raw(Box::new(response))
+}
+
+fn connection_error_response(err: CreateClientError) -> ConnectionResponse {
+    ConnectionResponse {
+        conn_ptr: std::ptr::null(),
+        connection_error_message: CString::into_raw(
+            CString::new(err.message.replace('\0', "\\0"))
+                .expect("NUL bytes were escaped before converting the error message"),
+        ),
+        connection_error_type: err.error_type,
+    }
+}
+
+#[cfg(test)]
+mod tests_connection_response {
+    use super::*;
+
+    #[test]
+    fn preserves_connection_error_details_containing_nul_bytes() {
+        let response =
+            connection_error_response("server returned bad\0response".to_string().into());
+
+        unsafe {
+            assert!(response.conn_ptr.is_null());
+            let message = CStr::from_ptr(response.connection_error_message)
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(message, "server returned bad\\0response");
+            drop(CString::from_raw(
+                response.connection_error_message as *mut c_char,
+            ));
+        }
+    }
 }
 
 /// Creates a direct client using the stable legacy six-argument C ABI.
