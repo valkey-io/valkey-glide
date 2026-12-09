@@ -41,6 +41,14 @@ use jni_client::*;
 
 use crate::address_resolver::JavaAddressResolver;
 use crate::iam_token_callback::{JavaIamTokenCallback, make_iam_provider_callback};
+
+/// With the `mimalloc` feature, every Rust allocation of the library uses mimalloc: allocations come from
+/// thread-local free lists, and a block freed on another thread takes no arena lock.
+/// MIRI cannot run mimalloc's C code, so the feature is ignored there.
+#[cfg(all(feature = "mimalloc", not(miri)))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Process command arguments for compression, matching the socket_listener pattern.
 /// Extracts args from the command, applies compression if applicable, and rebuilds the command.
 fn process_command_for_compression(
