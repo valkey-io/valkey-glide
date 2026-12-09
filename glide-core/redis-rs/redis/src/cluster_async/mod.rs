@@ -7882,6 +7882,7 @@ pub(super) mod refresh_task_resolution_tests {
         strategy: ReadFromReplicaStrategy,
     ) -> Arc<InnerCore<RecordingConnection>> {
         let core = core_with_non_idempotent_resolver();
+        core.cluster_params.write().read_from_replicas = strategy.clone();
         core.conn_lock.write().container = ConnectionsContainer::new(
             SlotMap::new(slots, HashMap::new(), strategy.clone()),
             ConnectionsMap(DashMap::new()),
