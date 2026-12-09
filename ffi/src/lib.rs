@@ -966,8 +966,8 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 ) -> u8;
 
 /// Nullable custom AWS credential-provider callback accepted by
-/// [`create_client_with_credential_provider`] and [`create_client_from_uri`]. Pass `None`/`NULL`
-/// to use the default AWS credential chain.
+/// [`create_client_with_credential_provider`], [`create_client_from_json`], and
+/// [`create_client_from_uri`]. Pass `None`/`NULL` to use the default AWS credential chain.
 ///
 /// The Rust core invokes the callback whenever it needs fresh credentials to generate an IAM
 /// token, possibly many times while the client is active. All string outputs must be UTF-8. The
@@ -3509,13 +3509,14 @@ fn validate_client_side_caching(
 ///
 /// Parsing is strict: unknown fields are rejected, so a misspelled or not-yet-supported
 /// field fails loudly instead of being silently dropped. Field names may be either the
-/// original proto snake_case names or the canonical lowerCamelCase JSON names, per the
-/// ProtoJSON specification.
+/// original proto snake_case names or the canonical lowerCamelCase JSON names.
 fn parse_proto_json_request(
     connection_request_bytes: &[u8],
 ) -> Result<connection_request::ConnectionRequest, String> {
     let connection_request_json = std::str::from_utf8(connection_request_bytes)
         .map_err(|err| format!("Invalid UTF-8 in ProtoJSON connection request: {err}"))?;
+    serde_json::from_str::<serde_json::Value>(connection_request_json)
+        .map_err(|err| format!("Invalid ProtoJSON connection request: {err}"))?;
     let request: connection_request::ConnectionRequest =
         protobuf_json_mapping::parse_from_str(connection_request_json)
             .map_err(|err| format!("Invalid ProtoJSON connection request: {err}"))?;
@@ -3561,28 +3562,16 @@ unsafe fn make_connection_request(
     })
 }
 
-/// Creates a client from a ProtoJSON-encoded `ConnectionRequest`.
+/// Creates a client from a ProtoJSON-encoded [`ConnectionRequest`].
 ///
-/// This function behaves like [`create_client`], but accepts the connection request as JSON
-/// instead of serialized protobuf bytes.
+/// This function behaves like [`create_client_with_credential_provider`], but accepts the
+/// connection request as JSON instead of serialized protobuf bytes.
 ///
 /// Callers must understand the
 /// [`ConnectionRequest`](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/protobuf/connection_request.proto)
-/// schema and construct JSON that follows it. See
-/// [ProtoJSON](https://protobuf.dev/programming-guides/json/) for how protobuf field types are
-/// represented in JSON. Notable ways the current parser differs from canonical ProtoJSON are:
-/// singular fields reject JSON `null` instead of treating it as unset; supplementary Unicode
-/// characters must be encoded directly as UTF-8 because escaped UTF-16 surrogate pairs such as
-/// `\uD83D\uDE00` are rejected; and integer scalar fields reject fractional and exponent forms.
-/// Integer scalar fields accept plain JSON integer numbers or quoted decimal integer strings, enum
-/// fields accept exact, case-sensitive symbolic names or unquoted integer values, and protobuf
-/// `bytes` fields require Base64 strings.
-///
-/// When `clientSideCache` is configured, `cacheId` must be non-empty and `maxCacheKb` must be
-/// greater than zero. While a cache with the same `cacheId` is live, clients in this process share
-/// its entries and metrics. The first live cache's size, TTL, eviction, and metrics settings win;
-/// later values are ignored. Reuse a `cacheId` only for clients connected to the same deployment
-/// and database with equivalent ACL context.
+/// schema and construct JSON that follows it. For details about representing protobuf fields as
+/// JSON, see
+/// [ProtoJSON](https://protobuf.dev/programming-guides/json/).
 ///
 /// # Example
 /// ```json
@@ -3600,6 +3589,21 @@ unsafe fn make_connection_request(
 /// }
 /// ```
 ///
+/// # Usage notes
+///
+/// The internal JSON parser tries to follow ProtoJSON, but these differences were found:
+///
+/// - Fields set to `null` are rejected instead of being treated as absent.
+/// - Use Unicode characters directly. UTF-16 surrogate escapes such as `\uD83D\uDE00` are not
+///   supported.
+/// - Integer fields reject numbers written with a decimal point or exponent, including `1.0`,
+///   `1e3`, and `1E3`.
+///
+/// # Other notes
+///
+/// - Unknown numeric enum values are accepted but treated as the enum's default value. For example,
+///   `{"tlsMode": 99}` is treated as `NoTls` (`0`).
+///
 /// # Parameters
 /// * `connection_request_ptr`: A `*const u8` pointing to the UTF-8 ProtoJSON byte buffer. The
 ///   buffer does not need to be null-terminated.
@@ -3614,6 +3618,8 @@ unsafe fn make_connection_request(
 ///   resolver.
 /// * `client_id`: A `usize` identifier passed to the address resolver and used as the async pipe
 ///   client ID. `0` disables async pipe routing.
+/// * `credential_provider`: A nullable callback matching [`CredentialProviderCallback`]. A
+///   non-null provider requires IAM configuration in the request.
 ///
 /// # Returns
 /// A non-null `*const ConnectionResponse` pointing to a heap-allocated [`ConnectionResponse`]. On
@@ -3622,10 +3628,11 @@ unsafe fn make_connection_request(
 /// `connection_error_message` points to a null-terminated C string, and `connection_error_type`
 /// classifies the failure.
 ///
-/// The response and client handle have separate ownership. Save `conn_ptr`, then call
-/// [`free_connection_response`] exactly once for every returned response. On success, after the
-/// response is freed and the client is no longer needed, call [`close_client`] exactly once on the
-/// saved handle.
+/// # Cleanup
+///
+/// The response and client handle have separate ownership. Save `conn_ptr` before freeing the
+/// response. Call [`free_connection_response`] when the response is no longer needed and
+/// [`close_client`] when the client is no longer needed. Either may be called first.
 ///
 /// # Safety
 /// * If non-null, `connection_request_ptr` must point to `connection_request_len` readable bytes
@@ -3633,6 +3640,7 @@ unsafe fn make_connection_request(
 ///   returns a [`ConnectionErrorType::Configuration`] error, as does a zero length.
 /// * `client_type` must be a valid, aligned pointer to a [`ClientType`].
 /// * The [`create_client`] contract applies to `pubsub_callback` and `address_resolver`.
+/// * The [`create_client_with_credential_provider`] contract applies to `credential_provider`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn create_client_from_json(
     connection_request_ptr: *const u8,
@@ -3641,6 +3649,7 @@ pub unsafe extern "C-unwind" fn create_client_from_json(
     pubsub_callback: PubSubCallback,
     address_resolver: AddressResolverCallback,
     client_id: usize,
+    credential_provider: CredentialProviderCallback,
 ) -> *const ConnectionResponse {
     let request_bytes =
         match unsafe { make_connection_request(connection_request_ptr, connection_request_len) } {
@@ -3650,13 +3659,14 @@ pub unsafe extern "C-unwind" fn create_client_from_json(
             }
         };
     unsafe {
-        create_client(
+        create_client_with_credential_provider(
             request_bytes.as_ptr(),
             request_bytes.len(),
             client_type,
             pubsub_callback,
             address_resolver,
             client_id,
+            credential_provider,
         )
     }
 }
@@ -3671,7 +3681,7 @@ mod tests_parse_proto_json_request {
     use super::*;
 
     /// Representative scalar, enum, bytes, map, nested message, and oneof encodings.
-    const FULL_CAMEL_CASE: &str = r#"{
+    const CAMEL_CASE: &str = r#"{
         "addresses": [
             {"host": "primary.example.com", "port": 6380},
             {"host": "replica.example.com", "port": 6381}
@@ -3706,7 +3716,7 @@ mod tests_parse_proto_json_request {
     /// Verifies one hand-computed expectation per representative ProtoJSON value encoding.
     #[test]
     fn proto_json_parsing() {
-        let camel_case_request = parse_proto_json_request(FULL_CAMEL_CASE.as_bytes()).unwrap();
+        let camel_case_request = parse_proto_json_request(CAMEL_CASE.as_bytes()).unwrap();
 
         // Repeated message
         assert_eq!(camel_case_request.addresses.len(), 2);
@@ -3844,6 +3854,33 @@ mod tests_parse_proto_json_request {
     }
 
     #[test]
+    fn nonstandard_json_syntax_is_rejected() {
+        for json in [
+            r#"{"clientName":'single quoted'}"#,
+            r#"{"clientName":"joined" "strings"}"#,
+            "{\"clientName\":\"raw\ttab\"}",
+            r#"{"clientName":"invalid\'escape"}"#,
+        ] {
+            let err = parse_proto_json_request(json.as_bytes()).unwrap_err();
+            assert!(
+                err.starts_with("Invalid ProtoJSON connection request:"),
+                "unexpected error for {json:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_non_whitespace_content_is_rejected() {
+        assert!(parse_proto_json_request(br#"{"lazyConnect":true} false"#).is_err());
+    }
+
+    #[test]
+    fn trailing_whitespace_is_accepted() {
+        let request = parse_proto_json_request(b"{\"lazyConnect\":true}\n\t ").unwrap();
+        assert!(request.lazy_connect);
+    }
+
+    #[test]
     fn invalid_field_type_is_rejected() {
         assert!(parse_proto_json_request(br#"{"requestTimeout": true}"#).is_err());
     }
@@ -3866,12 +3903,32 @@ mod tests_create_client_from_json_errors {
     //! before any connection is attempted — no server needed.
     use super::*;
 
+    static PROVIDER_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C-unwind" fn unexpected_provider(
+        _client_id: usize,
+        _access_key_id_buf: *mut u8,
+        _access_key_id_buf_len: usize,
+        _access_key_id_len: *mut usize,
+        _secret_access_key_buf: *mut u8,
+        _secret_access_key_buf_len: usize,
+        _secret_access_key_len: *mut usize,
+        _session_token_buf: *mut u8,
+        _session_token_buf_len: usize,
+        _session_token_len: *mut usize,
+        _expires_at_epoch_millis: *mut i64,
+    ) -> u8 {
+        PROVIDER_CALLS.fetch_add(1, Ordering::Relaxed);
+        CREDENTIAL_CALLBACK_FAILURE
+    }
+
     /// Calls the extern with a document that must fail before connecting, asserts the
     /// error-response invariants, and returns the error type and message with the
     /// response freed.
-    fn error_response_for(
+    fn error_response_for_with_provider(
         connection_request_ptr: *const u8,
         connection_request_len: usize,
+        credential_provider: CredentialProviderCallback,
     ) -> (ConnectionErrorType, String) {
         let client_type_ptr = Box::into_raw(Box::new(ClientType::SyncClient));
         let response_ptr = unsafe {
@@ -3882,6 +3939,7 @@ mod tests_create_client_from_json_errors {
                 None,
                 None,
                 0,
+                credential_provider,
             )
         };
         let response = unsafe { &*response_ptr };
@@ -3897,6 +3955,13 @@ mod tests_create_client_from_json_errors {
             drop(Box::from_raw(client_type_ptr));
         }
         (error_type, message)
+    }
+
+    fn error_response_for(
+        connection_request_ptr: *const u8,
+        connection_request_len: usize,
+    ) -> (ConnectionErrorType, String) {
+        error_response_for_with_provider(connection_request_ptr, connection_request_len, None)
     }
 
     #[test]
@@ -3943,6 +4008,20 @@ mod tests_create_client_from_json_errors {
             message.contains("\\0"),
             "NUL byte should be escaped as \\0: {message}"
         );
+    }
+
+    #[test]
+    fn credential_provider_is_forwarded_to_client_creation() {
+        PROVIDER_CALLS.store(0, Ordering::Relaxed);
+        let json = br#"{"addresses":[{"host":"127.0.0.1","port":1}],"lazyConnect":true}"#;
+        let (error_type, message) =
+            error_response_for_with_provider(json.as_ptr(), json.len(), Some(unexpected_provider));
+        assert_eq!(error_type, ConnectionErrorType::Unspecified);
+        assert!(
+            message.contains("no IAM configuration"),
+            "unexpected message: {message}"
+        );
+        assert_eq!(PROVIDER_CALLS.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -4497,6 +4576,7 @@ mod tests_pipe_client_id {
                 Some(ignore_push),
                 Some(record_address_resolver),
                 CLIENT_ID,
+                None,
             )
         };
         unsafe {
