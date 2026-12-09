@@ -2,23 +2,16 @@
  * Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
  */
 use glide_logger::{CURRENT_MAX_VERBOSITY, Level, init, log_error};
-use std::{
-    fs,
-    sync::atomic::Ordering,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, sync::atomic::Ordering};
+
+mod common;
+
+use common::TempDir;
 
 #[test]
 fn failed_file_reconfiguration_keeps_the_active_logger() {
-    let test_dir = std::env::temp_dir().join(format!(
-        "glide_logger_reinit_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&test_dir).unwrap();
-    let active_log = test_dir.join("active");
+    let test_dir = TempDir::new("glide_logger_reinit");
+    let active_log = test_dir.path().join("active");
     let before_marker = "log before failed reconfiguration";
     let marker = "log after failed reconfiguration";
 
@@ -26,14 +19,14 @@ fn failed_file_reconfiguration_keeps_the_active_logger() {
     let verbosity = CURRENT_MAX_VERBOSITY.load(Ordering::Relaxed);
     log_error("test", before_marker);
 
-    let blocker = test_dir.join("regular_file");
+    let blocker = test_dir.path().join("regular_file");
     fs::write(&blocker, b"not a directory").unwrap();
     let invalid_log = blocker.join("cannot-create");
     assert!(init(Some(Level::Error), invalid_log.to_str()).is_err());
 
     assert_eq!(CURRENT_MAX_VERBOSITY.load(Ordering::Relaxed), verbosity);
     log_error("test", marker);
-    let contents = fs::read_dir(&test_dir)
+    let contents = fs::read_dir(test_dir.path())
         .unwrap()
         .filter_map(Result::ok)
         .map(|entry| entry.path())

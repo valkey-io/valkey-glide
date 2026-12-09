@@ -45,6 +45,7 @@ type FileReload = Handle<
 pub struct Reloads {
     console_reload: RwLock<reload::Handle<InnerFiltered, Registry>>,
     file_reload: RwLock<FileReload>,
+    subscriber_installed: bool,
 }
 
 pub struct InitiateOnce {
@@ -176,32 +177,64 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
 #[cfg(test)]
 mod optional_appender_tests {
     use super::*;
-    use std::io::Write;
+    use std::{
+        fs,
+        io::{ErrorKind, Write},
+        time::{SystemTime, UNIX_EPOCH},
+    };
     use tracing_subscriber::fmt::writer::MakeWriter;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "glide-logger-appender-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.0)
+                && error.kind() != ErrorKind::NotFound
+            {
+                eprintln!(
+                    "failed to remove test directory {}: {error}",
+                    self.0.display()
+                );
+            }
+        }
+    }
 
     #[test]
     fn optional_appender_writes_when_configured_and_discards_when_empty() {
-        let dir =
-            std::env::temp_dir().join(format!("glide-logger-appender-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new();
         let appender = RollingFileAppender::builder()
             .rotation(Rotation::HOURLY)
             .filename_prefix("configured")
-            .build(&dir)
+            .build(&dir.0)
             .unwrap();
         let configured = OptionalRollingFileAppender::from_appender(appender);
         configured
             .make_writer()
             .write_all(b"configured writer\n")
             .unwrap();
-        let file = std::fs::read_dir(&dir)
+        let file = fs::read_dir(&dir.0)
             .unwrap()
             .next()
             .unwrap()
             .unwrap()
             .path();
         assert!(
-            std::fs::read_to_string(file)
+            fs::read_to_string(file)
                 .unwrap()
                 .contains("configured writer")
         );
@@ -210,7 +243,6 @@ mod optional_appender_tests {
             .make_writer()
             .write_all(b"discarded writer\n")
             .unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -285,16 +317,17 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
         // Use try_init() instead of init() to gracefully handle the case where
         // a tracing subscriber has already been set by the application.
         // This allows applications to control their own logging configuration.
-        tracing_subscriber::registry()
+        let subscriber_installed = tracing_subscriber::registry()
             .with(stdout_layer)
             .with(file_layer)
             .with(targets_filter)
             .try_init()
-            .ok(); // Ignore the error if subscriber already set
+            .is_ok(); // An application-owned subscriber remains in control when already set.
 
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
             file_reload: RwLock::new(file_reload),
+            subscriber_installed,
         };
         reloads
     });
@@ -340,6 +373,14 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
             };
             let file_appender = OptionalRollingFileAppender::from_appender(appender);
 
+            if !reloads.subscriber_installed {
+                // A host-owned subscriber cannot be reconfigured through these reload handles.
+                // Keep the existing behavior: let the host receive events without treating a
+                // valid file path as an initialization failure.
+                set_current_max_verbosity(&level);
+                return Ok(level);
+            }
+
             reloads
                 .file_reload
                 .write()
@@ -358,6 +399,11 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
         }
     };
     // Publish the effective max verbosity for the cheap lazy-macro gate.
+    set_current_max_verbosity(&level);
+    Ok(level)
+}
+
+fn set_current_max_verbosity(level: &Level) {
     CURRENT_MAX_VERBOSITY.store(
         match level {
             Level::Off => 0,
@@ -369,11 +415,10 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
         },
         Ordering::Relaxed,
     );
-    Ok(level)
 }
 
 fn restore_console_after_first_init_failure(reloads: &Reloads, initialized_subscriber: bool) {
-    if !initialized_subscriber {
+    if !initialized_subscriber || !reloads.subscriber_installed {
         return;
     }
     if let Ok(handle) = reloads.console_reload.write() {

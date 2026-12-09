@@ -157,10 +157,10 @@ mod tests {
     }
 
     fn after_all() {
-        let _ = clean();
+        clean().expect("failed to clean the logger test directory");
     }
 
     fn before_all() {
-        let _ = clean();
+        clean().expect("failed to clean the logger test directory");
     }
 }
