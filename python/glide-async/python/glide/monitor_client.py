@@ -102,7 +102,9 @@ class MonitorClient:
                       messages are queued for get_monitor_message().
 
         Returns:
-            A MonitorClient instance.
+            A MonitorClient instance. Keep a reference to it, or use it in an
+            async with block, for as long as you want messages: a client that
+            is garbage-collected without stop() is closed.
         """
         if not isinstance(config, GlideClientConfiguration):
             raise TypeError(
