@@ -5,6 +5,7 @@ import gc
 import os
 import threading
 import warnings
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -23,7 +24,10 @@ from glide_shared.config import (
     _is_async_callable,
 )
 from glide_shared.exceptions import ConfigurationError
-from glide_shared.ffi_helpers import create_credential_provider_callback
+from glide_shared.ffi_helpers import (
+    _close_dropped_monitor,
+    create_credential_provider_callback,
+)
 from glide_sync.monitor_client import MonitorClient as SyncMonitorClient
 
 
@@ -274,6 +278,42 @@ def test_sync_monitor_rejects_iam_before_native_creation():
     for provider in (None, lambda: AwsCredentials("access", "secret")):
         with pytest.raises(ConfigurationError, match="does not support IAM"):
             SyncMonitorClient.create(_monitor_iam_config(provider))
+
+
+def test_dropped_monitor_close_holds_callback_until_native_close_returns():
+    """The core may call a dropped monitor's callback until the native close
+    returns, so the cleanup thread must keep the callback alive until then."""
+    release = threading.Event()
+    closed = []
+
+    def _close_monitor_client(core_client):
+        release.wait(timeout=10)
+        closed.append(core_client)
+
+    class _Callback:
+        pass
+
+    callback = _Callback()
+    callback_ref = weakref.ref(callback)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        _close_dropped_monitor(
+            SimpleNamespace(close_monitor_client=_close_monitor_client),
+            "core-client",
+            callback,
+            os.getpid(),
+        )
+    del callback
+    gc.collect()
+    assert callback_ref() is not None  # the native close has not returned yet
+
+    release.set()
+    for thread in threading.enumerate():
+        if thread.name == "glide-monitor-cleanup":
+            thread.join(timeout=10)
+    assert closed == ["core-client"]
+    gc.collect()
+    assert callback_ref() is None
 
 
 def test_provider_ids_share_a_unique_high_half_namespace_without_leaks():
