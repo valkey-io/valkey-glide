@@ -248,6 +248,37 @@ def test_credential_trampoline_is_stable_and_registry_is_weak():
     owner2.close()
 
 
+def test_credential_registry_survives_a_collection_under_its_lock():
+    import glide_shared.ffi_helpers as helpers
+
+    # A private registry, so a regression leaves no shared lock held.
+    registry = helpers._WeakCredentialProviderRegistry()
+
+    class Owner:
+        pass
+
+    gc.collect()
+    gc.disable()  # so nothing collects the owner before the lock is held
+    try:
+        owner = Owner()
+        owner.cycle = owner  # only the cycle collector can free it
+        registry.register(1, owner)
+        del owner
+        finished = threading.Event()
+
+        def collect_under_lock():
+            # A collection inside register, get or unregister runs like this.
+            with registry._lock:
+                gc.collect()
+            finished.set()
+
+        threading.Thread(target=collect_under_lock, daemon=True).start()
+        assert finished.wait(5), "the owner's weakref callback waited on the lock"
+    finally:
+        gc.enable()
+    assert 1 not in registry._owners
+
+
 def _monitor_iam_config(provider=None):
     return GlideClientConfiguration(
         addresses=[NodeAddress(host="invalid.example", port=1)],

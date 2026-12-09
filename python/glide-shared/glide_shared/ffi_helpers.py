@@ -15,7 +15,9 @@ from glide_shared._glide_ffi import GlideFFI as _GlideFFI_singleton
 
 class _WeakCredentialProviderRegistry:
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # Reentrant: the garbage collector can free an owner while this thread
+        # holds the lock, and the owner's weakref callback `discard` takes it too.
+        self._lock = threading.RLock()
         self._owners: dict[int, weakref.ReferenceType[Any]] = {}
 
     def register(self, callback_id: int, owner: Any) -> None:
@@ -46,7 +48,7 @@ class _WeakCredentialProviderRegistry:
                 self._owners.pop(callback_id, None)
 
     def reset_after_fork(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._owners = {}
 
 
