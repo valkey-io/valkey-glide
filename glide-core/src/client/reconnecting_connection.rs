@@ -495,8 +495,13 @@ impl ReconnectingConnection {
     /// replies in flight, so the server drops a command blocked on it.
     pub(super) fn kill(&self) {
         self.mark_as_dropped();
-        if let ConnectionState::Connected(connection) = &*self.inner.state.lock().unwrap() {
-            connection.kill();
+        {
+            let guard = self.inner.state.lock().unwrap();
+            // Sends read `live` without the lock; clear it so a cache hit can't bypass the kill.
+            self.inner.live.store(None);
+            if let ConnectionState::Connected(connection) = &*guard {
+                connection.kill();
+            }
         }
         self.inner.backend.kill_notify.notify_waiters();
         // Wake sends waiting for a reconnect that will not happen, so they fail.
@@ -526,14 +531,14 @@ impl ReconnectingConnection {
     pub(super) async fn get_connection(&self) -> Result<GlideConnection, RedisError> {
         loop {
             self.inner.backend.connection_available_signal.wait().await;
-            if let Some(connection) = self.try_get_connection().await {
-                return Ok(connection);
-            }
             if self.is_dropped() {
                 return Err(RedisError::from((
                     redis::ErrorKind::ClientClosed,
                     "Client was closed while waiting for a connection",
                 )));
+            }
+            if let Some(connection) = self.try_get_connection().await {
+                return Ok(connection);
             }
         }
     }

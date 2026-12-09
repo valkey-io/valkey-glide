@@ -227,6 +227,49 @@ mod standalone_client_tests {
         });
     }
 
+    /// A cached read fails after the kill. A-B: the cache hit succeeds while `kill`
+    /// leaves the lock-free connection handle set.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_rejects_cache_hits() {
+        block_on_all(async move {
+            let mut test_basics = setup_test_basics_internal(&TestConfiguration {
+                cluster_mode: ClusterMode::Disabled,
+                shared_server: true,
+                client_side_cache: Some(glide_core::connection_request::ClientSideCache {
+                    cache_id: "test_killed_standalone_cache".into(),
+                    max_cache_kb: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
+            let mut set = redis::Cmd::new();
+            set.arg("SET").arg("killed_cache_key").arg("value");
+            test_basics.client.send_command(&set).await.unwrap();
+            let mut get = redis::Cmd::new();
+            get.arg("GET").arg("killed_cache_key");
+            for _ in 0..2 {
+                assert_eq!(
+                    test_basics.client.send_command(&get).await.unwrap(),
+                    Value::BulkString(b"value".to_vec().into())
+                );
+            }
+
+            test_basics.client.kill();
+
+            assert_eq!(
+                test_basics
+                    .client
+                    .send_command(&get)
+                    .await
+                    .map_err(|err| err.kind()),
+                Err(redis::ErrorKind::ClientClosed)
+            );
+        });
+    }
+
     /// A reconnect whose dial completes after the kill installs nothing and sends no
     /// probe, so nothing reaches the new socket. A-B: without the dropped check before
     /// the install, the send after the kill succeeds on the new connection; without the
