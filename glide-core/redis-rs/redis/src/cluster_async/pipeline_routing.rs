@@ -28,7 +28,6 @@ use tokio::sync::oneshot::error::RecvError;
 use super::boxed_sleep;
 use super::CmdArg;
 use super::ConnectionFuture;
-use super::ConnectionsContainer;
 use super::PendingRequest;
 use super::PipelineRetryStrategy;
 use super::ReconnectMode;
@@ -224,30 +223,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_never_falls_back_to_its_slot_replica_under_replica_reads() {
+    async fn batch_falls_back_to_a_primary_rather_than_its_slot_replica_under_replica_reads() {
         // Slot A's primary has no connection, and its replica does. The batch's write of "bar"
         // goes to a random node, and its later read of "bar", routed to the primary, follows the
         // write. Under a read-from-replica strategy the replica was sent READONLY, so it would
         // answer the read itself while it redirects the write, and the read would miss the
-        // write. Both go to another primary, which redirects them in order, or the batch fails
-        // when no primary is connected. Without READONLY the replica redirects both. The random
-        // node is drawn anew for each mapping, so the batch is mapped many times.
+        // write. Both go to another primary, which redirects them in order. With no primary
+        // connected they stay on the replica, as on main, and without READONLY the replica
+        // redirects both, so they go to whichever node the batch fell back to. The random node is
+        // drawn anew for each mapping, so the batch is mapped many times.
         let (primary_a, replica_a, other) = (
             "resolved-node:6380",
             "resolved-node:6383",
             "resolved-node:6382",
         );
         for (strategy, other_connected, expected) in [
-            (ReadFromReplicaStrategy::RoundRobin, true, Ok(other)),
-            (
-                ReadFromReplicaStrategy::RoundRobin,
-                false,
-                Err(ErrorKind::AllConnectionsUnavailable),
-            ),
+            (ReadFromReplicaStrategy::RoundRobin, true, vec![other]),
+            (ReadFromReplicaStrategy::RoundRobin, false, vec![replica_a]),
             (
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
-                false,
-                Ok(replica_a),
+                true,
+                vec![other, replica_a],
             ),
         ] {
             let case = format!("{strategy:?}, other primary connected: {other_connected}");
@@ -270,13 +266,20 @@ mod tests {
                 crate::cmd("GET").arg("bar").clone(),
                 SingleNodeRoutingInfo::SpecificNode(Route::new(5061, SlotAddr::Master)),
             );
+            let mut nodes = HashSet::new();
             for _ in 0..32 {
-                let mapped = map_pipeline_to_nodes(&pipeline, core.clone(), None)
+                let (pipelines, _) = map_pipeline_to_nodes(&pipeline, core.clone(), None)
                     .await
-                    .map(|(pipelines, _)| pipelines.into_keys().collect::<Vec<_>>())
-                    .map_err(|(_, err)| err.kind());
-                assert_eq!(mapped, expected.map(|node| vec![node.to_owned()]), "{case}");
+                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
+                let mapped: Vec<_> = pipelines.into_keys().collect();
+                assert_eq!(mapped.len(), 1, "{case}: the write and the read split");
+                nodes.extend(mapped);
             }
+            assert_eq!(
+                nodes,
+                expected.into_iter().map(str::to_owned).collect(),
+                "{case}"
+            );
         }
     }
 
@@ -287,11 +290,6 @@ mod tests {
         // slot argument, and a script called with no keys from its own data, and a keyless
         // search query under `search_coordinator` goes to a random slot, so the batch must not
         // send those to the node it recorded for the slot.
-        let core = core_with_slots(
-            vec![Slot::new(0, 16383, "resolved-node:6381".to_owned(), vec![])],
-            ReadFromReplicaStrategy::AlwaysFromPrimary,
-        );
-        let route = Route::new(5061, SlotAddr::Master);
         for (name, cmd, search_coordinator, follows) in [
             (
                 "SET",
@@ -328,7 +326,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                follows_slot_node(&cmd, &route, search_coordinator, &core.conn_lock.read()),
+                follows_slot_node(&cmd, search_coordinator),
                 follows,
                 "{name}"
             );
@@ -498,9 +496,16 @@ where
             entry.add_command(cmd.clone(), index, None, false);
         }
     } else {
+        let (search_coordinator, replica_reads) = core.get_cluster_param(|params| {
+            (
+                params.search_coordinator,
+                params.read_from_replicas != ReadFromReplicaStrategy::AlwaysFromPrimary,
+            )
+        });
         let mut batch_routing = BatchRouting {
             batch: pipeline,
-            search_coordinator: core.get_cluster_param(|params| params.search_coordinator),
+            search_coordinator,
+            replica_reads,
             node_by_slot: None,
         };
         for (index, cmd) in pipeline.cmd_iter().enumerate() {
@@ -587,7 +592,10 @@ where
 struct BatchRouting<'a> {
     /// The batch being mapped.
     batch: &'a Pipeline,
+    /// Whether keyless search queries go to a random slot.
     search_coordinator: bool,
+    /// Whether the client reads from replicas, so every connection was sent READONLY.
+    replica_reads: bool,
     /// Once a slot of the batch had no connected owner, the node each slot's primary was reached
     /// at.
     node_by_slot: Option<HashMap<u16, String>>,
@@ -622,16 +630,15 @@ impl BatchRouting<'_> {
     }
 
     /// Returns the node for a batch command whose slot has no connected owner, or for any command
-    /// once the batch has met such a slot.
+    /// routed by slot once the batch has met such a slot.
     ///
     /// When the slot has no connected owner, the command waits, as a single command does, for a
     /// reconnect to the owner that is in progress, then goes to a random node, whose MOVED reply
     /// updates the slot map. From the first such command on, the batch records the node each
     /// slot's primary was reached at, starting with the commands already mapped, and sends the
     /// slot's later commands for its primary there, even if the slot map changes while the batch
-    /// waits. Under a replica read strategy that node is a primary, as a replica answers its
-    /// slot's reads itself; with no primary connected, the batch fails before it sends anything.
-    /// A slot's primary commands so run on one node in order, or all bounce with MOVED and are
+    /// waits. Under a replica read strategy that node is a primary when one is connected, as a
+    /// replica answers its slot's reads itself. A slot's primary commands so run on one node in order, or all bounce with MOVED and are
     /// retried in order, and a read from the primary never misses an earlier write (#7950).
     async fn fallback_node<C>(
         &mut self,
@@ -643,12 +650,15 @@ impl BatchRouting<'_> {
     where
         C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
     {
-        if self.node_by_slot.is_none() {
-            self.node_by_slot = Some(self.mapped_slot_nodes(pipeline_map, &core));
-        }
-        let follows =
-            follows_slot_node(cmd, &route, self.search_coordinator, &core.conn_lock.read());
-        let node_by_slot = self.node_by_slot.get_or_insert_with(HashMap::new);
+        let node_by_slot = match self.node_by_slot.take() {
+            Some(node_by_slot) => node_by_slot,
+            None => self.mapped_slot_nodes(pipeline_map, &core),
+        };
+        // A read from a replica is not promised to see the batch's writes, and following it would
+        // send a later write to that replica.
+        let follows = follows_slot_node(cmd, self.search_coordinator)
+            && !core.conn_lock.read().route_uses_node_rotation(&route);
+        let node_by_slot = self.node_by_slot.insert(node_by_slot);
         if let Some((address, context)) = node_by_slot
             .get(&route.slot())
             .filter(|_| follows)
@@ -667,25 +677,19 @@ impl BatchRouting<'_> {
             // Under a replica read strategy every connection was sent READONLY, so the random node
             // may be a replica that answers its slot's reads itself but redirects the writes: a
             // read there would not wait for an earlier write. The slot's commands go to a primary
-            // instead, which redirects them all.
-            let replica_reads = core.get_cluster_param(|params| {
-                params.read_from_replicas != ReadFromReplicaStrategy::AlwaysFromPrimary
-            });
-            if replica_reads && !core.conn_lock.read().is_primary(&address) {
-                let primary = core
-                    .conn_lock
-                    .read()
-                    .all_primary_connections()
-                    .choose(&mut rand::rng());
-                let Some((primary, primary_conn)) = primary else {
-                    return Err((
-                        OperationTarget::NotFound,
-                        RedisError::from((
-                            ErrorKind::AllConnectionsUnavailable,
-                            "No available connections to primary nodes",
-                        )),
-                    ));
-                };
+            // instead, which redirects them all. With no primary connected they stay on the
+            // fallback node, as on main, where a read added with its own route to the primary can
+            // be answered before the batch's write lands, as for a single command.
+            let primary = self
+                .replica_reads
+                .then(|| {
+                    let container = core.conn_lock.read();
+                    (!container.is_primary(&address))
+                        .then(|| container.all_primary_connections().choose(&mut rand::rng()))
+                        .flatten()
+                })
+                .flatten();
+            if let Some((primary, primary_conn)) = primary {
                 address = primary;
                 conn = primary_conn.await;
             }
@@ -713,8 +717,10 @@ impl BatchRouting<'_> {
                     .zip(&context.command_indices)
                     .filter_map(
                         move |(cmd, (index, ..))| match self.command_routing(*index, cmd) {
-                            SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) => {
-                                Some((route, cmd, address))
+                            SingleNode(SingleNodeRoutingInfo::SpecificNode(route))
+                                if follows_slot_node(cmd, self.search_coordinator) =>
+                            {
+                                Some((route, address))
                             }
                             _ => None,
                         },
@@ -724,10 +730,8 @@ impl BatchRouting<'_> {
         let container = core.conn_lock.read();
         routed
             .into_iter()
-            .filter(|(route, cmd, _)| {
-                follows_slot_node(cmd, route, self.search_coordinator, &container)
-            })
-            .map(|(route, _, address)| (route.slot(), address.clone()))
+            .filter(|(route, _)| !container.route_uses_node_rotation(route))
+            .map(|(route, address)| (route.slot(), address.clone()))
             .collect()
     }
 }
@@ -837,33 +841,23 @@ where
     Ok(())
 }
 
-/// Whether `cmd`, sent by `route`, reaches its slot's primary and is redirected with MOVED by every
-/// other node, so the batch records and reuses its slot's node. `get_connection` keeps a command
+/// Whether `cmd`, sent to its slot's primary, is redirected with MOVED by every other node, so the
+/// batch records and reuses its slot's node. `get_connection` keeps a command
 /// that is not routed by key, such as SPUBLISH, on its slot's owner. A command routed by a slot
 /// argument, such as CLUSTER COUNTKEYSINSLOT, looks the slot's current owner up too, as another
 /// node would answer it from its own data instead of with MOVED, and so does a command with no keys
 /// to route by, such as a script called with no keys and added with its own route. A keyless search
-/// query under `search_coordinator` goes to a random slot. A read from a replica is not promised to
-/// see the batch's writes, and following it would send a later write to that replica.
-fn follows_slot_node<C>(
-    cmd: &Cmd,
-    route: &Route,
-    search_coordinator: bool,
-    container: &ConnectionsContainer<C>,
-) -> bool
-where
-    C: Clone,
-{
-    !container.route_uses_node_rotation(route)
-        && Routable::command(cmd).map_or(true, |name| {
-            RoutingInfo::is_key_routing_command(&name)
-                && !RoutingInfo::is_slot_argument_command(&name)
-                && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
-                && !matches!(
-                    RoutingInfo::for_routable(cmd),
-                    Some(SingleNode(SingleNodeRoutingInfo::Random))
-                )
-        })
+/// query under `search_coordinator` goes to a random slot.
+fn follows_slot_node(cmd: &Cmd, search_coordinator: bool) -> bool {
+    Routable::command(cmd).map_or(true, |name| {
+        RoutingInfo::is_key_routing_command(&name)
+            && !RoutingInfo::is_slot_argument_command(&name)
+            && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
+            && !matches!(
+                RoutingInfo::for_routable(cmd),
+                Some(SingleNode(SingleNodeRoutingInfo::Random))
+            )
+    })
 }
 
 /// Collects and sends pending requests for the given pipeline map, and waits for their responses.
