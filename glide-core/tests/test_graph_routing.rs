@@ -595,7 +595,14 @@ mod graph_routing {
         let primary = &endpoints(Servers::Standalone)[0];
         let names = graph_command_names(primary);
 
-        let unsafe_to_resend = |name: &str| is_resend_unsafe(name.as_bytes());
+        // Built as a caller sends it, e.g. "GRAPH.UDF LOAD" as two arguments.
+        let unsafe_to_resend = |name: &str| {
+            let mut cmd = Cmd::new();
+            for word in name.split(' ') {
+                cmd.arg(word);
+            }
+            is_resend_unsafe(&cmd)
+        };
         for name in &names {
             let flags = command_flags(primary, name);
             let write = flags.iter().any(|flag| flag == "write");

@@ -1138,14 +1138,24 @@ pub fn is_readonly(routable: &impl Routable) -> bool {
     }
 }
 
-/// Returns `true` if resending `cmd` after an error that doesn't say whether the
-/// server got it could do harm, so the cluster client must not resend it
+/// Returns `true` if resending `routable` after an error that doesn't say whether
+/// the server got it could do harm, so the cluster client must not resend it
 /// immediately. Two kinds of command qualify:
 /// - an RDMA transfer, which may still be using the client's memory;
 /// - a graph write, which may already have been applied.
 ///
-/// Read-only graph commands such as `GRAPH.RO_QUERY` stay resendable.
-pub fn is_resend_unsafe(cmd: &[u8]) -> bool {
+/// Read-only graph commands such as `GRAPH.RO_QUERY` stay resendable. The name
+/// is read through [`Routable::command`], so its case doesn't matter.
+pub fn is_resend_unsafe(routable: &impl Routable) -> bool {
+    routable
+        .command()
+        .is_some_and(|cmd| is_resend_unsafe_cmd(&cmd))
+}
+
+/// [`is_resend_unsafe`] for a name in [`Routable::command`] form: upper case,
+/// with a container command's subcommand, e.g. `GRAPH.UDF LOAD`. Any other
+/// form returns `false`, which is why this function is private.
+fn is_resend_unsafe_cmd(cmd: &[u8]) -> bool {
     lends_memory(cmd) || is_graph_write(cmd)
 }
 
@@ -1824,7 +1834,8 @@ mod tests_routing {
         ResponsePolicy, Route, RoutingInfo, ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
     };
     use crate::cluster_routing::{
-        is_graph_write, is_readonly, is_readonly_cmd, is_resend_unsafe, Routable, ShardUpdateResult,
+        is_graph_write, is_readonly, is_readonly_cmd, is_resend_unsafe, is_resend_unsafe_cmd,
+        Routable, ShardUpdateResult,
     };
     use crate::{cluster_topology::slot, cmd, parser::parse_redis_value, Cmd, Value};
     use core::panic;
@@ -2747,26 +2758,41 @@ mod tests_routing {
 
     #[test]
     fn test_is_resend_unsafe() {
-        for name in [
-            "BLOB.RDMA_GET",
-            "BLOB.RDMA_SET",
-            "GRAPH.QUERY",
-            "GRAPH.PROFILE",
-            "GRAPH.UDF LOAD",
+        for command in [
+            "BLOB.RDMA_GET k",
+            "BLOB.RDMA_SET k",
+            "GRAPH.QUERY g q",
+            "GRAPH.PROFILE g q",
+            "GRAPH.UDF LOAD lib code",
+            // The name is read through `Routable::command`, so case doesn't matter.
+            "graph.query g q",
+            "Graph.Udf load lib code",
         ] {
-            assert!(is_resend_unsafe(name.as_bytes()), "{name}");
+            assert!(is_resend_unsafe(&graph(command)), "{command}");
         }
-        for name in [
-            "GRAPH.RO_QUERY",
-            "GRAPH.EXPLAIN",
+        for command in [
+            "GRAPH.RO_QUERY g q",
+            "GRAPH.EXPLAIN g q",
             "GRAPH.UDF LIST",
+            "graph.udf list",
             "GRAPH.INFO",
-            "GET",
-            "SET",
-            "INCR",
+            "GET k",
+            "SET k v",
+            "INCR k",
         ] {
-            assert!(!is_resend_unsafe(name.as_bytes()), "{name}");
+            assert!(!is_resend_unsafe(&graph(command)), "{command}");
         }
+        assert!(!is_resend_unsafe(&Cmd::new()), "no command name");
+    }
+
+    /// The byte form expects `Routable::command` form; any other form reads as
+    /// resendable, which is why only the `Routable` form is public.
+    #[test]
+    fn test_is_resend_unsafe_cmd_expects_routable_form() {
+        assert!(is_resend_unsafe_cmd(b"GRAPH.QUERY"));
+        assert!(is_resend_unsafe_cmd(b"GRAPH.UDF LOAD"));
+        assert!(!is_resend_unsafe_cmd(b"graph.query"));
+        assert!(!is_resend_unsafe_cmd(b"GRAPH.UDF"));
     }
 
     #[test]
@@ -2802,7 +2828,7 @@ mod tests_routing {
     fn test_graph_config_set_is_readonly_and_resend_unsafe() {
         assert!(is_readonly_cmd(b"GRAPH.CONFIG SET"));
         assert!(is_graph_write(b"GRAPH.CONFIG SET"));
-        assert!(is_resend_unsafe(b"GRAPH.CONFIG SET"));
+        assert!(is_resend_unsafe(&graph("GRAPH.CONFIG SET TIMEOUT 1000")));
     }
 
     #[test]

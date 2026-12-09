@@ -1169,13 +1169,12 @@ impl<C> CmdArg<C> {
     /// client's memory, and a graph write may already have been applied. A
     /// pipeline or transaction is resend-unsafe if any of its commands is.
     fn resend_unsafe(&self) -> bool {
-        fn unsafe_cmd(cmd: &Cmd) -> bool {
-            cmd.command()
-                .is_some_and(|name| crate::cluster_routing::is_resend_unsafe(&name))
-        }
+        use crate::cluster_routing::is_resend_unsafe;
         match self {
-            CmdArg::Cmd { cmd, .. } => unsafe_cmd(cmd),
-            CmdArg::Pipeline { pipeline, .. } => pipeline.cmd_iter().any(|cmd| unsafe_cmd(cmd)),
+            CmdArg::Cmd { cmd, .. } => is_resend_unsafe(cmd.as_ref()),
+            CmdArg::Pipeline { pipeline, .. } => pipeline
+                .cmd_iter()
+                .any(|cmd| is_resend_unsafe(cmd.as_ref())),
             CmdArg::ClusterScan { .. } | CmdArg::OperationRequest(_) => false,
         }
     }
