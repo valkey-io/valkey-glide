@@ -308,6 +308,7 @@ def test_async_package_builds_one_ffi_instance():
         [sys.executable, "-c", _FFI_USERS_PROBE],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     assert probe.returncode == 0, probe.stderr
     result = json.loads(probe.stdout.strip().splitlines()[-1])
