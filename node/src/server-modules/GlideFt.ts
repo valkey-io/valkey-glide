@@ -672,7 +672,7 @@ export class GlideFt {
         const args: GlideString[] = ["FT.HYBRID", indexName];
         args.push(..._addFtHybridSearchArm(searchArm));
 
-        args.push(..._addFtHybridVsimArm(vsimArm, vsimArm.vector));
+        args.push(..._addFtHybridVsimArm(vsimArm));
 
         if (options?.combine) {
             args.push(..._addFtHybridCombine(options.combine));
@@ -1185,10 +1185,7 @@ function _addFtHybridSearchArm(arm: FtHybridSearchArm): GlideString[] {
     return args;
 }
 
-function _addFtHybridVsimArm(
-    arm: FtHybridVsimArm,
-    paramRef: GlideString,
-): GlideString[] {
+function _addFtHybridVsimArm(arm: FtHybridVsimArm): GlideString[] {
     if (arm.efRuntime !== undefined && arm.filter?.policy === "ADHOC") {
         throw new Error(
             "efRuntime is not supported with filter.policy: 'ADHOC' " +
@@ -1201,7 +1198,7 @@ function _addFtHybridVsimArm(
         ? Buffer.concat([Buffer.from("@"), arm.field])
         : `@${arm.field}`;
 
-    const args: GlideString[] = ["VSIM", fieldRef, paramRef];
+    const args: GlideString[] = ["VSIM", fieldRef, arm.vector];
 
     if (arm.k !== undefined || arm.efRuntime !== undefined) {
         const subArgs: GlideString[] = [];
