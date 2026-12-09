@@ -164,9 +164,10 @@ mod tests {
     async fn batch_write_goes_to_its_primary_after_a_read_of_its_slot_went_elsewhere() {
         // A batch reads "bar" from a node other than its slot's primary: a replica, under a
         // read-from-replica strategy, or the node the read was routed to by address. Slot B has
-        // no connected owner, so the batch keeps each slot's later commands on one node, from
-        // before the read or from the read on. The batch's later write of "bar" must still go to
-        // its slot's primary; the read's node would answer it with MOVED.
+        // no connected owner, so from the batch's first command for slot B on, which comes before
+        // or after the read, the batch keeps each slot's later commands on one node. The batch's
+        // later write of "bar" must still go to its slot's primary; the read's node would answer
+        // it with MOVED.
         let (primary_a, replica_a, owner_b, other) = (
             "resolved-node:6380",
             "resolved-node:6383",
@@ -646,8 +647,9 @@ impl BatchRouting<'_> {
     /// waits. Under a replica read strategy that node is a primary when one is connected, as a
     /// replica answers its slot's reads itself. A slot's primary commands so run on one node in
     /// order, or all bounce with MOVED and are retried in order, and a read from the primary never
-    /// misses an earlier write, unless no primary is connected under a replica read strategy
-    /// (#7950).
+    /// misses an earlier write (#7950), unless, under a replica read strategy, that node is a
+    /// replica, because no primary is connected or the node was demoted before the batch reached
+    /// it.
     async fn fallback_node<C>(
         &mut self,
         pipeline_map: &NodePipelineMap<C>,
