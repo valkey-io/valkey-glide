@@ -1042,12 +1042,13 @@ impl StandaloneClient {
             .store(redis::PHASE_SENT, std::sync::atomic::Ordering::Release);
         // Shared (`Arc`) handle: no per-command `GlideConnection` clone, `state`
         // mutex or connection-available wait while connected.
-        let connection = reconnecting_connection.get_shared_connection().await?;
-        let result = connection.send_packed_command(cmd).await;
+        let live = reconnecting_connection.get_shared_connection().await?;
+        let result = live.connection.send_packed_command(cmd).await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {
                 log_warn("send request", format!("received disconnect error `{err}`"));
-                reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                reconnecting_connection
+                    .reconnect_if_current(ReconnectReason::ConnectionDropped, live.generation);
                 Err(err)
             }
             _ => result,
@@ -1244,7 +1245,8 @@ impl StandaloneClient {
         offset: usize,
         count: usize,
     ) -> RedisResult<Vec<Value>> {
-        let mut connection = reconnecting_connection.get_connection().await?;
+        let live = reconnecting_connection.get_shared_connection().await?;
+        let mut connection = live.connection.clone();
         let result = connection
             .send_packed_commands(pipeline, offset, count)
             .await;
@@ -1254,7 +1256,8 @@ impl StandaloneClient {
                     "pipeline request",
                     format!("received disconnect error `{err}`"),
                 );
-                reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                reconnecting_connection
+                    .reconnect_if_current(ReconnectReason::ConnectionDropped, live.generation);
                 Err(err)
             }
             _ => result,
@@ -1275,7 +1278,7 @@ impl StandaloneClient {
                     return;
                 }
 
-                let Some(connection) = reconnecting_connection.try_get_connection().await else {
+                let Some(live) = reconnecting_connection.try_get_live() else {
                     log_debug(
                         "StandaloneClient",
                         "heartbeat stopped while connection is reconnecting",
@@ -1284,13 +1287,15 @@ impl StandaloneClient {
                     continue;
                 };
                 log_debug("StandaloneClient", "performing heartbeat");
-                if connection
+                if live
+                    .connection
                     .send_packed_command(&redis::cmd("PING"))
                     .await
                     .is_err_and(|err| err.is_connection_dropped() || err.is_connection_refusal())
                 {
                     log_debug("StandaloneClient", "heartbeat triggered reconnect");
-                    reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                    reconnecting_connection
+                        .reconnect_if_current(ReconnectReason::ConnectionDropped, live.generation);
                 }
             }
         });
@@ -1316,7 +1321,7 @@ impl StandaloneClient {
                     return;
                 }
 
-                let Some(connection) = reconnecting_connection.try_get_connection().await else {
+                let Some(live) = reconnecting_connection.try_get_live() else {
                     log_debug(
                         "StandaloneClient",
                         "connection checker is skipping a connections since its reconnecting",
@@ -1325,12 +1330,13 @@ impl StandaloneClient {
                     continue;
                 };
 
-                if connection.is_closed() {
+                if live.connection.is_closed() {
                     log_debug(
                         "StandaloneClient",
                         "connection checker has triggered reconnect",
                     );
-                    reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                    reconnecting_connection
+                        .reconnect_if_current(ReconnectReason::ConnectionDropped, live.generation);
                 }
             }
         });
@@ -1554,20 +1560,23 @@ async fn select_database_on_replicas(
             *index != inner.primary_index && !sync.node_has_applied(*index, generation)
         });
         future::join_all(stale_replicas.map(|(index, node)| async move {
-            let Some(connection) = node.try_get_connection().await else {
+            let Some(live) = node.try_get_live() else {
                 return Err(RedisError::from((
                     redis::ErrorKind::AllConnectionsUnavailable,
                     "replica is reconnecting",
                 )));
             };
-            match connection.send_packed_command(select).await {
+            match live.connection.send_packed_command(select).await {
                 Ok(_) => {
                     sync.mark_node_applied(index, generation);
                     Ok(())
                 }
                 Err(err) => {
                     if err.is_unrecoverable_error() {
-                        node.reconnect(ReconnectReason::ConnectionDropped);
+                        node.reconnect_if_current(
+                            ReconnectReason::ConnectionDropped,
+                            live.generation,
+                        );
                     }
                     Err(err)
                 }

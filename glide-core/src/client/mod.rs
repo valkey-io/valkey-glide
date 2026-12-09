@@ -7842,6 +7842,94 @@ mod tests {
         );
     }
 
+    /// A send that failed on a connection the client already replaced reports a
+    /// reconnect that must leave the replacement alone. Needs the internal API: a
+    /// late report can't be ordered after the replacement from outside. A-B:
+    /// without the generation check, the stale report kills the held `BLPOP`.
+    #[tokio::test]
+    async fn stale_reconnect_does_not_kill_replacement() {
+        use super::reconnecting_connection::{ReconnectReason, ReconnectingConnection};
+        use redis::aio::ConnectionLike;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"BLPOP",
+                received: received.clone(),
+                release: release.clone(),
+            }),
+        ));
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+        let Ok(connection) = ReconnectingConnection::new(
+            &address,
+            redis::RetryStrategy::default(),
+            redis::RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            None,
+            false,
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("connects");
+        };
+
+        let replaced = connection.try_get_live().expect("connected").generation;
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, replaced);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let replacement = loop {
+            if let Some(live) = connection.try_get_live() {
+                break live;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reconnect never installed a replacement"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_ne!(replacement.generation, replaced);
+
+        let in_flight = replacement.clone();
+        let blpop = tokio::spawn(async move {
+            in_flight
+                .connection
+                .send_packed_command(redis::cmd("BLPOP").arg("key").arg(0))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the BLPOP");
+
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, replaced);
+        release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(10), blpop)
+            .await
+            .expect("the BLPOP returns")
+            .expect("the BLPOP task does not panic");
+        assert_eq!(reply, Ok(redis::Value::Okay));
+        assert!(!replacement.connection.is_closed());
+        assert_eq!(
+            connection.try_get_live().map(|live| live.generation),
+            Some(replacement.generation),
+            "the replacement is still installed"
+        );
+    }
+
     /// A permit whose slot was moved onto the command (`attach_slot_to`, the RDMA
     /// transfer path) keeps the slot held by the command after `dispatch`
     /// returns, until the command is dropped, as before the slot moved into the
