@@ -5271,7 +5271,9 @@ mod tests {
 
     #[test]
     fn ft_config_get_has_no_map_conversion() {
-        assert!(expected_type_for_cmd(redis::cmd("FT.CONFIG").arg("GET").arg("*")).is_none());
+        let mut cmd = redis::cmd("FT.CONFIG");
+        cmd.arg("GET").arg("*");
+        assert!(expected_type_for_cmd_name(&cmd, b"FT.CONFIG GET").is_none());
     }
 
     #[test]
