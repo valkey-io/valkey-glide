@@ -132,6 +132,9 @@ class _CredentialProviderCallbackOwner:
         _credential_provider_owners.unregister(self.callback_id, self)
 
 
+_unclosed_monitor_callbacks: list[Any] = []
+
+
 def close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
     """Close the native client of a monitor client dropped without close().
 
@@ -150,7 +153,9 @@ def close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
             daemon=True,
         ).start()
     except RuntimeError:
-        pass  # interpreter shutdown: the process is ending anyway
+        # No thread to close on: the monitor stays open, so its callback
+        # must live for the rest of the process.
+        _unclosed_monitor_callbacks.append(callback)
 
 
 def _close_monitor_client(lib, core_client, _callback) -> None:
