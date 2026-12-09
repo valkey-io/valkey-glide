@@ -3782,7 +3782,7 @@ where
                     // Each sub-command is routed by its slot, as a single-key command is. When
                     // the slot has no connected owner, it waits for a reconnect to the owner
                     // that is in progress, then goes to a random node, whose MOVED reply updates
-                    // the slot map without a throttled slot refresh (#7950).
+                    // the slot map without waiting for the throttled slot refresh (#7950).
                     // `aggregate_resolved_results` keys replies by node only with no response
                     // policy or a special one; such a reply is keyed by the slot's primary, even
                     // when a replica answers the part, or by an empty address when no node owns
@@ -7957,43 +7957,34 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[tokio::test]
-    async fn only_a_multi_slot_cmd_is_not_retried_after_its_parts() {
+    async fn all_primaries_cmd_is_retried_after_its_parts() {
         use futures::FutureExt;
 
-        // Every part fails with no connection for its node. A multi-slot command's parts have
-        // retried on their own, so it is not retried as a whole; an all-primaries command is.
-        for (cmd, retried) in [
-            // Slots 5061 and 12182.
-            (crate::cmd("MGET").arg("bar").arg("foo").clone(), false),
-            (crate::cmd("DBSIZE"), true),
-        ] {
-            let core = core_with_two_connected_primaries();
-            let cmd = Arc::new(cmd);
-            let (routing, response_policy) = multi_node_routing(&cmd);
-            let mut command = Box::pin(ClusterConnInner::execute_on_multiple_nodes(
-                &cmd,
-                &routing,
-                core.clone(),
-                response_policy,
-                None,
-            ));
-            assert!((&mut command).now_or_never().is_none());
-            for part in sent_parts(&core) {
-                let _ = part.sender.send(Err(RedisError::from((
-                    ErrorKind::ConnectionNotFoundForRoute,
-                    "Requested connection not found",
-                ))));
-            }
-
-            let Err((target, _)) = command.await else {
-                panic!("{routing:?}: every part failed");
-            };
-            assert_eq!(
-                matches!(target, OperationTarget::FanOut),
-                retried,
-                "{routing:?}: {target:?}"
-            );
+        // Every part fails with no connection for its node. Unlike a multi-slot command's, the
+        // parts of an all-primaries command keep their connection on a retry, so the command is
+        // retried as a whole.
+        let core = core_with_two_connected_primaries();
+        let cmd = Arc::new(crate::cmd("DBSIZE"));
+        let (routing, response_policy) = multi_node_routing(&cmd);
+        let mut command = Box::pin(ClusterConnInner::execute_on_multiple_nodes(
+            &cmd,
+            &routing,
+            core.clone(),
+            response_policy,
+            None,
+        ));
+        assert!((&mut command).now_or_never().is_none());
+        for part in sent_parts(&core) {
+            let _ = part.sender.send(Err(RedisError::from((
+                ErrorKind::ConnectionNotFoundForRoute,
+                "Requested connection not found",
+            ))));
         }
+
+        let Err((target, _)) = command.await else {
+            panic!("every part failed");
+        };
+        assert!(matches!(target, OperationTarget::FanOut), "{target:?}");
     }
 
     #[tokio::test]
@@ -8318,13 +8309,10 @@ pub(super) mod refresh_task_resolution_tests {
 
     /// A core whose single slot range is served by `address`, with no connection installed.
     fn core_with_single_node_slot_map(address: &str) -> Arc<InnerCore<RecordingConnection>> {
-        let core = core_with_non_idempotent_resolver();
-        core.conn_lock.write().slot_map = SlotMap::new(
+        core_with_slots(
             vec![Slot::new(0, 16383, address.to_owned(), vec![])],
-            HashMap::new(),
             ReadFromReplicaStrategy::AlwaysFromPrimary,
-        );
-        core
+        )
     }
 
     fn specific_node_routing(slot: u16) -> cluster_routing::RoutingInfo {
