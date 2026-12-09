@@ -124,6 +124,16 @@ DEPRECATED_OPTIONS = [
         id="profile-options",
     ),
     pytest.param(
+        lambda: FtProfileOptions.from_query_options("*", FtSearchOptions()),
+        "FtProfileOptions",
+        id="profile-from-query-options",
+    ),
+    pytest.param(
+        lambda: FtProfileOptions.from_query_type("*", QueryType.AGGREGATE),
+        "FtProfileOptions",
+        id="profile-from-query-type",
+    ),
+    pytest.param(
         lambda: FtHybridVsimArm("vec", "$v").is_param_reference(),
         "FtHybridVsimArm.is_param_reference",
         id="is-param-reference",

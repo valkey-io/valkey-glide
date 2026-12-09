@@ -84,19 +84,17 @@ async def create(
 
         # Create with all options in one call:
         # Note: nostopwords/stopwords are mutually exclusive;
-        # withoffsets/nooffsets are mutually exclusive;
         # withsuffixtrie/nosuffixtrie are mutually exclusive.
         >>> await ft.create(glide_client, "product_idx",
         ...     schema=[
-        ...         TextField("title", sortable=True, nostem=True,
-        ...                   withsuffixtrie=True),
-        ...         NumericField("price", sortable=True),
-        ...         TagField("category", sortable=True),
+        ...         TextField("title", nostem=True, withsuffixtrie=True),
+        ...         NumericField("price"),
+        ...         TagField("category"),
         ...     ],
         ...     options=FtCreateOptions(
         ...         data_type=DataType.HASH, prefixes=["product:"],
         ...         score=1.0, language="english", skipinitialscan=True,
-        ...         minstemsize=4, withoffsets=True,
+        ...         minstemsize=4,
         ...         stopwords=["the", "a", "is"], punctuation=".,;!?"))
             'OK'
     """
@@ -528,7 +526,7 @@ async def aggregate(
 
         # Aggregate with all query flags in one call:
         >>> await ft.aggregate(glide_client, "myIndex", "@score:[20 +inf]",
-        ...     FtAggregateOptions(loadAll=True, verbatim=True, inorder=True, slop=1, dialect=2))
+        ...     FtAggregateOptions(loadAll=True, verbatim=True, inorder=True, slop=1))
 
         # Paged with WITHCURSOR:
         >>> rows, cursor_id = await ft.aggregate(glide_client, "myIndex", "*",
