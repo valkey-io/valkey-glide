@@ -3570,7 +3570,19 @@ unsafe fn make_connection_request(
 /// [`ConnectionRequest`](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/protobuf/connection_request.proto)
 /// schema and construct JSON that follows it. See
 /// [ProtoJSON](https://protobuf.dev/programming-guides/json/) for how protobuf field types are
-/// represented in JSON.
+/// represented in JSON. Notable ways the current parser differs from canonical ProtoJSON are:
+/// singular fields reject JSON `null` instead of treating it as unset; supplementary Unicode
+/// characters must be encoded directly as UTF-8 because escaped UTF-16 surrogate pairs such as
+/// `\uD83D\uDE00` are rejected; and integer scalar fields reject fractional and exponent forms.
+/// Integer scalar fields accept plain JSON integer numbers or quoted decimal integer strings, enum
+/// fields accept exact, case-sensitive symbolic names or unquoted integer values, and protobuf
+/// `bytes` fields require Base64 strings.
+///
+/// When `clientSideCache` is configured, `cacheId` must be non-empty and `maxCacheKb` must be
+/// greater than zero. While a cache with the same `cacheId` is live, clients in this process share
+/// its entries and metrics. The first live cache's size, TTL, eviction, and metrics settings win;
+/// later values are ignored. Reuse a `cacheId` only for clients connected to the same deployment
+/// and database with equivalent ACL context.
 ///
 /// # Example
 /// ```json
@@ -3587,8 +3599,6 @@ unsafe fn make_connection_request(
 ///   "protocol": "RESP3"
 /// }
 /// ```
-///
-/// Note: Protobuf `bytes` values must be Base64-encoded.
 ///
 /// # Parameters
 /// * `connection_request_ptr`: A `*const u8` pointing to the UTF-8 ProtoJSON byte buffer. The
@@ -3612,8 +3622,10 @@ unsafe fn make_connection_request(
 /// `connection_error_message` points to a null-terminated C string, and `connection_error_type`
 /// classifies the failure.
 ///
-/// Call [`free_connection_response`] exactly once for every returned response. On success, call
-/// [`close_client`] exactly once on `conn_ptr` after freeing the response.
+/// The response and client handle have separate ownership. Save `conn_ptr`, then call
+/// [`free_connection_response`] exactly once for every returned response. On success, after the
+/// response is freed and the client is no longer needed, call [`close_client`] exactly once on the
+/// saved handle.
 ///
 /// # Safety
 /// * If non-null, `connection_request_ptr` must point to `connection_request_len` readable bytes
@@ -3942,8 +3954,6 @@ mod tests_create_client_from_json_errors {
 /// added here — and it will be removed once the remaining bindings have migrated.
 ///
 /// This is an alternative to [`create_client`] that accepts a connection URI instead of protobuf bytes.
-/// The URI parsing and configuration building happens in Rust, making it easier to add new connection
-/// options without changing FFI signatures across all language bindings.
 ///
 /// # Parameters
 ///
@@ -4087,7 +4097,7 @@ mod tests_create_client_from_json_errors {
 /// * If `pubsub_callback` is non-zero, it must be a valid function pointer that lives while the client is open/active.
 /// * If `credential_provider` is non-null, the [`CredentialProviderCallback`] safety contract applies.
 #[deprecated(
-    since = "2.7.0",
+    since = "2.8.0",
     note = "use create_client_from_json; the URI/JSON-options schema drifts from connection_request.proto (#7157)"
 )]
 #[unsafe(no_mangle)]
