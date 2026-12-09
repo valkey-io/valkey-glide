@@ -8282,10 +8282,7 @@ mod cluster_async {
             handler: _handler,
             ..
         } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")])
-                .retries(1)
-                .min_retry_wait(1)
-                .max_retry_wait(2),
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
             name,
             move |received_cmd: &[u8], _| {
                 let slots_config_vec = vec![
@@ -8314,28 +8311,56 @@ mod cluster_async {
                 for name in ["BLOB.RDMA_GET", "BLOB.RDMA_SET"] {
                     let mut transfer = cmd(name);
                     transfer.arg("foo").arg("1").arg("2").arg("3");
-                    // Alone, or in a batch after a key command for the same slot, which goes to
-                    // a random node.
-                    for in_batch in [false, true] {
-                        let res = if in_batch {
-                            let mut batch = redis::pipe();
-                            batch.cmd("GET").arg("foo").add_command(transfer.clone());
-                            batch.query_async::<_, Value>(&mut connection).await
-                        } else {
-                            connection.req_packed_command(&transfer).await
-                        };
-                        let res_err = res.unwrap_err();
-                        assert_eq!(
-                            res_err.kind(),
-                            ErrorKind::ConnectionNotFoundForRoute,
-                            "{name}: in_batch: {in_batch}: {res_err:?}"
-                        );
-                    }
+                    let res = connection.req_packed_command(&transfer).await;
+                    let res_err = res.unwrap_err();
+                    assert_eq!(
+                        res_err.kind(),
+                        ErrorKind::ConnectionNotFoundForRoute,
+                        "{name}: {res_err:?}"
+                    );
                 }
                 assert_eq!(cloned_req_counter.load(Ordering::Relaxed), 0);
                 Ok::<_, RedisError>(())
             })
             .unwrap();
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node() {
+        // In a batch, a key command for a slot no node owns goes to a random node, and later
+        // commands for the slot follow it. An RDMA transfer for that slot must still fail, as it
+        // does on its own, so nothing of the batch is sent.
+        let name = "test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node";
+        let sent = Arc::new(AtomicU32::new(0));
+        let sent_clone = sent.clone();
+        let mut slots = three_shards();
+        // The keyslot of "foo" is 12182 and it isn't covered by any node.
+        slots.pop();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, slots, false, move |_, _| {
+            sent_clone.fetch_add(1, Ordering::Relaxed);
+            Err(Ok(Value::Nil))
+        });
+
+        for transfer in ["BLOB.RDMA_GET", "BLOB.RDMA_SET"] {
+            let mut batch = redis::pipe();
+            batch.cmd("GET").arg("foo");
+            batch.cmd(transfer).arg("foo").arg("1").arg("2").arg("3");
+            let err = runtime
+                .block_on(batch.query_async::<_, Value>(&mut connection))
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::ConnectionNotFoundForRoute,
+                "{transfer}: {err:?}"
+            );
+        }
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -8704,34 +8729,77 @@ mod cluster_async {
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_do_not_retry_when_receiver_was_dropped() {
+        let name = "test_async_cluster_do_not_retry_when_receiver_was_dropped";
+        let cmd = cmd("FAKE_COMMAND");
+        let packed_cmd = cmd.get_packed_command();
+        let request_counter = Arc::new(AtomicU32::new(0));
+        let cloned_req_counter = request_counter.clone();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(5)
+                .max_retry_wait(2)
+                .min_retry_wait(2),
+            name,
+            move |received_cmd: &[u8], _| {
+                respond_startup(name, received_cmd)?;
+
+                if received_cmd == packed_cmd {
+                    cloned_req_counter.fetch_add(1, Ordering::Relaxed);
+                    return Err(Err((ErrorKind::TryAgain, "seriously, try again").into()));
+                }
+
+                Err(Ok(Value::Okay))
+            },
+        );
+
+        runtime.block_on(async move {
+            let err = cmd
+                .query_async::<_, Value>(&mut connection)
+                .timeout(futures_time::time::Duration::from_millis(1))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+            // we sleep here, to allow the cluster connection time to retry. We expect it won't, but without this
+            // sleep the test will complete before the the runtime gave the connection time to retry, which would've made the
+            // test pass regardless of whether the connection tries retrying or not.
+            sleep(Duration::from_millis(10).into()).await;
+        });
+
+        assert_eq!(request_counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_do_not_retry_multi_node_cmd_parts_when_receiver_was_dropped() {
         // The parts of a multi-slot or all-primaries command are requests of their own, so they
         // must also stop when the caller gives up, and not land a write the caller already saw
-        // time out.
+        // time out. The caller gives up once every part was sent.
         for (name, cmd_name, args, parts) in [
             (
-                "test_async_cluster_do_not_retry_when_receiver_was_dropped",
-                "FAKE_COMMAND",
-                &[][..],
-                1,
-            ),
-            (
-                "test_async_cluster_do_not_retry_all_primaries_cmd_when_receiver_was_dropped",
-                "DBSIZE",
-                &[][..],
-                1,
-            ),
-            (
-                "test_async_cluster_do_not_retry_multi_slot_cmd_when_receiver_was_dropped",
+                "test_async_cluster_do_not_retry_multi_slot_cmd_parts_when_receiver_was_dropped",
                 "MSET",
                 // Slots 12182 and 5061.
                 &["foo", "1", "bar", "2"][..],
                 2,
             ),
+            (
+                "test_async_cluster_do_not_retry_all_primaries_cmd_parts_when_receiver_was_dropped",
+                "DBSIZE",
+                &[][..],
+                1,
+            ),
         ] {
-            let mut cmd = cmd(cmd_name);
-            cmd.arg(args);
-            let request_counter = Arc::new(AtomicU32::new(0));
-            let cloned_req_counter = request_counter.clone();
+            let mut command = cmd(cmd_name);
+            command.arg(args);
+            let sent = Arc::new(AtomicU32::new(0));
+            let sent_clone = sent.clone();
+            let all_sent = Arc::new(tokio::sync::Notify::new());
+            let all_sent_clone = all_sent.clone();
             let MockEnv {
                 runtime,
                 async_connection: mut connection,
@@ -8739,7 +8807,7 @@ mod cluster_async {
             } = MockEnv::with_client_builder(
                 ClusterClient::builder(vec![&*format!("redis://{name}")])
                     .retries(5)
-                    // Far longer than the caller's 1 ms timeout, so a retry can never beat it.
+                    // Shorter than the wait below, so a part that keeps retrying is seen.
                     .max_retry_wait(50)
                     .min_retry_wait(50),
                 name,
@@ -8747,7 +8815,9 @@ mod cluster_async {
                     respond_startup(name, received_cmd)?;
 
                     if contains_slice(received_cmd, cmd_name.as_bytes()) {
-                        cloned_req_counter.fetch_add(1, Ordering::Relaxed);
+                        if sent_clone.fetch_add(1, Ordering::Relaxed) + 1 == parts {
+                            all_sent_clone.notify_one();
+                        }
                         return Err(Err((ErrorKind::TryAgain, "seriously, try again").into()));
                     }
 
@@ -8756,20 +8826,20 @@ mod cluster_async {
             );
 
             runtime.block_on(async move {
-                let err = cmd
-                    .query_async::<_, Value>(&mut connection)
-                    .timeout(futures_time::time::Duration::from_millis(1))
-                    .await
-                    .unwrap_err();
-                assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+                let request = Box::pin(command.query_async::<_, Value>(&mut connection));
+                match futures::future::select(request, Box::pin(all_sent.notified())).await {
+                    futures::future::Either::Left((result, _)) => {
+                        panic!("{name}: the command ended before its parts were sent: {result:?}")
+                    }
+                    // The caller gives up.
+                    futures::future::Either::Right((_, request)) => drop(request),
+                }
 
-                // we sleep here, to allow the cluster connection time to retry. We expect it won't, but without this
-                // sleep the test will complete before the runtime gave the connection time to retry, which would've made the
-                // test pass regardless of whether the connection tries retrying or not.
+                // Give the parts time to retry. We expect they won't.
                 sleep(Duration::from_millis(100).into()).await;
             });
 
-            assert_eq!(request_counter.load(Ordering::Relaxed), parts, "{cmd_name}");
+            assert_eq!(sent.load(Ordering::Relaxed), parts, "{name}");
         }
     }
 
