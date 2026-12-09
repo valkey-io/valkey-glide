@@ -154,17 +154,17 @@ def test_sync_pool_connection_request_lib_name(lib_name, client_info_tag, expect
 
 
 def test_sync_pool_uses_the_sync_client_ffi_instance():
-    """A new ClientPool reuses the sync client's FFI instance instead of parsing the cdef again."""
+    """A new ClientPool uses the same FFI instance as direct sync clients."""
     from glide_sync import client_pool as sync_pool
+    from glide_sync.glide_client import _SYNC_FFI
 
-    fake = _fake_ffi_instance()
-    with mock.patch.object(sync_pool, "_SYNC_FFI", fake):
+    with mock.patch.object(_SYNC_FFI, "_lib", _FakeLib()):
         pool = sync_pool.ClientPool(
             GlideClientConfiguration(addresses=[]),
             sync_pool.PoolConfig(max_size=1, min_idle=0),
         )
-
-    assert pool._lib is fake.lib
+        assert pool._ffi is _SYNC_FFI.ffi
+        assert pool._lib is _SYNC_FFI.lib
 
 
 @pytest.mark.parametrize(

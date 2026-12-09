@@ -635,7 +635,7 @@ class TestPoolPubsubRejection:
         """Custom providers are direct-client-only in this release."""
         import glide_sync.client_pool as pool_module
 
-        monkeypatch.setattr(pool_module, "_GlideFFI", None)
+        monkeypatch.setattr(pool_module, "_SYNC_FFI", None)
         config = GlideClientConfiguration(
             addresses=[NodeAddress()],
             credentials=ServerCredentials(
