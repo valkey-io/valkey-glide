@@ -44,6 +44,8 @@ use crate::iam_token_callback::{JavaIamTokenCallback, make_iam_provider_callback
 
 /// With the `mimalloc` feature, every Rust allocation of the library uses mimalloc: allocations come from
 /// thread-local free lists, and a block freed on another thread takes no arena lock.
+/// mimalloc is built with the local-dynamic TLS model (`local_dynamic_tls` in Cargo.toml): the JVM loads this
+/// library with `System.load` after startup, and the default initial-exec model can fail to load there.
 /// MIRI cannot run mimalloc's C code, so the feature is ignored there.
 #[cfg(all(feature = "mimalloc", not(miri)))]
 #[global_allocator]
