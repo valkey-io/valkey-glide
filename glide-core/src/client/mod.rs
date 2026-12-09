@@ -2296,19 +2296,18 @@ impl Client {
             .unwrap_or(true)
     }
 
-    /// Returns the cached value for `GET key` when dispatching it would only read the cache,
-    /// or `None` to send the command as usual (which counts the miss and fills the cache).
-    /// A returned hit takes no in-flight slot, so it is served even when the limit is reached.
+    /// Returns the cached value for `GET key`, or `None` to send the command as usual (which
+    /// counts the miss and fills the cache). A hit uses no connection, so it is served whatever
+    /// the in-flight limit, the circuit breaker or the connection state.
     /// Declines while compression is on (the cache holds compressed bytes), while the client
-    /// is lazy, pooled or discarded, while a raw MULTI is open, and while the circuit breaker
-    /// is unhealthy. Call [`Self::record_cache_hit`] once the value is served.
+    /// is lazy, pooled or discarded, and while a raw MULTI is open.
+    /// Call [`Self::record_cache_hit`] once the value is served.
     pub fn peek_cached_string(&self, key: &[u8]) -> Option<bytes::Bytes> {
         let cache = self.client_side_cache.as_ref()?;
         if self.is_compression_enabled()
             || self.is_pool_managed.load(Ordering::Acquire)
             || self.pool_discarded.load(Ordering::Acquire)
             || self.multi_active.load(Ordering::Acquire)
-            || !self.is_circuit_breaker_healthy()
             || self.is_lazy()
         {
             return None;

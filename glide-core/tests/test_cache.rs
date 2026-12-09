@@ -2015,8 +2015,8 @@ pub(crate) mod test_cache {
         });
     }
     // ---- Client::peek_cached_string: the cache lookup a binding makes on the caller's
-    // thread. It must answer only where dispatching `GET key` would also just read the
-    // cache, so each state that dispatch handles differently gets a test here. ----
+    // thread. Each state in which it declines gets a test here, and so does each
+    // connection state in which it still answers. ----
 
     fn peek_cache(cache_id: &str) -> ClientSideCache {
         ClientSideCache {
@@ -2237,7 +2237,7 @@ pub(crate) mod test_cache {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_peek_cached_string_declines_while_breaker_open() {
+    fn test_peek_cached_string_serves_while_breaker_open() {
         block_on_all(async {
             let key = unique("peek_breaker");
             // Its own server: CLIENT PAUSE below would stall every client of a shared one.
@@ -2290,11 +2290,55 @@ pub(crate) mod test_cache {
                 "the timeout trips the breaker"
             );
             assert_eq!(
-                client.peek_cached_string(key.as_bytes()),
-                None,
-                "an open breaker rejects every command"
+                client.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "a hit uses no connection"
             );
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_serves_while_disconnected() {
+        block_on_all(async {
+            let key = unique("peek_disconnected");
+            // Its own server: the test stops it.
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: false,
+                    request_timeout: Some(300),
+                    client_side_cache: Some(peek_cache(&unique("peek_disconnected_cache"))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            set_and_fill(client, &key, "v").await;
+
+            let BackingServer::Standalone(Some(server)) = &mut test_basics.server else {
+                unreachable!("standalone test with its own server");
+            };
+            server.stop();
+            // Once the client sees the drop, dispatch waits for a reconnect and times out.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client
+                    .send_command(redis::cmd("GET").arg(&key), None)
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("dispatch fails once the server is gone");
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "a hit uses no connection"
+            );
         });
     }
     #[rstest]
