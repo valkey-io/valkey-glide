@@ -3957,7 +3957,6 @@ mod cluster_async {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::AllConnectionsUnavailable, "{err:?}");
-            let scans_sent = scans.load(Ordering::SeqCst);
             tokio::time::timeout(Duration::from_secs(10), async {
                 while connects.load(Ordering::SeqCst) == connects_before {
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -3965,7 +3964,8 @@ mod cluster_async {
             })
             .await
             .expect("the client did not reconnect");
-            assert_eq!(scans.load(Ordering::SeqCst), scans_sent);
+            // The scan's first try and its one retry.
+            assert_eq!(scans.load(Ordering::SeqCst), 2);
         });
     }
 
@@ -8400,7 +8400,7 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = env_with_slots(name, slots, false, move |_, _| {
+        } = env_with_slots(name, slots, false, false, move |_, _| {
             sent_clone.fetch_add(1, Ordering::Relaxed);
             Err(Ok(Value::Nil))
         });
@@ -8490,32 +8490,34 @@ mod cluster_async {
             .into()
     }
 
-    /// A client that retries once with a 1 ms wait between tries. When `refuse_6380` is set, 6380
-    /// refuses every command, so the client never gets a connection to it. The startup commands
-    /// get `slots`, and every other command goes to `handler`.
+    /// A client that retries once with a 1 ms wait between tries, and reads from replicas when
+    /// `read_from_replicas` is set. When `refuse_6380` is set, 6380 refuses every command, so the
+    /// client never gets a connection to it. The startup commands get `slots`, and every other
+    /// command goes to `handler`.
     fn env_with_slots(
         name: &'static str,
         slots: Vec<MockSlotRange>,
         refuse_6380: bool,
+        read_from_replicas: bool,
         handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
     ) -> MockEnv {
-        MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")])
-                .retries(1)
-                .min_retry_wait(1)
-                .max_retry_wait(2),
-            name,
-            move |received_cmd: &[u8], port| {
-                if refuse_6380 && port == 6380 {
-                    return Err(Err(std::io::Error::from(
-                        std::io::ErrorKind::ConnectionRefused,
-                    )
-                    .into()));
-                }
-                respond_startup_with_config(name, received_cmd, Some(slots.clone()), false)?;
-                handler(received_cmd, port)
-            },
-        )
+        let mut builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(1)
+            .min_retry_wait(1)
+            .max_retry_wait(2);
+        if read_from_replicas {
+            builder = builder.read_from_replicas();
+        }
+        MockEnv::with_client_builder(builder, name, move |received_cmd: &[u8], port| {
+            if refuse_6380 && port == 6380 {
+                return Err(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                )
+                .into()));
+            }
+            respond_startup_with_config(name, received_cmd, Some(slots.clone()), false)?;
+            handler(received_cmd, port)
+        })
     }
 
     #[test]
@@ -8546,20 +8548,26 @@ mod cluster_async {
                 async_connection: mut connection,
                 handler: _handler,
                 ..
-            } = env_with_slots(name, slots, true, move |received_cmd: &[u8], port| {
-                if port == 6379 && contains_slice(received_cmd, b"key1") {
-                    return Err(parse_redis_value(
-                        format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
-                    ));
-                }
-                // Each key's value is its name.
-                Err(Ok(Value::Array(
-                    keys.iter()
-                        .filter(|key| contains_slice(received_cmd, key.as_bytes()))
-                        .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
-                        .collect(),
-                )))
-            });
+            } = env_with_slots(
+                name,
+                slots,
+                true,
+                false,
+                move |received_cmd: &[u8], port| {
+                    if port == 6379 && contains_slice(received_cmd, b"key1") {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                        ));
+                    }
+                    // Each key's value is its name.
+                    Err(Ok(Value::Array(
+                        keys.iter()
+                            .filter(|key| contains_slice(received_cmd, key.as_bytes()))
+                            .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
+                            .collect(),
+                    )))
+                },
+            );
             let mut mget = cmd("MGET");
             mget.arg(&keys[..]);
 
@@ -8608,6 +8616,7 @@ mod cluster_async {
                 name,
                 three_shards(),
                 true,
+                false,
                 move |received_cmd: &[u8], port| {
                     if port == 6379 && contains_slice(received_cmd, b"key1") {
                         return Err(parse_redis_value(
@@ -8702,6 +8711,7 @@ mod cluster_async {
                 name,
                 three_shards(),
                 owner_down,
+                false,
                 move |received_cmd: &[u8], _| {
                     if contains_slice(received_cmd, b"key1") {
                         let attempt = attempts_clone.fetch_add(1, Ordering::Relaxed);
@@ -8786,30 +8796,17 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")])
-                .read_from_replicas()
-                .retries(1)
-                .min_retry_wait(1)
-                .max_retry_wait(2),
+        } = env_with_slots(
             name,
-            move |received_cmd: &[u8], port| {
-                // The primary.
-                if port == 6380 {
-                    return Err(Err(std::io::Error::from(
-                        std::io::ErrorKind::ConnectionRefused,
-                    )
-                    .into()));
-                }
-                respond_startup_with_replica_using_config(
-                    name,
-                    received_cmd,
-                    Some(vec![MockSlotRange {
-                        primary_port: 6380,
-                        replica_ports: vec![6379],
-                        slot_range: (0..16383),
-                    }]),
-                )?;
+            // 6380 is the primary.
+            vec![MockSlotRange {
+                primary_port: 6380,
+                replica_ports: vec![6379],
+                slot_range: (0..16383),
+            }],
+            true,
+            true,
+            move |received_cmd: &[u8], _| {
                 let args: Vec<Vec<u8>> =
                     from_owned_redis_value(parse_redis_value(received_cmd).unwrap()).unwrap();
                 let mut values = values.lock().unwrap();
