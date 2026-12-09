@@ -392,7 +392,7 @@ pub async fn execute_scope_command(
 
 /// The read-only gate of a read-only standalone parent, applied to a scope.
 ///
-/// The transaction commands carry no data, so they pass, and each command queued
+/// The transaction commands write nothing themselves, so they pass, and each command queued
 /// between MULTI and EXEC is gated on its own. They cannot join `is_readonly_cmd`
 /// instead: that list also routes commands to replicas, and a read-only EXEC would
 /// send transactions there.
@@ -423,8 +423,10 @@ async fn reject_write_in_read_only_scope(
             last_auth_generation,
             ..
         } = conn;
-        // The reply is the refusal. With no reply the GET is still ahead of any EXEC
-        // on this connection, so the server flags the transaction before it runs EXEC.
+        // The reply is the refusal. A GET the connection has written stays ahead of any
+        // EXEC, so even unanswered it flags the transaction first; one still unwritten
+        // when its request times out is dropped, and EXEC then commits the queue.
+        // Re-AUTH is deferred: inside the MULTI the server would only queue it.
         let _ = client
             .send_command_on_connection(&redis::cmd("GET"), connection, last_auth_generation, true)
             .await;
