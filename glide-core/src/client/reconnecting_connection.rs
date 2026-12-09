@@ -531,7 +531,7 @@ impl ReconnectingConnection {
             }
             if self.is_dropped() {
                 return Err(RedisError::from((
-                    redis::ErrorKind::ClientError,
+                    redis::ErrorKind::ClientClosed,
                     "Client was closed while waiting for a connection",
                 )));
             }
@@ -626,10 +626,20 @@ impl ReconnectingConnection {
                 if let Ok(connection) =
                     get_multiplexed_connection(&client, &connection_options).await
                 {
+                    // `notify_waiters` stores no permit: register before the
+                    // dropped check, so a kill during the dial or probe is seen.
+                    let killed = conn.backend.kill_notify.notified();
+                    tokio::pin!(killed);
+                    killed.as_mut().enable();
+                    if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
+                        connection.kill();
+                        conn.backend.connection_available_signal.set();
+                        return;
+                    }
                     let ping = redis::cmd("PING");
                     let probe = tokio::select! {
                         biased;
-                        _ = conn.backend.kill_notify.notified() => None,
+                        _ = &mut killed => None,
                         result = connection.send_packed_command(&ping) => Some(result),
                     };
                     match probe {

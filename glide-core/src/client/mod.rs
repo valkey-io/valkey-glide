@@ -4357,7 +4357,7 @@ impl Client {
             // Outside a runtime (e.g. a binding thread destroying the pool while
             // holding its lock): wait for the wrapper lock on another thread so
             // disposal never blocks the caller.
-            std::thread::spawn(move || {
+            let _ = std::thread::Builder::new().spawn(move || {
                 futures::executor::block_on(async {
                     std::mem::replace(&mut *internal_client.write().await, closed()).kill();
                 });

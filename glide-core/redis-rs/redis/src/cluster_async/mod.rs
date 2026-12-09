@@ -635,8 +635,9 @@ where
     }
 
     /// Closes every node's connections now, without waiting for replies in flight, so the
-    /// server drops a command blocked on any of them. Requests then fail with
-    /// [`ErrorKind::ClientClosed`] and no reconnect or slot refresh installs a connection.
+    /// server drops a command blocked on any of them. A request already sent fails with
+    /// [`ErrorKind::FatalReceiveError`]; later ones fail with [`ErrorKind::ClientClosed`].
+    /// No reconnect or slot refresh installs a connection.
     /// The client must not be used afterwards. Never waits for the slot map's lock: while it
     /// is contended, the kill finishes on another thread.
     pub fn kill(&self) {
@@ -650,7 +651,7 @@ where
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             drop(runtime.spawn_blocking(kill));
         } else {
-            std::thread::spawn(kill);
+            let _ = std::thread::Builder::new().spawn(kill);
         }
     }
 
@@ -749,17 +750,29 @@ impl<C: Connect + Clone + Send + 'static> Connections<C> {
         if let Some(refresh) = self.background_refresh.take() {
             refresh.abort();
         }
+        // A health-check refresh holds its node outside the map; aborting the task
+        // drops it, but a request in flight keeps the socket open.
+        for task in self.refresh_conn_state.refresh_address_in_progress.values() {
+            if let Some(kill) = &task.held_conn_kill {
+                kill();
+            }
+        }
         // Not `clear_refresh_state()`, which logs: the caller may hold the pool's lock.
         self.refresh_conn_state.refresh_address_in_progress.clear();
         for node in self.connection_map().iter() {
-            for details in
-                std::iter::once(&node.user_connection).chain(node.management_connection.as_ref())
-            {
-                // Not `peek()`: it is `None` for an entry never polled, whose socket is open.
-                if let Some(connection) = details.conn.clone().now_or_never() {
-                    connection.kill();
-                }
-            }
+            kill_node(&node);
+        }
+    }
+}
+
+fn kill_node<C: Connect + Clone + Send + 'static>(
+    node: &connections_container::ClusterNode<ConnectionFuture<C>>,
+) {
+    for details in std::iter::once(&node.user_connection).chain(node.management_connection.as_ref())
+    {
+        // Not `peek()`: it is `None` for an entry never polled, whose socket is open.
+        if let Some(connection) = details.conn.clone().now_or_never() {
+            connection.kill();
         }
     }
 }
@@ -2709,6 +2722,7 @@ where
                 node_option = None;
             }
             let may_keep_existing_conn = node_option.is_some();
+            let held_node = node_option.clone();
 
             let notifier = RefreshTaskNotifier::new();
             notifiers.push(notifier.get_notifier().notified_owned());
@@ -2852,8 +2866,11 @@ where
             });
 
             // Keep the task handle and notifier into the RefreshState of this address
-            let refresh_task_state =
+            let mut refresh_task_state =
                 RefreshTaskState::new(handle, notifier, task_identity, may_keep_existing_conn);
+            if let Some(node) = held_node {
+                refresh_task_state.held_conn_kill = Some(Box::new(move || kill_node(&node)));
+            }
 
             conn_lock
                 .refresh_conn_state
@@ -7181,8 +7198,15 @@ pub(super) mod refresh_task_resolution_tests {
         }
     }
 
+    static KILLED_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
     impl Connect for RecordingConnection {
-        fn kill(&self) {}
+        fn kill(&self) {
+            KILLED_PORTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.port);
+        }
 
         fn connect<'a, T>(
             info: T,
@@ -8887,6 +8911,35 @@ pub(super) mod refresh_task_resolution_tests {
                 .is_none(),
             "the container is unchanged"
         );
+    }
+
+    /// The kill reaches a node a health-check refresh took out of the map. A-B:
+    /// without the kill of each task's held connection, the node isn't killed.
+    #[tokio::test]
+    async fn kill_reaches_node_held_by_health_check_refresh() {
+        let address = "127.0.0.1:7100";
+        let core = core_with_node(address, RecordingConnection { port: 7100 }, Vec::new());
+        // The single-threaded runtime doesn't run the task before the kill.
+        ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.to_owned())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::HealthCheck,
+        )
+        .await;
+        assert!(
+            core.conn_lock
+                .read()
+                .connection_for_address(address)
+                .is_none(),
+            "the refresh task holds the node"
+        );
+
+        core.conn_lock.write().kill();
+        assert!(KILLED_PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&7100));
     }
 
     /// Recovery work started before the kill installs nothing: a reconnect to the

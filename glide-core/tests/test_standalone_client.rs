@@ -220,13 +220,17 @@ mod standalone_client_tests {
                 .await
                 .expect("the waiting send fails promptly after kill()")
                 .expect("waiter task panicked");
-            assert!(result.is_err(), "expected an error, got {result:?}");
+            assert_eq!(
+                result.map_err(|err| err.kind()),
+                Err(redis::ErrorKind::ClientClosed)
+            );
         });
     }
 
-    /// A reconnect whose dial completes after the kill installs nothing, so no send
-    /// reaches the new socket. A-B: without the dropped check before the install,
-    /// the send after the kill succeeds on the new connection.
+    /// A reconnect whose dial completes after the kill installs nothing and sends no
+    /// probe, so nothing reaches the new socket. A-B: without the dropped check before
+    /// the install, the send after the kill succeeds on the new connection; without the
+    /// one before the probe, the server sees its PING.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -293,9 +297,33 @@ mod standalone_client_tests {
                     .expect("the reconnect's dial");
 
             client.kill();
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: server.get_client_addr(),
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            let _: () = redis::cmd("CONFIG")
+                .arg("RESETSTAT")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
             release.notify_one();
-            // The fixed client closes the new connection once its probe returns.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), second_done).await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), second_done)
+                .await
+                .expect("the candidate connection closes")
+                .expect("the proxy reports the close");
+            let stats: String = redis::cmd("INFO")
+                .arg("commandstats")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            assert!(
+                !stats.contains("cmdstat_ping"),
+                "the killed reconnect sent its probe: {stats}"
+            );
 
             let result = client.send_command(&ping).await;
             assert!(
