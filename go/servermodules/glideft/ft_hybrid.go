@@ -24,8 +24,9 @@ const ftHybridCommand = "FT.HYBRID"
 //	vsimArm   - The vector similarity search arm. See [options.FtHybridVsimArm].
 //	opts      - Optional arguments for the FT.HYBRID command, covering COMBINE, LOAD,
 //	            FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, TIMEOUT and PARAMS.
-//	            opts must set Params with an entry matching vsimArm.VectorParam, such as "$q" with
-//	            the query vector. Passing nil leaves that reference unresolved.
+//	            opts.Params must hold the query vector under the name vsimArm.VectorParam refers to,
+//	            without the leading "$": Key "q" for VectorParam "$q". With nil opts that
+//	            reference is unresolved.
 //
 // Return value:
 //
