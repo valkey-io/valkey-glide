@@ -132,6 +132,31 @@ class _CredentialProviderCallbackOwner:
         _credential_provider_owners.unregister(self.callback_id, self)
 
 
+def close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
+    """Close the native client of a monitor client dropped without close().
+
+    The core calls ``callback`` until the native close returns, so the close
+    holds a reference to it until then. Closing waits for the monitor task, and
+    a garbage collection inside a monitor callback runs this finalizer on that
+    task's thread, so the close runs on a new thread.
+    """
+    if create_pid != os.getpid():
+        return
+    try:
+        threading.Thread(
+            target=_close_monitor_client,
+            args=(lib, core_client, callback),
+            name="glide-monitor-cleanup",
+            daemon=True,
+        ).start()
+    except RuntimeError:
+        pass  # interpreter shutdown: the process is ending anyway
+
+
+def _close_monitor_client(lib, core_client, _callback) -> None:
+    lib.close_monitor_client(core_client)
+
+
 ENCODING = "utf-8"
 
 

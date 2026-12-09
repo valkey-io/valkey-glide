@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import gc
 import time
 from typing import List, Optional
 
@@ -90,6 +91,35 @@ class TestMonitorSync:
                 observer.close()
         finally:
             monitor.close()
+
+    @pytest.mark.skip_if_version_below("7.2.0")
+    def test_monitor_dropped_without_close_is_closed(self, request) -> None:
+        """The collector may free a monitor dropped without close(); its
+        connection must be closed so the core stops calling its callback."""
+        config = create_sync_client_config(
+            request, cluster_mode=False, lib_name="dropped-sync-monitor"
+        )
+        assert isinstance(config, GlideClientConfiguration)
+        monitor = MonitorClient.create(config)
+        monitor.cycle = monitor  # type: ignore[attr-defined]  # only gc frees it
+        del monitor
+        gc.collect()
+        observer = create_sync_client(request, cluster_mode=False)
+        try:
+
+            def _monitor_is_gone() -> bool:
+                client_list = observer.custom_command(["CLIENT", "LIST"])
+                assert isinstance(client_list, bytes)
+                return not _client_list_contains_monitor(
+                    client_list, "dropped-sync-monitor"
+                )
+
+            sync_wait_for(
+                _monitor_is_gone,
+                "A monitor client dropped without close() kept its connection",
+            )
+        finally:
+            observer.close()
 
     @pytest.mark.parametrize("cluster_mode", [False])
     def test_monitor_queue(self, request, cluster_mode):
