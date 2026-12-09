@@ -458,7 +458,12 @@ impl ClusterClientBuilder {
     /// If `ClientTlsConfig` ( cert+key pair ) is not provided, then client-side authentication is not enabled.
     /// If `root_cert` is not provided, then system root certificates are used instead.
     pub fn certs(mut self, certificates: TlsCertificates) -> ClusterClientBuilder {
-        self.builder_params.tls = Some(TlsMode::Secure);
+        // Keep an explicitly selected insecure TLS mode. Certificate material
+        // configures client authentication and roots, but must not silently
+        // re-enable server certificate verification.
+        if !matches!(&self.builder_params.tls, Some(TlsMode::Insecure)) {
+            self.builder_params.tls = Some(TlsMode::Secure);
+        }
         self.builder_params.certs = Some(certificates);
         self
     }
@@ -939,6 +944,38 @@ mod tests {
             .build()
             .expect("pre-validated tls_params must bypass re-parsing the raw certs bytes");
         assert!(client.cluster_params.tls_params.is_some());
+    }
+
+    #[test]
+    fn certs_preserve_explicit_insecure_tls_mode() {
+        let certificates = TlsCertificates {
+            client_tls: None,
+            root_cert: None,
+        };
+
+        let builder = ClusterClientBuilder::new(get_connection_data())
+            .tls(crate::cluster::TlsMode::Insecure)
+            .certs(certificates);
+
+        assert!(matches!(
+            builder.builder_params.tls,
+            Some(crate::cluster::TlsMode::Insecure)
+        ));
+    }
+
+    #[test]
+    fn certs_enable_tls_when_mode_is_not_explicit() {
+        let certificates = TlsCertificates {
+            client_tls: None,
+            root_cert: None,
+        };
+
+        let builder = ClusterClientBuilder::new(get_connection_data()).certs(certificates);
+
+        assert!(matches!(
+            builder.builder_params.tls,
+            Some(crate::cluster::TlsMode::Secure)
+        ));
     }
 
     #[test]
