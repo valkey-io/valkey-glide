@@ -151,7 +151,7 @@ def _close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
     try:
         warnings.warn(
             "MonitorClient was garbage-collected without being closed; closing "
-            "its connection. Close it, or use it in a with block.",
+            "its connection. Close it, or use it as a context manager.",
             ResourceWarning,
             stacklevel=2,
         )
