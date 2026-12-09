@@ -2611,7 +2611,7 @@ mod standalone_client_tests {
     /// would be retrying.
     #[rstest]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn failed_client_creation_leaves_no_orphaned_connect_task() {
+    fn test_failed_client_creation_leaves_no_orphaned_connect_task() {
         block_on_all(async move {
             // Bind the listener up front and let the port come from it: a TCP
             // connect then succeeds while no server speaks RESP, so creation
@@ -2662,29 +2662,31 @@ mod standalone_client_tests {
 
             // All owners of the failed node's connection are gone by now: an
             // orphaned reconnect task would connect to this listener on every
-            // retry, a fixed one exits at its next ownership check. Wait for the
-            // connections to go quiet rather than for a fixed grace period: one
+            // retry, a fixed one exits at its next ownership check. Count empty
+            // polls rather than measure a quiet window by wall clock: one
             // in-flight attempt may still land, but an orphan keeps redialling,
-            // so the stream of connections never goes quiet.
-            let start = std::time::Instant::now();
-            let quiet = std::time::Duration::from_millis(500);
+            // so the empty-poll streak never reaches the threshold. A stalled
+            // process cannot end the loop early either.
+            const QUIET_POLLS: usize = 50;
             let total = std::time::Duration::from_secs(3);
-            let mut last_accept = start;
-            while start.elapsed() < total && last_accept.elapsed() < quiet {
+            let start = std::time::Instant::now();
+            let mut empty_polls = 0;
+            while start.elapsed() < total && empty_polls < QUIET_POLLS {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        last_accept = std::time::Instant::now();
+                        empty_polls = 0;
                         drop(stream); // close it, so a redialling loop reconnects
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        empty_polls += 1;
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                     Err(err) => panic!("accept failed: {err}"),
                 }
             }
 
-            assert!(
-                last_accept.elapsed() >= quiet,
+            assert_eq!(
+                empty_polls, QUIET_POLLS,
                 "an orphaned connect task is still redialling after the failed \
                  creation dropped its connection"
             );
