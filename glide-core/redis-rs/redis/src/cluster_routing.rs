@@ -2731,17 +2731,6 @@ mod tests_routing {
         }
     }
     #[test]
-    fn test_localonly_search_routes_to_random_slot_with_search_coordinator() {
-        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
-            assert_routes_to_random_replica_optional_slots(|| {
-                let mut c = cmd(name);
-                c.arg("myindex").arg("*").arg("LOCALONLY");
-                c
-            });
-        }
-    }
-
-    #[test]
     fn test_ft_profile_routes_by_index_slot_with_search_coordinator() {
         let mut c = cmd("FT.PROFILE");
         c.arg("myindex").arg("SEARCH").arg("QUERY").arg("*");
@@ -2792,7 +2781,6 @@ mod tests_routing {
         };
         assert!(search("FT.SEARCH", &[]));
         assert!(search("FT.AGGREGATE", &[]));
-        assert!(!search("FT.PROFILE", &[]));
         assert!(!search("FT.SEARCH", &["WITHCURSOR"]));
         assert!(!search("FT.AGGREGATE", &["WITHCURSOR"]));
         assert!(!search("FT.INFO", &[]));

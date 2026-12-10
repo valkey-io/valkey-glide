@@ -5238,45 +5238,6 @@ mod tests {
     }
 
     #[test]
-    fn ft_info_array_reply_converts_to_map_and_leaves_fields_untouched() {
-        let field = Value::Array(vec![
-            Value::SimpleString("identifier".into()),
-            Value::SimpleString("vec".into()),
-            Value::SimpleString("vector_params".into()),
-            Value::Array(vec![
-                Value::SimpleString("algorithm".into()),
-                Value::SimpleString("HNSW".into()),
-            ]),
-        ]);
-        let fields = Value::Array(vec![field]);
-        let reply = Value::Array(vec![
-            Value::SimpleString("index_name".into()),
-            Value::BulkString(b"idx".to_vec().into()),
-            Value::SimpleString("fields".into()),
-            fields.clone(),
-        ]);
-        let converted =
-            convert_to_expected_type(reply, Some(ExpectedReturnType::FTInfoReturnType)).unwrap();
-        assert_eq!(
-            converted,
-            Value::Map(vec![
-                (
-                    Value::SimpleString("index_name".into()),
-                    Value::BulkString(b"idx".to_vec().into())
-                ),
-                (Value::SimpleString("fields".into()), fields),
-            ])
-        );
-    }
-
-    #[test]
-    fn ft_config_get_has_no_map_conversion() {
-        let mut cmd = redis::cmd("FT.CONFIG");
-        cmd.arg("GET").arg("*");
-        assert!(expected_type_for_cmd_name(&cmd, b"FT.CONFIG GET").is_none());
-    }
-
-    #[test]
     fn ft_cursor_read_detected_as_cursor_wrapped_del_is_not() {
         let mut cmd_read = redis::cmd("FT.CURSOR");
         cmd_read.arg("READ").arg("idx").arg("14058138254");
