@@ -46,9 +46,9 @@ public class FTCreateOptions {
     /**
      * If set, stores term offsets for document fields. Mutually exclusive with {@code noOffsets}.
      *
-     * <p>TODO #8014: Remove WITHOFFSETS in the next major release.
+     * <p>TODO #8014: Remove WITHOFFSETS.
      *
-     * @deprecated WITHOFFSETS is deprecated and will be removed in the next major release.
+     * @deprecated WITHOFFSETS is deprecated.
      */
     @Deprecated @Builder.Default private final boolean withOffsets = false;
 
@@ -223,11 +223,10 @@ public class FTCreateOptions {
         /**
          * Create a {@code NUMERIC} field.
          *
-         * <p>TODO #8014: Remove SORTABLE in the next major release.
+         * <p>TODO #8014: Remove SORTABLE.
          *
          * @param sortable If set, the field value can be used for sorting.
-         * @deprecated SORTABLE is deprecated and will be removed in the next major release. Use {@link
-         *     #NumericField()}.
+         * @deprecated SORTABLE is deprecated. Use {@link #NumericField()}.
          */
         @Deprecated
         public NumericField(boolean sortable) {
@@ -265,7 +264,7 @@ public class FTCreateOptions {
         /**
          * Create a {@code TEXT} field.
          *
-         * <p>TODO #8014: Remove WEIGHT and SORTABLE in the next major release.
+         * <p>TODO #8014: Remove WEIGHT and SORTABLE.
          *
          * @param noStem If set, disables stemming when indexing the field.
          * @param weight Declares the importance of this field when calculating result accuracy. Default
@@ -275,8 +274,8 @@ public class FTCreateOptions {
          * @param noSuffixTrie If set, disables the suffix trie for the field. Mutually exclusive with
          *     {@code withSuffixTrie}.
          * @param sortable If set, the field value can be used for sorting.
-         * @deprecated WEIGHT and SORTABLE are deprecated and will be removed in the next major release.
-         *     Use {@link #TextField(boolean, boolean, boolean)}.
+         * @deprecated WEIGHT and SORTABLE are deprecated. Use {@link #TextField(boolean, boolean,
+         *     boolean)}.
          */
         @Deprecated
         public TextField(
@@ -394,12 +393,11 @@ public class FTCreateOptions {
         /**
          * Create a <code>TAG</code> field.
          *
-         * <p>TODO #8014: Remove SORTABLE in the next major release.
+         * <p>TODO #8014: Remove SORTABLE.
          *
          * @param caseSensitive Preserve the original letter cases of tags.
          * @param sortable If set, the field value can be used for sorting.
-         * @deprecated SORTABLE is deprecated and will be removed in the next major release. Use {@link
-         *     #TagField(boolean)}.
+         * @deprecated SORTABLE is deprecated. Use {@link #TagField(boolean)}.
          */
         @Deprecated
         public TagField(boolean caseSensitive, boolean sortable) {
@@ -411,14 +409,13 @@ public class FTCreateOptions {
         /**
          * Create a <code>TAG</code> field.
          *
-         * <p>TODO #8014: Remove SORTABLE in the next major release.
+         * <p>TODO #8014: Remove SORTABLE.
          *
          * @param separator Specify how text in the attribute is split into individual tags. Must be a
          *     single character.
          * @param caseSensitive Preserve the original letter cases of tags.
          * @param sortable If set, the field value can be used for sorting.
-         * @deprecated SORTABLE is deprecated and will be removed in the next major release. Use {@link
-         *     #TagField(char, boolean)}.
+         * @deprecated SORTABLE is deprecated. Use {@link #TagField(char, boolean)}.
          */
         @Deprecated
         public TagField(char separator, boolean caseSensitive, boolean sortable) {

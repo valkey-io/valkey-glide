@@ -44,9 +44,9 @@ public class FTSearchOptions {
     /**
      * Query dialect version. Only dialect 2 is currently supported.
      *
-     * <p>TODO #8014: Remove DIALECT in the next major release.
+     * <p>TODO #8014: Remove DIALECT.
      *
-     * @deprecated DIALECT is deprecated and will be removed in the next major release.
+     * @deprecated DIALECT is deprecated.
      */
     @Deprecated private final Integer dialect;
 
@@ -282,10 +282,10 @@ public class FTSearchOptions {
         /**
          * Set the query dialect version.
          *
-         * <p>TODO #8014: Remove DIALECT in the next major release.
+         * <p>TODO #8014: Remove DIALECT.
          *
          * @param dialect The dialect version (currently, only dialect 2 is supported in valkey-search).
-         * @deprecated DIALECT is deprecated and will be removed in the next major release.
+         * @deprecated DIALECT is deprecated.
          */
         @Deprecated
         public FTSearchOptionsBuilder dialect(int dialect) {

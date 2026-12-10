@@ -1024,7 +1024,7 @@ public class FT {
     /**
      * Runs a search or aggregation query and collects performance profiling information.
      *
-     * <p>TODO #8014: Remove FT.PROFILE in the next major release.
+     * <p>TODO #8014: Remove FT.PROFILE.
      *
      * @param client The client to execute the command.
      * @param indexName The index name.
@@ -1042,7 +1042,7 @@ public class FT {
      * // result[1] contains profiling data as a `Map<GlideString, Long>`
      * }</pre>
      *
-     * @deprecated FT.PROFILE is deprecated and will be removed in the next major release.
+     * @deprecated FT.PROFILE is deprecated.
      */
     @Deprecated
     public static CompletableFuture<Object[]> profile(
@@ -1053,7 +1053,7 @@ public class FT {
     /**
      * Runs a search or aggregation query and collects performance profiling information.
      *
-     * <p>TODO #8014: Remove FT.PROFILE in the next major release.
+     * <p>TODO #8014: Remove FT.PROFILE.
      *
      * @param client The client to execute the command.
      * @param indexName The index name.
@@ -1068,7 +1068,7 @@ public class FT {
      * // result[1] contains profiling data as a `Map<GlideString, Long>`
      * }</pre>
      *
-     * @deprecated FT.PROFILE is deprecated and will be removed in the next major release.
+     * @deprecated FT.PROFILE is deprecated.
      */
     @Deprecated
     public static CompletableFuture<Object[]> profile(
@@ -1222,7 +1222,7 @@ public class FT {
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is
      * required.
      *
-     * <p>TODO #8014: Remove FT.ALIASADD in the next major release.
+     * <p>TODO #8014: Remove FT.ALIASADD.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias to be added to an index.
@@ -1233,7 +1233,7 @@ public class FT {
      * FT.aliasadd(client, "myalias", "myindex").get(); // "OK"
      * }</pre>
      *
-     * @deprecated FT.ALIASADD is deprecated and will be removed in the next major release.
+     * @deprecated FT.ALIASADD is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String> aliasadd(
@@ -1245,7 +1245,7 @@ public class FT {
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is
      * required.
      *
-     * <p>TODO #8014: Remove FT.ALIASADD in the next major release.
+     * <p>TODO #8014: Remove FT.ALIASADD.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias to be added to an index.
@@ -1256,7 +1256,7 @@ public class FT {
      * FT.aliasadd(client, gs("myalias"), gs("myindex")).get(); // "OK"
      * }</pre>
      *
-     * @deprecated FT.ALIASADD is deprecated and will be removed in the next major release.
+     * @deprecated FT.ALIASADD is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String> aliasadd(
@@ -1269,7 +1269,7 @@ public class FT {
     /**
      * Deletes an existing alias for an index.
      *
-     * <p>TODO #8014: Remove FT.ALIASDEL in the next major release.
+     * <p>TODO #8014: Remove FT.ALIASDEL.
      *
      * @param client The client to execute the command.
      * @param aliasName The existing alias to be deleted for an index.
@@ -1279,7 +1279,7 @@ public class FT {
      * FT.aliasdel(client, "myalias").get(); // "OK"
      * }</pre>
      *
-     * @deprecated FT.ALIASDEL is deprecated and will be removed in the next major release.
+     * @deprecated FT.ALIASDEL is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String> aliasdel(
@@ -1290,7 +1290,7 @@ public class FT {
     /**
      * Deletes an existing alias for an index.
      *
-     * <p>TODO #8014: Remove FT.ALIASDEL in the next major release.
+     * <p>TODO #8014: Remove FT.ALIASDEL.
      *
      * @param client The client to execute the command.
      * @param aliasName The existing alias to be deleted for an index.
@@ -1300,7 +1300,7 @@ public class FT {
      * FT.aliasdel(client, gs("myalias")).get(); // "OK"
      * }</pre>
      *
-     * @deprecated FT.ALIASDEL is deprecated and will be removed in the next major release.
+     * @deprecated FT.ALIASDEL is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String> aliasdel(
@@ -1314,7 +1314,7 @@ public class FT {
      * Updates an existing alias to point to a different physical index. This command only affects
      * future references to the alias.
      *
-     * <p>TODO #8014: Remove FT.ALIASUPDATE in the next major release.
+     * <p>TODO #8014: Remove FT.ALIASUPDATE.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias name. This alias will now be pointed to a different index.
@@ -1325,7 +1325,7 @@ public class FT {
      * FT.aliasupdate(client, "myalias", "myindex").get(); // "OK"
      * }</pre>
      *
-     * @deprecated FT.ALIASUPDATE is deprecated and will be removed in the next major release.
+     * @deprecated FT.ALIASUPDATE is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String> aliasupdate(
@@ -1337,7 +1337,7 @@ public class FT {
      * Update an existing alias to point to a different physical index. This command only affects
      * future references to the alias.
      *
-     * <p>TODO #8014: Remove FT.ALIASUPDATE in the next major release.
+     * <p>TODO #8014: Remove FT.ALIASUPDATE.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias name. This alias will now be pointed to a different index.
@@ -1348,7 +1348,7 @@ public class FT {
      * FT.aliasupdate(client, gs("myalias"), gs("myindex")).get(); // "OK"
      * }</pre>
      *
-     * @deprecated FT.ALIASUPDATE is deprecated and will be removed in the next major release.
+     * @deprecated FT.ALIASUPDATE is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String> aliasupdate(
@@ -1360,7 +1360,7 @@ public class FT {
     /**
      * Lists all index aliases.
      *
-     * <p>TODO #8014: Remove FT.ALIASLIST in the next major release.
+     * <p>TODO #8014: Remove FT.ALIASLIST.
      *
      * @param client The client to execute the command.
      * @return A map of index aliases to indices being aliased.
@@ -1373,7 +1373,7 @@ public class FT {
      * );
      * }</pre>
      *
-     * @deprecated FT.ALIASLIST is deprecated and will be removed in the next major release.
+     * @deprecated FT.ALIASLIST is deprecated.
      */
     @Deprecated
     public static CompletableFuture<Map<GlideString, GlideString>> aliaslist(
@@ -1394,7 +1394,7 @@ public class FT {
     /**
      * Parse a query and return information about how that query was parsed.
      *
-     * <p>TODO #8014: Remove FT.EXPLAIN in the next major release.
+     * <p>TODO #8014: Remove FT.EXPLAIN.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1408,7 +1408,7 @@ public class FT {
      * assert result.equals("Field {\n\tprice\n\t0\n\t10\n}");
      * }</pre>
      *
-     * @deprecated FT.EXPLAIN is deprecated and will be removed in the next major release.
+     * @deprecated FT.EXPLAIN is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String> explain(
@@ -1420,7 +1420,7 @@ public class FT {
     /**
      * Parse a query and return information about how that query was parsed.
      *
-     * <p>TODO #8014: Remove FT.EXPLAIN in the next major release.
+     * <p>TODO #8014: Remove FT.EXPLAIN.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1434,7 +1434,7 @@ public class FT {
      * assert result.equals("Field {\n\tprice\n\t0\n\t10\n}");
      * }</pre>
      *
-     * @deprecated FT.EXPLAIN is deprecated and will be removed in the next major release.
+     * @deprecated FT.EXPLAIN is deprecated.
      */
     @Deprecated
     public static CompletableFuture<GlideString> explain(
@@ -1447,7 +1447,7 @@ public class FT {
      * Same as the {@link FT#explain(BaseClient, String, String)} except that the results are
      * displayed in a different format.
      *
-     * <p>TODO #8014: Remove FT.EXPLAINCLI in the next major release.
+     * <p>TODO #8014: Remove FT.EXPLAINCLI.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1467,7 +1467,7 @@ public class FT {
      * });
      * }</pre>
      *
-     * @deprecated FT.EXPLAINCLI is deprecated and will be removed in the next major release.
+     * @deprecated FT.EXPLAINCLI is deprecated.
      */
     @Deprecated
     public static CompletableFuture<String[]> explaincli(
@@ -1481,7 +1481,7 @@ public class FT {
      * Same as the {@link FT#explain(BaseClient, String, String)} except that the results are
      * displayed in a different format.
      *
-     * <p>TODO #8014: Remove FT.EXPLAINCLI in the next major release.
+     * <p>TODO #8014: Remove FT.EXPLAINCLI.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1501,7 +1501,7 @@ public class FT {
      * });
      * }</pre>
      *
-     * @deprecated FT.EXPLAINCLI is deprecated and will be removed in the next major release.
+     * @deprecated FT.EXPLAINCLI is deprecated.
      */
     @Deprecated
     public static CompletableFuture<GlideString[]> explaincli(

@@ -13,9 +13,9 @@ import lombok.NonNull;
 /**
  * Mandatory parameters for {@link FT#profile} command.
  *
- * <p>TODO #8014: Remove FT.PROFILE in the next major release.
+ * <p>TODO #8014: Remove FT.PROFILE.
  *
- * @deprecated FT.PROFILE is deprecated and will be removed in the next major release.
+ * @deprecated FT.PROFILE is deprecated.
  */
 @Deprecated
 public class FTProfileOptions {
