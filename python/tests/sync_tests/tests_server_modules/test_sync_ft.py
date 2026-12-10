@@ -2503,36 +2503,43 @@ class TestSyncFt:
             == OK
         )
 
-        for doc_id, doc in REDUCERS_DOCS.items():
-            glide_sync_client.hset(prefix + doc_id, doc)
-        self._poll_until_indexed(glide_sync_client, index, len(REDUCERS_DOCS))
+        try:
+            for doc_id, doc in REDUCERS_DOCS.items():
+                glide_sync_client.hset(prefix + doc_id, doc)
+            self._poll_until_indexed(glide_sync_client, index, len(REDUCERS_DOCS))
 
-        result = ft.aggregate(
-            glide_sync_client,
-            index,
-            query="*",
-            options=FtAggregateOptions(
-                clauses=[
-                    FtAggregateGroupBy(
-                        ["@category"],
-                        [
-                            FtAggregateReducer.count_distinctish(
-                                "@price", name="distinct_prices"
-                            ),
-                            FtAggregateReducer.quantile("@price", 0, name="min_price"),
-                            FtAggregateReducer.quantile("@price", 1, name="max_price"),
-                        ],
-                    )
-                ]
-            ),
-        )
-        assert len(result) == 1
-        row = result[0]
-        assert int(row[b"distinct_prices"]) == REDUCERS_EXPECTED_DISTINCT_PRICE_COUNT
-        assert float(row[b"min_price"]) == REDUCERS_EXPECTED_MIN_PRICE
-        assert float(row[b"max_price"]) == REDUCERS_EXPECTED_MAX_PRICE
-
-        assert ft.dropindex(glide_sync_client, index) == OK
+            result = ft.aggregate(
+                glide_sync_client,
+                index,
+                query="*",
+                options=FtAggregateOptions(
+                    clauses=[
+                        FtAggregateGroupBy(
+                            ["@category"],
+                            [
+                                FtAggregateReducer.count_distinctish(
+                                    "@price", name="distinct_prices"
+                                ),
+                                FtAggregateReducer.quantile(
+                                    "@price", 0, name="min_price"
+                                ),
+                                FtAggregateReducer.quantile(
+                                    "@price", 1, name="max_price"
+                                ),
+                            ],
+                        )
+                    ]
+                ),
+            )
+            assert len(result) == 1
+            row = result[0]
+            assert (
+                int(row[b"distinct_prices"]) == REDUCERS_EXPECTED_DISTINCT_PRICE_COUNT
+            )
+            assert float(row[b"min_price"]) == REDUCERS_EXPECTED_MIN_PRICE
+            assert float(row[b"max_price"]) == REDUCERS_EXPECTED_MAX_PRICE
+        finally:
+            ft.dropindex(glide_sync_client, index)
 
     @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True, False])
