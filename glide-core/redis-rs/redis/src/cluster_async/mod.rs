@@ -1164,13 +1164,83 @@ enum CmdArg<C> {
 }
 
 impl<C> CmdArg<C> {
-    fn lends_memory(&self) -> bool {
+    /// Whether resending this request after an error that doesn't say if the
+    /// server got it could do harm: an RDMA transfer may still be using the
+    /// client's memory, and a graph write may already have been applied. A
+    /// pipeline or transaction is resend-unsafe if any of its commands is.
+    fn resend_unsafe(&self) -> bool {
+        use crate::cluster_routing::is_resend_unsafe;
         match self {
-            CmdArg::Cmd { cmd, .. } => cmd
-                .command()
-                .is_some_and(|name| crate::cluster_routing::lends_memory(&name)),
-            _ => false,
+            CmdArg::Cmd { cmd, .. } => is_resend_unsafe(cmd.as_ref()),
+            CmdArg::Pipeline { pipeline, .. } => pipeline
+                .cmd_iter()
+                .any(|cmd| is_resend_unsafe(cmd.as_ref())),
+            CmdArg::ClusterScan { .. } | CmdArg::OperationRequest(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod resend_unsafe_tests {
+    use super::*;
+
+    fn single(cmd: Cmd) -> CmdArg<()> {
+        CmdArg::Cmd {
+            cmd: Arc::new(cmd),
+            routing: InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Random),
+            fan_out_deadline: None,
+        }
+    }
+
+    fn pipeline(pipeline: crate::Pipeline) -> CmdArg<()> {
+        let count = pipeline.len();
+        CmdArg::Pipeline {
+            pipeline: Arc::new(pipeline),
+            offset: 0,
+            count,
+            route: None,
+            sub_pipeline: false,
+            pipeline_retry_strategy: PipelineRetryStrategy::default(),
+        }
+    }
+
+    #[test]
+    fn a_graph_write_is_resend_unsafe_alone_or_in_a_pipeline() {
+        let graph_write = || crate::cmd("GRAPH.QUERY").arg("g").arg("CREATE ()").clone();
+        assert!(single(graph_write()).resend_unsafe());
+
+        // A transaction or batch that holds a graph write could apply it twice.
+        for atomic in [true, false] {
+            let mut pipe = crate::pipe();
+            if atomic {
+                pipe.atomic();
+            }
+            pipe.get("k").add_command(graph_write());
+            assert!(pipeline(pipe).resend_unsafe(), "atomic: {atomic}");
+        }
+    }
+
+    #[test]
+    fn an_rdma_transfer_in_a_pipeline_is_resend_unsafe() {
+        let mut pipe = crate::pipe();
+        pipe.get("k")
+            .add_command(crate::cmd("BLOB.RDMA_SET").arg("k").clone());
+        assert!(pipeline(pipe).resend_unsafe());
+    }
+
+    #[test]
+    fn reads_are_resend_safe_alone_or_in_a_pipeline() {
+        let graph_read = || {
+            crate::cmd("GRAPH.RO_QUERY")
+                .arg("g")
+                .arg("RETURN 1")
+                .clone()
+        };
+        assert!(!single(graph_read()).resend_unsafe());
+
+        let mut pipe = crate::pipe();
+        pipe.atomic().get("k").add_command(graph_read());
+        assert!(!pipeline(pipe).resend_unsafe());
     }
 }
 
@@ -1931,9 +2001,11 @@ where
 
                 let retry_method = match err.retry_method() {
                     // The error does not say whether the server got the command. If
-                    // it did, it may still be using the client's memory, and a reply
-                    // to a second attempt would not say when the first one stops.
-                    RetryMethod::RetryImmediately if request.info.cmd.lends_memory() => {
+                    // it did, an RDMA transfer may still be using the client's memory,
+                    // and a reply to a second attempt would not say when the first one
+                    // stops; a graph write may have been applied, and would be applied
+                    // twice.
+                    RetryMethod::RetryImmediately if request.info.cmd.resend_unsafe() => {
                         RetryMethod::NoRetry
                     }
                     retry_method => retry_method,
