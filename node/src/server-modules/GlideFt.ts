@@ -710,28 +710,9 @@ export class GlideFt {
      * //     index_degradation_percentage: 0,
      * //     fulltext_space_usage: 0,
      * //     current_lag: 0,
-     * //     fields: [
-     * //         {
-     * //             identifier: '$.vec',
-     * //             type: 'VECTOR',
-     * //             field_name: 'VEC',
-     * //             option: '',
-     * //             vector_params: {
-     * //                 data_type: 'FLOAT32',
-     * //                 initial_capacity: 1000,
-     * //                 current_capacity: 1000,
-     * //                 distance_metric: 'L2',
-     * //                 dimension: 6,
-     * //                 block_size: 1024,
-     * //                 algorithm: 'FLAT'
-     * //             }
-     * //         },
-     * //         {
-     * //             identifier: 'name',
-     * //             type: 'TEXT',
-     * //             field_name: 'name',
-     * //             option: ''
-     * //         },
+     * //     attributes: [
+     * //         [ 'identifier', '$.vec', 'attribute', 'VEC', 'type', 'VECTOR', ... ],
+     * //         [ 'identifier', '$.name', 'attribute', 'name', 'type', 'TEXT', ... ],
      * //     ]
      * // }
      *

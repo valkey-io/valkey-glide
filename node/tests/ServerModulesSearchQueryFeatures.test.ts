@@ -856,12 +856,10 @@ describe("GlideFt", () => {
                             {
                                 type: "TEXT",
                                 name: "title",
-                                sortable: true,
                             },
                             {
                                 type: "NUMERIC",
                                 name: "price",
-                                sortable: true,
                             },
                         ],
                         {
@@ -1008,7 +1006,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         {
                             dataType: "HASH",
                             prefixes: [prefix],
@@ -1131,7 +1129,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         {
                             dataType: "HASH",
                             prefixes: [prefix],
@@ -1499,7 +1497,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         {
                             dataType: "HASH",
                             prefixes: [prefix],
@@ -2399,7 +2397,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         { dataType: "HASH" },
                     );
 
