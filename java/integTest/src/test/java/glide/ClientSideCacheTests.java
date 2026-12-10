@@ -666,6 +666,10 @@ public class ClientSideCacheTests {
         assertEquals(OK, clientA.set(key, "v1").get());
         assertEquals("v1", clientA.get(key).get()); // miss, populates cache
         assertEquals("v1", clientA.get(key).get()); // hit
+        // The fast path serves the hit, and must still see the invalidation below.
+        waitFor(
+                () -> clientA.get(key).isDone(),
+                "Expected the cached GET to complete on the calling thread");
 
         // Client B modifies the key — triggers server invalidation to Client A
         BaseClient clientB =
