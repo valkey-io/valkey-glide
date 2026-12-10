@@ -691,15 +691,14 @@ where
                 return false;
             };
             let route_address = slot_map_value.addrs.primary();
-            if !self.connection_map.contains_key(route_address.as_str()) {
-                return false;
-            }
-
             if let Some(address) = &address {
                 if address != &route_address {
                     return false;
                 }
             } else {
+                if !self.connection_map.contains_key(route_address.as_str()) {
+                    return false;
+                }
                 address = Some(route_address);
             }
             route_count += 1;
