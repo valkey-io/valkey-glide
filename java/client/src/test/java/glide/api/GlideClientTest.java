@@ -16708,6 +16708,88 @@ public class GlideClientTest {
 
     @SneakyThrows
     @Test
+    public void migrate_returns_success() {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        when(commandManager.<String>submitNewCommand(
+                        eq(Migrate), eq(new String[] {"host", "6380", "key", "3", "5000"}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response = service.migrate("host", 6380L, "key", 3L, 5000L);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    @SneakyThrows
+    @Test
+    public void migrate_binary_returns_success() {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        when(commandManager.<String>submitNewCommand(
+                        eq(Migrate),
+                        eq(new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}),
+                        any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response = service.migrate("host", 6380L, gs("key"), 3L, 5000L);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    private static List<Arguments> getMigrateOptions() {
+        return Arrays.asList(
+                Arguments.of(
+                        "String key, COPY REPLACE",
+                        false,
+                        MigrateOptions.builder().copy(true).replace(true).build(),
+                        new GlideString[] {gs("COPY"), gs("REPLACE")}),
+                Arguments.of(
+                        "GlideString key, AUTH",
+                        true,
+                        MigrateOptions.builder().password("pass").build(),
+                        new GlideString[] {gs("AUTH"), gs("pass")}),
+                Arguments.of(
+                        "String key, AUTH2",
+                        false,
+                        MigrateOptions.builder().username("user").password("pass").build(),
+                        new GlideString[] {gs("AUTH2"), gs("user"), gs("pass")}));
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("getMigrateOptions")
+    public void migrate_with_options_returns_success(
+            String testName, boolean binaryKey, MigrateOptions options, GlideString[] optionArgs) {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        GlideString[] args =
+                concatenateArrays(
+                        new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}, optionArgs);
+        when(commandManager.<String>submitNewCommand(eq(Migrate), eq(args), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response =
+                binaryKey
+                        ? service.migrate("host", 6380L, gs("key"), 3L, 5000L, options)
+                        : service.migrate("host", 6380L, "key", 3L, 5000L, options);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    @SneakyThrows
+    @Test
     public void failover_abort_returns_success() {
         // setup
         CompletableFuture<String> testResponse = new CompletableFuture<>();
