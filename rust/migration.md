@@ -197,6 +197,16 @@ GLIDE returns `(member, score)` pairs for both RESP2 and RESP3.
 `Option<[String; 2]>`, matching `lmpop`. Its reply is a key and a list of
 elements, which `[String; 2]` cannot decode.
 
+### `WITHSCORES` range replies are maps
+
+glide-core returns the reply of `ZRANGE`, `ZRANGEBYSCORE`, `ZREVRANGE` and
+`ZREVRANGEBYSCORE` with `WITHSCORES` as a member-to-score map on both RESP2 and
+RESP3. This applies to the generic `AsyncCommands`/`Commands` methods
+(`zrangebyscore_withscores`, `zrevrange_withscores` and the rest), raw commands
+and pipelines. Code that decodes the flat RESP2 reply into a `Vec<String>`, which
+works with redis-rs, gets a decode error. Decode into `Vec<(String, f64)>`
+instead, which keeps the order.
+
 ### `hset_multiple` differs
 
 `hset_multiple` sends multi-field `HSET` and returns the number of fields added,
