@@ -433,19 +433,12 @@ pub enum RequestType {
     //// Vector Search commands
     FtList = 2101,
     FtAggregate = 2102,
-    FtAliasAdd = 2103,    // deprecated, TODO #8014: Remove FtAliasAdd.
-    FtAliasDel = 2104,    // deprecated, TODO #8014: Remove FtAliasDel.
-    FtAliasList = 2105,   // deprecated, TODO #8014: Remove FtAliasList.
-    FtAliasUpdate = 2106, // deprecated, TODO #8014: Remove FtAliasUpdate.
     FtCreate = 2107,
     FtCursorDel = 2116,
     FtCursorRead = 2115,
     FtDropIndex = 2108,
-    FtExplain = 2109,    // deprecated, TODO #8014: Remove FtExplain.
-    FtExplainCli = 2110, // deprecated, TODO #8014: Remove FtExplainCli.
     FtHybrid = 2114,
     FtInfo = 2111,
-    FtProfile = 2112, // deprecated, TODO #8014: Remove FtProfile.
     FtSearch = 2113,
 }
 
@@ -568,20 +561,13 @@ impl From<::protobuf::EnumOrUnknown<ProtobufRequestType>> for RequestType {
             ProtobufRequestType::FlushAll => RequestType::FlushAll,
             ProtobufRequestType::FlushDB => RequestType::FlushDB,
             ProtobufRequestType::FtAggregate => RequestType::FtAggregate,
-            ProtobufRequestType::FtAliasAdd => RequestType::FtAliasAdd,
-            ProtobufRequestType::FtAliasDel => RequestType::FtAliasDel,
-            ProtobufRequestType::FtAliasList => RequestType::FtAliasList,
-            ProtobufRequestType::FtAliasUpdate => RequestType::FtAliasUpdate,
             ProtobufRequestType::FtCreate => RequestType::FtCreate,
             ProtobufRequestType::FtCursorDel => RequestType::FtCursorDel,
             ProtobufRequestType::FtCursorRead => RequestType::FtCursorRead,
             ProtobufRequestType::FtDropIndex => RequestType::FtDropIndex,
-            ProtobufRequestType::FtExplain => RequestType::FtExplain,
-            ProtobufRequestType::FtExplainCli => RequestType::FtExplainCli,
             ProtobufRequestType::FtHybrid => RequestType::FtHybrid,
             ProtobufRequestType::FtInfo => RequestType::FtInfo,
             ProtobufRequestType::FtList => RequestType::FtList,
-            ProtobufRequestType::FtProfile => RequestType::FtProfile,
             ProtobufRequestType::FtSearch => RequestType::FtSearch,
             ProtobufRequestType::FunctionDelete => RequestType::FunctionDelete,
             ProtobufRequestType::FunctionDump => RequestType::FunctionDump,
@@ -1171,20 +1157,13 @@ impl RequestType {
             RequestType::FlushAll => Some(cmd("FLUSHALL")),
             RequestType::FlushDB => Some(cmd("FLUSHDB")),
             RequestType::FtAggregate => Some(cmd("FT.AGGREGATE")),
-            RequestType::FtAliasAdd => Some(cmd("FT.ALIASADD")),
-            RequestType::FtAliasDel => Some(cmd("FT.ALIASDEL")),
-            RequestType::FtAliasList => Some(cmd("FT._ALIASLIST")),
-            RequestType::FtAliasUpdate => Some(cmd("FT.ALIASUPDATE")),
             RequestType::FtCreate => Some(cmd("FT.CREATE")),
             RequestType::FtCursorDel => Some(get_two_word_command("FT.CURSOR", "DEL")),
             RequestType::FtCursorRead => Some(get_two_word_command("FT.CURSOR", "READ")),
             RequestType::FtDropIndex => Some(cmd("FT.DROPINDEX")),
-            RequestType::FtExplain => Some(cmd("FT.EXPLAIN")),
-            RequestType::FtExplainCli => Some(cmd("FT.EXPLAINCLI")),
             RequestType::FtHybrid => Some(cmd("FT.HYBRID")),
             RequestType::FtInfo => Some(cmd("FT.INFO")),
             RequestType::FtList => Some(cmd("FT._LIST")),
-            RequestType::FtProfile => Some(cmd("FT.PROFILE")),
             RequestType::FtSearch => Some(cmd("FT.SEARCH")),
             RequestType::FunctionDelete => Some(get_two_word_command("FUNCTION", "DELETE")),
             RequestType::FunctionDump => Some(get_two_word_command("FUNCTION", "DUMP")),

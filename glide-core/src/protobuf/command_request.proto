@@ -482,16 +482,9 @@ enum RequestType {
 
     FtList                         = 2101;
     FtAggregate                    = 2102;
-    FtAliasAdd                     = 2103; // deprecated, TODO #8014: Remove FtAliasAdd.
-    FtAliasDel                     = 2104; // deprecated, TODO #8014: Remove FtAliasDel.
-    FtAliasList                    = 2105; // deprecated, TODO #8014: Remove FtAliasList.
-    FtAliasUpdate                  = 2106; // deprecated, TODO #8014: Remove FtAliasUpdate.
     FtCreate                       = 2107;
     FtDropIndex                    = 2108;
-    FtExplain                      = 2109; // deprecated, TODO #8014: Remove FtExplain.
-    FtExplainCli                   = 2110; // deprecated, TODO #8014: Remove FtExplainCli.
     FtInfo                         = 2111;
-    FtProfile                      = 2112; // deprecated, TODO #8014: Remove FtProfile.
     FtSearch                       = 2113;
     FtHybrid                       = 2114;
     FtCursorRead                   = 2115;
