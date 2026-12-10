@@ -75,26 +75,36 @@ async function createPollingSubscriber() {
         addresses,
         requestTimeout: 500,
     });
-    // Waits up to 1 second for the server to confirm the subscription.
-    await client.subscribe(new Set(["news"]), 1000);
+    try {
+        // Waits up to 1 second for the server to confirm the subscription.
+        await client.subscribe(new Set(["news"]), 1000);
+    } catch (error) {
+        client.close();
+        throw error;
+    }
+
     return client;
 }
 
 async function main() {
     Logger.setLoggerConfig("info");
 
-    // Expects one message on "news" and one matching "alerts.*".
-    const { client: callbackSubscriber, allReceived } =
-        await createCallbackSubscriber(2);
-    const pollingSubscriber = await createPollingSubscriber();
-    // A subscribed connection can't run regular commands, so publishing
-    // goes through a separate client.
-    const publisher = await GlideClient.createClient({
-        addresses,
-        requestTimeout: 500,
-    });
+    let callbackSubscriber: GlideClient | undefined;
+    let pollingSubscriber: GlideClient | undefined;
+    let publisher: GlideClient | undefined;
 
     try {
+        // Expects one message on "news" and one matching "alerts.*".
+        const callback = await createCallbackSubscriber(2);
+        callbackSubscriber = callback.client;
+        pollingSubscriber = await createPollingSubscriber();
+        // A subscribed GLIDE client can still run regular commands, so a separate
+        // publisher is not required. It is used here to keep the roles apart.
+        publisher = await GlideClient.createClient({
+            addresses,
+            requestTimeout: 500,
+        });
+
         const receivers = await publisher.publish("Hello from GLIDE", "news");
         Logger.log(
             "info",
@@ -115,13 +125,13 @@ async function main() {
         );
 
         await Promise.race([
-            allReceived,
+            callback.allReceived,
             failAfter(5000, "the callback subscriber"),
         ]);
     } finally {
-        callbackSubscriber.close();
-        pollingSubscriber.close();
-        publisher.close();
+        callbackSubscriber?.close();
+        pollingSubscriber?.close();
+        publisher?.close();
     }
 }
 
