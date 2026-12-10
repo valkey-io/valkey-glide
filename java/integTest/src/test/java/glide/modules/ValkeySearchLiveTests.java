@@ -1131,7 +1131,16 @@ public class ValkeySearchLiveTests {
                                             }))
                             .build();
 
-            Map<GlideString, Object>[] result = FT.aggregate(client, indexName, "*", options).get();
+            Map<GlideString, Object>[] result;
+            try {
+                result = FT.aggregate(client, indexName, "*", options).get();
+            } catch (ExecutionException e) {
+                Assumptions.assumeFalse(
+                        e.getMessage() != null
+                                && e.getMessage().contains("reducer function `COUNT_DISTINCTISH` not found"),
+                        "search module lacks the COUNT_DISTINCTISH reducer");
+                throw e;
+            }
             assertEquals(1, result.length);
             Map<GlideString, Object> row = result[0];
             assertEquals(5.0, Double.parseDouble(row.get(gs("approx")).toString()));

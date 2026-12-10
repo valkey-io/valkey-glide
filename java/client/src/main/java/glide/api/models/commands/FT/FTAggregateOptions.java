@@ -671,7 +671,8 @@ public class FTAggregateOptions {
              * distinct values of <code>field</code> in a group, using HyperLogLog with a standard error
              * of about 0.81%. It uses at most about 12KB of memory per group, so it is preferred over
              * <code>COUNT_DISTINCT</code> for large groups. <code>nil</code> values are excluded.
-             * Requires valkey-search 1.3.0 or later.
+             * Requires valkey-search 1.3.0 or later. See the <a
+             * href="https://valkey.io/commands/ft.aggregate/">FT.AGGREGATE documentation</a>.
              *
              * @param field The property whose distinct values are counted.
              * @param name User defined property name for the reducer.
@@ -686,7 +687,8 @@ public class FTAggregateOptions {
              * <code>field</code> at the given quantile in a group. <code>0</code> returns the smallest
              * value and <code>1</code> the largest. <code>nil</code>, <code>NaN</code> and non-numeric
              * values are ignored, and a group with no remaining numeric value yields <code>nan</code>.
-             * Requires valkey-search 1.3.0 or later.
+             * Requires valkey-search 1.3.0 or later. See the <a
+             * href="https://valkey.io/commands/ft.aggregate/">FT.AGGREGATE documentation</a>.
              *
              * @param field The property whose values are measured.
              * @param quantile The quantile to return, from <code>0</code> to <code>1</code> inclusive.
