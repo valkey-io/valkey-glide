@@ -35,6 +35,8 @@ class Logger:
     _glide_ffi = _GlideFFI()
     _ffi = _glide_ffi.ffi
     _lib = _glide_ffi.lib
+    # Pass the parsed type to new() so cleanup can allocate without parsing.
+    _char_array_type = _ffi.typeof("char[]")
     logger_level: Level = Level.OFF
 
     def __init__(self, level: Optional[Level] = None, file_name: Optional[str] = None):
@@ -44,7 +46,7 @@ class Logger:
             else Logger._ffi.NULL
         )
         c_file_name = (
-            Logger._ffi.new("char[]", file_name.encode(ENCODING))
+            Logger._ffi.new(Logger._char_array_type, file_name.encode(ENCODING))
             if file_name
             else Logger._ffi.NULL
         )
@@ -108,8 +110,10 @@ class Logger:
             return
         if err:
             message = f"{message}: {traceback.format_exception(type(err), err, err.__traceback__)}"
-        c_identifier = Logger._ffi.new("char[]", log_identifier.encode(ENCODING))
-        c_message = Logger._ffi.new("char[]", message.encode(ENCODING))
+        c_identifier = Logger._ffi.new(
+            Logger._char_array_type, log_identifier.encode(ENCODING)
+        )
+        c_message = Logger._ffi.new(Logger._char_array_type, message.encode(ENCODING))
         result_ptr = Logger._lib.glide_log(log_level.value, c_identifier, c_message)
 
         if result_ptr != Logger._ffi.NULL:
@@ -122,10 +126,11 @@ class Logger:
                     # If the log failed due to invalid provided identifier or message,
                     # Log the FFI log error using glide-logger directly
                     error_identifier = Logger._ffi.new(
-                        "char[]", "Logger".encode(ENCODING)
+                        Logger._char_array_type, "Logger".encode(ENCODING)
                     )
                     error_message = Logger._ffi.new(
-                        "char[]", f"log error: {error_str}".encode(ENCODING)
+                        Logger._char_array_type,
+                        f"log error: {error_str}".encode(ENCODING),
                     )
                     error_result_ptr = Logger._lib.glide_log(
                         Level.ERROR.value, error_identifier, error_message
@@ -138,9 +143,12 @@ class Logger:
 
         else:
             # Log the null pointer error using glide-logger directly
-            error_identifier = Logger._ffi.new("char[]", "Logger".encode(ENCODING))
+            error_identifier = Logger._ffi.new(
+                Logger._char_array_type, "Logger".encode(ENCODING)
+            )
             error_message = Logger._ffi.new(
-                "char[]", "Log function returned a null pointer".encode(ENCODING)
+                Logger._char_array_type,
+                "Log function returned a null pointer".encode(ENCODING),
             )
             error_result_ptr = Logger._lib.glide_log(
                 Level.ERROR.value, error_identifier, error_message
