@@ -42,17 +42,6 @@ def find_libglide_ffi(lib_dir: Path) -> Path:
 CURR_DIR = Path(__file__).resolve().parent
 LIB_FILE = find_libglide_ffi(CURR_DIR)
 
-# Add any new C function called by a GC cleanup callback to this list.
-_GC_CLEANUP_SYMBOLS = (
-    "close_client",
-    "glide_pool_release_client_ref",
-    "glide_scope_release",
-    "free_rdma_region",
-    "drop_script",
-    "free_drop_script_error",
-    "remove_cluster_scan_cursor",
-)
-
 
 class _GlideFFI:
     """
@@ -598,9 +587,9 @@ class _GlideFFI:
         # Load the shared library
         self._lib = self._ffi.dlopen(str(LIB_FILE.resolve()))
 
-        # The first lookup can take CFFI's lock. Cache the functions used by
-        # finalizers now because GC can run on a thread already holding it.
-        for name in _GC_CLEANUP_SYMBOLS:
+        # Resolve declared symbols before any finalizer can look them up while
+        # its thread already holds a CFFI lock.
+        for name in dir(self._lib):
             getattr(self._lib, name)
 
     @property

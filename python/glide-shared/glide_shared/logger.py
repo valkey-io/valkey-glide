@@ -12,14 +12,6 @@ from glide_shared.exceptions import LoggerError
 ENCODING = "utf-8"
 
 
-def _create_logger_ffi() -> _GlideFFI:
-    glide_ffi = _GlideFFI()
-    # Script and cursor finalizers can call Logger.log while CFFI's lock is held.
-    for name in ("init", "glide_log", "free_log_result"):
-        getattr(glide_ffi.lib, name)
-    return glide_ffi
-
-
 class Level(Enum):
     ERROR = 0
     WARN = 1
@@ -40,7 +32,7 @@ class Logger:
     """
 
     _instance: Logger | None = None
-    _glide_ffi = _create_logger_ffi()
+    _glide_ffi = _GlideFFI()
     _ffi = _glide_ffi.ffi
     _lib = _glide_ffi.lib
     # Pass the parsed type to new() so cleanup can allocate without parsing.

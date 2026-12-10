@@ -10,7 +10,7 @@ from cffi import cparser, model
 from glide.isolated_scope import AsyncIsolatedScope
 from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.cluster_scan_cursor import ClusterScanCursor
-from glide_shared.logger import Level, Logger, _create_logger_ffi
+from glide_shared.logger import Level, Logger
 from glide_shared.script import Script
 from glide_sync.isolated_scope import IsolatedScope
 
@@ -49,7 +49,7 @@ def _collect_with_cffi_locked(create, *ffis):
 
 @pytest.fixture
 def logger_ffi(monkeypatch):
-    glide_ffi = _create_logger_ffi()
+    glide_ffi = _GlideFFI()
     ffi = glide_ffi.ffi
     result = ffi.new("LogResult *", {"level": Level.DEBUG.value})
     messages = []
