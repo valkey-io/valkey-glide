@@ -39,8 +39,13 @@ type Field interface {
 
 // baseField holds common field properties shared by all field types.
 type baseField struct {
-	Name     string
-	Alias    string
+	Name  string
+	Alias string
+	// TODO #8014: Remove Sortable.
+
+	// Sortable makes the field sortable.
+	//
+	// Deprecated: Sortable is deprecated.
 	Sortable bool
 }
 
@@ -62,7 +67,11 @@ type TextField struct {
 	baseField
 	// NoStem disables stemming when indexing the field.
 	NoStem bool
+	// TODO #8014: Remove Weight.
+
 	// Weight declares the importance of this field when calculating result accuracy. Default is 1.
+	//
+	// Deprecated: Weight is deprecated.
 	Weight *float64
 	// WithSuffixTrie keeps a suffix trie for the field to optimize contains and suffix queries.
 	// Mutually exclusive with NoSuffixTrie.
@@ -80,13 +89,21 @@ func NewTextField(name string) *TextField {
 // SetAlias sets an alias for the field.
 func (f *TextField) SetAlias(alias string) *TextField { f.Alias = alias; return f }
 
+// TODO #8014: Remove SetSortable.
+
 // SetSortable enables sorting on this field.
+//
+// Deprecated: SetSortable is deprecated.
 func (f *TextField) SetSortable(sortable bool) *TextField { f.Sortable = sortable; return f }
 
 // SetNoStem disables stemming when indexing the field.
 func (f *TextField) SetNoStem(nostem bool) *TextField { f.NoStem = nostem; return f }
 
+// TODO #8014: Remove SetWeight.
+
 // SetWeight sets the importance of this field when calculating result accuracy.
+//
+// Deprecated: SetWeight is deprecated.
 func (f *TextField) SetWeight(weight float64) *TextField { f.Weight = &weight; return f }
 
 // SetWithSuffixTrie enables suffix trie for the field.
@@ -139,7 +156,11 @@ func NewTagField(name string) *TagField {
 // SetAlias sets an alias for the field.
 func (f *TagField) SetAlias(alias string) *TagField { f.Alias = alias; return f }
 
+// TODO #8014: Remove SetSortable.
+
 // SetSortable enables sorting on this field.
+//
+// Deprecated: SetSortable is deprecated.
 func (f *TagField) SetSortable(sortable bool) *TagField { f.Sortable = sortable; return f }
 
 // SetSeparator sets the tag separator character.
@@ -180,7 +201,11 @@ func NewNumericField(name string) *NumericField {
 // SetAlias sets an alias for the field.
 func (f *NumericField) SetAlias(alias string) *NumericField { f.Alias = alias; return f }
 
+// TODO #8014: Remove SetSortable.
+
 // SetSortable enables sorting on this field.
+//
+// Deprecated: SetSortable is deprecated.
 func (f *NumericField) SetSortable(sortable bool) *NumericField { f.Sortable = sortable; return f }
 
 // ToArgs returns the command arguments for this NumericField.
@@ -368,7 +393,11 @@ type FtCreateOptions struct {
 	SkipInitialScan bool
 	// MinStemSize is the minimum word length to stem. Words shorter than this are not stemmed.
 	MinStemSize *int
+	// TODO #8014: Remove WithOffsets.
+
 	// WithOffsets stores term offsets for document fields. Mutually exclusive with NoOffsets.
+	//
+	// Deprecated: WithOffsets is deprecated.
 	WithOffsets bool
 	// NoOffsets does not store term offsets. Mutually exclusive with WithOffsets.
 	NoOffsets bool

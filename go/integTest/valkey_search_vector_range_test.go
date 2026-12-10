@@ -235,7 +235,7 @@ func (suite *GlideTestSuite) TestModuleFtAggregateSortByAdjacentLimitWidensRetai
 	legacy := checkVersionLt(suite.getEmulateReleaseLevel(ctx, client), "1.3.0")
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
-		[]options.Field{options.NewNumericField("n").SetSortable(true)},
+		[]options.Field{options.NewNumericField("n")},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	require.NoError(suite.T(), err)
 	for i := 1; i <= 20; i++ {

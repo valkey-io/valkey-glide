@@ -22,18 +22,6 @@ func TestFtSearchOptionsToArgs_WithScoresEmitsFlag(t *testing.T) {
 	assert.Contains(t, args, "WITHSCORES")
 }
 
-func TestFtSearchOptionsToArgs_ScorerEmitsKeywordAndValue(t *testing.T) {
-	args, err := (&FtSearchOptions{Scorer: "BM25STD"}).ToArgs()
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"SCORER", "BM25STD"}, args)
-}
-
-func TestFtSearchOptionsToArgs_WithScoresAndScorerCombined(t *testing.T) {
-	args, err := (&FtSearchOptions{WithScores: true, Scorer: "BM25STD"}).ToArgs()
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"WITHSCORES", "SCORER", "BM25STD"}, args)
-}
-
 func TestFtAggregateOptionsToArgs_AddScoresAbsentByDefault(t *testing.T) {
 	args, err := (&FtAggregateOptions{}).ToArgs()
 	assert.NoError(t, err)
@@ -46,18 +34,12 @@ func TestFtAggregateOptionsToArgs_AddScoresEmitsFlag(t *testing.T) {
 	assert.Contains(t, args, "ADDSCORES")
 }
 
-func TestFtAggregateOptionsToArgs_ScorerEmitsKeywordAndValue(t *testing.T) {
-	args, err := (&FtAggregateOptions{Scorer: "BM25STD"}).ToArgs()
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"SCORER", "BM25STD"}, args)
-}
-
-func TestFtAggregateOptionsToArgs_AddScoresAndScorerCombinedAfterOtherClauses(t *testing.T) {
+func TestFtAggregateOptionsToArgs_AddScoresAfterOtherClauses(t *testing.T) {
 	args, err := (&FtAggregateOptions{
-		AddScores: true, Scorer: "BM25STD", LoadFields: []string{"price"},
+		AddScores: true, LoadFields: []string{"price"},
 	}).ToArgs()
 	assert.NoError(t, err)
-	assert.Equal(t, []string{"LOAD", "1", "price", "ADDSCORES", "SCORER", "BM25STD"}, args)
+	assert.Equal(t, []string{"LOAD", "1", "price", "ADDSCORES"}, args)
 }
 
 func TestFtAggregateOptionsToArgs_WithCursorAbsentByDefault(t *testing.T) {
@@ -90,12 +72,11 @@ func TestFtAggregateOptionsToArgs_WithCursorCombinedWithLoadAndScoring(t *testin
 	assert.Equal(t, []string{"LOAD", "1", "price", "ADDSCORES", "WITHCURSOR", "COUNT", "5"}, args)
 }
 
-func TestFtAggregateOptionsToArgs_DialectEmittedLastAfterAddScoresScorerAndWithCursor(t *testing.T) {
+func TestFtAggregateOptionsToArgs_DialectEmittedLastAfterAddScoresAndWithCursor(t *testing.T) {
 	dialect := 2
 	count := 5
 	args, err := (&FtAggregateOptions{
 		AddScores: true,
-		Scorer:    "BM25STD",
 		WithCursor: &FtWithCursor{
 			Count: &count,
 		},
@@ -104,7 +85,7 @@ func TestFtAggregateOptionsToArgs_DialectEmittedLastAfterAddScoresScorerAndWithC
 	assert.NoError(t, err)
 	assert.Equal(
 		t,
-		[]string{"ADDSCORES", "SCORER", "BM25STD", "WITHCURSOR", "COUNT", "5", "DIALECT", "2"},
+		[]string{"ADDSCORES", "WITHCURSOR", "COUNT", "5", "DIALECT", "2"},
 		args,
 	)
 }
@@ -143,7 +124,7 @@ func TestFtAggregateOptionsToArgs_LoadAllAndLoadFieldEntriesMutuallyExclusive(t 
 func TestFtHybridOptionsToArgs_LoadFieldEntriesWithAlias(t *testing.T) {
 	args, err := (&FtHybridOptions{
 		LoadFieldEntries: []LoadField{{FieldIdentifier: "price", Alias: "cost"}},
-	}).ToArgs("", "")
+	}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"LOAD", "3", "price", "AS", "cost"}, args)
 }
@@ -152,7 +133,7 @@ func TestFtHybridOptionsToArgs_LoadFieldsAndLoadFieldEntriesCombined(t *testing.
 	args, err := (&FtHybridOptions{
 		LoadFields:       []string{"title"},
 		LoadFieldEntries: []LoadField{{FieldIdentifier: "price", Alias: "cost"}},
-	}).ToArgs("", "")
+	}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"LOAD", "4", "title", "price", "AS", "cost"}, args)
 }
@@ -161,7 +142,7 @@ func TestFtHybridOptionsToArgs_LoadAllAndLoadFieldEntriesMutuallyExclusive(t *te
 	_, err := (&FtHybridOptions{
 		LoadAll:          true,
 		LoadFieldEntries: []LoadField{{FieldIdentifier: "title"}},
-	}).ToArgs("", "")
+	}).ToArgs()
 	assert.Error(t, err)
 }
 
@@ -170,72 +151,33 @@ func TestFtHybridSearchArmToArgs_BareQuery(t *testing.T) {
 	assert.Equal(t, []string{"SEARCH", "hello"}, a.ToArgs())
 }
 
-func TestFtHybridSearchArmToArgs_Scorer(t *testing.T) {
-	a := &FtHybridSearchArm{Query: "hello", Scorer: "BM25STD"}
-	assert.Equal(t, []string{"SEARCH", "hello", "SCORER", "BM25STD"}, a.ToArgs())
-}
-
 func TestFtHybridSearchArmToArgs_YieldScoreAs(t *testing.T) {
 	a := &FtHybridSearchArm{Query: "hello", YieldScoreAs: "ss"}
 	assert.Equal(t, []string{"SEARCH", "hello", "YIELD_SCORE_AS", "ss"}, a.ToArgs())
 }
 
-func TestFtHybridSearchArmToArgs_ScorerAndYieldScoreAsCombined(t *testing.T) {
-	a := &FtHybridSearchArm{Query: "hello", Scorer: "BM25STD", YieldScoreAs: "ss"}
-	assert.Equal(t, []string{"SEARCH", "hello", "SCORER", "BM25STD", "YIELD_SCORE_AS", "ss"}, a.ToArgs())
-}
-
 func TestFtHybridVsimArmToArgs_ParamReferenceVectorUsedDirectly(t *testing.T) {
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$myvec"}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"VSIM", "@vec", "$myvec"}, args)
 }
 
 func TestFtHybridVsimArmToArgs_VectorParamWithoutDollarSignRejected(t *testing.T) {
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "myvec"}
-	_, err := a.ToArgs("")
+	_, err := a.ToArgs()
 	assert.ErrorContains(t, err, "must start with '$'")
 }
 
-func TestFtHybridVsimArmToArgs_RawBytesVectorRequiresGeneratedParamName(t *testing.T) {
-	a := &FtHybridVsimArm{Field: "vec", Vector: []byte("rawbytes")}
-	args, err := a.ToArgs("$generated")
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"VSIM", "@vec", "$generated"}, args)
-}
-
-func TestFtHybridVsimArmToArgs_RawBytesWithoutGeneratedParamNameErrors(t *testing.T) {
-	a := &FtHybridVsimArm{Field: "vec", Vector: []byte("rawbytes")}
-	_, err := a.ToArgs("")
-	assert.ErrorContains(t, err, "generatedParamName is required")
-}
-
-func TestFtHybridVsimArmToArgs_NeitherVectorNorVectorParamErrors(t *testing.T) {
+func TestFtHybridVsimArmToArgs_MissingVectorParamErrors(t *testing.T) {
 	a := &FtHybridVsimArm{Field: "vec"}
-	_, err := a.ToArgs("$generated")
-	assert.ErrorContains(t, err, "exactly one of Vector or VectorParam")
-}
-
-func TestFtHybridVsimArmToArgs_BothVectorAndVectorParamErrors(t *testing.T) {
-	a := &FtHybridVsimArm{Field: "vec", Vector: []byte("rawbytes"), VectorParam: "$myvec"}
-	_, err := a.ToArgs("$generated")
-	assert.ErrorContains(t, err, "exactly one of Vector or VectorParam")
-}
-
-func TestFtHybridVsimArmIsParamReference_RawBytesStartingWithDollarByteIsAlwaysRaw(t *testing.T) {
-	a := &FtHybridVsimArm{Field: "vec", Vector: []byte("$myvec")}
-	assert.False(t, a.IsParamReference())
-	_, err := a.ToArgs("")
-	assert.ErrorContains(t, err, "generatedParamName is required")
-	args, err := a.ToArgs("$generated")
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"VSIM", "@vec", "$generated"}, args)
+	_, err := a.ToArgs()
+	assert.ErrorContains(t, err, "VectorParam is required")
 }
 
 func TestFtHybridVsimArmToArgs_KnnBlockOmittedWhenNoKnnSubArgsGiven(t *testing.T) {
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q"}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.NotContains(t, args, "KNN")
 }
@@ -243,7 +185,7 @@ func TestFtHybridVsimArmToArgs_KnnBlockOmittedWhenNoKnnSubArgsGiven(t *testing.T
 func TestFtHybridVsimArmToArgs_KEmitsKnnBlock(t *testing.T) {
 	k := 5
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q", K: &k}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "KNN", "2", "K", "5"}, args)
 }
@@ -251,7 +193,7 @@ func TestFtHybridVsimArmToArgs_KEmitsKnnBlock(t *testing.T) {
 func TestFtHybridVsimArmToArgs_KAndEfRuntime(t *testing.T) {
 	k, ef := 5, 100
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q", K: &k, EfRuntime: &ef}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{
 		"VSIM", "@vec", "$q", "KNN", "4", "K", "5", "EF_RUNTIME", "100",
@@ -264,7 +206,7 @@ func TestFtHybridVsimArmToArgs_EfRuntimeRejectedWithAdhocFilterPolicy(t *testing
 		Field: "vec", VectorParam: "$q", EfRuntime: &ef,
 		Filter: &FtHybridVsimFilter{Expression: "@title:hello", Policy: constants.HybridFilterPolicyAdhoc},
 	}
-	_, err := a.ToArgs("")
+	_, err := a.ToArgs()
 	assert.ErrorContains(t, err, "EfRuntime")
 }
 
@@ -274,7 +216,7 @@ func TestFtHybridVsimArmToArgs_EfRuntimeAllowedWithBatchesFilterPolicy(t *testin
 		Field: "vec", VectorParam: "$q", EfRuntime: &ef,
 		Filter: &FtHybridVsimFilter{Expression: "@title:hello", Policy: constants.HybridFilterPolicyBatches},
 	}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Contains(t, args, "EF_RUNTIME")
 }
@@ -282,7 +224,7 @@ func TestFtHybridVsimArmToArgs_EfRuntimeAllowedWithBatchesFilterPolicy(t *testin
 func TestFtHybridVsimArmToArgs_EfRuntimeAllowedWithUnfilteredVsim(t *testing.T) {
 	ef := 100
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q", EfRuntime: &ef}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Contains(t, args, "EF_RUNTIME")
 }
@@ -290,7 +232,7 @@ func TestFtHybridVsimArmToArgs_EfRuntimeAllowedWithUnfilteredVsim(t *testing.T) 
 func TestFtHybridVsimArmToArgs_YieldScoreAsAfterKnnBlock(t *testing.T) {
 	k := 5
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q", K: &k, YieldScoreAs: "vs"}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "KNN", "2", "K", "5", "YIELD_SCORE_AS", "vs"}, args)
 }
@@ -300,14 +242,14 @@ func TestFtHybridVsimArmToArgs_FilterAppendedAfterYieldScoreAs(t *testing.T) {
 		Field: "vec", VectorParam: "$q", YieldScoreAs: "vs",
 		Filter: &FtHybridVsimFilter{Expression: "@title:hello"},
 	}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "YIELD_SCORE_AS", "vs", "FILTER", "@title:hello"}, args)
 }
 
 func TestFtHybridVsimFilterToArgs_BareExpressionUsesUncountedExtensionForm(t *testing.T) {
 	a := &FtHybridVsimArm{Field: "vec", VectorParam: "$q", Filter: &FtHybridVsimFilter{Expression: "@title:hello"}}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "FILTER", "@title:hello"}, args)
 }
@@ -317,7 +259,7 @@ func TestFtHybridVsimFilterToArgs_PolicyForcesCountedForm(t *testing.T) {
 		Field: "vec", VectorParam: "$q",
 		Filter: &FtHybridVsimFilter{Expression: "@title:hello", Policy: constants.HybridFilterPolicyAdhoc},
 	}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "FILTER", "3", "@title:hello", "POLICY", "ADHOC"}, args)
 }
@@ -327,7 +269,7 @@ func TestFtHybridVsimFilterToArgs_PolicyBatches(t *testing.T) {
 		Field: "vec", VectorParam: "$q",
 		Filter: &FtHybridVsimFilter{Expression: "@title:hello", Policy: constants.HybridFilterPolicyBatches},
 	}
-	args, err := a.ToArgs("")
+	args, err := a.ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"VSIM", "@vec", "$q", "FILTER", "3", "@title:hello", "POLICY", "BATCHES"}, args)
 }
@@ -403,69 +345,44 @@ func TestFtHybridFunctionToArgs_WithWindow(t *testing.T) {
 }
 
 func TestFtHybridOptionsToArgs_EmptyOptionsEmitsNothing(t *testing.T) {
-	args, err := (&FtHybridOptions{}).ToArgs("", "")
+	args, err := (&FtHybridOptions{}).ToArgs()
 	assert.NoError(t, err)
 	assert.Empty(t, args)
 }
 
 func TestFtHybridOptionsToArgs_LoadAll(t *testing.T) {
-	args, err := (&FtHybridOptions{LoadAll: true}).ToArgs("", "")
+	args, err := (&FtHybridOptions{LoadAll: true}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"LOAD", "*"}, args)
 }
 
 func TestFtHybridOptionsToArgs_LoadFields(t *testing.T) {
-	args, err := (&FtHybridOptions{LoadFields: []string{"title", "price"}}).ToArgs("", "")
+	args, err := (&FtHybridOptions{LoadFields: []string{"title", "price"}}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"LOAD", "2", "title", "price"}, args)
 }
 
 func TestFtHybridOptionsToArgs_LoadAllAndLoadFieldsMutuallyExclusive(t *testing.T) {
-	_, err := (&FtHybridOptions{LoadAll: true, LoadFields: []string{"title"}}).ToArgs("", "")
+	_, err := (&FtHybridOptions{LoadAll: true, LoadFields: []string{"title"}}).ToArgs()
 	assert.ErrorContains(t, err, "mutually exclusive")
-}
-
-func TestFtHybridOptionsToArgs_LocalOnlyEmittedFirstRegardlessOfFieldOrder(t *testing.T) {
-	dialect := 2
-	args, err := (&FtHybridOptions{
-		LocalOnly: true, LoadFields: []string{"title"}, Dialect: &dialect,
-	}).ToArgs("", "")
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"LOCALONLY", "LOAD", "1", "title", "DIALECT", "2"}, args)
 }
 
 func TestFtHybridOptionsToArgs_WithCursor(t *testing.T) {
 	count := 5
-	args, err := (&FtHybridOptions{WithCursor: &FtWithCursor{Count: &count}}).ToArgs("", "")
+	args, err := (&FtHybridOptions{WithCursor: &FtWithCursor{Count: &count}}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"WITHCURSOR", "COUNT", "5"}, args)
 }
 
 func TestFtHybridOptionsToArgs_Params(t *testing.T) {
-	args, err := (&FtHybridOptions{Params: []FtAggregateParam{{Key: "q", Value: "value"}}}).ToArgs("", "")
+	args, err := (&FtHybridOptions{Params: []FtAggregateParam{{Key: "q", Value: "value"}}}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"PARAMS", "2", "q", "value"}, args)
 }
 
-func TestFtHybridOptionsToArgs_GeneratedVsimParamMergedWithCallerParams(t *testing.T) {
-	opts := &FtHybridOptions{Params: []FtAggregateParam{{Key: "other", Value: "x"}}}
-	args, err := opts.ToArgs("generated123", "rawbytes")
-	assert.NoError(t, err)
-	assert.Equal(t, "PARAMS", args[0])
-	assert.Equal(t, "4", args[1])
-	pairs := map[string]string{args[2]: args[3], args[4]: args[5]}
-	assert.Equal(t, map[string]string{"other": "x", "generated123": "rawbytes"}, pairs)
-}
-
-func TestFtHybridOptionsToArgs_GeneratedVsimParamNameCollisionErrors(t *testing.T) {
-	opts := &FtHybridOptions{Params: []FtAggregateParam{{Key: "q", Value: "caller value"}}}
-	_, err := opts.ToArgs("q", "generated value")
-	assert.ErrorContains(t, err, "collides")
-}
-
 func TestFtHybridOptionsToArgs_Timeout(t *testing.T) {
 	timeout := 100
-	args, err := (&FtHybridOptions{Timeout: &timeout}).ToArgs("", "")
+	args, err := (&FtHybridOptions{Timeout: &timeout}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"TIMEOUT", "100"}, args)
 }
@@ -473,7 +390,7 @@ func TestFtHybridOptionsToArgs_Timeout(t *testing.T) {
 func TestFtHybridOptionsToArgs_ClausesAppliedInOrder(t *testing.T) {
 	args, err := (&FtHybridOptions{
 		Clauses: []FtAggregateClause{&FtAggregateLimit{Offset: 0, Count: 10}},
-	}).ToArgs("", "")
+	}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"LIMIT", "0", "10"}, args)
 }
@@ -482,21 +399,20 @@ func TestFtHybridOptionsToArgs_ParamsEmittedBeforeClauses(t *testing.T) {
 	args, err := (&FtHybridOptions{
 		Clauses: []FtAggregateClause{&FtAggregateFilter{Expression: "@price>0"}},
 		Params:  []FtAggregateParam{{Key: "q", Value: "value"}},
-	}).ToArgs("", "")
+	}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{"PARAMS", "2", "q", "value", "FILTER", "@price>0"}, args)
 }
 
-func TestFtHybridOptionsToArgs_LocalOnlyParamsAndClausesOrder(t *testing.T) {
+func TestFtHybridOptionsToArgs_LoadParamsAndClausesOrder(t *testing.T) {
 	args, err := (&FtHybridOptions{
-		LocalOnly:  true,
 		LoadFields: []string{"title"},
 		Params:     []FtAggregateParam{{Key: "q", Value: "value"}},
 		Clauses:    []FtAggregateClause{&FtAggregateLimit{Offset: 0, Count: 10}},
-	}).ToArgs("", "")
+	}).ToArgs()
 	assert.NoError(t, err)
 	assert.Equal(t, []string{
-		"LOCALONLY", "LOAD", "1", "title", "PARAMS", "2", "q", "value", "LIMIT", "0", "10",
+		"LOAD", "1", "title", "PARAMS", "2", "q", "value", "LIMIT", "0", "10",
 	}, args)
 }
 
@@ -511,10 +427,10 @@ func TestFtHybridRegressionPostFusionFilterNoLoad(t *testing.T) {
 
 	args := []string{"FT.HYBRID", "idx"}
 	args = append(args, searchArm.ToArgs()...)
-	vsimArgs, err := vsimArm.ToArgs("")
+	vsimArgs, err := vsimArm.ToArgs()
 	assert.NoError(t, err)
 	args = append(args, vsimArgs...)
-	tailArgs, err := opts.ToArgs("", "")
+	tailArgs, err := opts.ToArgs()
 	assert.NoError(t, err)
 	args = append(args, tailArgs...)
 
