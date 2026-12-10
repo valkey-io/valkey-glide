@@ -17,63 +17,53 @@ public class FTHybridSearchArm {
     private final GlideString yieldScoreAs;
 
     /**
-     * Initialize a new instance with no scoring or alias options.
+     * Initialize a new instance with no yield-score alias.
      *
      * @param query The text/tag/numeric query, in the same language FT.SEARCH uses. Must not be a
      *     vector query (e.g. must not contain a {@code =>[KNN ...]} clause); the server rejects that
      *     combination.
      */
     public FTHybridSearchArm(@NonNull String query) {
-        this(gs(query), null);
+        this(gs(query));
     }
 
     /**
-     * Initialize a new instance with no scoring or alias options.
+     * Initialize a new instance with no yield-score alias.
      *
      * @param query The text/tag/numeric query, in the same language FT.SEARCH uses. Must not be a
      *     vector query (e.g. must not contain a {@code =>[KNN ...]} clause); the server rejects that
      *     combination.
      */
     public FTHybridSearchArm(@NonNull GlideString query) {
-        this(query, null);
-    }
-
-    /**
-     * Initialize a new instance.
-     *
-     * @param query The text/tag/numeric query, in the same language FT.SEARCH uses.
-     * @param yieldScoreAs Exposes this arm's score under the given column name, reachable from
-     *     aggregate-tail clauses. This alias cannot itself be named inside a {@link
-     *     FTAggregateOptions.LoadField}/{@link FTHybridOptions} load-field entry -- it is already
-     *     present in the default reply with no LOAD needed.
-     */
-    public FTHybridSearchArm(@NonNull String query, GlideString yieldScoreAs) {
-        this(gs(query), yieldScoreAs);
-    }
-
-    /**
-     * Initialize a new instance.
-     *
-     * @param query The text/tag/numeric query, in the same language FT.SEARCH uses.
-     * @param yieldScoreAs Exposes this arm's score under the given column name, reachable from
-     *     aggregate-tail clauses. This alias cannot itself be named inside a {@link
-     *     FTAggregateOptions.LoadField}/{@link FTHybridOptions} load-field entry -- it is already
-     *     present in the default reply with no LOAD needed.
-     */
-    public FTHybridSearchArm(@NonNull GlideString query, GlideString yieldScoreAs) {
         this.query = query;
-        this.yieldScoreAs = yieldScoreAs;
+        this.yieldScoreAs = null;
     }
 
     /**
      * Initialize a new instance with a yield-score alias.
      *
-     * @param query The text/tag/numeric query.
-     * @param yieldScoreAs The column name to expose this arm's score under.
+     * @param query The text/tag/numeric query, in the same language FT.SEARCH uses.
+     * @param yieldScoreAs Exposes this arm's score under the given column name, reachable from
+     *     aggregate-tail clauses. This alias cannot itself be named inside a {@link
+     *     FTAggregateOptions.LoadField}/{@link FTHybridOptions} load-field entry -- it is already
+     *     present in the default reply with no LOAD needed.
      */
-    public static FTHybridSearchArm withYieldScoreAs(
-            @NonNull String query, @NonNull String yieldScoreAs) {
-        return new FTHybridSearchArm(gs(query), gs(yieldScoreAs));
+    public FTHybridSearchArm(@NonNull String query, @NonNull String yieldScoreAs) {
+        this(gs(query), gs(yieldScoreAs));
+    }
+
+    /**
+     * Initialize a new instance with a yield-score alias.
+     *
+     * @param query The text/tag/numeric query, in the same language FT.SEARCH uses.
+     * @param yieldScoreAs Exposes this arm's score under the given column name, reachable from
+     *     aggregate-tail clauses. This alias cannot itself be named inside a {@link
+     *     FTAggregateOptions.LoadField}/{@link FTHybridOptions} load-field entry -- it is already
+     *     present in the default reply with no LOAD needed.
+     */
+    public FTHybridSearchArm(@NonNull GlideString query, @NonNull GlideString yieldScoreAs) {
+        this.query = query;
+        this.yieldScoreAs = yieldScoreAs;
     }
 
     /** Get the arguments for the SEARCH clause. */

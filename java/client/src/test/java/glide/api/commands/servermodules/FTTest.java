@@ -55,7 +55,7 @@ public class FTTest {
 
     @Test
     public void hybridArgs_combinePlacedRightAfterVsimArmBeforeClauses() {
-        FTHybridSearchArm searchArm = FTHybridSearchArm.withYieldScoreAs("goodbye", "ss");
+        FTHybridSearchArm searchArm = new FTHybridSearchArm("goodbye", "ss");
         FTHybridVsimArm vsimArm = new FTHybridVsimArm("vec", "$q", 5, null);
         Map<String, GlideString> params = new HashMap<>();
         params.put("q", gs("rawbytesforvec"));

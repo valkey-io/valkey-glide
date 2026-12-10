@@ -716,12 +716,14 @@ public class FT {
      * <p>On a standalone client with {@code ReadFrom.PREFER_REPLICA}, this pinning does not hold: the
      * opening query can land on a replica, but this call always goes to the primary, so a cursor
      * opened on a replica fails on its next page. Use {@code ReadFrom.PRIMARY} on a standalone client
-     * whenever {@code withCursor} is set, until this is fixed in glide-core (tracked separately).
+     * whenever {@code withCursor} is set, until this is fixed in glide-core (tracked in <a
+     * href="https://github.com/valkey-io/valkey-glide/issues/7860">#7860</a>).
      *
      * <p>On a client created with {@code readOnly(true)}, this call fails client-side with "write
      * commands are not allowed in read-only mode", even though the server treats {@code FT.CURSOR} as
      * read-only and a replica can answer it. glide-core's read-only command list has no entry for
-     * {@code FT.CURSOR}; this is a known gap tracked as a follow-up, not fixed in this PR.
+     * {@code FT.CURSOR}; this is a known gap tracked in <a
+     * href="https://github.com/valkey-io/valkey-glide/issues/7859">#7859</a>.
      *
      * @param client The client to execute the command.
      * @param indexName The index name the cursor was opened against.
@@ -808,7 +810,8 @@ public class FT {
      * <p>On a client created with {@code readOnly(true)}, this call fails client-side with "write
      * commands are not allowed in read-only mode", even though the server treats {@code FT.HYBRID} as
      * read-only and a replica can answer it. glide-core's read-only command list has no entry for
-     * {@code FT.HYBRID}; this is a known gap tracked as a follow-up, not fixed in this PR.
+     * {@code FT.HYBRID}; this is a known gap tracked in <a
+     * href="https://github.com/valkey-io/valkey-glide/issues/7859">#7859</a>.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to query.
@@ -863,7 +866,8 @@ public class FT {
      * <p>On a client created with {@code readOnly(true)}, this call fails client-side with "write
      * commands are not allowed in read-only mode", even though the server treats {@code FT.HYBRID} as
      * read-only and a replica can answer it. glide-core's read-only command list has no entry for
-     * {@code FT.HYBRID}; this is a known gap tracked as a follow-up, not fixed in this PR.
+     * {@code FT.HYBRID}; this is a known gap tracked in <a
+     * href="https://github.com/valkey-io/valkey-glide/issues/7859">#7859</a>.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to query.
@@ -906,7 +910,8 @@ public class FT {
      * <p>On a client created with {@code readOnly(true)}, this call fails client-side with "write
      * commands are not allowed in read-only mode", even though the server treats {@code FT.HYBRID} as
      * read-only and a replica can answer it. glide-core's read-only command list has no entry for
-     * {@code FT.HYBRID}; this is a known gap tracked as a follow-up, not fixed in this PR.
+     * {@code FT.HYBRID}; this is a known gap tracked in <a
+     * href="https://github.com/valkey-io/valkey-glide/issues/7859">#7859</a>.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to query.
@@ -961,7 +966,8 @@ public class FT {
      * <p>On a client created with {@code readOnly(true)}, this call fails client-side with "write
      * commands are not allowed in read-only mode", even though the server treats {@code FT.HYBRID} as
      * read-only and a replica can answer it. glide-core's read-only command list has no entry for
-     * {@code FT.HYBRID}; this is a known gap tracked as a follow-up, not fixed in this PR.
+     * {@code FT.HYBRID}; this is a known gap tracked in <a
+     * href="https://github.com/valkey-io/valkey-glide/issues/7859">#7859</a>.
      *
      * <p>Transactions: FT.HYBRID is an ordinary custom command as far as GLIDE's batch/transaction
      * machinery is concerned, but the server itself rejects FT.HYBRID inside MULTI/EXEC outright (and

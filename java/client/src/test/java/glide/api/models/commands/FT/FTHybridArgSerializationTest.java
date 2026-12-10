@@ -32,18 +32,18 @@ public class FTHybridArgSerializationTest {
     }
 
     @Test
-    public void testSearchArm_yieldScoreAs() {
-        assertArrayEquals(
-                new GlideString[] {gs("SEARCH"), gs("hello"), gs("YIELD_SCORE_AS"), gs("ss")},
-                FTHybridSearchArm.withYieldScoreAs("hello", "ss").toArgs());
-    }
-
-    @Test
     public void testSearchArm_yieldScoreAsConstructors() {
         GlideString[] expected =
                 new GlideString[] {gs("SEARCH"), gs("hello"), gs("YIELD_SCORE_AS"), gs("ss")};
-        assertArrayEquals(expected, new FTHybridSearchArm("hello", gs("ss")).toArgs());
+        assertArrayEquals(expected, new FTHybridSearchArm("hello", "ss").toArgs());
         assertArrayEquals(expected, new FTHybridSearchArm(gs("hello"), gs("ss")).toArgs());
+    }
+
+    @Test
+    public void testSearchArm_nullYieldScoreAsRejected() {
+        assertThrows(NullPointerException.class, () -> new FTHybridSearchArm("hello", (String) null));
+        assertThrows(
+                NullPointerException.class, () -> new FTHybridSearchArm(gs("hello"), (GlideString) null));
     }
 
     // ---- FTHybridVsimArm ----
@@ -483,7 +483,7 @@ public class FTHybridArgSerializationTest {
 
     @Test
     public void testHybridOptions_paramsEmittedBeforeClauses() {
-        // Regression test: with no combine/localOnly/load/timeout, a leading clause used to land
+        // Regression test: with no combine/load/timeout, a leading clause used to land
         // right after the VSIM arm's own tokens, where the server's VSIM parser claims a leading
         // FILTER as its own pre-filter instead. PARAMS is always present for FT.HYBRID, so
         // toArgs() must always put it ahead of clauses regardless of field-construction order.
@@ -529,18 +529,18 @@ public class FTHybridArgSerializationTest {
                 args);
     }
 
-    // ---- FT.HYBRID full-command regression test: post-fusion FILTER, no LOAD, no PARAMS set
-    // by caller -- the server's VSIM parser must not claim this FILTER as its own pre-filter. ----
+    // ---- FT.HYBRID full-command regression test: post-fusion FILTER, no LOAD -- the server's VSIM
+    // parser must not claim this FILTER as its own pre-filter. ----
 
     @Test
     public void testHybridFullArgv_postFusionFilterWithNoLoadBetweenRegressionCase() {
         // Builds the exact same argv glide.api.commands.servermodules.FT#hybrid would produce,
-        // without going through a live client: SEARCH arm, VSIM arm (param reference, so no
-        // generated PARAMS entry), then FTHybridOptions.toArgs() -- which must emit the caller's
+        // without going through a live client: SEARCH arm, VSIM arm (param reference), then
+        // FTHybridOptions.toArgs() -- which must emit the caller's
         // own PARAMS before the FILTER clause even though no LOAD clause separates the VSIM arm's
         // own argv from the FILTER. A LOAD clause in between would mask the bug even if PARAMS
         // were missing, so this test deliberately omits one.
-        FTHybridSearchArm searchArm = FTHybridSearchArm.withYieldScoreAs("goodbye", "ss");
+        FTHybridSearchArm searchArm = new FTHybridSearchArm("goodbye", "ss");
         FTHybridVsimArm vsimArm = new FTHybridVsimArm("vec", "$q", 5, null);
         Map<String, GlideString> params = new HashMap<>();
         params.put("q", gs("rawbytesforvec"));

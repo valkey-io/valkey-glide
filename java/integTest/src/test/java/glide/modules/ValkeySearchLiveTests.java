@@ -65,8 +65,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Live tests for the valkey-search 1.3 stable surface: INKEYS, FLOAT16/BFLOAT16 vector types,
- * FT.CREATE FILTER/SCORE_FIELD, and count's LIMIT 0 0 serialization, plus scoring
- * (WITHSCORES/SCORER, ADDSCORES), cursors (WITHCURSOR/FT.CURSOR), FT.HYBRID and LoadField aliases.
+ * FT.CREATE FILTER/SCORE_FIELD, and count's LIMIT 0 0 serialization, plus scoring (WITHSCORES,
+ * ADDSCORES), cursors (WITHCURSOR/FT.CURSOR), FT.HYBRID and LoadField aliases.
  *
  * <p>Carries its own 1.3 capability probe (real command + a 1.3-only argument, classified by error
  * text, never a version string), unlike {@link VectorSearchTests}, which has none: that file's
@@ -1161,12 +1161,12 @@ public class ValkeySearchLiveTests {
         return index;
     }
 
-    // ---- Scoring: WITHSCORES/SCORER on FT.SEARCH ----
+    // ---- Scoring: WITHSCORES on FT.SEARCH ----
 
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
-    public void ft_search_with_scores_and_scorer(BaseClient client) {
+    public void ft_search_with_scores(BaseClient client) {
         assumeInkeysSupported(client);
 
         String prefix = "{ft-with-scores-" + UUID.randomUUID() + "}:";
@@ -1225,11 +1225,11 @@ public class ValkeySearchLiveTests {
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getResp2Clients")
-    public void ft_search_with_scores_and_scorer_resp2(BaseClient client) {
-        // RESP2 coverage for scoring: the same WITHSCORES+SCORER shape as
-        // ft_search_with_scores_and_scorer, run over a RESP2 client to confirm glide-core's
+    public void ft_search_with_scores_resp2(BaseClient client) {
+        // RESP2 coverage for scoring: the same WITHSCORES shape as
+        // ft_search_with_scores, run over a RESP2 client to confirm glide-core's
         // conversion of this reply shape is unaffected by protocol version.
-        ft_search_with_scores_and_scorer(client);
+        ft_search_with_scores(client);
     }
 
     @SneakyThrows
@@ -1300,7 +1300,7 @@ public class ValkeySearchLiveTests {
         }
     }
 
-    // ---- Scoring: ADDSCORES/SCORER on FT.AGGREGATE ----
+    // ---- Scoring: ADDSCORES on FT.AGGREGATE ----
 
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
@@ -1840,7 +1840,7 @@ public class ValkeySearchLiveTests {
                     FT.hybrid(
                                     client,
                                     index,
-                                    FTHybridSearchArm.withYieldScoreAs("hello", "ss"),
+                                    new FTHybridSearchArm("hello", "ss"),
                                     FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
                                     FTHybridOptions.builder()
                                             .addClause(new FTAggregateOptions.Filter("@ss > $thresh"))
@@ -1855,7 +1855,7 @@ public class ValkeySearchLiveTests {
                     FT.hybrid(
                                     client,
                                     index,
-                                    FTHybridSearchArm.withYieldScoreAs("hello", "ss"),
+                                    new FTHybridSearchArm("hello", "ss"),
                                     FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
                                     FTHybridOptions.builder()
                                             .addClause(new FTAggregateOptions.Filter("@ss > $thresh"))
@@ -1891,7 +1891,7 @@ public class ValkeySearchLiveTests {
                     FT.hybrid(
                                     client,
                                     index,
-                                    FTHybridSearchArm.withYieldScoreAs("goodbye", HYBRID_SEARCH_ALIAS),
+                                    new FTHybridSearchArm("goodbye", HYBRID_SEARCH_ALIAS),
                                     FTHybridVsimArm.builder("vec", "$vec").k(5).build(),
                                     FTHybridOptions.builder()
                                             .params(vecParams(packVector(1.0f, 1.0f)))
@@ -1959,7 +1959,7 @@ public class ValkeySearchLiveTests {
                     FT.hybrid(
                                     client,
                                     index,
-                                    FTHybridSearchArm.withYieldScoreAs(HYBRID_SEARCH_QUERY, HYBRID_SEARCH_ALIAS),
+                                    new FTHybridSearchArm(HYBRID_SEARCH_QUERY, HYBRID_SEARCH_ALIAS),
                                     FTHybridVsimArm.builder("vec", "$vec")
                                             .k(5)
                                             .yieldScoreAs(gs(HYBRID_VSIM_ALIAS))
@@ -2021,20 +2021,18 @@ public class ValkeySearchLiveTests {
 
             assertEquals(2, paramResult.length);
 
-            for (Object[] result : new Object[][] {paramResult}) {
-                int rowsWithVs = 0;
-                GlideString vsKey = null;
-                for (Object rowObj : result) {
-                    @SuppressWarnings("unchecked")
-                    Map<GlideString, Object> row = (Map<GlideString, Object>) rowObj;
-                    if (row.containsKey(gs(HYBRID_VSIM_ALIAS))) {
-                        rowsWithVs++;
-                        vsKey = (GlideString) row.get(gs("__key"));
-                    }
+            int rowsWithVs = 0;
+            GlideString vsKey = null;
+            for (Object rowObj : paramResult) {
+                @SuppressWarnings("unchecked")
+                Map<GlideString, Object> row = (Map<GlideString, Object>) rowObj;
+                if (row.containsKey(gs(HYBRID_VSIM_ALIAS))) {
+                    rowsWithVs++;
+                    vsKey = (GlideString) row.get(gs("__key"));
                 }
-                assertEquals(1, rowsWithVs, "k=1 should select exactly one document");
-                assertEquals(gs(prefix + HYBRID_DOC_VECTOR_WINNER), vsKey);
             }
+            assertEquals(1, rowsWithVs, "k=1 should select exactly one document");
+            assertEquals(gs(prefix + HYBRID_DOC_VECTOR_WINNER), vsKey);
         } finally {
             FT.dropindex(client, index).get();
         }
@@ -2053,7 +2051,7 @@ public class ValkeySearchLiveTests {
                     FT.hybrid(
                                     client,
                                     index,
-                                    FTHybridSearchArm.withYieldScoreAs(HYBRID_SEARCH_QUERY, HYBRID_SEARCH_ALIAS),
+                                    new FTHybridSearchArm(HYBRID_SEARCH_QUERY, HYBRID_SEARCH_ALIAS),
                                     FTHybridVsimArm.builder("vec", "$vec")
                                             .k(5)
                                             .yieldScoreAs(gs(HYBRID_VSIM_ALIAS))

@@ -121,7 +121,7 @@ public class FTSearchAggregateOptionsSerializationTest {
                 () -> FTSearchOptions.builder().count().limit(0, 10).build().toArgs());
     }
 
-    // ---- FTSearchOptions scoring (WITHSCORES/SCORER) ----
+    // ---- FTSearchOptions scoring (WITHSCORES) ----
 
     @Test
     public void testFTSearchOptions_withScoresAbsentByDefault() {
@@ -135,7 +135,7 @@ public class FTSearchAggregateOptionsSerializationTest {
         assertTrue(Arrays.asList(args).contains(gs("WITHSCORES")));
     }
 
-    // ---- FTAggregateOptions scoring (ADDSCORES/SCORER) ----
+    // ---- FTAggregateOptions scoring (ADDSCORES) ----
 
     @Test
     public void testFTAggregateOptions_addScoresAbsentByDefault() {

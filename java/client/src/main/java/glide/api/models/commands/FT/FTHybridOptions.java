@@ -43,7 +43,7 @@ public class FTHybridOptions {
      * restriction described on {@link FTHybridSearchArm}. FT.HYBRID also applies its own default
      * LIMIT of 10 rows when no {@link FTAggregateOptions.Limit} clause is given here -- FT.AGGREGATE
      * has no such default and returns everything. {@link #toArgs} always emits {@code clauses} after
-     * {@code params}'s own serialized arguments (PARAMS is emitted only when the merged params map is
+     * {@code params}'s own serialized arguments (PARAMS is emitted only when {@code params} is
      * non-empty, so this tail can be empty) -- emitting a leading FILTER clause right after the VSIM
      * arm would otherwise let the server's VSIM parser claim it as a VSIM pre-filter instead.
      */
