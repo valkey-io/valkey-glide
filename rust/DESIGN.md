@@ -41,12 +41,9 @@ and `glide::Commands` (blocking) are defined by a **hand-maintained command
 table** (`src/commands/core.rs`, one `implement_commands!` macro
 invocation — the same declarative pattern redis-rs itself uses) mirroring upstream
 redis-rs's `implement_commands!` table, enforced by a signature-parity guard in `src/parity_tests/`.
-Method names and generic parameter order match redis-rs 1.7.0, except for the
-deliberate differences pinned in `src/parity_tests/differences.json`. A method
-may send a different command from its redis-rs counterpart: `hset_multiple`
-sends `HSET` instead of the deprecated `HMSET`, and the `zrangebyscore*`,
-`zrevrange`, `zrevrange_withscores` and `zrevrangebyscore*` methods send `ZRANGE`
-instead of the deprecated `ZRANGEBYSCORE`, `ZREVRANGE` and `ZREVRANGEBYSCORE`.
+Method names, generic parameter order, and wire encoding match redis-rs 1.7.0
+(each entry carries the same command body), except for the deliberate
+differences pinned in `src/parity_tests/differences.json`.
 
 Each entry also declares redis-rs's return type, from which the same table
 generates the typed `glide::AsyncTypedCommands` and `glide::TypedCommands`

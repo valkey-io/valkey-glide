@@ -1214,26 +1214,28 @@ implement_commands! {
         build_cmd!("ZREVRANGEBYLEX", key, max, min, "LIMIT", offset, count)
     }
 
-    /// `ZRANGEBYSCORE` (sent as `ZRANGE ... BYSCORE`).
+    // TODO #7633: Send `ZRANGE ... BYSCORE` instead of the deprecated `ZRANGEBYSCORE`, for this and
+    // the other `zrangebyscore*` methods below.
+    /// `ZRANGEBYSCORE`.
     fn zrangebyscore<K: ToSingleValkeyArg, M: ToSingleValkeyArg, MM: ToSingleValkeyArg>(key: K, min: M, max: MM) -> (Vec<String>) {
-        build_cmd!("ZRANGE", key, min, max, "BYSCORE")
+        build_cmd!("ZRANGEBYSCORE", key, min, max)
     }
 
     // TODO #7641: Return `Vec<(String, f64)>` instead of `Vec<(String, usize)>`.
-    /// `ZRANGEBYSCORE WITHSCORES` (sent as `ZRANGE ... BYSCORE WITHSCORES`).
+    /// `ZRANGEBYSCORE WITHSCORES`.
     fn zrangebyscore_withscores<K: ToSingleValkeyArg, M: ToSingleValkeyArg, MM: ToSingleValkeyArg>(key: K, min: M, max: MM) -> (Vec<(String, usize)>) {
-        build_cmd!("ZRANGE", key, min, max, "BYSCORE", "WITHSCORES")
+        build_cmd!("ZRANGEBYSCORE", key, min, max, "WITHSCORES")
     }
 
-    /// `ZRANGEBYSCORE LIMIT` (sent as `ZRANGE ... BYSCORE LIMIT`).
+    /// `ZRANGEBYSCORE LIMIT`.
     fn zrangebyscore_limit<K: ToSingleValkeyArg, M: ToSingleValkeyArg, MM: ToSingleValkeyArg>(key: K, min: M, max: MM, offset: isize, count: isize) -> (Vec<String>) {
-        build_cmd!("ZRANGE", key, min, max, "BYSCORE", "LIMIT", offset, count)
+        build_cmd!("ZRANGEBYSCORE", key, min, max, "LIMIT", offset, count)
     }
 
     // TODO #7641: Return `Vec<(String, f64)>` instead of `Vec<(String, usize)>`.
-    /// `ZRANGEBYSCORE WITHSCORES LIMIT` (sent as `ZRANGE ... BYSCORE WITHSCORES LIMIT`).
+    /// `ZRANGEBYSCORE WITHSCORES LIMIT`.
     fn zrangebyscore_limit_withscores<K: ToSingleValkeyArg, M: ToSingleValkeyArg, MM: ToSingleValkeyArg>(key: K, min: M, max: MM, offset: isize, count: isize) -> (Vec<(String, usize)>) {
-        build_cmd!("ZRANGE", key, min, max, "BYSCORE", "WITHSCORES", "LIMIT", offset, count)
+        build_cmd!("ZRANGEBYSCORE", key, min, max, "WITHSCORES", "LIMIT", offset, count)
     }
 
     /// `ZRANK`.
@@ -1261,34 +1263,36 @@ implement_commands! {
         build_cmd!("ZREMRANGEBYSCORE", key, min, max)
     }
 
-    /// `ZREVRANGE` (sent as `ZRANGE ... REV`).
+    // TODO #7633: Send `ZRANGE ... REV` (`... BYSCORE REV`) instead of the deprecated `ZREVRANGE` /
+    // `ZREVRANGEBYSCORE`, for this and the other `zrevrange*` methods below.
+    /// `ZREVRANGE`.
     fn zrevrange<K: ToSingleValkeyArg>(key: K, start: isize, stop: isize) -> (Vec<String>) {
-        build_cmd!("ZRANGE", key, start, stop, "REV")
+        build_cmd!("ZREVRANGE", key, start, stop)
     }
 
-    /// `ZREVRANGE WITHSCORES` (sent as `ZRANGE ... REV WITHSCORES`).
+    /// `ZREVRANGE WITHSCORES`.
     fn zrevrange_withscores<K: ToSingleValkeyArg>(key: K, start: isize, stop: isize) -> (Vec<(String, f64)>) {
-        build_cmd!("ZRANGE", key, start, stop, "REV", "WITHSCORES")
+        build_cmd!("ZREVRANGE", key, start, stop, "WITHSCORES")
     }
 
-    /// `ZREVRANGEBYSCORE` (sent as `ZRANGE ... BYSCORE REV`).
+    /// `ZREVRANGEBYSCORE`.
     fn zrevrangebyscore<K: ToSingleValkeyArg, MM: ToSingleValkeyArg, M: ToSingleValkeyArg>(key: K, max: MM, min: M) -> (Vec<String>) {
-        build_cmd!("ZRANGE", key, max, min, "BYSCORE", "REV")
+        build_cmd!("ZREVRANGEBYSCORE", key, max, min)
     }
 
-    /// `ZREVRANGEBYSCORE WITHSCORES` (sent as `ZRANGE ... BYSCORE REV WITHSCORES`).
+    /// `ZREVRANGEBYSCORE WITHSCORES`.
     fn zrevrangebyscore_withscores<K: ToSingleValkeyArg, MM: ToSingleValkeyArg, M: ToSingleValkeyArg>(key: K, max: MM, min: M) -> (Vec<(String, f64)>) {
-        build_cmd!("ZRANGE", key, max, min, "BYSCORE", "REV", "WITHSCORES")
+        build_cmd!("ZREVRANGEBYSCORE", key, max, min, "WITHSCORES")
     }
 
-    /// `ZREVRANGEBYSCORE LIMIT` (sent as `ZRANGE ... BYSCORE REV LIMIT`).
+    /// `ZREVRANGEBYSCORE LIMIT`.
     fn zrevrangebyscore_limit<K: ToSingleValkeyArg, MM: ToSingleValkeyArg, M: ToSingleValkeyArg>(key: K, max: MM, min: M, offset: isize, count: isize) -> (Vec<String>) {
-        build_cmd!("ZRANGE", key, max, min, "BYSCORE", "REV", "LIMIT", offset, count)
+        build_cmd!("ZREVRANGEBYSCORE", key, max, min, "LIMIT", offset, count)
     }
 
-    /// `ZREVRANGEBYSCORE WITHSCORES LIMIT` (sent as `ZRANGE ... BYSCORE REV WITHSCORES LIMIT`).
+    /// `ZREVRANGEBYSCORE WITHSCORES LIMIT`.
     fn zrevrangebyscore_limit_withscores<K: ToSingleValkeyArg, MM: ToSingleValkeyArg, M: ToSingleValkeyArg>(key: K, max: MM, min: M, offset: isize, count: isize) -> (Vec<(String, f64)>) {
-        build_cmd!("ZRANGE", key, max, min, "BYSCORE", "REV", "WITHSCORES", "LIMIT", offset, count)
+        build_cmd!("ZREVRANGEBYSCORE", key, max, min, "WITHSCORES", "LIMIT", offset, count)
     }
 
     /// `ZREVRANK`.

@@ -2114,7 +2114,7 @@
     }
   },
   "zrevrange_withscores": {
-    "reason": "redis-rs sends `ZREVRANGE … WITHSCORES`, which Valkey answers with a flat `[member, score, …]` list in RESP2 and with nested `[member, score]` pairs in RESP3 (GLIDE's default protocol), so redis-rs's typed `Vec<String>` fails to decode a RESP3 reply. GLIDE sends `ZRANGE … REV WITHSCORES` instead and returns its reply as `(member, score)` pairs on both protocols, so it returns a `Vec<(String, f64)>`.",
+    "reason": "Valkey replies to `ZREVRANGE … WITHSCORES` with a flat `[member, score, …]` list in RESP2 and with nested `[member, score]` pairs in RESP3 (GLIDE's default protocol). redis-rs's typed `Vec<String>` returns the RESP2 reply as alternating member and score strings, but fails to decode a RESP3 reply. GLIDE returns `(member, score)` pairs as a `Vec<(String, f64)>` instead for both protocols.",
     "redis": {
       "name": "zrevrange_withscores",
       "generics": [
@@ -2165,7 +2165,7 @@
     }
   },
   "zrevrangebyscore_limit_withscores": {
-    "reason": "redis-rs sends `ZREVRANGEBYSCORE … WITHSCORES LIMIT`, which Valkey answers with a flat `[member, score, …]` list in RESP2 and with nested `[member, score]` pairs in RESP3 (GLIDE's default protocol), so redis-rs's typed `Vec<String>` fails to decode a RESP3 reply. GLIDE sends `ZRANGE … BYSCORE REV WITHSCORES LIMIT` instead and returns its reply as `(member, score)` pairs on both protocols, so it returns a `Vec<(String, f64)>`.",
+    "reason": "Valkey replies to `ZREVRANGEBYSCORE … WITHSCORES` with a flat `[member, score, …]` list in RESP2 and with nested `[member, score]` pairs in RESP3 (GLIDE's default protocol). redis-rs's typed `Vec<String>` returns the RESP2 reply as alternating member and score strings, but fails to decode a RESP3 reply. GLIDE returns `(member, score)` pairs as a `Vec<(String, f64)>` instead for both protocols.",
     "redis": {
       "name": "zrevrangebyscore_limit_withscores",
       "generics": [
@@ -2248,7 +2248,7 @@
     }
   },
   "zrevrangebyscore_withscores": {
-    "reason": "redis-rs sends `ZREVRANGEBYSCORE … WITHSCORES`, which Valkey answers with a flat `[member, score, …]` list in RESP2 and with nested `[member, score]` pairs in RESP3 (GLIDE's default protocol), so redis-rs's typed `Vec<String>` fails to decode a RESP3 reply. GLIDE sends `ZRANGE … BYSCORE REV WITHSCORES` instead and returns its reply as `(member, score)` pairs on both protocols, so it returns a `Vec<(String, f64)>`.",
+    "reason": "Valkey replies to `ZREVRANGEBYSCORE … WITHSCORES` with a flat `[member, score, …]` list in RESP2 and with nested `[member, score]` pairs in RESP3 (GLIDE's default protocol). redis-rs's typed `Vec<String>` returns the RESP2 reply as alternating member and score strings, but fails to decode a RESP3 reply. GLIDE returns `(member, score)` pairs as a `Vec<(String, f64)>` instead for both protocols.",
     "redis": {
       "name": "zrevrangebyscore_withscores",
       "generics": [

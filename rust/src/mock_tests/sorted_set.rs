@@ -1,10 +1,8 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 //! Mock-executor unit tests for the sorted-set command family.
 use super::Mock;
-use crate::Cmd;
 use crate::ValkeyValue;
 use crate::commands::sorted_set::{AggregationType, LexBound, ScoreBound, SortedSetCommands};
-use crate::executor::CommandExecutor;
 
 #[tokio::test]
 async fn zdiff_zunion_zinter() {
@@ -127,51 +125,4 @@ async fn zrangestore_by_lex_rev_swaps_bounds() {
     .unwrap();
     // REV => (max, min) order.
     m.assert_args(&["ZRANGESTORE", "d", "s", "[z", "-", "BYLEX", "REV"]);
-}
-
-// The score and reverse range methods in `AsyncCommands` send `ZRANGE`, not the deprecated
-// `ZRANGEBYSCORE`, `ZREVRANGE` and `ZREVRANGEBYSCORE`.
-#[tokio::test]
-async fn score_and_reverse_ranges_send_zrange() {
-    let cases = [
-        (Cmd::zrangebyscore("z", "1", "5"), "ZRANGE z 1 5 BYSCORE"),
-        (
-            Cmd::zrangebyscore_withscores("z", "1", "5"),
-            "ZRANGE z 1 5 BYSCORE WITHSCORES",
-        ),
-        (
-            Cmd::zrangebyscore_limit("z", "1", "5", 0, 2),
-            "ZRANGE z 1 5 BYSCORE LIMIT 0 2",
-        ),
-        (
-            Cmd::zrangebyscore_limit_withscores("z", "1", "5", 0, 2),
-            "ZRANGE z 1 5 BYSCORE WITHSCORES LIMIT 0 2",
-        ),
-        (Cmd::zrevrange("z", 0, -1), "ZRANGE z 0 -1 REV"),
-        (
-            Cmd::zrevrange_withscores("z", 0, -1),
-            "ZRANGE z 0 -1 REV WITHSCORES",
-        ),
-        (
-            Cmd::zrevrangebyscore("z", "5", "1"),
-            "ZRANGE z 5 1 BYSCORE REV",
-        ),
-        (
-            Cmd::zrevrangebyscore_withscores("z", "5", "1"),
-            "ZRANGE z 5 1 BYSCORE REV WITHSCORES",
-        ),
-        (
-            Cmd::zrevrangebyscore_limit("z", "5", "1", 0, 2),
-            "ZRANGE z 5 1 BYSCORE REV LIMIT 0 2",
-        ),
-        (
-            Cmd::zrevrangebyscore_limit_withscores("z", "5", "1", 0, 2),
-            "ZRANGE z 5 1 BYSCORE REV WITHSCORES LIMIT 0 2",
-        ),
-    ];
-    let m = Mock::array(vec![]);
-    for (cmd, expected) in cases {
-        m.execute_command(cmd, None).await.unwrap();
-        m.assert_args(&expected.split(' ').collect::<Vec<_>>());
-    }
 }
