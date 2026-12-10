@@ -689,7 +689,7 @@ export interface FtHybridVsimArm {
      * A `$name` string referencing the entry the caller has placed in
      * {@link FtHybridOptions.params}.
      */
-    vector: `$${string}`;
+    vector: string;
     /**
      * The number of nearest neighbours to return. Confirmed live: optional on the wire --
      * omitting the whole KNN block (which happens when `k` and `efRuntime` are both unset)
