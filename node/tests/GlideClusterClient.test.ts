@@ -687,6 +687,117 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
+    const execBatchWhileConnectionsAreKilled = async (
+        raiseOnError: boolean,
+    ) => {
+        const protocol = ProtocolVersion.RESP3;
+        client = await GlideClusterClient.createClient(
+            getClientConfigurationOption(cluster.getAddresses(), protocol),
+        );
+        const username = `batch-${getRandomKey()}`;
+        const password = "password";
+        await client.customCommand(
+            [
+                "ACL",
+                "SETUSER",
+                username,
+                "on",
+                `>${password}`,
+                "~*",
+                "&*",
+                "+@all",
+            ],
+            { route: "allNodes" },
+        );
+        let cutOff: GlideClusterClient | undefined;
+
+        try {
+            cutOff = await GlideClusterClient.createClient(
+                getClientConfigurationOption(cluster.getAddresses(), protocol, {
+                    credentials: { username, password },
+                    requestTimeout: 5000,
+                }),
+            );
+            // Random keys spread the commands over every primary's slots.
+            const batch = new ClusterBatch(false);
+
+            for (let i = 0; i < 12; i++) {
+                batch.customCommand(["BLPOP", getRandomKey(), "1"]);
+            }
+
+            // The kill lands while the first blocking command on each node is
+            // still waiting.
+            const killed = sleep(500).then(() =>
+                client.customCommand(["CLIENT", "KILL", "USER", username], {
+                    route: "allNodes",
+                }),
+            );
+            let results: GlideReturnType[] | null = null;
+            let failure: unknown = null;
+
+            try {
+                results = await cutOff.exec(batch, raiseOnError);
+            } catch (error) {
+                failure = error;
+            }
+
+            await killed;
+
+            // The client reconnects in the background, so a closed client is
+            // told apart from a reconnecting one by whether it answers at all.
+            let stillAnswers = false;
+
+            for (let attempt = 0; attempt < 20 && !stillAnswers; attempt++) {
+                try {
+                    await cutOff.ping();
+                    stillAnswers = true;
+                } catch {
+                    await sleep(500);
+                }
+            }
+
+            return { results, failure, stillAnswers };
+        } finally {
+            cutOff?.close();
+            await client.customCommand(["ACL", "DELUSER", username], {
+                route: "allNodes",
+            });
+        }
+    };
+
+    it(
+        "a non-atomic batch returns ConnectionError elements when connections are lost",
+        async () => {
+            const { results, failure } =
+                await execBatchWhileConnectionsAreKilled(false);
+
+            expect(failure).toBeNull();
+            const elements = results ?? [];
+            expect(elements.some((e) => e instanceof Error)).toBe(true);
+
+            for (const element of elements) {
+                if (element instanceof Error) {
+                    expect(element).toBeInstanceOf(ConnectionError);
+                } else {
+                    expect(element).toBeNull();
+                }
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "a non-atomic batch raises a ConnectionError and leaves the client open when connections are lost",
+        async () => {
+            const { failure, stillAnswers } =
+                await execBatchWhileConnectionsAreKilled(true);
+
+            expect(failure).toBeInstanceOf(ConnectionError);
+            expect(stillAnswers).toBe(true);
+        },
+        TIMEOUT,
+    );
+
     it(
         "infoWithPartialResults rejects a single-node route",
         async () => {
