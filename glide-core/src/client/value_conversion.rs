@@ -31,7 +31,7 @@ pub(crate) enum ExpectedReturnType<'a> {
     FTSearchWithSortKeysReturnType,
     FTSearchWithScoresReturnType,
     FTSearchWithScoresAndSortKeysReturnType,
-    // TODO #8014: Remove FTProfileReturnType in the next major release.
+    // TODO #8014: Remove FTProfileReturnType.
     FTProfileReturnType(&'a Option<ExpectedReturnType<'a>>),
     FTCursorWrappedReturnType(&'a Option<ExpectedReturnType<'a>>),
     FTInfoReturnType,
@@ -2166,7 +2166,7 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
             &Some(ExpectedReturnType::ClientTrackingInfoReturnType),
             Some(&is_array),
         )),
-        // TODO #8014: Remove the FT._ALIASLIST conversion in the next major release.
+        // TODO #8014: Remove the FT._ALIASLIST conversion.
         b"HGETALL" | b"FT._ALIASLIST" | b"HELLO" => Some(ExpectedReturnType::Map {
             key_type: &None,
             value_type: &None,

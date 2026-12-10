@@ -433,19 +433,19 @@ pub enum RequestType {
     //// Vector Search commands
     FtList = 2101,
     FtAggregate = 2102,
-    FtAliasAdd = 2103,  // deprecated, TODO #8014: Remove in the next major release.
-    FtAliasDel = 2104,  // deprecated, TODO #8014: Remove in the next major release.
-    FtAliasList = 2105, // deprecated, TODO #8014: Remove in the next major release.
-    FtAliasUpdate = 2106, // deprecated, TODO #8014: Remove in the next major release.
+    FtAliasAdd = 2103,    // deprecated, TODO #8014: Remove.
+    FtAliasDel = 2104,    // deprecated, TODO #8014: Remove.
+    FtAliasList = 2105,   // deprecated, TODO #8014: Remove.
+    FtAliasUpdate = 2106, // deprecated, TODO #8014: Remove.
     FtCreate = 2107,
     FtCursorDel = 2116,
     FtCursorRead = 2115,
     FtDropIndex = 2108,
-    FtExplain = 2109,    // deprecated, TODO #8014: Remove in the next major release.
-    FtExplainCli = 2110, // deprecated, TODO #8014: Remove in the next major release.
+    FtExplain = 2109,    // deprecated, TODO #8014: Remove.
+    FtExplainCli = 2110, // deprecated, TODO #8014: Remove.
     FtHybrid = 2114,
     FtInfo = 2111,
-    FtProfile = 2112, // deprecated, TODO #8014: Remove in the next major release.
+    FtProfile = 2112, // deprecated, TODO #8014: Remove.
     FtSearch = 2113,
 }
 

@@ -617,7 +617,7 @@ impl ResponsePolicy {
             | b"WATCH" | b"RESET" | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
 
             b"KEYS"
-            // TODO #8014: Remove FT._ALIASLIST in the next major release.
+            // TODO #8014: Remove FT._ALIASLIST.
             | b"FT._ALIASLIST"
             | b"FT._LIST"
             | b"MGET"
@@ -727,7 +727,7 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"DEBUG"
         | b"FLUSHALL"
         | b"FLUSHDB"
-        // TODO #8014: Remove FT._ALIASLIST in the next major release.
+        // TODO #8014: Remove FT._ALIASLIST.
         | b"FT._ALIASLIST"
         | b"FT._LIST"
         | b"FUNCTION DELETE"
@@ -1189,14 +1189,14 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
             | b"EXPIRETIME"
             | b"FCALL_RO"
             | b"FT.AGGREGATE"
-            // TODO #8014: Remove FT.EXPLAIN and FT.EXPLAINCLI in the next major release.
+            // TODO #8014: Remove FT.EXPLAIN and FT.EXPLAINCLI.
             | b"FT.EXPLAIN"
             | b"FT.EXPLAINCLI"
             | b"FT.INFO"
-            // TODO #8014: Remove FT.PROFILE in the next major release.
+            // TODO #8014: Remove FT.PROFILE.
             | b"FT.PROFILE"
             | b"FT.SEARCH"
-            // TODO #8014: Remove FT._ALIASLIST in the next major release.
+            // TODO #8014: Remove FT._ALIASLIST.
             | b"FT._ALIASLIST"
             | b"FT._LIST"
             | b"FUNCTION DUMP"
