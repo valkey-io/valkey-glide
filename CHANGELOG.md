@@ -45,7 +45,6 @@ Release notes are published on [GitHub Releases](https://github.com/valkey-io/va
 * Core: restore constant-time argument lookup for cluster routing ([#7882](https://github.com/valkey-io/valkey-glide/pull/7882))
 * Core/FFI: count every request timeout in glide.timeout_errors ([#7845](https://github.com/valkey-io/valkey-glide/pull/7845))
 * Java: compile out jni-rs trace logging in release builds to remove per-JNI-call overhead ([#7865](https://github.com/valkey-io/valkey-glide/pull/7865))
-* Java: free the native memory of responses over 16 KB immediately instead of on GC, which under ZGC grew without bound ([#7891](https://github.com/valkey-io/valkey-glide/issues/7891))
 * Core: keep timeout watchdog pending counts isolated from retired workers and losing singleton initialization candidates ([#7762](https://github.com/valkey-io/valkey-glide/pull/7762))
 * Core: prevent missed refresh completion notifications ([#7766](https://github.com/valkey-io/valkey-glide/pull/7766))
 * Core, Go, Java, Node, Python: bind pooled-client handles to their borrow ([#7863](https://github.com/valkey-io/valkey-glide/pull/7863))
