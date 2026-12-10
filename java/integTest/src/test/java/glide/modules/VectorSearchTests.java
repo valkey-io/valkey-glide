@@ -303,6 +303,7 @@ public class VectorSearchTests {
         assertTrue(exception.getMessage().contains("Duplicate: field in schema"));
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -446,6 +447,7 @@ public class VectorSearchTests {
         assertArrayEquals(new Object[] {1L, createMap(gs(key), createMap())}, result);
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -476,6 +478,7 @@ public class VectorSearchTests {
         assertEquals(1L, result[0]);
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -543,6 +546,7 @@ public class VectorSearchTests {
         assertTrue(exception.getMessage().contains("not found in database"));
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -860,6 +864,7 @@ public class VectorSearchTests {
         assertTrue(exception.getMessage().contains("not found in database"));
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -916,6 +921,7 @@ public class VectorSearchTests {
         assertTrue(exception.getMessage().contains("Index does not exist"));
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -952,6 +958,7 @@ public class VectorSearchTests {
         assertTrue(exception.getMessage().contains("Index not found"));
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -1014,7 +1021,7 @@ public class VectorSearchTests {
                                 client,
                                 index,
                                 new FieldInfo[] {
-                                    new FieldInfo("price", new NumericField(true)),
+                                    new FieldInfo("price", new NumericField()),
                                     new FieldInfo("name", new TextField()),
                                 },
                                 FTCreateOptions.builder()
@@ -1062,7 +1069,7 @@ public class VectorSearchTests {
                                 client,
                                 index,
                                 new FieldInfo[] {
-                                    new FieldInfo("price", new NumericField(true)),
+                                    new FieldInfo("price", new NumericField()),
                                     new FieldInfo("name", new TextField()),
                                 },
                                 FTCreateOptions.builder()
@@ -1201,6 +1208,7 @@ public class VectorSearchTests {
         assertEquals(2L, (Long) result[0]);
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -1366,6 +1374,7 @@ public class VectorSearchTests {
         assertEquals(OK, FT.dropindex(client, index).get());
     }
 
+    @SuppressWarnings("deprecation")
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
@@ -1425,10 +1434,8 @@ public class VectorSearchTests {
                                             "title",
                                             new TextField(
                                                     /* noStem= */ false,
-                                                    /* weight= */ null,
                                                     /* withSuffixTrie= */ true,
-                                                    /* noSuffixTrie= */ false,
-                                                    /* sortable= */ false)),
+                                                    /* noSuffixTrie= */ false)),
                                 },
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)
@@ -1454,10 +1461,8 @@ public class VectorSearchTests {
                                             "title",
                                             new TextField(
                                                     /* noStem= */ false,
-                                                    /* weight= */ null,
                                                     /* withSuffixTrie= */ false,
-                                                    /* noSuffixTrie= */ true,
-                                                    /* sortable= */ false)),
+                                                    /* noSuffixTrie= */ true)),
                                 },
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)

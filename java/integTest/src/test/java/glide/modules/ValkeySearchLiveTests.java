@@ -606,7 +606,7 @@ public class ValkeySearchLiveTests {
                 FT.create(
                                 client,
                                 indexName,
-                                new FieldInfo[] {new FieldInfo("n", new NumericField(true))},
+                                new FieldInfo[] {new FieldInfo("n", new NumericField())},
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)
                                         .prefixes(new String[] {prefix})
@@ -844,7 +844,7 @@ public class ValkeySearchLiveTests {
 
         String prefix = "{" + UUID.randomUUID() + "}:";
         String indexName = prefix + "parity_idx";
-        FieldInfo titleField = new FieldInfo("title", new TextField(false, null, false, false, true));
+        FieldInfo titleField = new FieldInfo("title", new TextField(false, false, false));
         FieldInfo boostField = new FieldInfo("boost", new NumericField());
         FieldInfo ageField = new FieldInfo("age", new NumericField());
 
@@ -1246,8 +1246,8 @@ public class ValkeySearchLiveTests {
                                 client,
                                 index,
                                 new FieldInfo[] {
-                                    new FieldInfo("title", new TextField(true, null, false, false, false)),
-                                    new FieldInfo("price", new NumericField(true))
+                                    new FieldInfo("title", new TextField(true, false, false)),
+                                    new FieldInfo("price", new NumericField())
                                 },
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)
@@ -1442,7 +1442,7 @@ public class ValkeySearchLiveTests {
                 FT.create(
                                 client,
                                 index,
-                                new FieldInfo[] {new FieldInfo("n", new NumericField(true))},
+                                new FieldInfo[] {new FieldInfo("n", new NumericField())},
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)
                                         .prefixes(new String[] {prefix})
@@ -1524,7 +1524,7 @@ public class ValkeySearchLiveTests {
                 FT.create(
                                 client,
                                 index,
-                                new FieldInfo[] {new FieldInfo("n", new NumericField(true))},
+                                new FieldInfo[] {new FieldInfo("n", new NumericField())},
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)
                                         .prefixes(new String[] {prefix})
@@ -1585,7 +1585,7 @@ public class ValkeySearchLiveTests {
                 FT.create(
                                 client,
                                 index,
-                                new FieldInfo[] {new FieldInfo("n", new NumericField(true))},
+                                new FieldInfo[] {new FieldInfo("n", new NumericField())},
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)
                                         .prefixes(new String[] {prefix})
