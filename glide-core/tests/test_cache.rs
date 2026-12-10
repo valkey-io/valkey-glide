@@ -2014,6 +2014,7 @@ pub(crate) mod test_cache {
             assert_eq!(value, Value::BulkString(b"after".to_vec().into()));
         });
     }
+
     // ---- Client::peek_cached_string: the cache lookup a binding makes on the caller's
     // thread. Each state in which it declines gets a test here, and so does each
     // connection state in which it still answers. ----
@@ -2130,7 +2131,7 @@ pub(crate) mod test_cache {
             assert_eq!(
                 client.peek_cached_string(key.as_bytes()),
                 None,
-                "an open MULTI must queue the GET on the server"
+                "a GET inside MULTI belongs to the transaction"
             );
             client
                 .send_command(&mut redis::cmd("DISCARD"), None)
@@ -2172,8 +2173,24 @@ pub(crate) mod test_cache {
                 .await
                 .expect("client with compression");
 
+            // Bindings compress arguments before they reach the core, so store what they send.
             let value = "compressible-".repeat(200);
-            set_and_fill(&mut client, &key, &value).await;
+            let compressed = client
+                .compression_manager()
+                .expect("compression is on")
+                .compress_value(value.as_bytes())
+                .into_owned();
+            assert_ne!(compressed, value.as_bytes());
+            client
+                .send_command(redis::cmd("SET").arg(&key).arg(compressed), None)
+                .await
+                .expect("SET");
+            // The filling GET caches the compressed bytes and returns the original value.
+            let filled = client
+                .send_command(redis::cmd("GET").arg(&key), None)
+                .await
+                .expect("GET");
+            assert_eq!(filled, Value::BulkString(value.clone().into_bytes().into()));
             assert_eq!(
                 client.peek_cached_string(key.as_bytes()),
                 None,
@@ -2341,6 +2358,7 @@ pub(crate) mod test_cache {
             );
         });
     }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -2368,7 +2386,8 @@ pub(crate) mod test_cache {
             pooled.mark_pool_managed();
             assert_eq!(pooled.peek_cached_string(key.as_bytes()), None);
 
-            // A discarded client must fail every command instead of answering.
+            // A discarded client must fail every command instead of answering. Discarding swaps
+            // in a lazy placeholder, so is_lazy() declines too; the flag covers a deferred swap.
             let discarded = create_client(&test_basics.server, configuration()).await;
             assert!(discarded.peek_cached_string(key.as_bytes()).is_some());
             discarded.mark_pool_discarded();

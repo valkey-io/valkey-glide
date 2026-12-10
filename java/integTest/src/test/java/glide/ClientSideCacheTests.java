@@ -9,6 +9,8 @@ import static glide.api.BaseClient.OK;
 import static glide.api.models.GlideString.gs;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Named.named;
@@ -16,6 +18,7 @@ import static org.junit.jupiter.api.Named.named;
 import glide.api.BaseClient;
 import glide.api.GlideClient;
 import glide.api.GlideClusterClient;
+import glide.api.OpenTelemetry;
 import glide.api.models.GlideString;
 import glide.api.models.configuration.ClientSideCache;
 import glide.api.models.configuration.CompressionConfiguration;
@@ -667,9 +670,11 @@ public class ClientSideCacheTests {
         assertEquals("v1", clientA.get(key).get()); // miss, populates cache
         assertEquals("v1", clientA.get(key).get()); // hit
         // The fast path serves the hit, and must still see the invalidation below.
-        waitFor(
-                () -> clientA.get(key).isDone(),
-                "Expected the cached GET to complete on the calling thread");
+        if (fastPathOn()) {
+            waitFor(
+                    () -> clientA.get(key).isDone(),
+                    "Expected the cached GET to complete on the calling thread");
+        }
 
         // Client B modifies the key — triggers server invalidation to Client A
         BaseClient clientB =
@@ -747,10 +752,14 @@ public class ClientSideCacheTests {
         assertArrayEquals(binaryValue, client.get(binaryKey).get().getBytes());
 
         CompletableFuture<String> hit = client.get(key);
-        assertTrue(hit.isDone(), "A cache hit should complete without a dispatch");
+        if (fastPathOn()) {
+            assertTrue(hit.isDone(), "A cache hit should complete without a dispatch");
+        }
         assertEquals("value", hit.get());
         CompletableFuture<GlideString> binaryHit = client.get(binaryKey);
-        assertTrue(binaryHit.isDone(), "A binary cache hit should complete without a dispatch");
+        if (fastPathOn()) {
+            assertTrue(binaryHit.isDone(), "A binary cache hit should complete without a dispatch");
+        }
         assertArrayEquals(binaryValue, binaryHit.get().getBytes());
 
         // 2 misses + 2 hits, each counted once.
@@ -777,6 +786,58 @@ public class ClientSideCacheTests {
                     outcomeOf(() -> uncached.get(key).get()), outcomeOf(() -> client.get(key).get()));
         } finally {
             uncached.close();
+        }
+        // The String GET found the value, declined it, and was counted once by the regular path.
+        assertEquals(2L, client.getCacheTotalLookups().get());
+        assertEquals(0.5, client.getCacheHitRate().get(), 0.001);
+    }
+
+    /** A cache hit takes no in-flight slot, so it is served while the limit is reached. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @SneakyThrows
+    public void test_cache_hit_served_at_inflight_limit(boolean clusterMode) {
+        ClientSideCache cache = ClientSideCache.builder().maxCacheKb(1024L).entryTtlMs(60000L).build();
+        // A reply completes before its in-flight slot is released, so the limited client sends
+        // only the BLPOP. A second client on the same cache fills it.
+        BaseClient filler =
+                clusterMode
+                        ? GlideClusterClient.createClient(
+                                        commonClusterClientConfig().clientSideCache(cache).build())
+                                .get()
+                        : GlideClient.createClient(commonClientConfig().clientSideCache(cache).build()).get();
+        try {
+            BaseClient client =
+                    clusterMode
+                            ? GlideClusterClient.createClient(
+                                            commonClusterClientConfig()
+                                                    .clientSideCache(cache)
+                                                    .inflightRequestsLimit(1)
+                                                    .build())
+                                    .get()
+                            : GlideClient.createClient(
+                                            commonClientConfig().clientSideCache(cache).inflightRequestsLimit(1).build())
+                                    .get();
+            try {
+                String key = "inflight_key_" + getRandomString(10);
+                assertEquals(OK, filler.set(key, "value").get());
+                assertEquals("value", filler.get(key).get()); // miss, fills the shared cache
+
+                // Hold the only in-flight slot.
+                CompletableFuture<String[]> blocked = client.blpop(new String[] {key + ":list"}, 1);
+                ExecutionException rejected =
+                        assertThrows(ExecutionException.class, () -> client.get(key + ":uncached").get());
+                assertInstanceOf(RequestException.class, rejected.getCause());
+                assertTrue(rejected.getCause().getMessage().contains("maximum inflight requests"));
+                if (fastPathOn()) {
+                    assertEquals("value", client.get(key).get());
+                }
+                assertNull(blocked.get());
+            } finally {
+                client.close();
+            }
+        } finally {
+            filler.close();
         }
     }
 
@@ -812,10 +873,19 @@ public class ClientSideCacheTests {
 
             assertEquals(value.toString(), client.get(key).get()); // miss
             assertEquals(value.toString(), client.get(key).get()); // hit
-            assertEquals(0.5, client.getCacheHitRate().get(), 0.001);
+            // A binary GET skips the UTF-8 check, so only the compression decline keeps it
+            // from returning the compressed bytes.
+            assertArrayEquals(
+                    gs(value.toString()).getBytes(), client.get(gs(key)).get().getBytes()); // hit
+            assertEquals(2.0 / 3, client.getCacheHitRate().get(), 0.001);
         } finally {
             client.close();
         }
+    }
+
+    /** The fast path is off once another test class in this JVM has initialized OpenTelemetry. */
+    private static boolean fastPathOn() {
+        return !OpenTelemetry.isInitialized();
     }
 
     /** The value a call returns, or the class of the exception it fails with. */

@@ -310,6 +310,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -423,6 +424,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 
 public class GlideClientTest {
 
@@ -831,8 +833,28 @@ public class GlideClientTest {
                         eq(Get), eq(new GlideString[] {gs(key)}), any()))
                 .thenReturn(CompletableFuture.completedFuture(gs("testValue")));
 
-        service.get(key).get();
-        service.get(gs(key)).get();
+        GlideClient client =
+                new GlideClient(
+                        new BaseClient.ClientBuilder(
+                                mock(ConnectionManager.class), commandManager, null, null));
+        client.get(key).get();
+        client.get(gs(key)).get();
+
+        verify(commandManager, never()).tryGetCached(any(), anyBoolean());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_with_open_telemetry_does_not_probe_cache() {
+        String key = "testKey";
+        when(commandManager.<String>submitNewCommand(eq(Get), eq(new String[] {key}), any()))
+                .thenReturn(CompletableFuture.completedFuture("testValue"));
+        GlideClient client = clientWithClientSideCache();
+
+        try (MockedStatic<OpenTelemetry> openTelemetry = mockStatic(OpenTelemetry.class)) {
+            openTelemetry.when(OpenTelemetry::isInitialized).thenReturn(true);
+            assertEquals("testValue", client.get(key).get());
+        }
 
         verify(commandManager, never()).tryGetCached(any(), anyBoolean());
     }
