@@ -5030,9 +5030,10 @@ mod tests {
     use super::{
         AddressResolver, Client, ClientWrapper, ClusterCommandRouter, ConnectionError, ErrorKind,
         LazyClient, MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo,
-        credentials, execute_cluster_command_owned, get_connection_info, get_timeout_from_cmd_arg,
-        sanitized_request_string, should_route_multislot_mget_as_pipeline,
-        validate_effective_lib_name, validate_effective_lib_ver, validate_unix_socket_addresses,
+        counts_as_connection_failure, credentials, execute_cluster_command_owned,
+        get_connection_info, get_timeout_from_cmd_arg, sanitized_request_string,
+        should_route_multislot_mget_as_pipeline, validate_effective_lib_name,
+        validate_effective_lib_ver, validate_unix_socket_addresses,
     };
     use crate::errors::{RequestErrorType, error_type};
     use std::sync::{Arc, Weak};
@@ -5264,6 +5265,60 @@ mod tests {
                 [MockClusterCall::Pipeline(_)]
             ));
         }
+    }
+
+    async fn mget_pipeline_error_for_failed_node(
+        node_error: redis::RedisError,
+    ) -> redis::RedisError {
+        let (mget, routing) = multislot_mget();
+        let mut client = PipelineMockCluster {
+            calls: Vec::new(),
+            pipeline_values: vec![Value::ServerError(
+                redis::ServerError::from_error_keeping_kind(node_error),
+            )],
+            command_value: Value::Nil,
+            routes_share_primary_connection: true,
+        };
+
+        execute_cluster_command_owned(&mut client, &mget, mget.command().as_deref(), routing)
+            .await
+            .unwrap_err()
+    }
+
+    /// A lost node connection reaches the caller with the error type, and the circuit breaker
+    /// accounting, that the direct path gives it.
+    #[tokio::test]
+    async fn eligible_multislot_mget_pipeline_reports_a_lost_connection_as_a_connection_error() {
+        let io_error = |kind| -> redis::RedisError { std::io::Error::from(kind).into() };
+        let lost_connections = [
+            io_error(std::io::ErrorKind::ConnectionReset),
+            io_error(std::io::ErrorKind::BrokenPipe),
+            (ErrorKind::FatalReceiveError, "lost").into(),
+            (ErrorKind::FatalSendError, "lost").into(),
+        ];
+        for node_error in lost_connections {
+            let description = format!("{node_error:?}");
+
+            let error = mget_pipeline_error_for_failed_node(node_error).await;
+
+            assert_eq!(
+                error_type(&error),
+                RequestErrorType::Disconnect,
+                "{description}"
+            );
+            assert!(counts_as_connection_failure(&error), "{description}");
+        }
+    }
+
+    #[tokio::test]
+    async fn eligible_multislot_mget_pipeline_reports_a_node_timeout_as_a_timeout() {
+        let node_error: redis::RedisError =
+            std::io::Error::from(std::io::ErrorKind::TimedOut).into();
+
+        let error = mget_pipeline_error_for_failed_node(node_error).await;
+
+        assert!(error.is_timeout());
+        assert_eq!(error_type(&error), RequestErrorType::Timeout);
     }
 
     #[test]
