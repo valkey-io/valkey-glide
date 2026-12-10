@@ -96,11 +96,11 @@ type FtSearchOptions struct {
 	// at all. Serialized as LIMIT 0 0 -- a bare COUNT token is not a real FT.SEARCH keyword;
 	// valkey-search's parser rejects it outright. Mutually exclusive with Limit.
 	Count bool
-	// TODO #8014: Remove Dialect in the next major release.
+	// TODO #8014: Remove Dialect.
 
 	// Dialect sets the query dialect version. The only supported dialect is 2.
 	//
-	// Deprecated: Dialect is deprecated and will be removed in the next major release.
+	// Deprecated: Dialect is deprecated.
 	Dialect *int
 	// Verbatim disables stemming on text terms in the query.
 	Verbatim bool

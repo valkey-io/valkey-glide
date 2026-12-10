@@ -264,11 +264,11 @@ type FtAggregateOptions struct {
 	InOrder bool
 	// Slop sets the slop value for proximity matching.
 	Slop *int
-	// TODO #8014: Remove Dialect in the next major release.
+	// TODO #8014: Remove Dialect.
 
 	// Dialect sets the query dialect version.
 	//
-	// Deprecated: Dialect is deprecated and will be removed in the next major release.
+	// Deprecated: Dialect is deprecated.
 	Dialect *int
 	// AddScores exposes the relevance score as a pipeline field named "__score" (valkey-search
 	// 1.3.0). "__score" can then be referenced like any other pipeline field in a LoadFields
