@@ -37,6 +37,10 @@ from glide_shared.commands.server_modules.ft_options.ft_hybrid_options import (
     FtHybridVsimFilter,
     HybridFilterPolicy,
 )
+from glide_shared.commands.server_modules.ft_options.ft_profile_options import (
+    FtProfileOptions,
+    QueryType,
+)
 from glide_shared.commands.server_modules.ft_options.ft_search_options import (
     FtSearchLimit,
     FtSearchOptions,
@@ -333,8 +337,8 @@ class TestFtSearchOptionsInKeys:
         assert args == ["INKEYS", "0"]
 
     def test_in_keys_combined_with_other_options(self):
-        args = FtSearchOptions(in_keys=["key1"], nocontent=True, dialect=2).to_args()
-        assert args == ["NOCONTENT", "INKEYS", "1", "key1", "DIALECT", "2"]
+        args = FtSearchOptions(in_keys=["key1"], nocontent=True).to_args()
+        assert args == ["NOCONTENT", "INKEYS", "1", "key1"]
 
 
 class TestFtSearchOptionsScoring:
@@ -346,10 +350,12 @@ class TestFtSearchOptionsScoring:
         args = FtSearchOptions(with_scores=True).to_args()
         assert "WITHSCORES" in args
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_scorer_emits_keyword_and_value(self):
         args = FtSearchOptions(scorer="BM25STD").to_args()
         assert args == ["SCORER", "BM25STD"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_with_scores_and_scorer_combined(self):
         args = FtSearchOptions(with_scores=True, scorer="BM25STD").to_args()
         assert args == ["WITHSCORES", "SCORER", "BM25STD"]
@@ -377,10 +383,12 @@ class TestFtAggregateOptionsScoring:
         args = FtAggregateOptions(add_scores=True).to_args()
         assert "ADDSCORES" in args
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_scorer_emits_keyword_and_value(self):
         args = FtAggregateOptions(scorer="BM25STD").to_args()
         assert args == ["SCORER", "BM25STD"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_add_scores_and_scorer_combined_after_other_clauses(self):
         args = FtAggregateOptions(
             add_scores=True, scorer="BM25STD", loadFields=["price"]
@@ -433,6 +441,7 @@ class TestFtHybridSearchArm:
     def test_bare_query(self):
         assert FtHybridSearchArm("hello").to_args() == ["SEARCH", "hello"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_scorer(self):
         args = FtHybridSearchArm("hello", scorer="BM25STD").to_args()
         assert args == ["SEARCH", "hello", "SCORER", "BM25STD"]
@@ -441,6 +450,7 @@ class TestFtHybridSearchArm:
         args = FtHybridSearchArm("hello", yield_score_as="ss").to_args()
         assert args == ["SEARCH", "hello", "YIELD_SCORE_AS", "ss"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_scorer_and_yield_score_as_combined(self):
         args = FtHybridSearchArm(
             "hello", scorer="BM25STD", yield_score_as="ss"
@@ -498,6 +508,7 @@ class TestFtHybridVsimArm:
         args = FtHybridVsimArm("vec", "$myvec").to_args()
         assert args == ["VSIM", "@vec", "$myvec"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_raw_bytes_vector_requires_generated_param_name(self):
         args = FtHybridVsimArm("vec", b"rawbytes").to_args(
             generated_param_name="$generated"
@@ -513,10 +524,12 @@ class TestFtHybridVsimArm:
         args = FtHybridVsimArm(field, "$myvec").to_args()
         assert args == ["VSIM", b"@vec", "$myvec"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_is_param_reference_detects_dollar_prefixed_string(self):
         assert FtHybridVsimArm("vec", "$myvec").is_param_reference()
         assert not FtHybridVsimArm("vec", "notaparam").is_param_reference()
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_is_param_reference_treats_bytes_as_always_raw_vector_data(self):
         packed_vector_starting_with_dollar_byte = struct.pack(
             "2f", 1.0000042915344238, 1.0
@@ -529,6 +542,7 @@ class TestFtHybridVsimArm:
         assert not FtHybridVsimArm("vec", bytearray(b"$myvec")).is_param_reference()
         assert not FtHybridVsimArm("vec", b"rawbytes").is_param_reference()
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_to_args_requires_generated_param_name_for_raw_bytes_starting_with_dollar(
         self,
     ):
@@ -716,6 +730,7 @@ class TestFtHybridOptions:
         args = FtHybridOptions(load_fields=["title", "price"]).to_args()
         assert args == ["LOAD", "2", "title", "price"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_local_only_emitted_first_regardless_of_field_order(self):
         args = FtHybridOptions(
             local_only=True, load_fields=["title"], dialect=2
@@ -730,6 +745,7 @@ class TestFtHybridOptions:
         args = FtHybridOptions(params={"q": "value"}).to_args()
         assert args == ["PARAMS", "2", "q", "value"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_generated_vsim_param_merged_with_caller_params(self):
         args = FtHybridOptions(params={"other": "x"}).to_args(
             generated_vsim_param={"generated123": b"rawbytes"}
@@ -739,6 +755,7 @@ class TestFtHybridOptions:
         pairs = dict(zip(args[2::2], args[3::2]))
         assert pairs == {"other": "x", "generated123": b"rawbytes"}
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_generated_vsim_param_name_collision_raises(self):
         with pytest.raises(ValueError):
             FtHybridOptions(params={"q": "caller value"}).to_args(
@@ -767,6 +784,7 @@ class TestFtHybridOptions:
         ).to_args()
         assert args == ["PARAMS", "2", "q", "value", "FILTER", "@price>0"]
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     def test_local_only_params_and_clauses_order(self):
         from glide_shared.commands.server_modules.ft_options.ft_aggregate_options import (
             FtAggregateLimit,
@@ -807,6 +825,28 @@ class TestFtCreateOptionsFilter:
     def test_empty_filter_raises(self):
         with pytest.raises(ValueError, match="filter cannot be empty"):
             FtCreateOptions(filter="").to_args()
+
+
+class TestFtProfileOptionsDeprecation:
+    @pytest.mark.parametrize(
+        "build",
+        [
+            pytest.param(
+                lambda: FtProfileOptions.from_query_options("*", FtSearchOptions()),
+                id="from_query_options",
+            ),
+            pytest.param(
+                lambda: FtProfileOptions.from_query_type("*", QueryType.SEARCH),
+                id="from_query_type",
+            ),
+        ],
+    )
+    def test_factory_warns_once_at_the_caller(self, build):
+        with pytest.warns(DeprecationWarning) as record:
+            build()
+        profile_warnings = [w for w in record if "FtProfileOptions" in str(w.message)]
+        assert len(profile_warnings) == 1
+        assert profile_warnings[0].filename == __file__
 
 
 class TestJsonGroupbyColumnCompatHelper:
