@@ -621,8 +621,6 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    // TODO #7698: Add a test that a password updated during a reconnect is used by the next
-    // reconnect attempt, for standalone and cluster.
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_update_connection_password_timeout_is_a_timeout_error() {
@@ -3068,6 +3066,20 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A cluster pipeline sent on a connection that is still reconnecting returns `Ok` with
+    /// the connection errors inside the array, so a retry has to look at each entry. The
+    /// rejected reply is printed, so a retry that times out still shows what came back.
+    fn has_server_error(value: &Value) -> bool {
+        let Value::Array(values) = value else {
+            return false;
+        };
+        let rejected = values.iter().any(|v| matches!(v, Value::ServerError(_)));
+        if rejected {
+            println!("Retrying the pipeline after: {value:?}");
+        }
+        rejected
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -3118,6 +3130,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -3275,6 +3288,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -5822,6 +5836,63 @@ pub(crate) mod shared_client_tests {
 
             scope::release_scope(scope_id, client_id, &runtime);
             scope::unregister_client(client_id);
+        });
+    }
+
+    /// Updating the password via `update_connection_password` while a connection
+    /// is dropped must allow the reconnect loop to recover with the new password (#7698).
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_update_connection_password_during_reconnect_loop() {
+        block_on_all(async {
+            let (_server, mut admin_conn, proto_request) =
+                setup_password_local_server("old-password").await;
+            let mut client = Client::new(proto_request.into(), None)
+                .await
+                .expect("Client::new with initial password should succeed");
+
+            set_requirepass(&mut admin_conn, "new-password").await;
+
+            // Drop the client's connection, keeping admin_conn, so the client enters the reconnect loop
+            admin_conn
+                .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
+                .await
+                .expect("CLIENT KILL should succeed");
+
+            // Wait until the server has rejected a reconnect attempt with the old password
+            retry_until_timeout(
+                || async {
+                    let log: Vec<Value> = redis::from_owned_redis_value(
+                        admin_conn
+                            .send_packed_command(redis::cmd("ACL").arg("LOG"))
+                            .await
+                            .expect("ACL LOG should succeed"),
+                    )
+                    .expect("ACL LOG should return an array");
+                    (!log.is_empty()).then_some(())
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("update_connection_password should succeed");
+
+            retry_until_timeout(
+                || async {
+                    client
+                        .clone()
+                        .send_command(&mut redis::cmd("PING"), None)
+                        .await
+                        .ok()
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
         });
     }
 
