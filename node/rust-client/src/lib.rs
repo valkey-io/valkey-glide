@@ -266,16 +266,24 @@ fn get_worker_pool_state() -> &'static PLMutex2<WorkerPoolState> {
 /// Returns a clone of the LocalPoolHandle.
 fn acquire_worker_pool() -> LocalPoolHandle {
     let mut state = get_worker_pool_state().lock();
-    state.client_count += 1;
+    acquire_worker_pool_from_state(&mut state, LocalPoolHandle::new)
+}
+
+fn acquire_worker_pool_from_state(
+    state: &mut WorkerPoolState,
+    create_pool: impl FnOnce(usize) -> LocalPoolHandle,
+) -> LocalPoolHandle {
     if state.pool.is_none() {
         // The shared sizing (glide-core::worker_pool) caps the default at 8: on many-core
         // hosts the raw CPU count costs file descriptors proportional to it before any
         // connection exists, and this build aborts (`panic = "abort"`) if a worker cannot
         // be created.
         let num_workers = socket_listener_pool_size();
-        state.pool = Some(LocalPoolHandle::new(num_workers));
+        state.pool = Some(create_pool(num_workers));
     }
-    state.pool.as_ref().unwrap().clone()
+    let pool = state.pool.as_ref().unwrap().clone();
+    state.client_count += 1;
+    pool
 }
 
 /// Release a reference to the worker pool, decrementing the client count.
@@ -3646,6 +3654,24 @@ pub fn close_monitor_client(env: &Env, handle_id: i64) -> Result<Object<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_pool_count_is_unchanged_when_pool_creation_panics() {
+        let mut state = WorkerPoolState {
+            pool: None,
+            client_count: 0,
+        };
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            acquire_worker_pool_from_state(&mut state, |_| {
+                panic!("simulated worker pool creation failure")
+            });
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(state.client_count, 0);
+        assert!(state.pool.is_none());
+    }
 
     fn request_with_iam() -> ConnectionRequest {
         use glide_core::client::{AuthenticationInfo, IamAuthenticationConfig};
