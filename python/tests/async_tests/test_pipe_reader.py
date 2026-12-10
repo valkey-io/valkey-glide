@@ -5,6 +5,7 @@ import gc
 import os
 import struct
 import threading
+import warnings
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
@@ -13,6 +14,46 @@ from unittest.mock import Mock
 import anyio
 import pytest
 from glide import glide_client as pipe
+from glide_shared._glide_ffi import _GlideFFI
+from glide_shared.config import GlideClientConfiguration, NodeAddress
+
+
+def test_direct_client_finalizer_can_run_while_cffi_is_locked(monkeypatch):
+    glide_ffi = _GlideFFI()
+    ffi = glide_ffi.ffi
+    core_client = ffi.cast("void *", 1)
+    closed = []
+
+    class ClientLibrary:
+        def __getattr__(self, name):
+            function = getattr(glide_ffi.lib, name)
+            return closed.append if name == "close_client" else function
+
+    async def create_native(self, *_):
+        return core_client
+
+    monkeypatch.setattr(
+        pipe, "_ASYNC_FFI", SimpleNamespace(ffi=ffi, lib=ClientLibrary())
+    )
+    monkeypatch.setattr(pipe.GlideClient, "_create_native", create_native)
+    monkeypatch.setattr(pipe.GlideClient, "_setup_pipe", lambda self: None)
+    config = GlideClientConfiguration(addresses=[NodeAddress("127.0.0.1")])
+    client = asyncio.run(pipe.GlideClient.create(config))
+
+    def collect_while_locked():
+        nonlocal client
+        with ffi._lock, warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            del client
+            gc.collect()
+
+    collector = threading.Thread(target=collect_while_locked, daemon=True)
+    collector.start()
+    collector.join(5)
+    assert (
+        not collector.is_alive()
+    ), "the direct-client finalizer waited on its CFFI lock"
+    assert closed == [core_client]
 
 
 @pytest.fixture
