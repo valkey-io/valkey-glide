@@ -47,10 +47,9 @@ public class FTAggregateOptions {
 
     private final Integer slop;
 
+    // TODO #8014: Remove DIALECT.
     /**
      * Query dialect version.
-     *
-     * <p>TODO #8014: Remove DIALECT.
      *
      * @deprecated DIALECT is deprecated.
      */
@@ -365,10 +364,9 @@ public class FTAggregateOptions {
             return this;
         }
 
+        // TODO #8014: Remove DIALECT.
         /**
          * Set the query dialect version.
-         *
-         * <p>TODO #8014: Remove DIALECT.
          *
          * @param dialect The dialect version.
          * @deprecated DIALECT is deprecated.

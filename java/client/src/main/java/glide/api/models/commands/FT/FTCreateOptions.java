@@ -43,10 +43,9 @@ public class FTCreateOptions {
     /** Minimum word length to stem. Words shorter than this are not stemmed. */
     private final Integer minStemSize;
 
+    // TODO #8014: Remove WITHOFFSETS.
     /**
      * If set, stores term offsets for document fields. Mutually exclusive with {@code noOffsets}.
-     *
-     * <p>TODO #8014: Remove WITHOFFSETS.
      *
      * @deprecated WITHOFFSETS is deprecated.
      */
@@ -213,6 +212,7 @@ public class FTCreateOptions {
 
     /** Field contains a number. */
     public static class NumericField implements Field {
+        // TODO #8014: Remove SORTABLE.
         private final boolean sortable;
 
         /** Create a {@code NUMERIC} field. */
@@ -220,10 +220,9 @@ public class FTCreateOptions {
             this.sortable = false;
         }
 
+        // TODO #8014: Remove SORTABLE.
         /**
          * Create a {@code NUMERIC} field.
-         *
-         * <p>TODO #8014: Remove SORTABLE.
          *
          * @param sortable If set, the field value can be used for sorting.
          * @deprecated SORTABLE is deprecated. Use {@link #NumericField()}.
@@ -247,9 +246,11 @@ public class FTCreateOptions {
     /** Field contains any blob of data. */
     public static class TextField implements Field {
         private final boolean noStem;
+        // TODO #8014: Remove WEIGHT.
         private final Double weight;
         private final boolean withSuffixTrie;
         private final boolean noSuffixTrie;
+        // TODO #8014: Remove SORTABLE.
         private final boolean sortable;
 
         /** Create a {@code TEXT} field. */
@@ -261,10 +262,9 @@ public class FTCreateOptions {
             this.sortable = false;
         }
 
+        // TODO #8014: Remove WEIGHT and SORTABLE.
         /**
          * Create a {@code TEXT} field.
-         *
-         * <p>TODO #8014: Remove WEIGHT and SORTABLE.
          *
          * @param noStem If set, disables stemming when indexing the field.
          * @param weight Declares the importance of this field when calculating result accuracy. Default
@@ -343,6 +343,7 @@ public class FTCreateOptions {
     public static class TagField implements Field {
         private Optional<Character> separator;
         private final boolean caseSensitive;
+        // TODO #8014: Remove SORTABLE.
         private final boolean sortable;
 
         /** Create a <code>TAG</code> field. */
@@ -390,10 +391,9 @@ public class FTCreateOptions {
             this.sortable = false;
         }
 
+        // TODO #8014: Remove SORTABLE.
         /**
          * Create a <code>TAG</code> field.
-         *
-         * <p>TODO #8014: Remove SORTABLE.
          *
          * @param caseSensitive Preserve the original letter cases of tags.
          * @param sortable If set, the field value can be used for sorting.
@@ -406,10 +406,9 @@ public class FTCreateOptions {
             this.sortable = sortable;
         }
 
+        // TODO #8014: Remove SORTABLE.
         /**
          * Create a <code>TAG</code> field.
-         *
-         * <p>TODO #8014: Remove SORTABLE.
          *
          * @param separator Specify how text in the attribute is split into individual tags. Must be a
          *     single character.

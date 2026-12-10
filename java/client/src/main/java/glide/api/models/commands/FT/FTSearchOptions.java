@@ -41,10 +41,9 @@ public class FTSearchOptions {
      */
     @Builder.Default private final Map<GlideString, GlideString> params = new HashMap<>();
 
+    // TODO #8014: Remove DIALECT.
     /**
      * Query dialect version. Only dialect 2 is currently supported.
-     *
-     * <p>TODO #8014: Remove DIALECT.
      *
      * @deprecated DIALECT is deprecated.
      */
@@ -279,10 +278,9 @@ public class FTSearchOptions {
             return this;
         }
 
+        // TODO #8014: Remove DIALECT.
         /**
          * Set the query dialect version.
-         *
-         * <p>TODO #8014: Remove DIALECT.
          *
          * @param dialect The dialect version (currently, only dialect 2 is supported in valkey-search).
          * @deprecated DIALECT is deprecated.

@@ -10,10 +10,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import lombok.NonNull;
 
+// TODO #8014: Remove FT.PROFILE.
 /**
  * Mandatory parameters for {@link FT#profile} command.
- *
- * <p>TODO #8014: Remove FT.PROFILE.
  *
  * @deprecated FT.PROFILE is deprecated.
  */

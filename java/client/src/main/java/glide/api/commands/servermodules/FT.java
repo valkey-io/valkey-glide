@@ -1027,10 +1027,9 @@ public class FT {
         return argsList.toArray(new GlideString[0]);
     }
 
+    // TODO #8014: Remove FT.PROFILE.
     /**
      * Runs a search or aggregation query and collects performance profiling information.
-     *
-     * <p>TODO #8014: Remove FT.PROFILE.
      *
      * @param client The client to execute the command.
      * @param indexName The index name.
@@ -1056,10 +1055,9 @@ public class FT {
         return profile(client, gs(indexName), options);
     }
 
+    // TODO #8014: Remove FT.PROFILE.
     /**
      * Runs a search or aggregation query and collects performance profiling information.
-     *
-     * <p>TODO #8014: Remove FT.PROFILE.
      *
      * @param client The client to execute the command.
      * @param indexName The index name.
@@ -1224,11 +1222,10 @@ public class FT {
                 .thenApply(arr -> castArray(arr, GlideString.class));
     }
 
+    // TODO #8014: Remove FT.ALIASADD.
     /**
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is
      * required.
-     *
-     * <p>TODO #8014: Remove FT.ALIASADD.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias to be added to an index.
@@ -1247,11 +1244,10 @@ public class FT {
         return aliasadd(client, gs(aliasName), gs(indexName));
     }
 
+    // TODO #8014: Remove FT.ALIASADD.
     /**
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is
      * required.
-     *
-     * <p>TODO #8014: Remove FT.ALIASADD.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias to be added to an index.
@@ -1272,10 +1268,9 @@ public class FT {
         return executeCommand(client, args, false);
     }
 
+    // TODO #8014: Remove FT.ALIASDEL.
     /**
      * Deletes an existing alias for an index.
-     *
-     * <p>TODO #8014: Remove FT.ALIASDEL.
      *
      * @param client The client to execute the command.
      * @param aliasName The existing alias to be deleted for an index.
@@ -1293,10 +1288,9 @@ public class FT {
         return aliasdel(client, gs(aliasName));
     }
 
+    // TODO #8014: Remove FT.ALIASDEL.
     /**
      * Deletes an existing alias for an index.
-     *
-     * <p>TODO #8014: Remove FT.ALIASDEL.
      *
      * @param client The client to execute the command.
      * @param aliasName The existing alias to be deleted for an index.
@@ -1316,11 +1310,10 @@ public class FT {
         return executeCommand(client, args, false);
     }
 
+    // TODO #8014: Remove FT.ALIASUPDATE.
     /**
      * Updates an existing alias to point to a different physical index. This command only affects
      * future references to the alias.
-     *
-     * <p>TODO #8014: Remove FT.ALIASUPDATE.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias name. This alias will now be pointed to a different index.
@@ -1339,11 +1332,10 @@ public class FT {
         return aliasupdate(client, gs(aliasName), gs(indexName));
     }
 
+    // TODO #8014: Remove FT.ALIASUPDATE.
     /**
      * Update an existing alias to point to a different physical index. This command only affects
      * future references to the alias.
-     *
-     * <p>TODO #8014: Remove FT.ALIASUPDATE.
      *
      * @param client The client to execute the command.
      * @param aliasName The alias name. This alias will now be pointed to a different index.
@@ -1363,10 +1355,9 @@ public class FT {
         return executeCommand(client, args, false);
     }
 
+    // TODO #8014: Remove FT.ALIASLIST.
     /**
      * Lists all index aliases.
-     *
-     * <p>TODO #8014: Remove FT.ALIASLIST.
      *
      * @param client The client to execute the command.
      * @return A map of index aliases to indices being aliased.
@@ -1397,10 +1388,9 @@ public class FT {
                                         .collect(Collectors.toMap(e -> gs(e.getKey()), Map.Entry::getValue)));
     }
 
+    // TODO #8014: Remove FT.EXPLAIN.
     /**
      * Parse a query and return information about how that query was parsed.
-     *
-     * <p>TODO #8014: Remove FT.EXPLAIN.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1423,10 +1413,9 @@ public class FT {
         return FT.<GlideString>executeCommand(client, args, false).thenApply(GlideString::toString);
     }
 
+    // TODO #8014: Remove FT.EXPLAIN.
     /**
      * Parse a query and return information about how that query was parsed.
-     *
-     * <p>TODO #8014: Remove FT.EXPLAIN.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1449,11 +1438,10 @@ public class FT {
         return executeCommand(client, args, false);
     }
 
+    // TODO #8014: Remove FT.EXPLAINCLI.
     /**
      * Same as the {@link FT#explain(BaseClient, String, String)} except that the results are
      * displayed in a different format.
-     *
-     * <p>TODO #8014: Remove FT.EXPLAINCLI.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
@@ -1483,11 +1471,10 @@ public class FT {
                 ret -> Arrays.stream(ret).map(GlideString::toString).toArray(String[]::new));
     }
 
+    // TODO #8014: Remove FT.EXPLAINCLI.
     /**
      * Same as the {@link FT#explain(BaseClient, String, String)} except that the results are
      * displayed in a different format.
-     *
-     * <p>TODO #8014: Remove FT.EXPLAINCLI.
      *
      * @param client The client to execute the command.
      * @param indexName The index name to search into.
