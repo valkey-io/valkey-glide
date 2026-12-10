@@ -598,7 +598,7 @@ class TestPoolPubsubRejection:
     def test_pool_rejects_pubsub_config(self):
         """Pool creation with pubsub subscriptions raises ValueError."""
         config = GlideClientConfiguration(
-            addresses=[_get_standalone_address()],
+            addresses=[NodeAddress()],
             request_timeout=5000,
             pubsub_subscriptions=GlideClientConfiguration.PubSubSubscriptions(
                 callback=None,
@@ -661,7 +661,7 @@ class TestPoolRdmaRejection:
     def test_pool_rejects_rdma_config(self, config_class):
         """Refused before any client is created, so no server is needed."""
         config = config_class(
-            addresses=[_get_standalone_address()],
+            addresses=[NodeAddress()],
             rdma=RdmaConfiguration(provider=RdmaProvider.Tcp()),
         )
         with pytest.raises(ValueError, match="RDMA"):
