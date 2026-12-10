@@ -689,7 +689,7 @@ export interface FtHybridVsimArm {
      * A `$name` string referencing the entry the caller has placed in
      * {@link FtHybridOptions.params}.
      */
-    vector: string;
+    vector: `$${string}`;
     /**
      * The number of nearest neighbours to return. Confirmed live: optional on the wire --
      * omitting the whole KNN block (which happens when `k` and `efRuntime` are both unset)
@@ -838,8 +838,7 @@ export type FtHybridOptions = {
      * substituted -- it goes through the same query pipeline as `FT.SEARCH`, where `$name`
      * substitutes only inside a KNN vector clause (`*=>[KNN k @v $vec]`), not in ordinary
      * predicates: `@tag:{$t}` silently matches the literal text `$t` rather than substituting,
-     * and `@num:[$lo $hi]` or a bare `$term` raise a parse error. Confirmed live against
-     * valkey-search 1.3.0-rc2 and in `src/commands/ft_hybrid_parser.cc`.
+     * and `@num:[$lo $hi]` or a bare `$term` raise a parse error.
      */
     params?: GlideRecord<GlideString>;
 } & (

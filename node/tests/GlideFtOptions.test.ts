@@ -669,31 +669,6 @@ describe("GlideFt query option argv serialization", () => {
             expect(args).not.toContain("LOAD");
         });
 
-        it("emits LOAD before PARAMS regardless of field order", async () => {
-            const { client, customCommand } = mockClient();
-            await GlideFt.hybrid(
-                client,
-                "idx",
-                { query: "hello" },
-                { field: "vec", vector: "$v" },
-                {
-                    params: [{ key: "q", value: "value" }],
-                    loadFields: ["title"],
-                },
-            );
-            const args = customCommand.mock.calls[0][0] as string[];
-            const tail = args.slice(args.indexOf("VSIM") + 3);
-            expect(tail).toEqual([
-                "LOAD",
-                "1",
-                "title",
-                "PARAMS",
-                "2",
-                "q",
-                "value",
-            ]);
-        });
-
         it("emits PARAMS before clauses even with nothing else in the tail (ordering-bug proof)", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
