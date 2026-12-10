@@ -1,4 +1,6 @@
-use glide_core::connection_request::{ConnectionRequest, NodeAddress, TlsMode};
+use glide_core::connection_request::{
+    ConnectionRequest, NodeAddress, NodeDiscoveryMode, ProtocolVersion, TlsMode,
+};
 use glide_core::errors::RequestErrorType;
 use glide_core::request_type::RequestType;
 use glide_ffi::*;
@@ -7,10 +9,13 @@ use protobuf::Message;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_ulong, c_void};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicUsize, Ordering},
+    mpsc,
 };
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, sleep};
@@ -489,6 +494,145 @@ fn test_ffi_client_command_executions(#[values(false, true)] async_client: bool)
 
         free_connection_response(response_ptr as *mut ConnectionResponse);
         close_client(client_ptr);
+    }
+}
+
+/// Serves one client connection: answers the first EVALSHA with NOSCRIPT and every other command with
+/// `+OK`, and sends each EVALSHA and SCRIPT command it gets to `commands`.
+fn serve_noscript_once(stream: TcpStream, commands: mpsc::Sender<Vec<String>>) {
+    let mut writer = stream.try_clone().expect("clone the stream");
+    let mut reader = BufReader::new(stream);
+    let mut header = String::new();
+    let mut read_header = |reader: &mut BufReader<TcpStream>| {
+        header.clear();
+        match reader.read_line(&mut header) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => header.trim_end()[1..].parse::<usize>().ok(),
+        }
+    };
+    let mut noscript_sent = false;
+    while let Some(count) = read_header(&mut reader) {
+        let mut command = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(len) = read_header(&mut reader) else {
+                return;
+            };
+            let mut arg = vec![0; len + 2];
+            if reader.read_exact(&mut arg).is_err() {
+                return;
+            }
+            command.push(String::from_utf8_lossy(&arg[..len]).into_owned());
+        }
+        let reply: &[u8] =
+            if command[0] == "EVALSHA" && !std::mem::replace(&mut noscript_sent, true) {
+                b"-NOSCRIPT No matching script.\r\n"
+            } else {
+                b"+OK\r\n"
+            };
+        if writer.write_all(reply).is_err() {
+            return;
+        }
+        if matches!(command[0].as_str(), "EVALSHA" | "SCRIPT") {
+            let _ = commands.send(command);
+        }
+    }
+}
+
+/// The caller may free the hash, keys and args once `invoke_script` returns, as Go does when the
+/// call's context is cancelled (#7967), so the script call must not read them later, including the
+/// hash it reads again to reload the script after NOSCRIPT. A lazy client builds the script only
+/// once it has connected, and the server holds the connection back until the caller has reused the
+/// memory.
+#[test]
+fn test_invoke_script_copies_its_inputs() {
+    static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+    extern "C-unwind" fn ignore_success(_index: usize, _response: *const CommandResponse) {}
+    extern "C-unwind" fn record_failure(_index: usize, error: *const c_char, _: RequestErrorType) {
+        *FAILURE.lock().unwrap() = Some(unsafe { CStr::from_ptr(error) }.to_string_lossy().into());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut request = ConnectionRequest::new();
+    request.lazy_connect = true;
+    request.protocol = ProtocolVersion::RESP2.into();
+    request.node_discovery_mode = NodeDiscoveryMode::Static.into();
+    let mut address = NodeAddress::new();
+    address.host = "127.0.0.1".into();
+    address.port = listener.local_addr().expect("address").port() as u32;
+    request.addresses.push(address);
+    let request_bytes = request.write_to_bytes().expect("Failed to serialize");
+
+    let (reused, until_reused) = mpsc::channel::<()>();
+    let (commands, sent) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = until_reused.recv();
+        let (stream, _) = listener.accept().expect("accept");
+        serve_noscript_once(stream, commands);
+    });
+
+    let client_type = ClientType::AsyncClient {
+        success_callback: ignore_success,
+        failure_callback: record_failure,
+        allow_stack_response: false,
+    };
+    let script = "return 'test_invoke_script_copies_its_inputs'";
+    let stored = unsafe { store_script(script.as_ptr(), script.len()) };
+    let script_hash = String::from_utf8(
+        unsafe { std::slice::from_raw_parts((*stored).ptr, (*stored).len) }.to_vec(),
+    )
+    .expect("hex hash");
+    let mut hash = format!("{script_hash}\0").into_bytes();
+    let mut key = *b"key-1";
+    let mut arg = *b"arg-1";
+    let (keys, keys_len) = ([key.as_ptr() as usize], [key.len() as c_ulong]);
+    let (args, args_len) = ([arg.as_ptr() as usize], [arg.len() as c_ulong]);
+    unsafe {
+        let response = create_client(
+            request_bytes.as_ptr(),
+            request_bytes.len(),
+            &client_type,
+            None,
+            None,
+            0,
+        );
+        let client = (*response).conn_ptr;
+        assert!(!client.is_null(), "Failed to create client");
+        let result = invoke_script(
+            client,
+            0,
+            hash.as_ptr() as *const c_char,
+            1,
+            keys.as_ptr(),
+            keys_len.as_ptr(),
+            1,
+            args.as_ptr(),
+            args_len.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+        );
+        assert!(result.is_null());
+
+        // What a freed and reallocated buffer could hold by the time the script is built.
+        hash[..40].fill(b'b');
+        key.copy_from_slice(b"key-2");
+        arg.copy_from_slice(b"arg-2");
+        reused.send(()).expect("start serving");
+
+        let received: Vec<Vec<String>> = (0..3)
+            .map_while(|_| sent.recv_timeout(Duration::from_secs(5)).ok())
+            .collect();
+        let eval = vec!["EVALSHA", script_hash.as_str(), "1", "key-1", "arg-1"];
+        assert_eq!(
+            received,
+            [eval.clone(), vec!["SCRIPT", "LOAD", script], eval],
+            "client error: {:?}",
+            FAILURE.lock().unwrap()
+        );
+
+        free_script_hash_buffer(stored);
+        free_connection_response(response as *mut ConnectionResponse);
+        close_client(client);
     }
 }
 
