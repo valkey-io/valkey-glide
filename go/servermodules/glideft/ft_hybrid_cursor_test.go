@@ -34,9 +34,10 @@ func TestBuildHybridArgs_CombinePlacedBetweenVsimArmAndTail(t *testing.T) {
 func TestBuildHybridArgs_PropagatesVsimArmValidationError(t *testing.T) {
 	searchArm := options.FtHybridSearchArm{Query: "hello"}
 	vsimArm := options.FtHybridVsimArm{Field: "vec"}
+	opts := &options.FtHybridOptions{Params: []options.FtAggregateParam{{Key: "q", Value: "v"}}}
 
-	_, err := buildHybridArgs("idx", searchArm, vsimArm, nil)
-	assert.Error(t, err)
+	_, err := buildHybridArgs("idx", searchArm, vsimArm, opts)
+	assert.ErrorContains(t, err, "VectorParam is required")
 }
 
 func TestBuildHybridArgs_RejectsNilOptions(t *testing.T) {
