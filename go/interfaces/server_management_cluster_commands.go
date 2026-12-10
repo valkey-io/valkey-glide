@@ -5,6 +5,7 @@ package interfaces
 import (
 	"context"
 
+	"github.com/valkey-io/valkey-glide/go/v2/config"
 	"github.com/valkey-io/valkey-glide/go/v2/models"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
@@ -20,6 +21,12 @@ type ServerManagementClusterCommands interface {
 	Info(ctx context.Context) (map[string]string, error)
 
 	InfoWithOptions(ctx context.Context, options options.ClusterInfoOptions) (models.ClusterValue[string], error)
+
+	InfoWithPartialResults(
+		ctx context.Context,
+		infoOptions options.InfoOptions,
+		route config.MultiNodeRoute,
+	) (map[string]models.NodeResult, error)
 
 	TimeWithOptions(ctx context.Context, routeOption options.RouteOption) (models.ClusterValue[[]string], error)
 

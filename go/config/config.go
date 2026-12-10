@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/valkey-io/valkey-glide/go/v2/internal/protobuf"
@@ -51,6 +52,38 @@ const (
 	MemoryDB
 )
 
+// AwsCredentials holds AWS credentials returned by a GlideCredentialProvider.
+// All fields match the Java AwsCredentials class for cross-language consistency.
+type AwsCredentials struct {
+	// AccessKeyID is the AWS Access Key ID. Required; must not be blank.
+	AccessKeyID string
+	// SecretAccessKey is the AWS Secret Access Key. Required; must not be blank.
+	SecretAccessKey string
+	// SessionToken is the AWS Session Token. Empty string for long-term credentials.
+	SessionToken string
+	// ExpiresAtEpochMillis is the optional credential expiry as Unix epoch milliseconds.
+	// Use 0 to indicate no expiry.
+	ExpiresAtEpochMillis int64
+}
+
+// GlideCredentialProvider is a callback that supplies AWS credentials for IAM token signing.
+//
+// Assign a function of this type when credentials come from a custom source (e.g. HashiCorp Vault,
+// a custom STS assume-role flow) instead of the default AWS credential chain.
+//
+// Concurrency: the core admits at most one logical credential fetch per direct client/provider.
+// A large credential may still invoke this callback twice sequentially within that one fetch for
+// FFI buffer negotiation, so implementations must tolerate repeated invocation and must not rely
+// on exactly-once behavior. Separate clients/providers have independent admission.
+//
+// Promptness: return quickly and cooperate with any application cancellation mechanism. The core
+// stops waiting after 10 seconds, but Go cannot forcibly stop arbitrary synchronous callback code.
+// A timed-out invocation may continue on a detached background worker after the request fails or
+// the client closes; Close does not wait for or retain ownership of that worker. Until that actual
+// callback invocation returns, later fetches for the same direct provider fail immediately rather
+// than queueing or starting more callback workers.
+type GlideCredentialProvider func() (AwsCredentials, error)
+
 // IamAuthConfig represents configuration settings for IAM authentication.
 type IamAuthConfig struct {
 	// The name of the ElastiCache/MemoryDB cluster.
@@ -62,6 +95,9 @@ type IamAuthConfig struct {
 	// Optional refresh interval in seconds for renewing IAM authentication tokens.
 	// If not provided, the core will use its default value.
 	refreshIntervalSeconds *uint32
+	// credentialProvider is an optional custom credential provider for IAM authentication.
+	// When nil, the default AWS credential chain is used.
+	credentialProvider GlideCredentialProvider
 }
 
 // NewIamAuthConfig returns an [IamAuthConfig] struct with the given configuration.
@@ -77,6 +113,19 @@ func NewIamAuthConfig(clusterName string, service ServiceType, region string) *I
 func (config *IamAuthConfig) WithRefreshIntervalSeconds(seconds uint32) *IamAuthConfig {
 	config.refreshIntervalSeconds = &seconds
 	return config
+}
+
+// WithCredentialProvider sets a custom credential provider for IAM authentication.
+// When set, this provider is invoked to retrieve AWS credentials for IAM token signing
+// instead of the default AWS credential chain.
+func (config *IamAuthConfig) WithCredentialProvider(provider GlideCredentialProvider) *IamAuthConfig {
+	config.credentialProvider = provider
+	return config
+}
+
+// GetCredentialProvider returns the configured credential provider, or nil if none is set.
+func (config *IamAuthConfig) GetCredentialProvider() GlideCredentialProvider {
+	return config.credentialProvider
 }
 
 func (config *IamAuthConfig) toProtobuf() *protobuf.IamCredentials {
@@ -577,6 +626,7 @@ func (config *ClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequest, er
 		request.NodeDiscoveryMode = protobuf.NodeDiscoveryMode(config.nodeDiscoveryMode)
 	}
 
+	// TODO #7683: Confirm glide-core's error for Pub/Sub with RESP2 surfaces as a configuration error.
 	if config.subscriptionConfig != nil {
 		request.PubsubSubscriptions = config.subscriptionConfig.toProtobuf()
 	}
@@ -676,9 +726,10 @@ func (config *ClientConfiguration) WithClientName(clientName string) *ClientConf
 	return config
 }
 
-// WithClientAZ sets the client's Availability Zone (AZ) to be used for the client.
+// WithClientAZ sets the client's Availability Zone (AZ) to be used for the client. Surrounding whitespace is
+// trimmed, so a whitespace-only AZ counts as unset.
 func (config *ClientConfiguration) WithClientAZ(clientAZ string) *ClientConfiguration {
-	config.clientAZ = clientAZ
+	config.clientAZ = strings.TrimSpace(clientAZ)
 	return config
 }
 
@@ -720,7 +771,7 @@ func (config *ClientConfiguration) WithDatabaseId(id int) *ClientConfiguration {
 
 // WithCompressionConfiguration sets the compression configuration for the client.
 // When configured, values sent to the server will be automatically compressed if they
-// meet the minimum size threshold.
+// meet the minimum size threshold. Compressed values are decompressed on retrieval. See [CompressionConfiguration].
 func (config *ClientConfiguration) WithCompressionConfiguration(
 	compressionConfig *CompressionConfiguration,
 ) *ClientConfiguration {
@@ -801,6 +852,18 @@ func (config *ClientConfiguration) GetAddressResolver() AddressResolver {
 	return config.addressResolver
 }
 
+func (config *ClientConfiguration) GetCredentialProvider() GlideCredentialProvider {
+	if config.credentials != nil && config.credentials.iamConfig != nil {
+		return config.credentials.iamConfig.credentialProvider
+	}
+	return nil
+}
+
+// HasIamAuthentication reports whether IAM authentication is configured.
+func (config *ClientConfiguration) HasIamAuthentication() bool {
+	return config.credentials != nil && config.credentials.iamConfig != nil
+}
+
 func (config *ClientConfiguration) HasSubscription() bool {
 	return config.subscriptionConfig != nil
 }
@@ -819,6 +882,7 @@ type ClusterClientConfiguration struct {
 	baseClientConfiguration
 	subscriptionConfig        *ClusterSubscriptionConfig
 	recoveryRequestsQueueSize *uint32
+	searchCoordinator         bool
 	AdvancedClusterClientConfiguration
 }
 
@@ -845,6 +909,7 @@ func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequ
 		}
 		request.ConnectionTimeout = connectionTimeout
 	}
+	// TODO #7683: Confirm glide-core's error for Pub/Sub with RESP2 surfaces as a configuration error.
 	if config.subscriptionConfig != nil {
 		request.PubsubSubscriptions = config.subscriptionConfig.toProtobuf()
 	}
@@ -891,6 +956,10 @@ func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequ
 		request.RecoveryRequestsQueueSize = config.recoveryRequestsQueueSize
 	}
 
+	if config.searchCoordinator {
+		request.SearchCoordinator = config.searchCoordinator
+	}
+
 	return request, nil
 }
 
@@ -924,6 +993,18 @@ func (config *ClusterClientConfiguration) WithUseTLS(useTLS bool) *ClusterClient
 // immediately upon client creation.
 func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *ClusterClientConfiguration {
 	config.lazyConnect = lazyConnect
+	return config
+}
+
+// WithSearchCoordinator configures whether the client routes FT.SEARCH, FT.AGGREGATE and FT.PROFILE (without WITHCURSOR or
+// LOCALONLY) to a random slot instead of the slot of the index name, so queries spread across shards. It changes only the
+// slot; the configured ReadFrom strategy still picks the node within that shard. Defaults to false.
+//
+// Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be running on every shard. Without
+// it, queries fail with "Index not found" on shards that do not hold the index, or, when the index exists on every primary,
+// return only the documents of the shard they reach.
+func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinator bool) *ClusterClientConfiguration {
+	config.searchCoordinator = searchCoordinator
 	return config
 }
 
@@ -961,9 +1042,10 @@ func (config *ClusterClientConfiguration) WithClientName(clientName string) *Clu
 	return config
 }
 
-// WithClientAZ sets the client's Availability Zone (AZ) to be used for the client.
+// WithClientAZ sets the client's Availability Zone (AZ) to be used for the client. Surrounding whitespace is
+// trimmed, so a whitespace-only AZ counts as unset.
 func (config *ClusterClientConfiguration) WithClientAZ(clientAZ string) *ClusterClientConfiguration {
-	config.clientAZ = clientAZ
+	config.clientAZ = strings.TrimSpace(clientAZ)
 	return config
 }
 
@@ -1007,7 +1089,7 @@ func (config *ClusterClientConfiguration) WithDatabaseId(id int) *ClusterClientC
 
 // WithCompressionConfiguration sets the compression configuration for the cluster client.
 // When configured, values sent to the server will be automatically compressed if they
-// meet the minimum size threshold.
+// meet the minimum size threshold. Compressed values are decompressed on retrieval. See [CompressionConfiguration].
 func (config *ClusterClientConfiguration) WithCompressionConfiguration(
 	compressionConfig *CompressionConfiguration,
 ) *ClusterClientConfiguration {
@@ -1081,6 +1163,13 @@ func (config *ClusterClientConfiguration) HasSubscription() bool {
 
 func (config *ClusterClientConfiguration) GetAddressResolver() AddressResolver {
 	return config.addressResolver
+}
+
+func (config *ClusterClientConfiguration) GetCredentialProvider() GlideCredentialProvider {
+	if config.credentials != nil && config.credentials.iamConfig != nil {
+		return config.credentials.iamConfig.credentialProvider
+	}
+	return nil
 }
 
 func (config *ClusterClientConfiguration) GetSubscription() *ClusterSubscriptionConfig {
@@ -1164,6 +1253,9 @@ type TlsConfiguration struct {
 	//
 	// The certificate data should be in PEM format as a byte array.
 	RootCertificates []byte
+
+	// TODO #7707: Document that RootCertificates or IAM authentication with UseInsecureTLS
+	// is rejected.
 
 	// UseInsecureTLS bypasses TLS certificate verification when set to true.
 	//

@@ -5,11 +5,14 @@ import static glide.TestConfiguration.SERVER_VERSION;
 import static glide.TestUtilities.BGREWRITEAOF_RESPONSES;
 import static glide.TestUtilities.BGSAVE_NOT_CANCELLED_RESPONSE;
 import static glide.TestUtilities.BGSAVE_RESPONSES;
+import static glide.TestUtilities.BGSAVE_TYPES;
+import static glide.TestUtilities.INFO_DEFAULT_FIELDS;
 import static glide.TestUtilities.PRIMARY_SLOT_ROUTE;
 import static glide.TestUtilities.assertClientTrackingInfo;
 import static glide.TestUtilities.assertDeepEquals;
 import static glide.TestUtilities.assertMemoryStatsDbEntry;
 import static glide.TestUtilities.assertMemoryStatsFields;
+import static glide.TestUtilities.assertMigrateIoError;
 import static glide.TestUtilities.checkFunctionListResponse;
 import static glide.TestUtilities.checkFunctionListResponseBinary;
 import static glide.TestUtilities.checkFunctionStatsBinaryResponse;
@@ -22,11 +25,14 @@ import static glide.TestUtilities.generateLuaLibCode;
 import static glide.TestUtilities.generateLuaLibCodeBinary;
 import static glide.TestUtilities.getFirstEntryFromMultiValue;
 import static glide.TestUtilities.getFirstKeyFromMultiValue;
+import static glide.TestUtilities.getFreePort;
+import static glide.TestUtilities.getInfo;
 import static glide.TestUtilities.getReplicaCount;
 import static glide.TestUtilities.getUnixSeconds;
 import static glide.TestUtilities.getValueFromInfo;
 import static glide.TestUtilities.isWindows;
-import static glide.TestUtilities.parseInfoResponseToMap;
+import static glide.TestUtilities.killUntilUnkillable;
+import static glide.TestUtilities.parseLong;
 import static glide.TestUtilities.waitFor;
 import static glide.TestUtilities.waitForNotBusy;
 import static glide.TestUtilities.waitForSaveNotInProgress;
@@ -36,10 +42,12 @@ import static glide.api.models.commands.FlushMode.ASYNC;
 import static glide.api.models.commands.FlushMode.SYNC;
 import static glide.api.models.commands.InfoOptions.Section.CLIENTS;
 import static glide.api.models.commands.InfoOptions.Section.CLUSTER;
+import static glide.api.models.commands.InfoOptions.Section.CLUSTER_INFO;
 import static glide.api.models.commands.InfoOptions.Section.COMMANDSTATS;
 import static glide.api.models.commands.InfoOptions.Section.CPU;
 import static glide.api.models.commands.InfoOptions.Section.EVERYTHING;
 import static glide.api.models.commands.InfoOptions.Section.MEMORY;
+import static glide.api.models.commands.InfoOptions.Section.PERSISTENCE;
 import static glide.api.models.commands.InfoOptions.Section.REPLICATION;
 import static glide.api.models.commands.InfoOptions.Section.SERVER;
 import static glide.api.models.commands.InfoOptions.Section.STATS;
@@ -66,10 +74,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.junit.jupiter.api.Named.named;
 
+import glide.LuaTimeLimit;
 import glide.api.GlideClusterClient;
 import glide.api.models.ClusterBatch;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
+import glide.api.models.NodeResult;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.FlushMode;
@@ -98,14 +108,18 @@ import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
+import glide.api.models.configuration.ServerCredentials;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.GlideException;
 import glide.api.models.exceptions.RequestException;
+import glide.api.models.exceptions.TimeoutException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -127,6 +141,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 @Timeout(30) // seconds
@@ -139,19 +154,6 @@ public class CommandTests {
 
     private static final List<Arguments> clients = new ArrayList<>();
 
-    public static final List<String> DEFAULT_INFO_SECTIONS =
-            Arrays.asList(
-                    "Server",
-                    "Clients",
-                    "Memory",
-                    "Persistence",
-                    "Stats",
-                    "Replication",
-                    "CPU",
-                    "Modules",
-                    "Errorstats",
-                    "Cluster",
-                    "Keyspace");
     public static final List<String> EVERYTHING_INFO_SECTIONS =
             SERVER_VERSION.isGreaterThanOrEqualTo("7.0.0")
                     // Latencystats was added in Valkey 7
@@ -425,36 +427,9 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void info_without_options(GlideClusterClient clusterClient) {
-        ClusterValue<String> data = clusterClient.info().get();
-        assertTrue(data.hasMultiData());
-        for (String info : data.getMultiValue().values()) {
-            for (String section : DEFAULT_INFO_SECTIONS) {
-                assertTrue(info.contains("# " + section), "Section " + section + " is missing");
-            }
-        }
-    }
-
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClients")
-    @SneakyThrows
-    public void info_with_single_node_route(GlideClusterClient clusterClient) {
-        ClusterValue<String> data = clusterClient.info(RANDOM).get();
-        assertTrue(data.hasSingleData());
-        String infoData = data.getSingleValue();
-        for (String section : DEFAULT_INFO_SECTIONS) {
-            assertTrue(infoData.contains("# " + section), "Section " + section + " is missing");
-        }
-    }
-
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClients")
-    @SneakyThrows
-    public void info_with_multi_node_route(GlideClusterClient clusterClient) {
-        ClusterValue<String> data = clusterClient.info(ALL_NODES).get();
-        assertTrue(data.hasMultiData());
-        for (String info : data.getMultiValue().values()) {
-            for (String section : DEFAULT_INFO_SECTIONS) {
-                assertTrue(info.contains("# " + section), "Section " + section + " is missing");
+        for (Map<String, String> fields : getInfo(clusterClient)) {
+            for (String field : INFO_DEFAULT_FIELDS) {
+                assertTrue(fields.containsKey(field), field);
             }
         }
     }
@@ -487,6 +462,30 @@ public class CommandTests {
             for (String section : EVERYTHING_INFO_SECTIONS) {
                 assertTrue(info.contains("# " + section), "Section " + section + " is missing");
             }
+        }
+    }
+
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    @SneakyThrows
+    public void info_valkey_9_2_fields(GlideClusterClient clusterClient) {
+        assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "This feature added in version 9.2");
+
+        // Persistence fields
+        for (Map<String, String> persistence : getInfo(clusterClient, PERSISTENCE)) {
+            assertTrue(BGSAVE_TYPES.contains(persistence.get("rdb_current_bgsave_type")));
+            assertTrue(BGSAVE_TYPES.contains(persistence.get("rdb_last_bgsave_type")));
+
+            String remainingName = "forkless_estimated_seconds_remaining";
+            long remainingValue = parseLong(persistence.get(remainingName), remainingName);
+            assertTrue(remainingValue >= -1);
+        }
+
+        // Cluster info fields
+        for (Map<String, String> clusterInfo : getInfo(clusterClient, CLUSTER_INFO)) {
+            String fallbacksName = "cluster_io_main_thread_fallbacks";
+            long fallbacksValue = parseLong(clusterInfo.get(fallbacksName), fallbacksName);
+            assertTrue(fallbacksValue >= 0);
         }
     }
 
@@ -537,6 +536,157 @@ public class CommandTests {
                 assertTrue(
                         info.toLowerCase().contains("# " + section.toString().toLowerCase()),
                         "Section " + section + " is missing");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProtocolVersion.class)
+    @SneakyThrows
+    public void infoWithPartialResults_keeps_replies_when_a_primary_is_slow(
+            ProtocolVersion protocol) {
+        try (GlideClusterClient client =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(1000).protocol(protocol).build())
+                                .get();
+                // A second client pauses the primary, so the pause is not queued behind the
+                // client under test.
+                GlideClusterClient pauser =
+                        GlideClusterClient.createClient(commonClusterClientConfig().protocol(protocol).build())
+                                .get()) {
+            List<String> primaries = new ArrayList<>(client.info().get().getMultiValue().keySet());
+            Collections.sort(primaries);
+            String paused = primaries.get(0);
+            int portIndex = paused.lastIndexOf(':');
+            ByAddressRoute route =
+                    new ByAddressRoute(
+                            paused.substring(0, portIndex), Integer.parseInt(paused.substring(portIndex + 1)));
+
+            // Long enough for both calls below to see the node as slow.
+            pauser.customCommand(new String[] {"CLIENT", "PAUSE", "4500", "ALL"}, route).get();
+            try {
+                // Without partial results, one slow primary fails the whole call.
+                ExecutionException error =
+                        assertThrows(ExecutionException.class, () -> client.info().get());
+                assertInstanceOf(TimeoutException.class, error.getCause());
+
+                Map<String, NodeResult> results = client.infoWithPartialResults(new Section[0]).get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                assertTrue(results.get(paused).isError());
+                assertInstanceOf(TimeoutException.class, results.get(paused).getError());
+                for (String address : primaries.subList(1, primaries.size())) {
+                    assertTrue(results.get(address).getReply().contains("# Server"));
+                }
+            } finally {
+                // CLIENT UNPAUSE would wait for the pause too; wait for it to end.
+                waitFor(
+                        () -> {
+                            try {
+                                pauser.customCommand(new String[] {"PING"}, route).get();
+                                return true;
+                            } catch (ExecutionException e) {
+                                return false;
+                            }
+                        },
+                        "paused primary did not recover");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProtocolVersion.class)
+    @SneakyThrows
+    public void infoWithPartialResults_keeps_the_error_reply_of_a_denied_primary(
+            ProtocolVersion protocol) {
+        String username = "partial-" + UUID.randomUUID();
+        String password = "password";
+        try (GlideClusterClient admin =
+                GlideClusterClient.createClient(commonClusterClientConfig().protocol(protocol).build())
+                        .get()) {
+            admin
+                    .customCommand(
+                            new String[] {"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+                            ALL_NODES)
+                    .get();
+            try (GlideClusterClient denied =
+                    GlideClusterClient.createClient(
+                                    commonClusterClientConfig()
+                                            .protocol(protocol)
+                                            .credentials(
+                                                    ServerCredentials.builder().username(username).password(password).build())
+                                            .build())
+                            .get()) {
+                List<String> primaries = new ArrayList<>(denied.info().get().getMultiValue().keySet());
+                Collections.sort(primaries);
+                String deniedPrimary = primaries.get(0);
+                int portIndex = deniedPrimary.lastIndexOf(':');
+                admin
+                        .customCommand(
+                                new String[] {"ACL", "SETUSER", username, "-info"},
+                                new ByAddressRoute(
+                                        deniedPrimary.substring(0, portIndex),
+                                        Integer.parseInt(deniedPrimary.substring(portIndex + 1))))
+                        .get();
+
+                // Without partial results, the denied primary fails the whole call.
+                ExecutionException plain =
+                        assertThrows(ExecutionException.class, () -> denied.info().get());
+                assertInstanceOf(RequestException.class, plain.getCause());
+
+                Map<String, NodeResult> results = denied.infoWithPartialResults().get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                NodeResult error = results.get(deniedPrimary);
+                assertTrue(error.isError());
+                assertInstanceOf(RequestException.class, error.getError());
+                assertEquals(plain.getCause().getMessage(), error.getError().getMessage());
+                for (String address : primaries.subList(1, primaries.size())) {
+                    assertTrue(results.get(address).getReply().contains("# Server"));
+                }
+            } finally {
+                admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
+            }
+        }
+    }
+
+    @Test
+    @SneakyThrows
+    public void infoWithPartialResults_returns_a_connection_exception_for_a_lost_primary() {
+        String username = "partial-" + UUID.randomUUID();
+        String password = "password";
+        try (GlideClusterClient admin =
+                GlideClusterClient.createClient(commonClusterClientConfig().build()).get()) {
+            admin
+                    .customCommand(
+                            new String[] {"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+                            ALL_NODES)
+                    .get();
+            // A request already sent on the killed connection takes about 2.5 s to fail with a
+            // connection error, so a short timeout would report the node as timed out.
+            try (GlideClusterClient cutOff =
+                    GlideClusterClient.createClient(
+                                    commonClusterClientConfig()
+                                            .requestTimeout(5000)
+                                            .credentials(
+                                                    ServerCredentials.builder().username(username).password(password).build())
+                                            .build())
+                            .get()) {
+                List<String> primaries = new ArrayList<>(cutOff.info().get().getMultiValue().keySet());
+                Collections.sort(primaries);
+                String lost = primaries.get(0);
+                int portIndex = lost.lastIndexOf(':');
+                ByAddressRoute route =
+                        new ByAddressRoute(
+                                lost.substring(0, portIndex), Integer.parseInt(lost.substring(portIndex + 1)));
+
+                // Drop the client's connection to one primary and keep it from reconnecting.
+                admin.customCommand(new String[] {"ACL", "SETUSER", username, "off"}, route).get();
+                admin.customCommand(new String[] {"CLIENT", "KILL", "USER", username}, route).get();
+
+                NodeResult result = cutOff.infoWithPartialResults().get().get(lost);
+                assertTrue(result.isError());
+                assertInstanceOf(ConnectionException.class, result.getError());
+            } finally {
+                admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
             }
         }
     }
@@ -661,23 +811,23 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void config_reset_stat(GlideClusterClient clusterClient) {
-        // Ensure some network activity has occurred to guarantee valueBefore > 0
-        clusterClient.info(new Section[] {STATS}).get();
-        clusterClient.info(new Section[] {STATS}).get();
-
+        // Other clients keep adding to the stats after the reset, such as a replica sending
+        // REPLCONF ACK every second. Pin one node and count commands so 100 PINGs outweigh them.
         ClusterValue<String> data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        final String firstNodeAddress = getFirstKeyFromMultiValue(data);
-        String firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueBefore = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        final ByAddressRoute route = new ByAddressRoute(getFirstKeyFromMultiValue(data));
 
-        String result = clusterClient.configResetStat().get();
+        for (int i = 0; i < 100; i++) {
+            clusterClient.ping(route).get();
+        }
+
+        String firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueBefore = getValueFromInfo(firstNodeInfo, "total_commands_processed");
+
+        String result = clusterClient.configResetStat(route).get();
         assertEquals(OK, result);
 
-        data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueAfter = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueAfter = getValueFromInfo(firstNodeInfo, "total_commands_processed");
 
         assertTrue(
                 valueAfter < valueBefore,
@@ -691,8 +841,7 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void config_rewrite_non_existent_config_file(GlideClusterClient clusterClient) {
-        ClusterValue<String> info = clusterClient.info(new Section[] {SERVER}, RANDOM).get();
-        String configFile = parseInfoResponseToMap(info.getSingleValue()).get("config_file");
+        String configFile = getInfo(clusterClient, SERVER).get(0).get("config_file");
 
         if (configFile == null || configFile.isEmpty()) {
             ExecutionException executionException =
@@ -2379,9 +2528,11 @@ public class CommandTests {
         // load the lib
         assertEquals(libName, clusterClient.functionLoad(code, true).get());
 
-        try (GlideClusterClient testClient =
-                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
-                        .get()) {
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                GlideClusterClient testClient =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(10000).build())
+                                .get()) {
             try {
                 // call the function without await
                 // Using a random primary node route, otherwise FCALL can go to a replica.
@@ -2435,9 +2586,11 @@ public class CommandTests {
         // load the lib
         assertEquals(libName, clusterClient.functionLoad(code, true).get());
 
-        try (GlideClusterClient testClient =
-                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
-                        .get()) {
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                GlideClusterClient testClient =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(10000).build())
+                                .get()) {
             try {
                 // call the function without await
                 // Using a random primary node route, otherwise FCALL can go to a replica.
@@ -2493,9 +2646,11 @@ public class CommandTests {
         // load the lib
         assertEquals(libName, clusterClient.functionLoad(code, true, route).get());
 
-        try (GlideClusterClient testClient =
-                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
-                        .get()) {
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                GlideClusterClient testClient =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(10000).build())
+                                .get()) {
             try {
                 // call the function without await
                 testClient.fcall(funcName, route);
@@ -2547,9 +2702,11 @@ public class CommandTests {
         // load the lib
         assertEquals(libName, clusterClient.functionLoad(code, true, route).get());
 
-        try (GlideClusterClient testClient =
-                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
-                        .get()) {
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                GlideClusterClient testClient =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(10000).build())
+                                .get()) {
             try {
                 // call the function without await
                 testClient.fcall(funcName, route);
@@ -2586,13 +2743,10 @@ public class CommandTests {
         String libName = "functionKill_key_based_write_function";
         String funcName = "deadlock_write_function_with_key_based_route";
         String key = libName;
-        String code = createLuaLibWithLongRunningFunction(libName, funcName, 6, false);
+        String code = createLuaLibWithLongRunningFunction(libName, funcName, 2, false);
         Route route = new SlotKeyRoute(key, PRIMARY);
 
         assertEquals(OK, clusterClient.functionFlush(SYNC, route).get());
-        CompletableFuture<Object> promise = new CompletableFuture<>();
-        promise.complete(null);
-
         // nothing to kill
         ExecutionException exception =
                 assertThrows(ExecutionException.class, () -> clusterClient.functionKill(route).get());
@@ -2602,44 +2756,14 @@ public class CommandTests {
         // load the lib
         assertEquals(libName, clusterClient.functionLoad(code, true, route).get());
 
-        try (GlideClusterClient testClient =
-                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
-                        .get()) {
-            try {
-                // call the function without await
-                promise = testClient.fcall(funcName, new String[] {key}, new String[0]);
-
-                Thread.sleep(1000);
-
-                boolean foundUnkillable = false;
-                int timeout = 4000; // ms
-                while (timeout >= 0) {
-                    try {
-                        // valkey kills a function with 5 sec delay
-                        // but this will always throw an error in the test
-                        clusterClient.functionKill(route).get();
-                    } catch (ExecutionException executionException) {
-                        // looking for an error with "unkillable" in the message
-                        // at that point we can break the loop
-                        if (executionException.getCause() instanceof RequestException
-                                && executionException.getMessage().toLowerCase().contains("unkillable")) {
-                            foundUnkillable = true;
-                            break;
-                        }
-                    }
-                    Thread.sleep(500);
-                    timeout -= 500;
-                }
-                assertTrue(foundUnkillable);
-            } finally {
-                // If function wasn't killed, and it didn't time out - it blocks the server and cause rest
-                // test to fail.
-                // wait for the function to complete (we cannot kill it)
-                try {
-                    promise.get();
-                } catch (Exception ignored) {
-                }
-            }
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                GlideClusterClient testClient =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(10000).build())
+                                .get()) {
+            killUntilUnkillable(
+                    () -> clusterClient.functionKill(route),
+                    () -> testClient.fcall(funcName, new String[] {key}, new String[0]));
         }
     }
 
@@ -2654,13 +2778,10 @@ public class CommandTests {
         GlideString funcName = gs("deadlock_write_function_with_key_based_route");
         GlideString key = libName;
         GlideString code =
-                gs(createLuaLibWithLongRunningFunction(libName.toString(), funcName.toString(), 6, false));
+                gs(createLuaLibWithLongRunningFunction(libName.toString(), funcName.toString(), 2, false));
         Route route = new SlotKeyRoute(key.toString(), PRIMARY);
 
         assertEquals(OK, clusterClient.functionFlush(SYNC, route).get());
-
-        CompletableFuture<Object> promise = new CompletableFuture<>();
-        promise.complete(null);
 
         // nothing to kill
         ExecutionException exception =
@@ -2671,44 +2792,14 @@ public class CommandTests {
         // load the lib
         assertEquals(libName, clusterClient.functionLoad(code, true, route).get());
 
-        try (GlideClusterClient testClient =
-                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
-                        .get()) {
-            try {
-                // call the function without await
-                promise = testClient.fcall(funcName, new GlideString[] {key}, new GlideString[0]);
-
-                Thread.sleep(1000);
-
-                boolean foundUnkillable = false;
-                int timeout = 4000; // ms
-                while (timeout >= 0) {
-                    try {
-                        // valkey kills a function with 5 sec delay
-                        // but this will always throw an error in the test
-                        clusterClient.functionKill(route).get();
-                    } catch (ExecutionException executionException) {
-                        // looking for an error with "unkillable" in the message
-                        // at that point we can break the loop
-                        if (executionException.getCause() instanceof RequestException
-                                && executionException.getMessage().toLowerCase().contains("unkillable")) {
-                            foundUnkillable = true;
-                            break;
-                        }
-                    }
-                    Thread.sleep(500);
-                    timeout -= 500;
-                }
-                assertTrue(foundUnkillable);
-            } finally {
-                // If function wasn't killed, and it didn't time out - it blocks the server and cause rest
-                // test to fail.
-                // wait for the function to complete (we cannot kill it)
-                try {
-                    promise.get();
-                } catch (Exception ignored) {
-                }
-            }
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                GlideClusterClient testClient =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(10000).build())
+                                .get()) {
+            killUntilUnkillable(
+                    () -> clusterClient.functionKill(route),
+                    () -> testClient.fcall(funcName, new GlideString[] {key}, new GlideString[0]));
         }
     }
 
@@ -3903,9 +3994,11 @@ public class CommandTests {
                         .toLowerCase()
                         .contains("no scripts in execution right now"));
 
-        try (GlideClusterClient testClient =
-                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(15000).build())
-                        .get()) {
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                GlideClusterClient testClient =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(15000).build())
+                                .get()) {
             try {
                 // Poll scriptKill in background; block on script in foreground to guarantee execution
                 CompletableFuture<String> killResult =
@@ -3944,21 +4037,10 @@ public class CommandTests {
 
         String key = UUID.randomUUID().toString();
         Route route = new SlotKeyRoute(key, PRIMARY);
-        String code = createLongRunningLuaScript(6, false);
+        String code = createLongRunningLuaScript(2, false);
 
-        // Lower lua-time-limit on the target primary so the server starts reporting BUSY (and
-        // accepting SCRIPT KILL) shortly after the script begins, instead of after the 5000ms
-        // default. Without this, SCRIPT KILL is queued behind the running script and blocks until
-        // the request timeout fires, which is the source of the flakiness.
-        String originalLuaTimeLimit =
-                clusterClient
-                        .configGet(new String[] {"lua-time-limit"}, route)
-                        .get()
-                        .getSingleValue()
-                        .get("lua-time-limit");
-        clusterClient.configSet(Collections.singletonMap("lua-time-limit", "100"), route).get();
-
-        try (Script script = new Script(code, false);
+        try (LuaTimeLimit limit = LuaTimeLimit.set(clusterClient, 100);
+                Script script = new Script(code, false);
                 GlideClusterClient testClient =
                         GlideClusterClient.createClient(
                                         commonClusterClientConfig()
@@ -3974,29 +4056,28 @@ public class CommandTests {
             CompletableFuture<Object> scriptFuture =
                     testClient.invokeScript(script, ScriptOptions.builder().key(key).build());
 
-            // Poll SCRIPT KILL until the server reports the script is unkillable (write script).
-            waitFor(
-                    () -> {
-                        try {
-                            clusterClient.scriptKill(route).get();
-                            return false; // returned OK - not the expected error, keep polling
-                        } catch (Exception e) {
-                            String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
-                            // NotBusy means the script hasn't started yet - keep polling.
-                            return msg.contains("unkillable");
-                        }
-                    },
-                    "Expected to find 'unkillable' error for write script");
-
             try {
-                scriptFuture.get();
-            } catch (Exception ignored) {
-                // Write script completes normally after its duration
+                // Poll SCRIPT KILL until the server reports the script is unkillable (write script).
+                waitFor(
+                        () -> {
+                            try {
+                                clusterClient.scriptKill(route).get();
+                                return false; // returned OK - not the expected error, keep polling
+                            } catch (Exception e) {
+                                String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
+                                // NotBusy means the script hasn't started yet - keep polling.
+                                return msg.contains("unkillable");
+                            }
+                        },
+                        "Expected to find 'unkillable' error for write script");
+            } finally {
+                // The script cannot be killed, and a busy server rejects the CONFIG SET that restores
+                // lua-time-limit, so wait it out before the resources close.
+                try {
+                    scriptFuture.get();
+                } catch (Exception ignored) {
+                }
             }
-        } finally {
-            clusterClient
-                    .configSet(Collections.singletonMap("lua-time-limit", originalLuaTimeLimit), route)
-                    .get();
         }
         waitForNotBusy(clusterClient::scriptKill);
         clusterClient.ping().get();
@@ -4318,9 +4399,8 @@ public class CommandTests {
     public void migrate_cluster_mode_basic() {
         // Note: This test verifies the command works in cluster mode
         // Full MIGRATE testing requires a second cluster which is complex to set up
-        // Use a generous requestTimeout because the MIGRATE command blocks server-side
-        // while resolving the destination host, and the default client timeout (250ms)
-        // can fire before the server responds under CI load (see #5728).
+        // Use a generous requestTimeout so the client timer cannot fire before the server's
+        // MIGRATE reply under CI load (see #5728).
         GlideClusterClient client =
                 GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
                         .get();
@@ -4332,44 +4412,15 @@ public class CommandTests {
             // Set a key
             assertEquals(OK, client.set(key, value).get());
 
-            // Attempt to migrate to a non-existent destination
+            // Attempt to migrate to a local port with no listener
             // This will fail but verifies the command is properly routed in cluster mode.
-            // Use a short server-side timeout (500ms) since we only need DNS resolution
-            // to fail; a long timeout increases the chance of client-side timeout firing first.
             ExecutionException exception =
                     assertThrows(
                             ExecutionException.class,
-                            () -> client.migrate("nonexistent.host", 6379, key, 0, 500).get());
+                            () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000).get());
 
             // The error should be about connection, not about the command being unsupported
-            assertNotNull(exception.getCause(), "Exception should have a cause");
-            // A client-side timeout means the server never replied, so it must not count as the
-            // expected connection error.
-            assertInstanceOf(
-                    RequestException.class,
-                    exception.getCause(),
-                    "Expected a server error but got: " + exception.getCause());
-            String errorMessage = exception.getCause().getMessage();
-            assertNotNull(errorMessage, "Error message should not be null");
-
-            // Check for various connection-related error messages
-            boolean isConnectionError =
-                    errorMessage.contains("Connection refused")
-                            || errorMessage.contains("Name or service not known")
-                            || errorMessage.contains("nodename nor servname provided")
-                            || errorMessage.contains("Temporary failure")
-                            || errorMessage.contains("IOERR")
-                            || errorMessage.contains("timed out")
-                            || errorMessage.toLowerCase().contains("timeout")
-                            || errorMessage.toLowerCase().contains("error");
-
-            // If not a connection error, print the actual message for debugging
-            if (!isConnectionError) {
-                System.err.println("Unexpected error message: " + errorMessage);
-                System.err.println("Exception type: " + exception.getCause().getClass().getName());
-            }
-
-            assertTrue(isConnectionError, "Expected connection error but got: " + errorMessage);
+            assertMigrateIoError(exception);
 
             // Clean up
             client.del(new String[] {key}).get();

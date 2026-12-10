@@ -607,6 +607,22 @@ func TestConfig_LazyConnect(t *testing.T) {
 	assert.False(t, defaultClusterResult.LazyConnect)
 }
 
+func TestConfig_SearchCoordinator(t *testing.T) {
+	clusterResult, err := NewClusterClientConfiguration().WithSearchCoordinator(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, clusterResult.SearchCoordinator)
+
+	defaultClusterResult, err := NewClusterClientConfiguration().ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, defaultClusterResult.SearchCoordinator)
+
+	disabledClusterResult, err := NewClusterClientConfiguration().WithSearchCoordinator(true).
+		WithSearchCoordinator(false).
+		ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, disabledClusterResult.SearchCoordinator)
+}
+
 func TestConfig_DatabaseId(t *testing.T) {
 	// Test standalone client with database ID
 	standaloneConfig := NewClientConfiguration().WithDatabaseId(5)
@@ -1988,6 +2004,28 @@ func TestConfig_AzAffinityAllNodes_RequiresClientAZ(t *testing.T) {
 	_, err := config.ToProtobuf()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "client AZ must be set")
+}
+
+func TestConfig_WhitespaceOnlyClientAZ_IsRejectedLikeEmpty(t *testing.T) {
+	type configBuilder func(readFrom ReadFrom, clientAZ string) (*protobuf.ConnectionRequest, error)
+	builders := map[string]configBuilder{
+		"standalone": func(readFrom ReadFrom, clientAZ string) (*protobuf.ConnectionRequest, error) {
+			return NewClientConfiguration().WithReadFrom(readFrom).WithClientAZ(clientAZ).ToProtobuf()
+		},
+		"cluster": func(readFrom ReadFrom, clientAZ string) (*protobuf.ConnectionRequest, error) {
+			return NewClusterClientConfiguration().WithReadFrom(readFrom).WithClientAZ(clientAZ).ToProtobuf()
+		},
+	}
+	for name, build := range builders {
+		for _, readFrom := range []ReadFrom{AzAffinity, AzAffinityReplicaAndPrimary, AzAffinityAllNodes} {
+			t.Run(fmt.Sprintf("%s/%v", name, readFrom), func(t *testing.T) {
+				_, emptyErr := build(readFrom, "")
+				_, blankErr := build(readFrom, " \t\n ")
+				assert.ErrorContains(t, emptyErr, "client AZ must be set")
+				assert.Equal(t, emptyErr, blankErr)
+			})
+		}
+	}
 }
 
 func TestConfig_AzAffinityAllNodes_MapsToProtobuf(t *testing.T) {

@@ -31,39 +31,21 @@ mod test_cluster_scan_async {
             )
             .await;
 
-        let timeout = Duration::from_secs(10);
-        let mut invalid = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            sleep(Duration::from_millis(500)).await;
-
-            let now = Instant::now();
-            if now.elapsed() > timeout {
-                return Err("Timeout while waiting for slots to be deleted");
-            }
-
             let slot_distribution =
                 cluster.get_slots_ranges_distribution(&cluster.get_cluster_nodes().await);
-            for (_, _, _, slot_ranges) in slot_distribution {
-                println!("slot_ranges: {slot_ranges:?}");
-                for slot_range in slot_ranges {
-                    let (slot_start, slot_end) = (slot_range[0], slot_range[1]);
-
-                    println!("slot_start: {slot_start}, slot_end: {slot_end}");
-                    if slot_start >= start && slot_start <= end {
-                        invalid = true;
-                        continue;
-                    }
-                    if slot_end >= start && slot_end <= end {
-                        invalid = true;
-                        continue;
-                    }
-                }
+            let deleted = slot_distribution
+                .iter()
+                .flat_map(|(_, _, _, slot_ranges)| slot_ranges)
+                .all(|slot_range| slot_range[1] < start || slot_range[0] > end);
+            if deleted {
+                return Ok(());
             }
-
-            if invalid {
-                continue;
+            if Instant::now() > deadline {
+                return Err("Timeout while waiting for slots to be deleted");
             }
-            return Ok(());
+            sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -1022,9 +1004,12 @@ mod test_cluster_scan_async {
                 // The old connection keeps retrying these addresses, so the cluster must come back on them.
                 let ports = cluster.cluster.reserve_ports_for_restart();
                 drop(cluster);
-                let scan_response: RedisResult<(ScanStateRC, Vec<Value>)> = connection
-                    .cluster_scan(scan_state_rc.clone(), ClusterScanArgs::default())
-                    .await;
+                let scan_response: RedisResult<(ScanStateRC, Vec<Value>)> = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    connection.cluster_scan(scan_state_rc.clone(), ClusterScanArgs::default()),
+                )
+                .await
+                .expect("cluster_scan did not return after the cluster went down");
                 assert!(scan_response.is_err());
                 cluster = TestClusterContext::restart_on_ports(
                     ports,
@@ -1189,11 +1174,30 @@ mod test_cluster_scan_async {
         let args = ClusterScanArgs::builder()
             .allow_non_covered_slots(true)
             .build();
+        // A page can still go to the killed node. With `retries(0)` it fails when the scan's
+        // topology check also queries the killed node, so retry it with the same cursor.
+        let mut failed_pages = 0;
         loop {
-            let (next_cursor, scan_keys): (ScanStateRC, Vec<Value>) = connection
-                .cluster_scan(scan_state_rc, args.clone())
+            let (next_cursor, scan_keys): (ScanStateRC, Vec<Value>) = match connection
+                .cluster_scan(scan_state_rc.clone(), args.clone())
                 .await
-                .unwrap();
+            {
+                Ok(page) => page,
+                Err(err)
+                    if failed_pages < 10
+                        && matches!(
+                            err.kind(),
+                            redis::ErrorKind::IoError
+                                | redis::ErrorKind::FatalSendError
+                                | redis::ErrorKind::ConnectionNotFoundForRoute
+                                | redis::ErrorKind::AllConnectionsUnavailable
+                        ) =>
+                {
+                    failed_pages += 1;
+                    continue;
+                }
+                Err(err) => panic!("cluster_scan failed: {err}"),
+            };
             scan_state_rc = next_cursor;
             let mut scan_keys = scan_keys
                 .into_iter()

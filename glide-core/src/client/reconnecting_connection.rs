@@ -1,6 +1,8 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+use super::rdma_connection::GlideConnection;
 use super::{NodeAddress, TlsMode};
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use futures_intrusive::sync::ManualResetEvent;
 use glide_logger::{log_debug, log_error, log_trace, log_warn};
@@ -131,7 +133,7 @@ struct ConnectionBackend {
 /// State of the current connection. Allows the user to use a connection only when a reconnect isn't in progress or has failed.
 enum ConnectionState {
     /// A connection has been established.
-    Connected(MultiplexedConnection),
+    Connected(GlideConnection),
     /// There's a reconnection effort on the way, no need to try reconnecting again.
     Reconnecting,
     /// Initial state of connection when no connection was created during initialization.
@@ -140,7 +142,36 @@ enum ConnectionState {
 
 struct InnerReconnectingConnection {
     state: Mutex<ConnectionState>,
+    /// Lock-free mirror of `state` for the command path: `Some(conn)` exactly while
+    /// `state` is `Connected(conn)`. Every write to `state` updates this in the same
+    /// critical section (`InnerReconnectingConnection::new` and the two
+    /// transitions in `reconnect`), so a load after a transition sees it. A reader
+    /// that loaded the connection just before `reconnect` keeps using that `Arc`
+    /// for its one send, the same window as the per-command clone this replaces
+    /// (the send fails on the dead connection and is reported as before). It lets
+    /// [`ReconnectingConnection::get_shared_connection`] skip the
+    /// `ManualResetEvent` wait, the `state` mutex and the `GlideConnection` clone
+    /// on every command.
+    live: ArcSwapOption<GlideConnection>,
     backend: ConnectionBackend,
+}
+
+impl InnerReconnectingConnection {
+    fn new(state: ConnectionState, backend: ConnectionBackend) -> Self {
+        let live = match &state {
+            ConnectionState::Connected(connection) => {
+                ArcSwapOption::from_pointee(connection.clone())
+            }
+            ConnectionState::Reconnecting | ConnectionState::InitializedDisconnected => {
+                ArcSwapOption::empty()
+            }
+        };
+        Self {
+            state: Mutex::new(state),
+            live,
+            backend,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -158,16 +189,49 @@ impl fmt::Debug for ReconnectingConnection {
 async fn get_multiplexed_connection(
     client: &redis::Client,
     connection_options: &GlideConnectionOptions,
-) -> RedisResult<MultiplexedConnection> {
+) -> RedisResult<GlideConnection> {
     run_with_timeout(
         Some(
             connection_options
                 .connection_timeout
                 .unwrap_or(DEFAULT_CONNECTION_TIMEOUT),
         ),
-        client.get_multiplexed_async_connection(connection_options.clone()),
+        async {
+            let connection = client
+                .get_multiplexed_async_connection(connection_options.clone())
+                .await?;
+            Ok(open_glide_connection(
+                client,
+                connection_options,
+                connection,
+            ))
+        },
     )
     .await
+}
+
+/// Pair a fresh connection with the fabric its RDMA session will be opened on.
+///
+/// The RDMA session is opened with a `BLOB.RDMA_HELLO` by the first transfer requested.
+/// When a connection is replaced, the RDMA session goes too, it does not inherit
+/// the old one. There should be only one `BLOB.RDMA_HELLO` per RESP connection.
+#[cfg(feature = "rdma")]
+fn open_glide_connection(
+    client: &redis::Client,
+    connection_options: &GlideConnectionOptions,
+    connection: MultiplexedConnection,
+) -> GlideConnection {
+    let node = client.get_connection_info().addr.to_string();
+    GlideConnection::open(connection, connection_options.rdma_fabric.clone(), &node)
+}
+
+#[cfg(not(feature = "rdma"))]
+fn open_glide_connection(
+    _client: &redis::Client,
+    _connection_options: &GlideConnectionOptions,
+    connection: MultiplexedConnection,
+) -> GlideConnection {
+    connection
 }
 
 #[derive(Clone)]
@@ -205,6 +269,7 @@ impl TokioDisconnectNotifier {
 // on. Boxing it would change the error type at every call site.
 // TODO: Box the Err payload and drop this allow - https://github.com/valkey-io/valkey-glide/issues/6819
 #[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 async fn create_connection(
     connection_backend: ConnectionBackend,
     retry_strategy: RetryStrategy,
@@ -213,6 +278,7 @@ async fn create_connection(
     connection_timeout: Duration,
     tcp_nodelay: bool,
     pubsub_synchronizer: Option<Arc<dyn crate::pubsub::PubSubSynchronizer>>,
+    _rdma_fabric: Option<crate::rdma::Fabric>,
 ) -> Result<ReconnectingConnection, Box<(ReconnectingConnection, RedisError)>> {
     let client = {
         let guard = connection_backend
@@ -223,6 +289,8 @@ async fn create_connection(
     };
 
     let connection_options = GlideConnectionOptions {
+        #[cfg(feature = "rdma")]
+        rdma_fabric: _rdma_fabric.map(crate::rdma::Fabric::opened),
         push_sender,
         disconnect_notifier: Some::<Box<dyn DisconnectNotifier>>(Box::new(
             TokioDisconnectNotifier::new(),
@@ -241,6 +309,7 @@ async fn create_connection(
         client
             .get_multiplexed_async_connection(connection_options.clone())
             .await
+            .map(|connection| open_glide_connection(&client, &connection_options, connection))
             .map_err(|e| {
                 // Don't retry errors that won't resolve with retries
                 let is_permanent = matches!(
@@ -274,10 +343,10 @@ async fn create_connection(
             );
             Telemetry::incr_total_connections(1);
             Ok(ReconnectingConnection {
-                inner: Arc::new(InnerReconnectingConnection {
-                    state: Mutex::new(ConnectionState::Connected(connection)),
-                    backend: connection_backend,
-                }),
+                inner: Arc::new(InnerReconnectingConnection::new(
+                    ConnectionState::Connected(connection),
+                    connection_backend,
+                )),
                 connection_options,
             })
         }
@@ -297,10 +366,10 @@ async fn create_connection(
                 ),
             );
             let connection = ReconnectingConnection {
-                inner: Arc::new(InnerReconnectingConnection {
-                    state: Mutex::new(ConnectionState::InitializedDisconnected),
-                    backend: connection_backend,
-                }),
+                inner: Arc::new(InnerReconnectingConnection::new(
+                    ConnectionState::InitializedDisconnected,
+                    connection_backend,
+                )),
                 connection_options,
             };
             connection.reconnect(ReconnectReason::CreateError);
@@ -355,6 +424,7 @@ impl ReconnectingConnection {
         address_resolver: Option<&std::sync::Arc<dyn AddressResolver>>,
         iam_token_handle: Option<IAMTokenHandle>,
         cert_material_handle: Option<crate::tls_reload::CertReloadHandle>,
+        rdma_fabric: Option<crate::rdma::Fabric>,
     ) -> Result<ReconnectingConnection, Box<(ReconnectingConnection, RedisError)>> {
         log_debug(
             "connection creation",
@@ -383,6 +453,7 @@ impl ReconnectingConnection {
             connection_timeout,
             tcp_nodelay,
             pubsub_synchronizer,
+            rdma_fabric,
         )
         .await
     }
@@ -413,7 +484,7 @@ impl ReconnectingConnection {
             .store(true, Ordering::Relaxed)
     }
 
-    pub(super) async fn try_get_connection(&self) -> Option<MultiplexedConnection> {
+    pub(super) async fn try_get_connection(&self) -> Option<GlideConnection> {
         let guard = self.inner.state.lock().unwrap();
         if let ConnectionState::Connected(connection) = &*guard {
             Some(connection.clone())
@@ -422,7 +493,18 @@ impl ReconnectingConnection {
         }
     }
 
-    pub(super) async fn get_connection(&self) -> Result<MultiplexedConnection, RedisError> {
+    /// Command-path accessor: the live connection behind an `Arc`, without
+    /// cloning the `GlideConnection` or taking the `state` mutex. While
+    /// (re)connecting it falls back to [`Self::get_connection`]'s wait for the
+    /// connection-available signal, so waiting during a reconnect is unchanged.
+    pub(super) async fn get_shared_connection(&self) -> Result<Arc<GlideConnection>, RedisError> {
+        if let Some(connection) = self.inner.live.load_full() {
+            return Ok(connection);
+        }
+        self.get_connection().await.map(Arc::new)
+    }
+
+    pub(super) async fn get_connection(&self) -> Result<GlideConnection, RedisError> {
         loop {
             self.inner.backend.connection_available_signal.wait().await;
             if let Some(connection) = self.try_get_connection().await {
@@ -443,6 +525,8 @@ impl ReconnectingConnection {
                 return;
             }
             self.inner.backend.connection_available_signal.reset();
+            // Clear the lock-free mirror in the same critical section as the state.
+            self.inner.live.store(None);
             *guard = ConnectionState::Reconnecting;
         };
         log_debug("reconnect", "starting");
@@ -458,28 +542,6 @@ impl ReconnectingConnection {
         // The reconnect task is spawned instead of awaited here, so that the reconnect attempt will continue in the
         // background, regardless of whether the calling task is dropped or not.
         task::spawn(async move {
-            let has_iam = connection_clone.inner.backend.iam_token_handle.is_some();
-            let has_cert_reload = connection_clone
-                .inner
-                .backend
-                .cert_material_handle
-                .is_some();
-
-            // For connections without dynamic credentials, clone the client once
-            // before the loop to preserve the original reconnection behavior
-            // (password/TLS material is fixed at reconnect start). For IAM or
-            // cert-reload connections, the client is cloned inside the loop so each
-            // retry picks up the freshest token / certificate written into the
-            // stored client below.
-            let static_client = if !has_iam && !has_cert_reload {
-                Some({
-                    let guard = connection_clone.inner.backend.get_backend_client();
-                    guard.clone()
-                })
-            } else {
-                None
-            };
-
             let infinite_backoff_dur_iterator = connection_clone
                 .connection_options
                 .connection_retry_strategy
@@ -532,19 +594,14 @@ impl ReconnectingConnection {
                     );
                 }
 
-                let client = if let Some(ref c) = static_client {
-                    c.clone()
-                } else {
-                    // IAM / cert-reload path: re-read from backend to pick up the
-                    // token and/or TLS params update applied above.
-                    let guard = connection_clone.inner.backend.get_backend_client();
-                    guard.clone()
-                };
+                // Re-read the stored client every attempt. The IAM token and certificate updates above
+                // write into it, and so can `update_connection_password` while the loop runs.
+                let client = connection_clone.inner.backend.get_backend_client().clone();
 
                 match get_multiplexed_connection(&client, &connection_clone.connection_options)
                     .await
                 {
-                    Ok(mut connection) => {
+                    Ok(connection) => {
                         if connection
                             .send_packed_command(&redis::cmd("PING"))
                             .await
@@ -561,6 +618,12 @@ impl ReconnectingConnection {
                                 .backend
                                 .connection_available_signal
                                 .set();
+                            // Publish to the lock-free mirror in the same critical
+                            // section as the state.
+                            connection_clone
+                                .inner
+                                .live
+                                .store(Some(Arc::new(connection.clone())));
                             *guard = ConnectionState::Connected(connection);
                         }
 

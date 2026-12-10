@@ -68,6 +68,7 @@ func (suite *GlideTestSuite) TestBatchTimeout() {
 	})
 }
 
+// TODO #7654: Add a queue-time error case that expects ExecAbortError for atomic batches.
 func (suite *GlideTestSuite) TestBatchRaiseOnError() {
 	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
 		key1 := "{BatchRaiseOnError}" + uuid.NewString()
@@ -322,6 +323,7 @@ func (suite *GlideTestSuite) TestBatchConvertersHandleServerError() {
 			XRevRange(key1, options.NewStreamBoundary("0-0", true), options.NewStreamBoundary("2-0", true)).
 			XRevRangeWithOptions(key1, options.NewStreamBoundary("0-0", true), options.NewStreamBoundary("2-0", true), *options.NewXRangeOptions().SetCount(2))
 
+		// TODO #5368: Compare versions semantically, not as strings.
 		if suite.serverVersion >= "7.0.0" {
 			transaction.
 				ZMPop([]string{key1}, constants.MAX).
@@ -329,6 +331,7 @@ func (suite *GlideTestSuite) TestBatchConvertersHandleServerError() {
 				LMPop([]string{key1}, constants.Left).
 				LMPopCount([]string{key1}, constants.Left, 42)
 		}
+		// TODO #5368: Compare versions semantically, not as strings.
 		if suite.serverVersion >= "7.2.0" {
 			transaction.
 				ZRankWithScore(key1, "d").
@@ -341,6 +344,7 @@ func (suite *GlideTestSuite) TestBatchConvertersHandleServerError() {
 			suite.Equal("WRONGTYPE: Operation against a key holding the wrong kind of value", resp.(error).Error(), i)
 		}
 
+		// TODO #5368: Compare versions semantically, not as strings.
 		if suite.serverVersion < "7.0.0" {
 			return
 		}
@@ -448,6 +452,7 @@ func (suite *GlideTestSuite) TestBatchStandaloneAndClusterPubSub() {
 			res, err := c.Exec(context.Background(), *batch, false)
 			suite.NoError(err)
 			suite.Equal(int64(0), res[0], "Publish")
+			// TODO #5368: Compare versions semantically, not as strings.
 			if suite.serverVersion >= "7.0.0" {
 				suite.Equal([]string{}, res[1], "PubSubShardChannels")
 				suite.Equal(map[string]int64{}, res[3], "PubSubShardNumSub")
@@ -550,7 +555,7 @@ func CreateStringTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer str
 	batch.Set(multiKey2, "val")
 	testData = append(testData, CommandTestData{ExpectedResponse: "OK", TestName: "Set(multiKey2, val)"})
 
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		batch.LCS(multiKey1, multiKey2)
 		testData = append(testData, CommandTestData{ExpectedResponse: "va", TestName: "LCS(multiKey1, multiKey2)"})
 
@@ -567,6 +572,90 @@ func CreateStringTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer str
 					Matches:     []models.LCSMatchedPosition{},
 				},
 				TestName: "LCSWithOptions(multiKey1, multiKey2, opts)",
+			},
+		)
+	}
+
+	if compareServerVersions(serverVer, "8.1.0") >= 0 {
+		atomicKey2 := atomicKeyPrefix + "4-" + uuid.NewString()
+
+		batch.SetWithOptions(atomicKey2, "value", *options.NewSetOptions().SetOnlyIfEquals("other"))
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: nil,
+				TestName:         "SetWithOptions(atomicKey2, value, OnlyIfEquals(other)) non-existent key",
+			},
+		)
+
+		batch.Set(atomicKey2, "value")
+		testData = append(testData, CommandTestData{ExpectedResponse: "OK", TestName: "Set(atomicKey2, value)"})
+
+		batch.SetWithOptions(atomicKey2, "other", *options.NewSetOptions().SetOnlyIfEquals("other"))
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: nil,
+				TestName:         "SetWithOptions(atomicKey2, other, OnlyIfEquals(other)) value not equal",
+			},
+		)
+
+		batch.SetWithOptions(atomicKey2, "other", *options.NewSetOptions().SetOnlyIfEquals("value"))
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: "OK",
+				TestName:         "SetWithOptions(atomicKey2, other, OnlyIfEquals(value)) value equal",
+			},
+		)
+	}
+
+	if compareServerVersions(serverVer, "9.0.0") >= 0 {
+		batch.DelIfEq(atomicKey1, "other-value")
+		testData = append(testData, CommandTestData{ExpectedResponse: false, TestName: "DelIfEq(atomicKey1, other-value)"})
+	}
+
+	if compareServerVersions(serverVer, "9.2.0") >= 0 {
+		delExKey := atomicKeyPrefix + "delex-" + uuid.NewString()
+		batch.Set(delExKey, "value")
+		testData = append(testData, CommandTestData{ExpectedResponse: "OK", TestName: "Set(delExKey, value)"})
+		batch.DelEx(delExKey, options.NewDelexOptionsOnlyIfEquals("other"))
+		testData = append(testData, CommandTestData{ExpectedResponse: false, TestName: "DelEx(delExKey, OnlyIfEquals(other))"})
+		batch.DelEx(delExKey, options.NewDelexOptionsOnlyIfNotEquals("other"))
+		testData = append(
+			testData,
+			CommandTestData{ExpectedResponse: true, TestName: "DelEx(delExKey, OnlyIfNotEquals(other))"},
+		)
+
+		atomicKey3 := atomicKeyPrefix + "5-" + uuid.NewString()
+
+		batch.SetWithOptions(atomicKey3, "value", *options.NewSetOptions().SetOnlyIfNotEquals("other"))
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: "OK",
+				TestName:         "SetWithOptions(atomicKey3, value, OnlyIfNotEquals(other)) non-existent key",
+			},
+		)
+
+		batch.Set(atomicKey3, "value")
+		testData = append(testData, CommandTestData{ExpectedResponse: "OK", TestName: "Set(atomicKey3, value)"})
+
+		batch.SetWithOptions(atomicKey3, "other", *options.NewSetOptions().SetOnlyIfNotEquals("value"))
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: nil,
+				TestName:         "SetWithOptions(atomicKey3, other, OnlyIfNotEquals(value)) value equal",
+			},
+		)
+
+		batch.SetWithOptions(atomicKey3, "other", *options.NewSetOptions().SetOnlyIfNotEquals("other"))
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: "OK",
+				TestName:         "SetWithOptions(atomicKey3, other, OnlyIfNotEquals(other)) value not equal",
 			},
 		)
 	}
@@ -770,7 +859,7 @@ func CreateGenericCommandTests(batch *pipeline.ClusterBatch, isAtomic bool, serv
 	batch.PExpireAt(slotHashedKey1, time.Now())
 	testData = append(testData, CommandTestData{ExpectedResponse: true, TestName: "PExpireAt(slotHashedKey1, 0)"})
 
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		batch.ExpireWithOptions(singleNodeKey1, 1*time.Second, constants.HasExistingExpiry)
 		testData = append(
 			testData,
@@ -808,6 +897,39 @@ func CreateGenericCommandTests(batch *pipeline.ClusterBatch, isAtomic bool, serv
 
 		batch.PExpireTime(slotHashedKey1)
 		testData = append(testData, CommandTestData{ExpectedResponse: int64(-1), TestName: "PExpireTime(slotHashedKey1)"})
+
+		sortKey := prefix + "sort-" + uuid.NewString()
+		batch.LPush(sortKey, []string{"3", "2", "1"})
+		testData = append(testData, CommandTestData{ExpectedResponse: int64(3), TestName: "LPush(sortKey, [3, 2, 1])"})
+		batch.SortReadOnly(sortKey)
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: []models.Result[string]{
+					models.CreateStringResult("1"),
+					models.CreateStringResult("2"),
+					models.CreateStringResult("3"),
+				},
+				TestName: "SortReadOnly(sortKey)",
+			},
+		)
+
+		batch.Del([]string{sortKey})
+		testData = append(testData, CommandTestData{ExpectedResponse: int64(1), TestName: "Del(sortKey)"})
+		batch.LPush(sortKey, []string{"c", "b", "a"})
+		testData = append(testData, CommandTestData{ExpectedResponse: int64(3), TestName: "LPush(sortKey, [c, b, a])"})
+		batch.SortReadOnlyWithOptions(sortKey, *options.NewSortOptions().SetIsAlpha(true))
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: []models.Result[string]{
+					models.CreateStringResult("a"),
+					models.CreateStringResult("b"),
+					models.CreateStringResult("c"),
+				},
+				TestName: "SortReadOnlyWithOptions(sortKey, {Alpha: true})",
+			},
+		)
 	}
 
 	batch.TTL(slotHashedKey1)
@@ -933,46 +1055,6 @@ func CreateGenericCommandTests(batch *pipeline.ClusterBatch, isAtomic bool, serv
 		},
 	)
 
-	batch.Del([]string{slotHashedKey1})
-	testData = append(testData, CommandTestData{ExpectedResponse: int64(1), TestName: "Del(slotHashedKey1)"})
-	batch.LPush(slotHashedKey1, []string{"3", "2", "1"})
-	testData = append(testData, CommandTestData{ExpectedResponse: int64(3), TestName: "LPush(slotHashedKey1, [3, 2, 1])"})
-
-	if serverVer >= "7.0.0" {
-		batch.SortReadOnly(slotHashedKey1)
-		testData = append(
-			testData,
-			CommandTestData{
-				ExpectedResponse: []models.Result[string]{
-					models.CreateStringResult("1"),
-					models.CreateStringResult("2"),
-					models.CreateStringResult("3"),
-				},
-				TestName: "SortReadOnly(slotHashedKey1)",
-			},
-		)
-	}
-
-	batch.Del([]string{slotHashedKey1})
-	testData = append(testData, CommandTestData{ExpectedResponse: int64(1), TestName: "Del(slotHashedKey1)"})
-	batch.LPush(slotHashedKey1, []string{"c", "b", "a"})
-	testData = append(testData, CommandTestData{ExpectedResponse: int64(3), TestName: "LPush(slotHashedKey1, [c, b, a])"})
-
-	if serverVer >= "7.0.0" {
-		batch.SortReadOnlyWithOptions(slotHashedKey1, *options.NewSortOptions().SetIsAlpha(true))
-		testData = append(
-			testData,
-			CommandTestData{
-				ExpectedResponse: []models.Result[string]{
-					models.CreateStringResult("a"),
-					models.CreateStringResult("b"),
-					models.CreateStringResult("c"),
-				},
-				TestName: "SortReadOnlyWithOptions(slotHashedKey1, {Alpha: true})",
-			},
-		)
-	}
-
 	batch.Wait(0, 0)
 	testData = append(testData, CommandTestData{ExpectedResponse: int64(0), CheckTypeOnly: true, TestName: "Wait(0, 0)"})
 
@@ -999,7 +1081,7 @@ func CreateGenericCommandTests(batch *pipeline.ClusterBatch, isAtomic bool, serv
 			TestName:         "CopyWithOptions(slotHashedKey1, slotHashedKey2, ReplaceDestination)",
 		},
 	)
-	if serverVer >= "9.0.0" {
+	if compareServerVersions(serverVer, "9.0.0") >= 0 {
 		batch.CopyWithOptions(slotHashedKey1, slotHashedKey2, *options.NewCopyOptions().SetDBDestination(1))
 		testData = append(
 			testData,
@@ -1209,7 +1291,7 @@ func CreateHashTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer strin
 			TestName: "HScan(key, 0)",
 		},
 	)
-	if serverVer >= "8.0.0" {
+	if compareServerVersions(serverVer, "8.0.0") >= 0 {
 		batch.HScanWithOptions(key, "0", *options.NewHashScanOptions().SetNoValues(true))
 		testData = append(
 			testData,
@@ -1253,7 +1335,7 @@ func CreateHashTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer strin
 	)
 
 	// Hash field expiration commands (Valkey 9.0+)
-	if serverVer >= "9.0.0" {
+	if compareServerVersions(serverVer, "9.0.0") >= 0 {
 		// Test HSetEx - Set fields with expiration
 		expiryKey := prefix + "expiry-" + uuid.NewString()
 		fields := map[string]string{"field1": "value1", "field2": "value2"}
@@ -1353,8 +1435,9 @@ func CreateHashTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer strin
 		)
 	}
 
-	// HGETDEL command (Valkey 9.1+)
-	if serverVer >= "9.1.0" {
+	// HGETDEL command and HSETEX key conditional change (NX/XX) (Valkey 9.1+)
+	if compareServerVersions(serverVer, "9.1.0") >= 0 {
+		// HGETDEL command
 		getdelKey := prefix + "getdel-" + uuid.NewString()
 		batch.HSet(getdelKey, map[string]string{"field1": "value1", "field2": "value2"})
 		testData = append(testData, CommandTestData{ExpectedResponse: int64(2), TestName: "HSet(getdelKey, 2 fields)"})
@@ -1369,6 +1452,27 @@ func CreateHashTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer strin
 				},
 				TestName: "HGetDel(getdelKey, [field1, nonexistent])",
 			},
+		)
+
+		// HSETEX command with key conditional change (NX/XX)
+		hsetexKey := prefix + "hsetex-key-cond-" + uuid.NewString()
+		nxOptions := options.NewHSetExOptions().SetConditionalSet(constants.OnlyIfDoesNotExist)
+		xxOptions := options.NewHSetExOptions().SetConditionalSet(constants.OnlyIfExists)
+
+		batch.HSetEx(hsetexKey, map[string]string{"field1": "value1"}, nxOptions)
+		testData = append(
+			testData,
+			CommandTestData{ExpectedResponse: int64(1), TestName: "HSetEx(hsetexKey, field1=value1, NX) - key absent"},
+		)
+		batch.HSetEx(hsetexKey, map[string]string{"field1": "value2"}, nxOptions)
+		testData = append(
+			testData,
+			CommandTestData{ExpectedResponse: int64(0), TestName: "HSetEx(hsetexKey, field1=value2, NX) - key exists"},
+		)
+		batch.HSetEx(hsetexKey, map[string]string{"field1": "value2"}, xxOptions)
+		testData = append(
+			testData,
+			CommandTestData{ExpectedResponse: int64(1), TestName: "HSetEx(hsetexKey, field1=value2, XX) - key exists"},
 		)
 	}
 
@@ -1527,7 +1631,7 @@ func CreateListCommandsTest(batch *pipeline.ClusterBatch, isAtomic bool, serverV
 		CommandTestData{ExpectedResponse: []string{"added", "initial"}, TestName: "LRange(lpushxKey, 0, -1) after LPushX"},
 	)
 
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		batch.LMPop([]string{key}, constants.Left)
 		testData = append(
 			testData,
@@ -1703,7 +1807,7 @@ func CreateSetCommandsTests(batch *pipeline.ClusterBatch, isAtomic bool, serverV
 		CommandTestData{ExpectedResponse: int64(1), TestName: "SInterStore(dest, [prefix + key, prefix + key2])"},
 	)
 
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		batch.SInterCard([]string{prefix + key, prefix + key2})
 		testData = append(
 			testData,
@@ -1715,6 +1819,11 @@ func CreateSetCommandsTests(batch *pipeline.ClusterBatch, isAtomic bool, serverV
 			testData,
 			CommandTestData{ExpectedResponse: int64(1), TestName: "SInterCardLimit([prefix + key, prefix + key2], 10)"},
 		)
+	}
+
+	if compareServerVersions(serverVer, "9.2.0") >= 0 {
+		batch.SIsMemberIfExists(key, "member1")
+		testData = append(testData, CommandTestData{ExpectedResponse: int64(1), TestName: "SIsMemberIfExists(key, member1)"})
 	}
 
 	batch.SRandMember(key)
@@ -1869,7 +1978,7 @@ func CreateSortedSetTests(batch *pipeline.ClusterBatch, isAtomic bool, serverVer
 		},
 	)
 
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		batch.ZAdd(key, map[string]float64{"member1": float64(1.0)})
 		testData = append(testData, CommandTestData{ExpectedResponse: int64(1), TestName: "ZAdd(key, {member1:1.0})"})
 		batch.BZMPop([]string{key}, constants.MIN, 1)
@@ -1926,7 +2035,7 @@ func CreateSortedSetTests(batch *pipeline.ClusterBatch, isAtomic bool, serverVer
 		},
 	)
 
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		batch.ZAdd(key, membersScoreMap)
 		testData = append(
 			testData,
@@ -1986,30 +2095,8 @@ func CreateSortedSetTests(batch *pipeline.ClusterBatch, isAtomic bool, serverVer
 	batch.ZRank(key, "member1")
 	testData = append(testData, CommandTestData{ExpectedResponse: int64(0), TestName: "ZRank(key, member1)"})
 
-	if serverVer >= "7.2.0" {
-		batch.ZRankWithScore(key, "member1")
-		testData = append(
-			testData,
-			CommandTestData{
-				ExpectedResponse: models.RankAndScore{Rank: 0, Score: 1.0},
-				TestName:         "ZRankWithScore(key, member1)",
-			},
-		)
-	}
-
 	batch.ZRevRank(key, "member1")
 	testData = append(testData, CommandTestData{ExpectedResponse: int64(0), TestName: "ZRevRank(key, member1)"})
-
-	if serverVer >= "7.2.0" {
-		batch.ZRevRankWithScore(key, "member1")
-		testData = append(
-			testData,
-			CommandTestData{
-				ExpectedResponse: models.RankAndScore{Rank: 0, Score: 1.0},
-				TestName:         "ZRevRankWithScore(key, member1)",
-			},
-		)
-	}
 
 	batch.ZScore(key, "member1")
 	testData = append(testData, CommandTestData{ExpectedResponse: float64(1.0), TestName: "ZScore(key, member1)"})
@@ -2185,7 +2272,7 @@ func CreateSortedSetTests(batch *pipeline.ClusterBatch, isAtomic bool, serverVer
 		CommandTestData{ExpectedResponse: int64(2), TestName: "ZUnionStoreWithOptions(dest, keys, opts)"},
 	)
 
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		batch.ZInterCard([]string{prefix + key, prefix + key3})
 		testData = append(testData, CommandTestData{ExpectedResponse: int64(0), TestName: "ZInterCard(keys)"})
 
@@ -2199,6 +2286,26 @@ func CreateSortedSetTests(batch *pipeline.ClusterBatch, isAtomic bool, serverVer
 
 	batch.ZLexCount(key3, *options.NewRangeByLexQuery(options.NewLexBoundary("a", true), options.NewLexBoundary("c", true)))
 	testData = append(testData, CommandTestData{ExpectedResponse: int64(1), TestName: "ZLexCount(key3, [a, [c)"})
+
+	if compareServerVersions(serverVer, "7.2.0") >= 0 {
+		batch.ZRankWithScore(key, "member1")
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: models.RankAndScore{Rank: 0, Score: 1.0},
+				TestName:         "ZRankWithScore(key, member1)",
+			},
+		)
+
+		batch.ZRevRankWithScore(key, "member1")
+		testData = append(
+			testData,
+			CommandTestData{
+				ExpectedResponse: models.RankAndScore{Rank: 0, Score: 1.0},
+				TestName:         "ZRevRankWithScore(key, member1)",
+			},
+		)
+	}
 
 	return BatchTestData{CommandTestData: testData, TestName: "Sorted Set commands"}
 }
@@ -2359,13 +2466,13 @@ func CreateStreamTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer str
 	})
 
 	// XAUTOCLAIM commands
-	if serverVer >= "6.2.0" {
+	if compareServerVersions(serverVer, "6.2.0") >= 0 {
 		expectedXAutoClaimResponse := models.XAutoClaimResponse{
 			NextEntry:      "0-0",
 			ClaimedEntries: []models.StreamEntry{{ID: "0-3", Fields: []models.FieldValue{{Field: "field3", Value: "value3"}}}},
 		}
 
-		if serverVer >= "7.0.0" {
+		if compareServerVersions(serverVer, "7.0.0") >= 0 {
 			expectedXAutoClaimResponse = models.XAutoClaimResponse{
 				NextEntry: "0-0",
 				ClaimedEntries: []models.StreamEntry{
@@ -2379,7 +2486,7 @@ func CreateStreamTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer str
 			NextEntry:      "0-0",
 			ClaimedEntries: []string{"0-3"},
 		}
-		if serverVer >= "7.0.0" {
+		if compareServerVersions(serverVer, "7.0.0") >= 0 {
 			expectedXAutoClaimJustIdResponse = models.XAutoClaimJustIdResponse{
 				NextEntry:       "0-0",
 				ClaimedEntries:  []string{"0-3"},
@@ -2450,7 +2557,7 @@ func CreateStreamTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer str
 	}
 
 	// Add entry to streamKey2 and create group
-	if serverVer >= "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") >= 0 {
 		xaddOpts6 := options.NewXAddOptions().SetId("1-0")
 		batch.XAddWithOptions(streamKey2, []models.FieldValue{{Field: "f0", Value: "v0"}}, *xaddOpts6)
 		testData = append(testData, CommandTestData{ExpectedResponse: "1-0", TestName: "XAdd(streamKey2, f0=v0, 1-0)"})
@@ -2539,7 +2646,7 @@ func CreateScriptTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer str
 	testData = append(testData, CommandTestData{ExpectedResponse: "OK", TestName: "ScriptFlush()"})
 	batch.ScriptFlushWithMode(options.SYNC)
 	testData = append(testData, CommandTestData{ExpectedResponse: "OK", TestName: "ScriptFlushWithMode()"})
-	if serverVer >= "8.0.0" {
+	if compareServerVersions(serverVer, "8.0.0") >= 0 {
 		batch.ScriptShow("abc")
 		testData = append(
 			testData,
@@ -2560,7 +2667,7 @@ func CreateFunctionTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer s
 	// adding a dummy command to avoid "empty pipeline" error on server < 7.0
 	batch.Ping()
 	testData = append(testData, CommandTestData{ExpectedResponse: "PONG", TestName: "Ping()"})
-	if serverVer < "7.0.0" {
+	if compareServerVersions(serverVer, "7.0.0") < 0 {
 		return BatchTestData{CommandTestData: testData, TestName: "Function commands"}
 	}
 

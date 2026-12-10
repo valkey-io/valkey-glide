@@ -24,10 +24,10 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
 
 use super::boxed_sleep;
-use super::testing::RefreshConnectionType;
 use super::CmdArg;
 use super::PendingRequest;
 use super::PipelineRetryStrategy;
+use super::ReconnectMode;
 use super::RedirectNode;
 use super::RequestInfo;
 use super::{Core, InternalSingleNodeRouting, OperationTarget, Response};
@@ -204,11 +204,18 @@ where
     let mut response_policies = HashMap::new();
 
     if let Some(route) = route {
-        // If we have a route, we will use it to route the commands to the given route, instead of finding the route for each command
+        // If we have a route, we will use it to route the commands to the given route, instead of finding the route for each command.
+        // It takes precedence over per-command routes; glide-core's `Client` rejects a pipeline with both.
 
-        let (addr, conn) = ClusterConnInner::get_connection(route, core, None)
+        // Only a non-atomic pipeline is mapped here. `ASKING` in the same write would cover only
+        // its first command, so a route that requires it gets a standalone `ASKING`, as before.
+        let asking = route.requires_asking();
+        let (addr, mut conn) = ClusterConnInner::get_connection(route, core, None)
             .await
             .map_err(|err| (OperationTarget::NotFound, err))?;
+        if asking {
+            let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
+        }
 
         let entry = pipelines_per_node
             .entry(addr)
@@ -218,10 +225,19 @@ where
             entry.add_command(cmd.clone(), index, None, false);
         }
     } else {
+        let search_coordinator = core.get_cluster_param(|params| params.search_coordinator);
         for (index, cmd) in pipeline.cmd_iter().enumerate() {
-            match RoutingInfo::for_routable(cmd.as_ref())
-                .unwrap_or(SingleNode(SingleNodeRoutingInfo::Random))
-            {
+            // A command added with its own route goes there; any other command goes where its
+            // keys or default routing send it
+            let routing = match pipeline.command_route(index) {
+                Some(route) => SingleNode(route.clone()),
+                None => RoutingInfo::for_routable_with_search_coordinator(
+                    cmd.as_ref(),
+                    search_coordinator,
+                )
+                .unwrap_or(SingleNode(SingleNodeRoutingInfo::Random)),
+            };
+            match routing {
                 SingleNode(route) => {
                     handle_pipeline_single_node_routing(
                         &mut pipelines_per_node,
@@ -918,6 +934,7 @@ where
                     pipeline,
                     pipeline_responses,
                     matches!(retry_method, RetryMethod::ReconnectAndRetry),
+                    ReconnectMode::CheckExisting,
                     &mut pipeline_map,
                     response_policies,
                 )
@@ -961,12 +978,15 @@ where
 /// This function refreshes the connections for the nodes corresponding to the failure errors,
 /// and if configured to retry, it will invoke the retry mechanism for the affected commands.
 /// If not retrying, it triggers an asynchronous refresh without waiting.
+/// `mode` decides whether a healthy existing connection may be kept.
+#[allow(clippy::too_many_arguments)]
 async fn handle_reconnect_logic<C>(
     indices_addresses_and_error: Vec<((usize, Option<usize>), String, ServerError)>,
     core: Core<C>,
     pipeline: &Pipeline,
     pipeline_responses: &mut PipelineResponses,
     should_retry: bool,
+    mode: ReconnectMode,
     pipeline_map: &mut NodePipelineMap<C>,
     response_policies: &mut ResponsePoliciesMap,
 ) -> Result<(), (OperationTarget, RedisError)>
@@ -978,6 +998,7 @@ where
         .iter()
         .map(|(_, address, _)| crate::cluster::ClusterAddress::ReadyToDial(address.clone()))
         .collect();
+    let (conn_type, existing_conn) = mode.refresh_args();
 
     // If we're supposed to retry, refresh connections and retry commands.
     // Since the commands are marked for retry, we will wait fot the refresh to complete, and then retry the commands.
@@ -985,8 +1006,8 @@ where
         ClusterConnInner::refresh_and_update_connections(
             core.clone(),
             addresses,
-            RefreshConnectionType::OnlyUserConnection,
-            true,
+            conn_type,
+            existing_conn,
         )
         .await;
 
@@ -1004,8 +1025,8 @@ where
         ClusterConnInner::trigger_refresh_connection_tasks(
             core.clone(),
             addresses.clone(),
-            RefreshConnectionType::OnlyUserConnection,
-            true,
+            conn_type,
+            existing_conn,
         )
         .await;
     }
@@ -1135,6 +1156,7 @@ where
             pipeline,
             pipeline_responses,
             true, // should_retry = true, we want to retry after reconnect
+            ReconnectMode::Replace,
             pipeline_map,
             response_policies,
         )

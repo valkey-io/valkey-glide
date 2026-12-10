@@ -7,9 +7,9 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use super::*;
-use glide_core::pool::{self, ClientPool, ClientState, POOL_RUNNING, PoolConfig, PooledClient};
+use glide_core::fork_slot::ForkSlot;
+use glide_core::pool::{self, ClientPool, ClientState, PoolConfig, PoolState, PooledClient};
 use glide_core::scope;
-use std::sync::atomic::Ordering as AtomicOrdering;
 
 /// Drop an adapter [`Arc`] whose owning reference `create_pool_client` handed
 /// out as a raw pointer. Must be called before any early return that occurs after
@@ -42,6 +42,7 @@ fn scope_watchdog_timeout(
     p99: Option<std::time::Duration>,
 ) -> RedisError {
     scope::log_scope_watchdog_timeout(command, configured_timeout, actual_elapsed, p99);
+    let _ = GlideOpenTelemetry::record_timeout_error();
     std::io::Error::from(std::io::ErrorKind::TimedOut).into()
 }
 
@@ -69,12 +70,24 @@ const POOL_ERROR_UNSUPPORTED_CONFIG: i64 = -3;
 
 /// Shared Tokio runtime for pool background operations (client creation, eviction).
 /// All pooled clients share this runtime rather than each getting their own.
-static POOL_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+/// A forked child gets a fresh one: the inherited runtime has no worker threads.
+static POOL_RUNTIME: ForkSlot<PoolRuntime> = ForkSlot::new();
+
+/// Shuts the runtime down without waiting when dropped, as a runtime built by a
+/// losing racer is.
+struct PoolRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for PoolRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
 
 /// Maps client_id → (ClientAdapter raw pointer, PooledClient).
 /// When a client is acquired, the entry moves here. On release, it moves back to pool.idle.
-static POOL_CLIENTS: std::sync::OnceLock<dashmap::DashMap<u64, PoolClientEntry>> =
-    std::sync::OnceLock::new();
+static POOL_CLIENTS: ForkSlot<dashmap::DashMap<u64, PoolClientEntry>> = ForkSlot::new();
 
 /// Reverse lookup: adapter_ptr → (pool_id, client_id).
 /// Populated at client creation, used by command dispatch to detect pool-borrowed clients
@@ -86,18 +99,18 @@ static POOL_CLIENTS: std::sync::OnceLock<dashmap::DashMap<u64, PoolClientEntry>>
 /// The is_pool_client() and refresh_activity_by_client() glide-core APIs therefore
 /// do not apply to FFI clients; activity refresh happens directly via
 /// refresh_client_activity(pool_id, client_id) at dispatch time.
-static POOL_ADAPTER_MAP: std::sync::OnceLock<dashmap::DashMap<usize, (u64, u64)>> =
-    std::sync::OnceLock::new();
+static POOL_ADAPTER_MAP: ForkSlot<dashmap::DashMap<usize, (u64, u64)>> = ForkSlot::new();
 
 fn get_pool_runtime() -> &'static tokio::runtime::Runtime {
-    POOL_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(2)
-            .thread_name("glide-pool")
-            .build()
-            .expect("Failed to create pool runtime")
-    })
+    POOL_RUNTIME
+        .get_or_init(|| {
+            PoolRuntime(Some(
+                worker_runtime("glide-pool", Some(2)).expect("Failed to create pool runtime"),
+            ))
+        })
+        .0
+        .as_ref()
+        .expect("runtime is present until drop")
 }
 
 #[allow(dead_code)]
@@ -115,9 +128,20 @@ pub(crate) fn get_pool_adapter_map() -> &'static dashmap::DashMap<usize, (u64, u
     POOL_ADAPTER_MAP.get_or_init(dashmap::DashMap::new)
 }
 
+/// [`glide_core::pool::track_scope_command`] for a scope whose parent adapter is
+/// pool-borrowed; `None` otherwise.
+fn track_scope_command(
+    scope_id: u64,
+    cmd_name: &str,
+    args: &[Vec<u8>],
+) -> Option<glide_core::pool::BlockingGuard> {
+    let parent = scope::scope_parent_id(scope_id)? as usize;
+    let (pool_id, client_id) = *get_pool_adapter_map().get(&parent)?.value();
+    glide_core::pool::track_scope_command(pool_id, client_id, cmd_name, args)
+}
+
 /// Maps pool_id → ClientType for background client creation.
-static POOL_CLIENT_TYPES: std::sync::OnceLock<dashmap::DashMap<u64, ClientType>> =
-    std::sync::OnceLock::new();
+static POOL_CLIENT_TYPES: ForkSlot<dashmap::DashMap<u64, ClientType>> = ForkSlot::new();
 
 fn get_pool_client_types() -> &'static dashmap::DashMap<u64, ClientType> {
     POOL_CLIENT_TYPES.get_or_init(dashmap::DashMap::new)
@@ -140,8 +164,11 @@ fn create_pool_client(
         client_type,
         None, // no pubsub callback for pooled clients (managed at pool level)
         None, // no address resolver (uses the one in ConnectionRequest if any)
+        None, // custom credential providers are rejected by glide_pool_create
         client_id,
-    )?;
+        client_id as u64,
+    )
+    .map_err(|err| err.message)?;
 
     // Extract the Client from the adapter for pool bookkeeping
     let adapter = unsafe {
@@ -152,12 +179,10 @@ fn create_pool_client(
     // Enable the borrow-time IAM reconcile in send_command for pooled clients.
     client.mark_pool_managed();
     let ptr = adapter_ptr as usize;
-    // Deliberately keep a second strong reference. Binding wrappers cache the
-    // raw pointer and are never told when the drain releases the pool's
-    // reference, so freeing the adapter there would leave them dangling
-    // (use-after-free). Until wrappers own their own reference the adapter
-    // must outlive the pool; the cost is one leaked adapter per pooled client.
-    std::mem::forget(adapter);
+    // The pool keeps the reference create_client_internal returned. A binding
+    // wrapper takes its own through glide_pool_lease_client, so the pool can
+    // free the adapter on discard while a stale wrapper still holds it.
+    drop(adapter);
 
     Ok((ptr, client))
 }
@@ -206,6 +231,14 @@ pub unsafe extern "C" fn glide_pool_create(
         use protobuf::Message as _;
         let req = connection_request::ConnectionRequest::parse_from_bytes(&connection_request);
         if let Ok(ref r) = req {
+            if r.credential_provider_key.is_some() {
+                glide_logger::log_error(
+                    "pool",
+                    "Cannot create pool with a credential_provider_key. Custom IAM credential \
+                     providers are not supported for pools.",
+                );
+                return POOL_ERROR_UNSUPPORTED_CONFIG;
+            }
             // Reject pubsub subscriptions in pool config — pool state reset on release
             // sends DISCARD + SELECT to clean connection state, but cannot UNSUBSCRIBE
             // from channels/patterns. A subscribed connection enters a special mode where
@@ -216,6 +249,15 @@ pub unsafe extern "C" fn glide_pool_create(
                     "pool",
                     "Cannot create pool with pubsub subscriptions in client config. \
                      Use the main client's pubsub API instead.",
+                );
+                return POOL_ERROR_UNSUPPORTED_CONFIG;
+            }
+            // TODO: support RDMA in pools.
+            if r.rdma_config.is_some() {
+                glide_logger::log_error(
+                    "pool",
+                    "Cannot create pool with an RDMA configuration: RDMA is not yet \
+                     supported with pools. Use a client outside a pool instead.",
                 );
                 return POOL_ERROR_UNSUPPORTED_CONFIG;
             }
@@ -254,10 +296,12 @@ pub unsafe extern "C" fn glide_pool_create(
     // Store the ClientType for background creation
     get_pool_client_types().insert(pool_id, ct.clone());
 
-    // Spawn min_idle background client creation
+    // Reserve the warmup slots up front so should_create() reads the pool as full
+    // while these connections are still in flight; see ClientPool::reserve_warmup_slots.
     if min_idle > 0 {
         let pool_arc = pool::get_pool(pool_id).unwrap();
-        for _ in 0..min_idle {
+        let reserved = pool_arc.lock().reserve_warmup_slots(min_idle);
+        for _ in 0..reserved {
             let pool_clone = pool_arc.clone();
             let bytes = connection_request.clone();
             let ct_clone = ct.clone();
@@ -265,50 +309,49 @@ pub unsafe extern "C" fn glide_pool_create(
                 let pre_cid = glide_core::pool::allocate_client_id() as usize;
                 match create_pool_client(&bytes, ct_clone, pre_cid) {
                     Ok((adapter_ptr, client)) => {
-                        // Use block_on for warmup — this runs during pool creation
-                        // (initialization), not during acquire/release contention,
-                        // so blocking is safe and guarantees clients are ready.
-                        let rt = get_pool_runtime();
-                        rt.block_on(async {
-                            let mut pool = pool_clone.lock().await;
-                            if pool.state.load(AtomicOrdering::Acquire) != POOL_RUNNING {
-                                // Never stored in get_pool_clients(), so glide_pool_destroy cannot reclaim it.
-                                drop_orphaned_adapter!(adapter_ptr);
-                                return;
-                            }
-                            // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
-                            // p.next_id() would generate a different ID, breaking the adapter lookup.
-                            let client_id = pre_cid as u64;
-                            let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-                            let entry = PooledClient {
-                                client_id,
-                                client: client.clone(),
+                        let mut pool = pool_clone.lock();
+                        if pool.state != PoolState::Running {
+                            // Give the reserved slot back; the pool is gone.
+                            pool.release_reservation();
+                            drop(pool);
+                            // Never stored in get_pool_clients(), so glide_pool_destroy cannot reclaim it.
+                            drop_orphaned_adapter!(adapter_ptr);
+                            return;
+                        }
+                        // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
+                        // p.next_id() would generate a different ID, breaking the adapter lookup.
+                        let client_id = pre_cid as u64;
+                        let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+                        let entry = PooledClient {
+                            client_id,
+                            client: client.clone(),
+                            created_at: std::time::Instant::now(),
+                            last_idle_at: std::time::Instant::now(),
+                            borrowed_at: None,
+                            state: ClientState::Idle,
+                            is_blocking: flag.clone(),
+                        };
+                        // Slot already reserved above — do NOT increment total_count.
+                        pool.idle.push_back(entry);
+                        glide_core::pool::register_blocking_flag(client_id, flag);
+                        // Store adapter mapping
+                        get_pool_clients().insert(
+                            client_id,
+                            PoolClientEntry {
+                                adapter_ptr,
+                                client,
                                 created_at: std::time::Instant::now(),
-                                last_idle_at: std::time::Instant::now(),
-                                borrowed_at: None,
-                                state: ClientState::Idle,
-                                is_blocking: flag.clone(),
-                            };
-                            pool.idle.push_back(entry);
-                            pool.total_count.fetch_add(1, AtomicOrdering::AcqRel);
-                            glide_core::pool::register_blocking_flag(client_id, flag);
-                            // Store adapter mapping
-                            get_pool_clients().insert(
-                                client_id,
-                                PoolClientEntry {
-                                    adapter_ptr,
-                                    client,
-                                    created_at: std::time::Instant::now(),
-                                },
-                            );
-                            get_pool_adapter_map().insert(adapter_ptr, (pool_id, client_id));
-                        });
+                            },
+                        );
+                        get_pool_adapter_map().insert(adapter_ptr, (pool_id, client_id));
                     }
                     Err(e) => {
                         glide_logger::log_error_lazy!(
                             "pool",
                             format!("Background client creation failed: {}", e)
                         );
+                        // Return the slot this warmup task reserved but never filled.
+                        pool_clone.lock().release_reservation();
                     }
                 }
             });
@@ -318,7 +361,31 @@ pub unsafe extern "C" fn glide_pool_create(
     pool_id as i64
 }
 
-/// Non-blocking acquire. Returns client_id >= 0, -1 if exhausted, -2 if invalid pool.
+/// Take the adapters of clients core has discarded out of the binding maps.
+/// Call under the pool lock; drop the returned references after releasing it,
+/// since dropping the last one shuts down the adapter's runtimes.
+fn take_discarded_adapters(pool: &mut ClientPool) -> Vec<usize> {
+    let mut adapters = Vec::new();
+    for cid in pool.drain_discarded_ids() {
+        if let Some((_, entry)) = get_pool_clients().remove(&cid) {
+            get_pool_adapter_map().remove(&entry.adapter_ptr);
+            glide_core::scope::unregister_client(entry.adapter_ptr as u64);
+            adapters.push(entry.adapter_ptr);
+        }
+    }
+    adapters
+}
+
+/// Drop the pool's references to adapters from [`take_discarded_adapters`].
+fn release_pool_adapters(adapters: Vec<usize>) {
+    for adapter_ptr in adapters {
+        // SAFETY: the pool's reference, from Arc::into_raw in create_client_internal.
+        unsafe { drop(Arc::from_raw(adapter_ptr as *const ClientAdapter)) };
+    }
+}
+
+/// Non-blocking acquire. Returns the borrow's lease id >= 0 (see
+/// [`glide_pool_lease_client`]), -1 if closed, -3 if exhausted, -2 if invalid pool.
 #[unsafe(no_mangle)]
 pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
     let pool_arc = match pool::get_pool(pool_id) {
@@ -326,35 +393,107 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
         None => return -2,
     };
 
-    match pool_arc.try_lock() {
-        Ok(mut pool) => {
-            // Reclaim the adapters of clients core has discarded
-            let discarded = pool.drain_discarded_ids();
-            for cid in discarded {
-                if let Some((_, entry)) = get_pool_clients().remove(&cid) {
-                    get_pool_adapter_map().remove(&entry.adapter_ptr);
-                    glide_core::scope::unregister_client(entry.adapter_ptr as u64);
-                    // Release the pool's reference. The adapter itself stays
-                    // alive (see create_pool_client) because a binding wrapper
-                    // may still hold its raw pointer.
-                    unsafe {
-                        drop(Arc::from_raw(entry.adapter_ptr as *const ClientAdapter));
+    let discarded = take_discarded_adapters(&mut pool_arc.lock());
+    release_pool_adapters(discarded);
+
+    let mut pool = pool_arc.lock();
+    let result = pool.try_acquire_lease();
+
+    // Record OTel metrics for pool hit/miss
+    if result >= 0 {
+        let _ = GlideOpenTelemetry::record_pool_hit();
+    } else {
+        let _ = GlideOpenTelemetry::record_pool_miss();
+    }
+
+    if result < 0 && pool.should_create() {
+        // Trigger background creation
+        pool.total_count += 1;
+        let pool_clone = pool_arc.clone();
+        let bytes = pool.config.connection_request.clone();
+        drop(pool);
+        std::thread::spawn(move || {
+            let pre_cid = glide_core::pool::allocate_client_id() as usize;
+            let bg_ct = get_pool_client_types()
+                .get(&pool_id)
+                .map(|e| e.value().clone())
+                .unwrap_or(ClientType::SyncClient);
+            match create_pool_client(&bytes, bg_ct, pre_cid) {
+                Ok((adapter_ptr, client)) => {
+                    let mut pool = pool_clone.lock();
+                    if pool.state != PoolState::Running {
+                        pool.release_reservation();
+                        drop(pool);
+                        // Never stored in get_pool_clients(), so glide_pool_destroy cannot reclaim it.
+                        drop_orphaned_adapter!(adapter_ptr);
+                        return;
                     }
+                    // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
+                    // p.next_id() would generate a different ID, breaking the adapter lookup.
+                    let client_id = pre_cid as u64;
+                    let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+                    let entry = PooledClient {
+                        client_id,
+                        client: client.clone(),
+                        created_at: std::time::Instant::now(),
+                        last_idle_at: std::time::Instant::now(),
+                        borrowed_at: None,
+                        state: ClientState::Idle,
+                        is_blocking: flag.clone(),
+                    };
+                    pool.idle.push_back(entry);
+                    glide_core::pool::register_blocking_flag(client_id, flag);
+                    get_pool_clients().insert(
+                        client_id,
+                        PoolClientEntry {
+                            adapter_ptr,
+                            client,
+                            created_at: std::time::Instant::now(),
+                        },
+                    );
+                    get_pool_adapter_map().insert(adapter_ptr, (pool_id, client_id));
+                }
+                Err(e) => {
+                    glide_logger::log_error_lazy!(
+                        "pool",
+                        format!("Background creation failed: {}", e)
+                    );
+                    pool_clone.lock().release_reservation();
                 }
             }
+        });
+    }
+    result
+}
 
-            let result = pool.try_acquire();
+/// Blocking acquire with timeout. Waits on a condvar until a client becomes
+/// available or the timeout expires.
+///
+/// Returns the borrow's lease id >= 0 on success, -1 on timeout, -2 on invalid pool.
+/// This eliminates the polling loop in language bindings — single FFI call
+/// instead of N retries.
+#[unsafe(no_mangle)]
+pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> i64 {
+    let pool_arc = match pool::get_pool(pool_id) {
+        Some(arc) => arc,
+        None => return -2,
+    };
 
-            // Record OTel metrics for pool hit/miss
-            if result >= 0 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let notify = pool_arc.lock().release_notify.clone();
+
+    loop {
+        let discarded = take_discarded_adapters(&mut pool_arc.lock());
+        release_pool_adapters(discarded);
+        let result = {
+            let mut pool = pool_arc.lock();
+            let r = pool.try_acquire_lease();
+            if r >= 0 {
                 let _ = GlideOpenTelemetry::record_pool_hit();
-            } else {
-                let _ = GlideOpenTelemetry::record_pool_miss();
             }
-
-            if result < 0 && pool.should_create() {
-                // Trigger background creation
-                pool.total_count.fetch_add(1, AtomicOrdering::AcqRel);
+            // Trigger background creation if needed
+            if r < 0 && pool.should_create() {
+                pool.total_count += 1;
                 let pool_clone = pool_arc.clone();
                 let bytes = pool.config.connection_request.clone();
                 drop(pool);
@@ -366,178 +505,47 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
                         .unwrap_or(ClientType::SyncClient);
                     match create_pool_client(&bytes, bg_ct, pre_cid) {
                         Ok((adapter_ptr, client)) => {
-                            let rt = get_pool_runtime();
-                            rt.spawn(async move {
-                                let mut pool = pool_clone.lock().await;
-                                if pool.state.load(AtomicOrdering::Acquire) != POOL_RUNNING {
-                                    pool.release_reservation();
-                                    // Never stored in get_pool_clients(), so glide_pool_destroy cannot reclaim it.
-                                    drop_orphaned_adapter!(adapter_ptr);
-                                    return;
-                                }
-                                // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
-                                // p.next_id() would generate a different ID, breaking the adapter lookup.
-                                let client_id = pre_cid as u64;
-                                let flag =
-                                    std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-                                let entry = PooledClient {
-                                    client_id,
-                                    client: client.clone(),
+                            let mut p = pool_clone.lock();
+                            if p.state != PoolState::Running {
+                                p.release_reservation();
+                                drop(p);
+                                // Never stored in get_pool_clients(), so glide_pool_destroy cannot reclaim it.
+                                drop_orphaned_adapter!(adapter_ptr);
+                                return;
+                            }
+                            // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
+                            // p.next_id() would generate a different ID, breaking the adapter lookup.
+                            let cid = pre_cid as u64;
+                            let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+                            let entry = PooledClient {
+                                client_id: cid,
+                                client: client.clone(),
+                                created_at: std::time::Instant::now(),
+                                last_idle_at: std::time::Instant::now(),
+                                borrowed_at: None,
+                                state: ClientState::Idle,
+                                is_blocking: flag.clone(),
+                            };
+                            p.idle.push_back(entry);
+                            glide_core::pool::register_blocking_flag(cid, flag);
+                            get_pool_clients().insert(
+                                cid,
+                                PoolClientEntry {
+                                    adapter_ptr,
+                                    client,
                                     created_at: std::time::Instant::now(),
-                                    last_idle_at: std::time::Instant::now(),
-                                    borrowed_at: None,
-                                    state: ClientState::Idle,
-                                    is_blocking: flag.clone(),
-                                };
-                                pool.idle.push_back(entry);
-                                glide_core::pool::register_blocking_flag(client_id, flag);
-                                get_pool_clients().insert(
-                                    client_id,
-                                    PoolClientEntry {
-                                        adapter_ptr,
-                                        client,
-                                        created_at: std::time::Instant::now(),
-                                    },
-                                );
-                                get_pool_adapter_map().insert(adapter_ptr, (pool_id, client_id));
-                            });
-                        }
-                        Err(e) => {
-                            glide_logger::log_error_lazy!(
-                                "pool",
-                                format!("Background creation failed: {}", e)
+                                },
                             );
-                            let rt = get_pool_runtime();
-                            rt.spawn(async move {
-                                let mut pool = pool_clone.lock().await;
-                                pool.release_reservation();
-                            });
+                            get_pool_adapter_map().insert(adapter_ptr, (pool_id, cid));
+                            // Notify waiters that a new client is available
+                            let (_, cv) = &*p.release_notify;
+                            cv.notify_one();
                         }
+                        Err(_) => pool_clone.lock().release_reservation(),
                     }
                 });
             }
-            result
-        }
-        Err(_) => -1,
-    }
-}
-
-/// Blocking acquire with timeout. Waits on a condvar until a client becomes
-/// available or the timeout expires.
-///
-/// Returns client_id >= 0 on success, -1 on timeout, -2 on invalid pool.
-/// This eliminates the polling loop in language bindings — single FFI call
-/// instead of N retries.
-#[unsafe(no_mangle)]
-pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> i64 {
-    let pool_arc = match pool::get_pool(pool_id) {
-        Some(arc) => arc,
-        None => return -2,
-    };
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-
-    // Get the condvar handle (try_lock is synchronous — no runtime needed)
-    let notify = loop {
-        match pool_arc.try_lock() {
-            Ok(pool) => break pool.release_notify.clone(),
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = GlideOpenTelemetry::record_pool_miss();
-            return -1;
-        }
-    };
-
-    loop {
-        // Try to acquire (try_lock is synchronous on TokioMutex — no runtime needed)
-        let result = match pool_arc.try_lock() {
-            Ok(mut pool) => {
-                // Reclaim the adapters of clients core has discarded
-                let discarded = pool.drain_discarded_ids();
-                for cid in discarded {
-                    if let Some((_, entry)) = get_pool_clients().remove(&cid) {
-                        get_pool_adapter_map().remove(&entry.adapter_ptr);
-                        glide_core::scope::unregister_client(entry.adapter_ptr as u64);
-                        unsafe {
-                            drop(Arc::from_raw(entry.adapter_ptr as *const ClientAdapter));
-                        }
-                    }
-                }
-
-                let r = pool.try_acquire();
-                if r >= 0 {
-                    let _ = GlideOpenTelemetry::record_pool_hit();
-                }
-                // Trigger background creation if needed
-                if r < 0 && pool.should_create() {
-                    pool.total_count.fetch_add(1, AtomicOrdering::AcqRel);
-                    let pool_clone = pool_arc.clone();
-                    let bytes = pool.config.connection_request.clone();
-                    drop(pool);
-                    std::thread::spawn(move || {
-                        let pre_cid = glide_core::pool::allocate_client_id() as usize;
-                        let bg_ct = get_pool_client_types()
-                            .get(&pool_id)
-                            .map(|e| e.value().clone())
-                            .unwrap_or(ClientType::SyncClient);
-                        match create_pool_client(&bytes, bg_ct, pre_cid) {
-                            Ok((adapter_ptr, client)) => {
-                                // Spawn pool insertion as an async task instead of
-                                // block_on to avoid starving the pool runtime and
-                                // deadlocking with release_client_async.
-                                let rt = get_pool_runtime();
-                                rt.spawn(async move {
-                                    let mut p = pool_clone.lock().await;
-                                    if p.state.load(AtomicOrdering::Acquire) != POOL_RUNNING {
-                                        p.release_reservation();
-                                        // Never stored in get_pool_clients(), so glide_pool_destroy cannot reclaim it.
-                                        drop_orphaned_adapter!(adapter_ptr);
-                                        return;
-                                    }
-                                    // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
-                                    // p.next_id() would generate a different ID, breaking the adapter lookup.
-                                    let cid = pre_cid as u64;
-                                    let flag =
-                                        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-                                    let entry = PooledClient {
-                                        client_id: cid,
-                                        client: client.clone(),
-                                        created_at: std::time::Instant::now(),
-                                        last_idle_at: std::time::Instant::now(),
-                                        borrowed_at: None,
-                                        state: ClientState::Idle,
-                                        is_blocking: flag.clone(),
-                                    };
-                                    p.idle.push_back(entry);
-                                    glide_core::pool::register_blocking_flag(cid, flag);
-                                    get_pool_clients().insert(
-                                        cid,
-                                        PoolClientEntry {
-                                            adapter_ptr,
-                                            client,
-                                            created_at: std::time::Instant::now(),
-                                        },
-                                    );
-                                    get_pool_adapter_map().insert(adapter_ptr, (pool_id, cid));
-                                    // Notify waiters that a new client is available
-                                    let (_, cv) = &*p.release_notify;
-                                    cv.notify_one();
-                                });
-                            }
-                            Err(_) => {
-                                let rt = get_pool_runtime();
-                                rt.spawn(async move {
-                                    let mut p = pool_clone.lock().await;
-                                    p.release_reservation();
-                                });
-                            }
-                        }
-                    });
-                }
-                r
-            }
-            Err(_) => -1,
+            r
         };
 
         if result >= 0 {
@@ -559,9 +567,12 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
     }
 }
 
-/// Release a borrowed client back to the pool. Fire-and-forget.
+/// Release a borrow back to the pool. The lease ends before this returns; the
+/// connection-state reset is a server round-trip, so it runs on the pool
+/// runtime and the client rejoins idle when that finishes. A lease whose
+/// borrow already ended is ignored.
 #[unsafe(no_mangle)]
-pub extern "C" fn glide_pool_release(pool_id: u64, client_id: u64) -> i32 {
+pub extern "C" fn glide_pool_release(pool_id: u64, lease_id: u64) -> i32 {
     let pool_arc = match pool::get_pool(pool_id) {
         Some(arc) => arc,
         None => return -1,
@@ -575,7 +586,9 @@ pub extern "C" fn glide_pool_release(pool_id: u64, client_id: u64) -> i32 {
     // in glide_pool_destroy, in the discard loop inside glide_pool_try_acquire, and
     // in release_client_async's discard (failed reset) path.
     let rt = get_pool_runtime();
-    rt.spawn(pool::release_client_async(pool_arc, client_id));
+    if let Some(release) = pool::release_lease(pool_arc, lease_id) {
+        rt.spawn(release);
+    }
     0
 }
 
@@ -587,144 +600,129 @@ pub extern "C" fn glide_pool_destroy(pool_id: u64) -> i32 {
         None => return -1,
     };
 
-    // Invalidate this pool's scopes before returning. The cleanup below may be
-    // deferred to a spawned task when the pool lock is contended, and until it ran
-    // a caller could still dispatch on a scope whose pool is already destroyed.
-    // The adapter map is keyed independently of the pool lock, so this needs no lock.
-    let owned: Vec<usize> = get_pool_adapter_map()
+    let mut pool = pool_arc.lock();
+    // The adapter map records each client's owning pool, so it reaches every
+    // client of this pool: idle, borrowed, discarded but not yet drained, and
+    // one whose release is mid-reset (in none of the pool's collections).
+    let owned: Vec<(usize, u64)> = get_pool_adapter_map()
         .iter()
         .filter(|e| e.value().0 == pool_id)
-        .map(|e| *e.key())
+        .map(|e| (*e.key(), e.value().1))
         .collect();
-    for adapter_ptr in owned {
+    pool.drain_discarded_ids();
+    let mut adapters = Vec::new();
+    for (adapter_ptr, cid) in owned {
+        glide_core::pool::unregister_blocking_flag(cid);
+        get_pool_adapter_map().remove(&adapter_ptr);
         glide_core::scope::unregister_client(adapter_ptr as u64);
-    }
-
-    {
-        // try_lock rather than blocking_lock: the abandon monitor may hold the
-        // lock briefly during a scan. Using blocking_lock here can deadlock if
-        // the monitor's async sleep is pending on the same runtime.
-        if let Ok(mut pool) = pool_arc.try_lock() {
-            // Clean up POOL_CLIENTS entries for all clients owned by this pool
-            // (includes discarded clients that the abandon monitor removed from in_use)
-            let discarded = pool.drain_discarded_ids();
-            let client_ids: Vec<u64> = pool
-                .idle
-                .iter()
-                .map(|e| e.client_id)
-                .chain(pool.in_use.iter().map(|e| *e.key()))
-                .chain(discarded)
-                .collect();
-            for cid in client_ids {
-                glide_core::pool::unregister_blocking_flag(cid);
-                if let Some((_, entry)) = get_pool_clients().remove(&cid) {
-                    get_pool_adapter_map().remove(&entry.adapter_ptr);
-                    glide_core::scope::unregister_client(entry.adapter_ptr as u64);
-                    unsafe {
-                        drop(Arc::from_raw(entry.adapter_ptr as *const ClientAdapter));
-                    }
-                }
-            }
-            pool.destroy();
-        } else {
-            // Lock contended — schedule async cleanup so resources are eventually freed.
-            let pool_arc_async = pool_arc.clone();
-            get_pool_runtime().spawn(async move {
-                let mut pool = pool_arc_async.lock().await;
-                let discarded = pool.drain_discarded_ids();
-                let client_ids: Vec<u64> = pool
-                    .idle
-                    .iter()
-                    .map(|e| e.client_id)
-                    .chain(pool.in_use.iter().map(|e| *e.key()))
-                    .chain(discarded)
-                    .collect();
-                for cid in client_ids {
-                    glide_core::pool::unregister_blocking_flag(cid);
-                    if let Some((_, entry)) = get_pool_clients().remove(&cid) {
-                        get_pool_adapter_map().remove(&entry.adapter_ptr);
-                        glide_core::scope::unregister_client(entry.adapter_ptr as u64);
-                        unsafe {
-                            drop(Arc::from_raw(entry.adapter_ptr as *const ClientAdapter));
-                        }
-                    }
-                }
-                pool.destroy();
-            });
+        if get_pool_clients().remove(&cid).is_some() {
+            adapters.push(adapter_ptr);
         }
     }
+    ClientPool::destroy(pool);
+    release_pool_adapters(adapters);
     // Clean up stored ClientType for this pool
     get_pool_client_types().remove(&pool_id);
     0
 }
 
-/// Get the ClientAdapter pointer for a borrowed client_id.
-/// Language bindings pass this to `command()` for dispatch.
-#[unsafe(no_mangle)]
-pub extern "C" fn glide_pool_get_client_ptr(client_id: u64) -> *const c_void {
-    get_pool_clients()
-        .get(&client_id)
-        .map(|e| e.adapter_ptr as *const c_void)
-        .unwrap_or(std::ptr::null())
-}
-
-/// Set the pipe_client_id on a pooled client adapter.
-/// Required for async clients (Python async, Node) that use the shared pipe
-/// for response delivery. Call this after acquire, before sending commands.
-#[unsafe(no_mangle)]
-pub extern "C" fn glide_pool_set_pipe_client_id(client_id: u64, pipe_client_id: u64) -> i32 {
-    let adapter_ptr = match get_pool_clients().get(&client_id) {
-        Some(e) => e.adapter_ptr,
-        None => return -1,
-    };
-
-    // Safety: adapter_ptr was created via Arc::into_raw in create_pool_client.
-    unsafe {
-        Arc::increment_strong_count(adapter_ptr as *const ClientAdapter);
-        let adapter = Arc::from_raw(adapter_ptr as *const ClientAdapter);
-        adapter
-            .pipe_client_id
-            .store(pipe_client_id, std::sync::atomic::Ordering::Release);
-        std::mem::forget(adapter);
-    }
-    0
-}
-
-/// Query pool metrics. Writes idle/active/total to out pointers.
+/// The `ClientAdapter` of a current borrow, for `command()` dispatch, or null
+/// once that borrow has ended. Writes the pooled client's id (its pipe
+/// client id) to `client_id_out`.
+///
+/// The pointer carries its own reference, so the adapter outlives a pool
+/// discard while the binding still holds it; give it back once with
+/// [`glide_pool_release_client_ref`].
 ///
 /// # Safety
-/// Out pointers must be valid for writing a u32.
+/// `client_id_out` must be null or point to a writable `u64`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glide_pool_metrics(
+pub unsafe extern "C" fn glide_pool_lease_client(
     pool_id: u64,
-    idle_out: *mut u32,
-    active_out: *mut u32,
-    total_out: *mut u32,
-) -> i32 {
-    let pool_arc = match pool::get_pool(pool_id) {
-        Some(arc) => arc,
-        None => return -1,
+    lease_id: u64,
+    client_id_out: *mut u64,
+) -> *const c_void {
+    let Some(pool_arc) = pool::get_pool(pool_id) else {
+        return std::ptr::null();
     };
-    match pool_arc.try_lock() {
-        Ok(pool) => {
-            if !idle_out.is_null() {
-                unsafe {
-                    *idle_out = pool.idle_count();
-                }
-            }
-            if !active_out.is_null() {
-                unsafe {
-                    *active_out = pool.active_count();
-                }
-            }
-            if !total_out.is_null() {
-                unsafe {
-                    *total_out = pool.total_count.load(AtomicOrdering::Acquire);
-                }
-            }
-            0
+    // Under the pool lock, so a drain cannot free the adapter before the increment.
+    let pool = pool_arc.lock();
+    let Some(client_id) = pool.client_for_lease(lease_id) else {
+        return std::ptr::null();
+    };
+    let Some(adapter_ptr) = get_pool_clients().get(&client_id).map(|e| e.adapter_ptr) else {
+        return std::ptr::null();
+    };
+    // SAFETY: the pool holds a reference until the drain, which needs this lock.
+    unsafe { Arc::increment_strong_count(adapter_ptr as *const ClientAdapter) };
+    drop(pool);
+    if !client_id_out.is_null() {
+        unsafe { *client_id_out = client_id };
+    }
+    adapter_ptr as *const c_void
+}
+
+/// Give back a reference taken by [`glide_pool_lease_client`].
+///
+/// # Safety
+/// `adapter_ptr` must come from `glide_pool_lease_client` and be given back once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glide_pool_release_client_ref(adapter_ptr: *const c_void) {
+    if !adapter_ptr.is_null() {
+        unsafe { drop(Arc::from_raw(adapter_ptr as *const ClientAdapter)) };
+    }
+}
+
+/// Whether the counts in a [`PoolMetrics`] were read.
+///
+/// Mirrored in the CFFI declarations in
+/// python/glide-shared/glide_shared/_glide_ffi.py; a change here must be
+/// reflected there.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolMetricsStatus {
+    /// The counts were read under the pool lock.
+    Read = 0,
+    /// No pool has this id.
+    UnknownPool = 1,
+}
+
+/// The result of [`glide_pool_metrics`]: the counts and whether they were
+/// read, in one value, so a caller cannot take the counts without the status
+/// in hand. When `status` is not `Read`, the counts are zero and mean nothing.
+///
+/// Mirrored in the CFFI declarations beside [`PoolMetricsStatus`].
+#[repr(C)]
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolMetrics {
+    pub status: PoolMetricsStatus,
+    pub idle: u32,
+    pub active: u32,
+    pub total: u32,
+}
+
+impl PoolMetrics {
+    fn not_read(status: PoolMetricsStatus) -> Self {
+        Self {
+            status,
+            idle: 0,
+            active: 0,
+            total: 0,
         }
-        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn glide_pool_metrics(pool_id: u64) -> PoolMetrics {
+    match pool::pool_counts(pool_id) {
+        Some(counts) => PoolMetrics {
+            status: PoolMetricsStatus::Read,
+            idle: counts.idle,
+            active: counts.active,
+            total: counts.total,
+        },
+        None => PoolMetrics::not_read(PoolMetricsStatus::UnknownPool),
     }
 }
 
@@ -769,8 +767,11 @@ pub unsafe extern "C" fn glide_scope_execute_async(
     };
 
     let runtime = get_pool_runtime();
+    // Marked before spawning so the abandon monitor never sees the gap.
+    let blocking_guard = track_scope_command(scope_id, &cmd_name, &args);
 
     runtime.spawn(async move {
+        let _blocking_guard = blocking_guard;
         // OTel: create span for scope command
         let span_ptr = if GlideOpenTelemetry::is_initialized() {
             create_otel_span(RequestType::CustomCommand)
@@ -868,71 +869,6 @@ pub unsafe extern "C" fn glide_scope_execute_async(
     });
 
     0 // success — callback will fire later
-}
-
-/// Pre-warm scope connections for a client.
-///
-/// Creates the scope pool (if not exists) and spawns min_idle background
-/// connection creation tasks. Call this after client creation to ensure
-/// the first scoped_connection() has a ready connection.
-///
-/// # Safety
-/// `connection_request_ptr` must point to `connection_request_len` valid bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glide_scope_prewarm(
-    client_id: u64,
-    connection_request_ptr: *const u8,
-    connection_request_len: usize,
-    min_idle: u32,
-) {
-    let conn_bytes = if connection_request_ptr.is_null() || connection_request_len == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(connection_request_ptr, connection_request_len) }
-            .to_vec()
-    };
-
-    let runtime = get_pool_runtime();
-
-    // Create the scope pool (registers it if not exists)
-    let pool = glide_core::pool::get_or_create_scope_pool(client_id, conn_bytes.clone()).pool;
-
-    // Spawn min_idle background creation tasks. Each resolves slot 0 through the
-    // parent client's current topology before reserving a slot against max_total,
-    // so an unresolvable target never holds a slot; that case is expected for a
-    // lazily connected cluster client (no slot map until its first command) and
-    // is logged at debug rather than warn. The reservation guard gives the slot
-    // back if the prewarm fails or is cancelled.
-    for _ in 0..min_idle {
-        let pool_clone = pool.clone();
-        let bytes = conn_bytes.clone();
-        let cid = client_id;
-        runtime.spawn(async move {
-            let client = scope::get_parent_client(cid);
-            let target = match scope::resolve_scope_target(client.as_ref(), 0).await {
-                Ok(target) => target,
-                Err(cause) => {
-                    glide_logger::log_debug(
-                        "glide_scope_prewarm",
-                        format!("client {cid}: prewarm skipped, target unresolved: {cause}"),
-                    );
-                    return;
-                }
-            };
-            let reservation = match pool_clone.lock().await.reserve_slot() {
-                Some(reservation) => reservation,
-                None => return,
-            };
-            let _ = scope::create_scope_connection(
-                pool_clone,
-                client.as_ref(),
-                &bytes,
-                target,
-                reservation,
-            )
-            .await;
-        });
-    }
 }
 
 /// `CommandResponse` carrying a scope id, the success value of both acquire entry
@@ -1163,7 +1099,9 @@ pub unsafe extern "C" fn glide_scope_acquire_blocking(
     }
 }
 
-/// Release a scope back to the pool. Fire-and-forget.
+/// Release a scope back to the pool. Waits for the pool lock; the scope is
+/// back in idle (or discarded) when this returns. A dirty connection's cleanup
+/// round-trip still runs on the pool runtime afterwards.
 ///
 /// Returns 0 on success, -1 on error (invalid scope/client).
 #[unsafe(no_mangle)]
@@ -1203,6 +1141,7 @@ pub unsafe extern "C" fn glide_scope_execute(
     };
 
     let runtime = get_pool_runtime();
+    let _blocking_guard = track_scope_command(scope_id, &cmd_name, &args);
 
     // OTel: create span for scope command
     let span_ptr = if GlideOpenTelemetry::is_initialized() {
@@ -1350,17 +1289,381 @@ mod adapter_ownership_tests {
         let (ptr, client) =
             create_pool_client(&bytes, ClientType::SyncClient, 1).expect("lazy client");
         drop(client);
-        let raw = ptr as *const ClientAdapter;
-        // Give back the hold create_pool_client keeps for binding wrappers so
-        // the drop below is the one that runs ClientAdapter::drop.
-        unsafe { Arc::decrement_strong_count(raw) };
-        let adapter = unsafe { Arc::from_raw(raw) };
+        let adapter = unsafe { Arc::from_raw(ptr as *const ClientAdapter) };
         assert_eq!(Arc::strong_count(&adapter), 1);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         rt.block_on(async move { drop(adapter) });
+    }
+}
+
+#[cfg(test)]
+mod pool_metrics_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Unregisters the pool when dropped, so a failing assertion does not leave
+    /// it in the global registry.
+    struct RegisteredPool(u64);
+
+    impl Drop for RegisteredPool {
+        fn drop(&mut self) {
+            pool::unregister_pool(self.0);
+        }
+    }
+
+    fn registered_pool_with_two_reserved_slots() -> RegisteredPool {
+        let mut pool = ClientPool::new(PoolConfig {
+            max_size: 4,
+            min_idle: 0,
+            idle_timeout: Duration::from_secs(300),
+            request_timeout: Duration::from_millis(250),
+            test_on_borrow: false,
+            connection_request: vec![],
+            is_async: false,
+            configured_database_id: 0,
+            abandon_timeout: Duration::ZERO,
+        })
+        .unwrap();
+        assert_eq!(pool.reserve_warmup_slots(2), 2);
+        RegisteredPool(pool::register_pool(pool))
+    }
+
+    /// The pool lock, held on another thread until `release` is called.
+    struct HeldLock {
+        release: std::sync::mpsc::Sender<()>,
+        holder: std::thread::JoinHandle<()>,
+    }
+
+    impl HeldLock {
+        fn release(self) {
+            self.release.send(()).unwrap();
+            self.holder.join().unwrap();
+        }
+    }
+
+    /// Returns once the lock is held.
+    fn hold_lock(pool_arc: Arc<pool::PoolMutex>) -> HeldLock {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let guard = pool_arc.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+        held_rx.recv().unwrap();
+        HeldLock {
+            release: release_tx,
+            holder,
+        }
+    }
+
+    #[test]
+    fn uncontended_read_reports_read_with_the_reserved_total() {
+        let pool = registered_pool_with_two_reserved_slots();
+
+        let metrics = glide_pool_metrics(pool.0);
+
+        assert_eq!(
+            metrics,
+            PoolMetrics {
+                status: PoolMetricsStatus::Read,
+                idle: 0,
+                active: 0,
+                total: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn contended_read_waits_for_the_lock_and_reports_read() {
+        let pool = registered_pool_with_two_reserved_slots();
+        let held = hold_lock(pool::get_pool(pool.0).unwrap());
+        let (reading_tx, reading_rx) = std::sync::mpsc::channel();
+        let reader = {
+            let pool_id = pool.0;
+            std::thread::spawn(move || {
+                reading_tx.send(()).unwrap();
+                glide_pool_metrics(pool_id)
+            })
+        };
+        reading_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !reader.is_finished(),
+            "the read returned while the lock was held"
+        );
+
+        held.release();
+        let metrics = reader.join().unwrap();
+
+        assert_eq!(
+            metrics,
+            PoolMetrics {
+                status: PoolMetricsStatus::Read,
+                idle: 0,
+                active: 0,
+                total: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn contended_read_on_a_runtime_thread_waits_for_the_lock_and_reports_read() {
+        let pool = registered_pool_with_two_reserved_slots();
+        let held = hold_lock(pool::get_pool(pool.0).unwrap());
+        let (reading_tx, reading_rx) = std::sync::mpsc::channel();
+        let reader = {
+            let pool_id = pool.0;
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    reading_tx.send(()).unwrap();
+                    glide_pool_metrics(pool_id)
+                })
+            })
+        };
+        reading_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !reader.is_finished(),
+            "the read returned while the lock was held"
+        );
+
+        held.release();
+        let metrics = reader.join().unwrap();
+
+        assert_eq!(
+            metrics,
+            PoolMetrics {
+                status: PoolMetricsStatus::Read,
+                idle: 0,
+                active: 0,
+                total: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_pool_reports_unknown_pool_with_no_counts() {
+        let metrics = glide_pool_metrics(u64::MAX);
+
+        assert_eq!(
+            metrics,
+            PoolMetrics::not_read(PoolMetricsStatus::UnknownPool)
+        );
+    }
+}
+
+#[cfg(test)]
+mod pool_destroy_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    /// A client whose release is mid-reset is in none of the pool's collections,
+    /// so destroy must find its scope parent some other way; otherwise scopes
+    /// keep dispatching on a parent whose pool is gone.
+    #[test]
+    fn destroy_unregisters_the_scope_parent_of_a_client_mid_release() {
+        // Accepts but never speaks: the release's reset connects, then waits on
+        // the handshake until its timeout, which keeps the client mid-release
+        // for the length of the test.
+        let blackhole = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut request = connection_request::ConnectionRequest::new();
+        let mut addr = connection_request::NodeAddress::new();
+        addr.host = "127.0.0.1".into();
+        addr.port = blackhole.local_addr().unwrap().port() as u32;
+        request.addresses.push(addr);
+        request.lazy_connect = true;
+        request.request_timeout = 10_000;
+        let bytes = request.write_to_bytes().unwrap();
+
+        let pool = ClientPool::new(PoolConfig {
+            max_size: 1,
+            min_idle: 0,
+            idle_timeout: Duration::from_secs(300),
+            request_timeout: Duration::from_secs(10),
+            test_on_borrow: false,
+            connection_request: bytes.clone(),
+            is_async: false,
+            // Not the client's db, so the reset has a SELECT to send.
+            configured_database_id: 1,
+            abandon_timeout: Duration::ZERO,
+        })
+        .unwrap();
+        let pool_id = pool::register_pool(pool);
+        let pool_arc = pool::get_pool(pool_id).unwrap();
+
+        // Seat one client the way the warmup path does.
+        let client_id = glide_core::pool::allocate_client_id();
+        let (adapter_ptr, client) =
+            create_pool_client(&bytes, ClientType::SyncClient, client_id as usize)
+                .expect("lazy client");
+        {
+            let mut pool = pool_arc.lock();
+            let flag = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            pool.idle.push_back(PooledClient {
+                client_id,
+                client: client.clone(),
+                created_at: Instant::now(),
+                last_idle_at: Instant::now(),
+                borrowed_at: None,
+                state: ClientState::Idle,
+                is_blocking: flag.clone(),
+            });
+            pool.total_count += 1;
+            glide_core::pool::register_blocking_flag(client_id, flag);
+            get_pool_clients().insert(
+                client_id,
+                PoolClientEntry {
+                    adapter_ptr,
+                    client,
+                    created_at: Instant::now(),
+                },
+            );
+            get_pool_adapter_map().insert(adapter_ptr, (pool_id, client_id));
+        }
+        let lease = glide_pool_try_acquire(pool_id);
+        assert_eq!(
+            pool_arc.lock().client_for_lease(lease as u64),
+            Some(client_id)
+        );
+        assert!(scope::get_parent_client(adapter_ptr as u64).is_some());
+
+        assert_eq!(glide_pool_release(pool_id, lease as u64), 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool_arc.lock().in_use.contains_key(&client_id) {
+            assert!(Instant::now() < deadline, "release never took the client");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            pool_arc.lock().idle.is_empty(),
+            "the release finished before destroy, so destroy's id loop would cover the client"
+        );
+
+        assert_eq!(glide_pool_destroy(pool_id), 0);
+
+        assert!(
+            scope::get_parent_client(adapter_ptr as u64).is_none(),
+            "the scope parent of a client mid-release survived destroy"
+        );
+        assert!(
+            get_pool_clients().get(&client_id).is_none(),
+            "destroy kept the adapter of a client mid-release"
+        );
+        drop(blackhole);
+    }
+}
+
+#[cfg(test)]
+mod pool_lease_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A pool with one lazily-connecting client seated idle, as warmup seats it.
+    fn pool_with_one_client() -> (u64, u64, usize) {
+        let mut request = connection_request::ConnectionRequest::new();
+        let mut addr = connection_request::NodeAddress::new();
+        addr.host = "127.0.0.1".into();
+        addr.port = 1;
+        request.addresses.push(addr);
+        request.lazy_connect = true;
+        let bytes = request.write_to_bytes().unwrap();
+        let pool_id = pool::register_pool(
+            ClientPool::new(PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                idle_timeout: Duration::from_secs(300),
+                request_timeout: Duration::from_secs(5),
+                test_on_borrow: false,
+                connection_request: bytes.clone(),
+                is_async: false,
+                configured_database_id: 0,
+                abandon_timeout: Duration::ZERO,
+            })
+            .unwrap(),
+        );
+        let client_id = glide_core::pool::allocate_client_id();
+        let (adapter_ptr, client) =
+            create_pool_client(&bytes, ClientType::SyncClient, client_id as usize)
+                .expect("lazy client");
+        let pool_arc = pool::get_pool(pool_id).unwrap();
+        let mut pool = pool_arc.lock();
+        let flag = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        pool.idle.push_back(PooledClient {
+            client_id,
+            client: client.clone(),
+            created_at: Instant::now(),
+            last_idle_at: Instant::now(),
+            borrowed_at: None,
+            state: ClientState::Idle,
+            is_blocking: flag.clone(),
+        });
+        pool.total_count += 1;
+        glide_core::pool::register_blocking_flag(client_id, flag);
+        get_pool_clients().insert(
+            client_id,
+            PoolClientEntry {
+                adapter_ptr,
+                client,
+                created_at: Instant::now(),
+            },
+        );
+        get_pool_adapter_map().insert(adapter_ptr, (pool_id, client_id));
+        (pool_id, client_id, adapter_ptr)
+    }
+
+    /// A wrapper's reference keeps the adapter alive after the pool discards
+    /// the client and frees its own reference, and the lease no longer
+    /// resolves. Freeing it while a wrapper still held the raw pointer was a
+    /// use-after-free.
+    #[test]
+    fn wrapper_reference_outlives_a_discard() {
+        let (pool_id, client_id, adapter_ptr) = pool_with_one_client();
+        let lease = glide_pool_try_acquire(pool_id) as u64;
+        let mut leased_id = 0u64;
+        let held = unsafe { glide_pool_lease_client(pool_id, lease, &mut leased_id) };
+        assert_eq!(held as usize, adapter_ptr);
+        assert_eq!(leased_id, client_id);
+
+        {
+            let pool_arc = pool::get_pool(pool_id).unwrap();
+            let mut pool = pool_arc.lock();
+            let entry = pool.take_for_release(client_id).expect("borrowed");
+            pool.discard_entry(entry);
+        }
+        // The next acquire drains the discard and frees the pool's reference.
+        assert!(glide_pool_try_acquire(pool_id) < 0);
+        assert!(get_pool_clients().get(&client_id).is_none());
+        assert!(unsafe { glide_pool_lease_client(pool_id, lease, std::ptr::null_mut()) }.is_null());
+
+        // SAFETY: `held` is the wrapper's reference, still live.
+        let adapter = unsafe {
+            Arc::increment_strong_count(held as *const ClientAdapter);
+            Arc::from_raw(held as *const ClientAdapter)
+        };
+        assert_eq!(
+            Arc::strong_count(&adapter),
+            2,
+            "only the wrapper and this test hold it"
+        );
+        let mut client = adapter.core.client.clone();
+        let err = adapter
+            .runtime
+            .block_on(client.send_command(&mut redis::cmd("PING"), None))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed);
+        drop(client);
+        drop(adapter);
+
+        unsafe { glide_pool_release_client_ref(held) };
+        assert_eq!(glide_pool_destroy(pool_id), 0);
     }
 }
 
@@ -1409,5 +1712,106 @@ mod watchdog_gating_tests {
             "XREADGROUP",
             &["GROUP", "g", "c", "BLOCK", "0", "STREAMS", "s", ">"]
         ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod fork_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn wait_for_clean_exit(pid: libc::pid_t, what: &str) {
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{what} (wait status {status})"
+        );
+    }
+
+    /// A forked child inherits the pool runtime without its worker threads, so
+    /// a task spawned on it would never run.
+    #[test]
+    fn child_spawns_work_on_a_live_pool_runtime() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        get_pool_runtime().spawn(async move { tx.send(()).unwrap() });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            get_pool_runtime().spawn(async move { tx.send(()).unwrap() });
+            // Poll instead of parking: on macOS the parker is a libdispatch
+            // semaphore this thread created before the fork, and libdispatch
+            // crashes the child if it is used again.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut ran = false;
+            while std::time::Instant::now() < deadline {
+                if rx.try_recv().is_ok() {
+                    ran = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            unsafe { libc::_exit(if ran { 0 } else { 1 }) };
+        }
+        wait_for_clean_exit(pid, "pool runtime did not run work in the forked child");
+    }
+
+    /// A pool or scope pool the parent registered is unknown in the child, so
+    /// every binding gets an error code instead of a hang.
+    #[test]
+    fn inherited_pool_and_scope_ids_are_unknown_in_a_child() {
+        let pool_id = pool::register_pool(
+            ClientPool::new(PoolConfig {
+                max_size: 2,
+                min_idle: 0,
+                idle_timeout: Duration::from_secs(300),
+                request_timeout: Duration::from_secs(5),
+                test_on_borrow: false,
+                connection_request: vec![],
+                is_async: false,
+                configured_database_id: 0,
+                abandon_timeout: Duration::ZERO,
+            })
+            .unwrap(),
+        );
+        let scope_client_id = 0xF0_0000_u64;
+        pool::get_client_scope_pools().insert(
+            scope_client_id,
+            pool::ScopePoolHandle::new(pool::ScopePool::new(
+                Default::default(),
+                vec![],
+                scope_client_id,
+            )),
+        );
+        assert_eq!(glide_scope_release(1, scope_client_id), 0, "control");
+        assert!(matches!(
+            glide_pool_metrics(pool_id).status,
+            PoolMetricsStatus::Read
+        ));
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let ok = glide_pool_try_acquire(pool_id) == -2
+                && glide_pool_acquire_blocking(pool_id, 100) == -2
+                && glide_pool_release(pool_id, 1) == -1
+                && glide_pool_destroy(pool_id) == -1
+                && !matches!(glide_pool_metrics(pool_id).status, PoolMetricsStatus::Read)
+                && glide_scope_release(1, scope_client_id) == -1;
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        wait_for_clean_exit(pid, "inherited ids were not rejected in the child");
+
+        // The child's calls must not have touched the parent's registrations.
+        assert!(matches!(
+            glide_pool_metrics(pool_id).status,
+            PoolMetricsStatus::Read
+        ));
+        assert_eq!(glide_scope_release(1, scope_client_id), 0);
+        glide_pool_destroy(pool_id);
+        pool::get_client_scope_pools().remove(&scope_client_id);
     }
 }

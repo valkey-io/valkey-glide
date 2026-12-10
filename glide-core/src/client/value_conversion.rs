@@ -29,7 +29,10 @@ pub(crate) enum ExpectedReturnType<'a> {
     FTAggregateReturnType,
     FTSearchReturnType,
     FTSearchWithSortKeysReturnType,
+    FTSearchWithScoresReturnType,
+    FTSearchWithScoresAndSortKeysReturnType,
     FTProfileReturnType(&'a Option<ExpectedReturnType<'a>>),
+    FTCursorWrappedReturnType(&'a Option<ExpectedReturnType<'a>>),
     FTInfoReturnType,
     Lolwut,
     ArrayOfStringAndArrays,
@@ -93,8 +96,8 @@ pub(crate) fn convert_to_expected_type(
                 let result = map
                     .into_iter()
                     .map(|(key, inner_value)| {
-                        let key_str = convert_to_expected_type(key, Some(ExpectedReturnType::BulkString)).unwrap();
-                        let value_converted = convert_to_expected_type(inner_value, Some(ExpectedReturnType::Double)).unwrap();
+                        let key_str = convert_to_expected_type(key, Some(ExpectedReturnType::BulkString))?;
+                        let value_converted = convert_to_expected_type(inner_value, Some(ExpectedReturnType::Double))?;
                         Ok((key_str, value_converted))
                     })
                     .collect::<RedisResult<_>>();
@@ -828,9 +831,11 @@ pub(crate) fn convert_to_expected_type(
                     let consumers_key = Value::SimpleString("consumers".into());
                     let opt_consumers_key_index = group
                         .iter()
-                        .position(
-                            |key| {
-                                let res = convert_to_expected_type(key.clone(), Some(ExpectedReturnType::SimpleString));
+                        .enumerate()
+                        .step_by(2)
+                        .find(
+                            |(_, key)| {
+                                let res = convert_to_expected_type((*key).clone(), Some(ExpectedReturnType::SimpleString));
                                 match res {
                                     Ok(converted_key) => {
                                         converted_key == consumers_key
@@ -840,7 +845,8 @@ pub(crate) fn convert_to_expected_type(
                                     }
                                 }
                             }
-                        );
+                        )
+                        .map(|(index, _)| index);
 
                     let Some(consumers_key_index) = opt_consumers_key_index else {
                         return Err((ErrorKind::TypeError, "No consumers key found").into());
@@ -939,7 +945,7 @@ pub(crate) fn convert_to_expected_type(
             Very first element in the response is meaningless and should be ignored.
             */
             Value::Array(array) => {
-                let mut res = Vec::with_capacity(array.len() - 1);
+                let mut res = Vec::with_capacity(array.len().saturating_sub(1));
                 for aggregation in array.into_iter().skip(1) {
                     let Value::Array(fields) = aggregation else {
                         return Err((
@@ -1143,6 +1149,133 @@ pub(crate) fn convert_to_expected_type(
             )
                 .into())
         },
+        ExpectedReturnType::FTSearchWithScoresReturnType => match value {
+            Value::Array(ref array) if array.len() <= 1 => Ok(value),
+            Value::Array(mut array) => {
+                let count = array.remove(0);
+                if array.is_empty() {
+                    return Ok(Value::Array(vec![count, Value::Map(vec![])]));
+                }
+
+                let has_field_arrays = array.iter().any(|v| matches!(v, Value::Array(_)));
+
+                let mut pairs: Vec<(Value, Value)> = Vec::new();
+                let mut iter = array.into_iter();
+
+                if has_field_arrays {
+                    while let Some(key) = iter.next() {
+                        let Some(score) = iter.next() else {
+                            return Err((
+                                ErrorKind::TypeError,
+                                "WITHSCORES response: missing score after document key",
+                            )
+                                .into());
+                        };
+                        let Some(fields) = iter.next() else {
+                            return Err((
+                                ErrorKind::TypeError,
+                                "WITHSCORES response: missing fields array after score",
+                            )
+                                .into());
+                        };
+                        let field_map = convert_to_expected_type(
+                            fields,
+                            Some(ExpectedReturnType::Map {
+                                key_type: &Some(ExpectedReturnType::BulkString),
+                                value_type: &Some(ExpectedReturnType::BulkString),
+                            }),
+                        )?;
+                        pairs.push((key, Value::Array(vec![score, field_map])));
+                    }
+                } else {
+                    while let Some(key) = iter.next() {
+                        let Some(score) = iter.next() else {
+                            return Err((
+                                ErrorKind::TypeError,
+                                "WITHSCORES NOCONTENT response: missing score after document key",
+                            )
+                                .into());
+                        };
+                        pairs.push((key, Value::Array(vec![score, Value::Map(vec![])])));
+                    }
+                }
+
+                Ok(Value::Array(vec![count, Value::Map(pairs)]))
+            }
+            _ => Err((
+                ErrorKind::TypeError,
+                "Response couldn't be converted for FT.SEARCH WITHSCORES",
+                format!("(response was {:?})", get_value_type(&value)),
+            )
+                .into())
+        },
+        ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType => match value {
+            Value::Array(ref array) if array.len() <= 1 => Ok(value),
+            Value::Array(mut array) => {
+                let count = array.remove(0);
+                if array.is_empty() {
+                    return Ok(Value::Array(vec![count, Value::Map(vec![])]));
+                }
+
+                let has_field_arrays = array.iter().any(|v| matches!(v, Value::Array(_)));
+
+                let mut pairs: Vec<(Value, Value)> = Vec::new();
+                let mut iter = array.into_iter();
+
+                if has_field_arrays {
+                    while let Some(key) = iter.next() {
+                        let Some(score) = iter.next() else {
+                            return Err((
+                                ErrorKind::TypeError,
+                                "WITHSCORES+WITHSORTKEYS response: missing score after document key",
+                            )
+                                .into());
+                        };
+                        let Some(sort_key) = iter.next() else {
+                            return Err((
+                                ErrorKind::TypeError,
+                                "WITHSCORES+WITHSORTKEYS response: missing sort key after score",
+                            )
+                                .into());
+                        };
+                        let Some(fields) = iter.next() else {
+                            return Err((
+                                ErrorKind::TypeError,
+                                "WITHSCORES+WITHSORTKEYS response: missing fields array after sort key",
+                            )
+                                .into());
+                        };
+                        let field_map = convert_to_expected_type(
+                            fields,
+                            Some(ExpectedReturnType::Map {
+                                key_type: &Some(ExpectedReturnType::BulkString),
+                                value_type: &Some(ExpectedReturnType::BulkString),
+                            }),
+                        )?;
+                        pairs.push((key, Value::Array(vec![score, sort_key, field_map])));
+                    }
+                } else {
+                    while let Some(key) = iter.next() {
+                        let Some(score) = iter.next() else {
+                            return Err((
+                                ErrorKind::TypeError,
+                                "WITHSCORES+WITHSORTKEYS NOCONTENT response: missing score after document key",
+                            )
+                                .into());
+                        };
+                        pairs.push((key, Value::Array(vec![score, Value::Map(vec![])])));
+                    }
+                }
+
+                Ok(Value::Array(vec![count, Value::Map(pairs)]))
+            }
+            _ => Err((
+                ErrorKind::TypeError,
+                "Response couldn't be converted for FT.SEARCH WITHSCORES+WITHSORTKEYS",
+                format!("(response was {:?})", get_value_type(&value)),
+            )
+                .into())
+        },
         ExpectedReturnType::ClientTrackingInfoReturnType => match value {
             Value::Array(_) => {
                 // RESP2: flat [k,v,...] -> Map, then convert "flags" Array -> Set
@@ -1313,10 +1446,26 @@ pub(crate) fn convert_to_expected_type(
             )
                 .into())
         }
+        ExpectedReturnType::FTCursorWrappedReturnType(inner_type) => match value {
+            Value::Array(mut array) if array.len() == 2 => {
+                let cursor_id = array.remove(1);
+                let rows = convert_to_expected_type(array.remove(0), *inner_type)?;
+                Ok(Value::Array(vec![rows, cursor_id]))
+            }
+            _ => Err((
+                ErrorKind::TypeError,
+                "Response couldn't be converted for a WITHCURSOR/FT.CURSOR reply",
+                format!("(response was {:?})", get_value_type(&value)),
+            )
+                .into()),
+        },
         ExpectedReturnType::SingleOrMultiNode(value_type, value_checker) =>  match value {
             Value::Map(ref map) => match value_checker {
                     Some(func) => {
-                        if !map.is_empty() && func(map[0].clone().1) {
+                        // A partial result can hold a failed node's error, so
+                        // check the shape of the first node that replied.
+                        let reply = map.iter().map(|(_, v)| v).find(|v| !matches!(v, Value::ServerError(_)));
+                        if reply.is_some_and(|v| func(v.clone())) {
                             convert_to_expected_type(value, Some(ExpectedReturnType::Map { key_type: &None, value_type }))
                         } else {
                             Ok(value)
@@ -1400,9 +1549,9 @@ fn convert_array_elements(
     element_type: ExpectedReturnType,
 ) -> RedisResult<Value> {
     let converted_array = array
-        .iter()
-        .map(|v| convert_to_expected_type(v.clone(), Some(element_type)).unwrap())
-        .collect();
+        .into_iter()
+        .map(|v| convert_to_expected_type(v, Some(element_type)))
+        .collect::<RedisResult<Vec<_>>>()?;
     Ok(Value::Array(converted_array))
 }
 
@@ -1602,11 +1751,483 @@ fn is_array(val: Value) -> bool {
     matches!(val, Value::Array(_))
 }
 
+fn arg_eq_ignore_case(arg: &[u8], candidate: &[u8]) -> bool {
+    arg.eq_ignore_ascii_case(candidate)
+}
+
+fn parse_count_arg(arg: &[u8]) -> Option<usize> {
+    std::str::from_utf8(arg).ok()?.parse::<usize>().ok()
+}
+
+fn ft_search_option_tail_contains_flag(cmd: &Cmd, start: usize, flag: &[u8]) -> bool {
+    let mut i = start;
+    let total = cmd.args_iter().len();
+    while i < total {
+        let Some(tok) = cmd.arg_idx(i) else {
+            break;
+        };
+        if arg_eq_ignore_case(tok, flag) {
+            return true;
+        }
+        const PURE_FLAGS: &[&[u8]] = &[
+            b"NOCONTENT",
+            b"WITHSORTKEYS",
+            b"WITHSCORES",
+            b"VERBATIM",
+            b"INORDER",
+            b"LOCALONLY",
+            b"ALLSHARDS",
+            b"SOMESHARDS",
+            b"CONSISTENT",
+            b"INCONSISTENT",
+        ];
+        if PURE_FLAGS.iter().any(|f| arg_eq_ignore_case(tok, f)) {
+            i += 1;
+            continue;
+        }
+        const SINGLE_VALUE_CLAUSES: &[&[u8]] = &[b"DIALECT", b"TIMEOUT", b"SLOP", b"SCORER"];
+        if SINGLE_VALUE_CLAUSES
+            .iter()
+            .any(|k| arg_eq_ignore_case(tok, k))
+        {
+            i += 2;
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"LIMIT") {
+            i += 3;
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"SORTBY") {
+            i += 2;
+            if let Some(maybe_dir) = cmd.arg_idx(i)
+                && (arg_eq_ignore_case(maybe_dir, b"ASC") || arg_eq_ignore_case(maybe_dir, b"DESC"))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"WITHCURSOR") {
+            i += 1;
+            while let Some(sub) = cmd.arg_idx(i) {
+                if arg_eq_ignore_case(sub, b"COUNT") || arg_eq_ignore_case(sub, b"MAXIDLE") {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"INKEYS") {
+            i += 1;
+            let Some(count_arg) = cmd.arg_idx(i) else {
+                break;
+            };
+            let Some(n) = parse_count_arg(count_arg) else {
+                break;
+            };
+            i = i.saturating_add(1).saturating_add(n);
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"PARAMS") {
+            i += 1;
+            let Some(count_arg) = cmd.arg_idx(i) else {
+                break;
+            };
+            let Some(n) = parse_count_arg(count_arg) else {
+                break;
+            };
+            i = i.saturating_add(1).saturating_add(n);
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"RETURN") {
+            i += 1;
+            let Some(count_arg) = cmd.arg_idx(i) else {
+                break;
+            };
+            let Some(n) = parse_count_arg(count_arg) else {
+                break;
+            };
+            i += 1;
+            let mut consumed = 0usize;
+            while consumed < n && i < total {
+                i += 1;
+                consumed += 1;
+                if let Some(maybe_as) = cmd.arg_idx(i)
+                    && arg_eq_ignore_case(maybe_as, b"AS")
+                {
+                    i += 2;
+                    consumed += 2;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn ft_aggregate_option_tail_contains_flag(cmd: &Cmd, start: usize, flag: &[u8]) -> bool {
+    let mut i = start;
+    let total = cmd.args_iter().len();
+    while i < total {
+        let Some(tok) = cmd.arg_idx(i) else {
+            break;
+        };
+        if arg_eq_ignore_case(tok, flag) {
+            return true;
+        }
+        const PURE_FLAGS: &[&[u8]] = &[b"ADDSCORES", b"INORDER", b"VERBATIM"];
+        if PURE_FLAGS.iter().any(|f| arg_eq_ignore_case(tok, f)) {
+            i += 1;
+            continue;
+        }
+        const SINGLE_VALUE_CLAUSES: &[&[u8]] = &[b"DIALECT", b"TIMEOUT", b"SLOP", b"SCORER"];
+        if SINGLE_VALUE_CLAUSES
+            .iter()
+            .any(|k| arg_eq_ignore_case(tok, k))
+        {
+            i += 2;
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"LIMIT") {
+            i += 3;
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"FILTER") {
+            i += 2;
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"APPLY") {
+            i += 4;
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"PARAMS") {
+            i += 1;
+            let Some(count_arg) = cmd.arg_idx(i) else {
+                break;
+            };
+            let Some(n) = parse_count_arg(count_arg) else {
+                break;
+            };
+            i = i.saturating_add(1).saturating_add(n);
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"SORTBY") {
+            i += 1;
+            let Some(count_arg) = cmd.arg_idx(i) else {
+                break;
+            };
+            let Some(n) = parse_count_arg(count_arg) else {
+                break;
+            };
+            i += 1;
+            let mut consumed = 0usize;
+            while consumed < n && i < total {
+                i += 1;
+                consumed += 1;
+                if let Some(maybe_dir) = cmd.arg_idx(i)
+                    && (arg_eq_ignore_case(maybe_dir, b"ASC")
+                        || arg_eq_ignore_case(maybe_dir, b"DESC"))
+                {
+                    i += 1;
+                    consumed += 1;
+                }
+            }
+            if let Some(maybe_max) = cmd.arg_idx(i)
+                && arg_eq_ignore_case(maybe_max, b"MAX")
+            {
+                i += 2;
+            }
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"LOAD") {
+            i += 1;
+            let Some(count_arg) = cmd.arg_idx(i) else {
+                break;
+            };
+            if count_arg == b"*" {
+                i += 1;
+                continue;
+            }
+            let Some(n) = parse_count_arg(count_arg) else {
+                break;
+            };
+            i += 1;
+            let mut consumed = 0usize;
+            while consumed < n && i < total {
+                i += 1;
+                consumed += 1;
+                if let Some(maybe_as) = cmd.arg_idx(i)
+                    && arg_eq_ignore_case(maybe_as, b"AS")
+                {
+                    i += 2;
+                    consumed += 2;
+                }
+            }
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"GROUPBY") {
+            i += 1;
+            let Some(count_arg) = cmd.arg_idx(i) else {
+                break;
+            };
+            let Some(n) = parse_count_arg(count_arg) else {
+                break;
+            };
+            i = i.saturating_add(1).saturating_add(n);
+            while let Some(maybe_reduce) = cmd.arg_idx(i) {
+                if !arg_eq_ignore_case(maybe_reduce, b"REDUCE") {
+                    break;
+                }
+                i += 2;
+                let Some(reduce_count_arg) = cmd.arg_idx(i) else {
+                    break;
+                };
+                let Some(reduce_n) = parse_count_arg(reduce_count_arg) else {
+                    break;
+                };
+                i = i.saturating_add(1).saturating_add(reduce_n);
+                if let Some(maybe_as) = cmd.arg_idx(i)
+                    && arg_eq_ignore_case(maybe_as, b"AS")
+                {
+                    i += 2;
+                }
+            }
+            continue;
+        }
+        if arg_eq_ignore_case(tok, b"WITHCURSOR") {
+            i += 1;
+            while let Some(sub) = cmd.arg_idx(i) {
+                if arg_eq_ignore_case(sub, b"COUNT") || arg_eq_ignore_case(sub, b"MAXIDLE") {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn ft_hybrid_prefix_tail_start(cmd: &Cmd) -> usize {
+    let total = cmd.args_iter().len();
+    let mut i = 2;
+    if !cmd
+        .arg_idx(i)
+        .is_some_and(|a| arg_eq_ignore_case(a, b"SEARCH"))
+    {
+        return total;
+    }
+    i += 2;
+    loop {
+        let Some(tok) = cmd.arg_idx(i) else {
+            return total;
+        };
+        if arg_eq_ignore_case(tok, b"SCORER") || arg_eq_ignore_case(tok, b"YIELD_SCORE_AS") {
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    if !cmd
+        .arg_idx(i)
+        .is_some_and(|a| arg_eq_ignore_case(a, b"VSIM"))
+    {
+        return total;
+    }
+    i += 3;
+    if let Some(mode) = cmd.arg_idx(i)
+        && (arg_eq_ignore_case(mode, b"KNN") || arg_eq_ignore_case(mode, b"RANGE"))
+    {
+        i += 1;
+        let Some(count_arg) = cmd.arg_idx(i) else {
+            return total;
+        };
+        let Some(n) = parse_count_arg(count_arg) else {
+            return total;
+        };
+        i = i.saturating_add(1).saturating_add(n);
+    }
+    loop {
+        let Some(tok) = cmd.arg_idx(i) else {
+            return total;
+        };
+        if arg_eq_ignore_case(tok, b"YIELD_SCORE_AS") {
+            i += 2;
+        } else if arg_eq_ignore_case(tok, b"FILTER") {
+            i += 1;
+            let Some(first) = cmd.arg_idx(i) else {
+                return total;
+            };
+            match parse_count_arg(first) {
+                Some(n) if n > 0 => {
+                    i = i.saturating_add(1).saturating_add(n);
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    if cmd
+        .arg_idx(i)
+        .is_some_and(|a| arg_eq_ignore_case(a, b"COMBINE"))
+    {
+        i += 2;
+        let Some(count_arg) = cmd.arg_idx(i) else {
+            return total;
+        };
+        let Some(n) = parse_count_arg(count_arg) else {
+            return total;
+        };
+        i = i.saturating_add(1).saturating_add(n);
+    }
+    i
+}
+
+fn ft_hybrid_option_tail_contains_flag(cmd: &Cmd, flag: &[u8]) -> bool {
+    let tail_start = ft_hybrid_prefix_tail_start(cmd);
+    ft_aggregate_option_tail_contains_flag(cmd, tail_start, flag)
+}
+
+/// These core command parsers compare option names with C string semantics:
+/// an embedded NUL terminates the option token. Apply this only to options,
+/// never to keys, members, counts, or the FT command parsers above.
+fn core_option_eq_ignore_case(arg: &[u8], candidate: &[u8]) -> bool {
+    arg.get(..candidate.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(candidate))
+        && arg.get(candidate.len()).is_none_or(|byte| *byte == 0)
+}
+
+/// Finds a reply flag only at option boundaries. Unknown tokens stop the scan:
+/// the server remains responsible for validating malformed commands.
+fn option_tail_contains_flag(
+    cmd: &Cmd,
+    start: usize,
+    flag: &[u8],
+    options: &[(&[u8], usize)],
+) -> bool {
+    let mut args = cmd.args_iter().skip(start);
+    while let Some(redis::Arg::Simple(arg)) = args.next() {
+        if core_option_eq_ignore_case(arg, flag) {
+            return true;
+        }
+        let Some((_, values)) = options
+            .iter()
+            .find(|(name, _)| core_option_eq_ignore_case(arg, name))
+        else {
+            return false;
+        };
+        if *values > 0 {
+            // nth consumes the values without inspecting them as keywords.
+            args.nth(*values - 1);
+        }
+    }
+    false
+}
+
+fn sorted_set_operation_has_withscores(cmd: &Cmd) -> bool {
+    let Some(numkeys) = cmd.arg_idx(1).and_then(parse_count_arg) else {
+        return false;
+    };
+    let Some(start) = numkeys.checked_add(2) else {
+        return false;
+    };
+    option_tail_contains_flag(
+        cmd,
+        start,
+        b"WITHSCORES",
+        &[(b"WEIGHTS", numkeys), (b"AGGREGATE", 1)],
+    )
+}
+
+fn xclaim_has_justid(cmd: &Cmd) -> bool {
+    const OPTIONS: &[(&[u8], usize)] = &[
+        (b"IDLE", 1),
+        (b"TIME", 1),
+        (b"RETRYCOUNT", 1),
+        (b"FORCE", 0),
+        (b"JUSTID", 0),
+        (b"LASTID", 1),
+    ];
+    // IDs follow the four fixed data arguments. The server also accepts an
+    // option here with no IDs (e.g. JUSTID returns an empty array).
+    // After the first option, consume each option's own values.
+    let start = cmd.args_iter().enumerate().skip(5).find_map(|(i, arg)| {
+        let redis::Arg::Simple(arg) = arg else {
+            return None;
+        };
+        OPTIONS
+            .iter()
+            .any(|(name, _)| core_option_eq_ignore_case(arg, name))
+            .then_some(i)
+    });
+    start.is_some_and(|start| option_tail_contains_flag(cmd, start, b"JUSTID", OPTIONS))
+}
+
+fn geosearch_has_reply_options(cmd: &Cmd) -> bool {
+    // The key is data, even when it is WITHDIST. Clauses may be reordered.
+    let mut args = cmd.args_iter().skip(2);
+    while let Some(redis::Arg::Simple(arg)) = args.next() {
+        if [b"WITHDIST".as_slice(), b"WITHHASH", b"WITHCOORD"]
+            .iter()
+            .any(|flag| core_option_eq_ignore_case(arg, flag))
+        {
+            return true;
+        }
+        let values = if core_option_eq_ignore_case(arg, b"FROMMEMBER")
+            || core_option_eq_ignore_case(arg, b"COUNT")
+        {
+            1
+        } else if core_option_eq_ignore_case(arg, b"FROMLONLAT")
+            || core_option_eq_ignore_case(arg, b"BYRADIUS")
+        {
+            2
+        } else if core_option_eq_ignore_case(arg, b"BYBOX") {
+            3
+        } else if core_option_eq_ignore_case(arg, b"BYPOLYGON") {
+            let Some(redis::Arg::Simple(count)) = args.next() else {
+                return false;
+            };
+            let Some(vertices) = parse_count_arg(count) else {
+                return false;
+            };
+            let Some(values) = vertices.checked_mul(2) else {
+                return false;
+            };
+            values
+        } else if [b"ASC".as_slice(), b"DESC", b"ANY"]
+            .iter()
+            .any(|flag| core_option_eq_ignore_case(arg, flag))
+        {
+            0
+        } else {
+            return false;
+        };
+        if values > 0 {
+            args.nth(values - 1);
+        }
+    }
+    false
+}
+
 pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>> {
     let command = cmd.command()?;
+    expected_type_for_cmd_name(cmd, &command)
+}
 
+/// [`expected_type_for_cmd`] with the uppercased command name (`Routable::command()`
+/// bytes) already computed, so the `send_command` path does not allocate it again.
+pub(crate) fn expected_type_for_cmd_name<'a>(
+    cmd: &'a Cmd,
+    command: &[u8],
+) -> Option<ExpectedReturnType<'a>> {
     // TODO use enum to avoid mistakes
-    match command.as_slice() {
+    match command {
         b"CLIENT TRACKINGINFO" => Some(ExpectedReturnType::SingleOrMultiNode(
             &Some(ExpectedReturnType::ClientTrackingInfoReturnType),
             Some(&is_array),
@@ -1625,7 +2246,7 @@ pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>>
             Some(&is_array),
         )),
         b"XCLAIM" => {
-            if cmd.position(b"JUSTID").is_some() {
+            if xclaim_has_justid(cmd) {
                 Some(ExpectedReturnType::ArrayOfStrings)
             } else {
                 Some(ExpectedReturnType::Map {
@@ -1635,7 +2256,7 @@ pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>>
             }
         }
         b"XAUTOCLAIM" => {
-            if cmd.position(b"JUSTID").is_some() {
+            if option_tail_contains_flag(cmd, 6, b"JUSTID", &[(b"COUNT", 1)]) {
                 // Value conversion is not needed if the JUSTID arg was passed.
                 None
             } else {
@@ -1654,28 +2275,34 @@ pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>>
                 value_type: &Some(ExpectedReturnType::ArrayOfPairs),
             }),
         }),
-        b"LCS" => cmd.position(b"IDX").map(|_| ExpectedReturnType::Map {
+        b"LCS" => option_tail_contains_flag(
+            cmd,
+            3,
+            b"IDX",
+            &[(b"LEN", 0), (b"MINMATCHLEN", 1), (b"WITHMATCHLEN", 0)],
+        )
+        .then_some(ExpectedReturnType::Map {
             key_type: &Some(ExpectedReturnType::SimpleString),
             value_type: &None,
         }),
-        b"INCRBYFLOAT" | b"HINCRBYFLOAT" | b"ZINCRBY" => Some(ExpectedReturnType::Double),
-        b"HEXISTS"
-        | b"HSETNX"
+        b"HINCRBYFLOAT" | b"INCRBYFLOAT" | b"ZINCRBY" => Some(ExpectedReturnType::Double),
+        b"COPY"
+        | b"DELEX"
+        | b"DELIFEQ"
         | b"EXPIRE"
         | b"EXPIREAT"
+        | b"HEXISTS"
+        | b"HSETNX"
+        | b"MOVE"
+        | b"MSETNX"
+        | b"PERSIST"
         | b"PEXPIRE"
         | b"PEXPIREAT"
-        | b"SISMEMBER"
-        | b"PERSIST"
-        | b"SMOVE"
         | b"PFADD"
         | b"RENAMENX"
-        | b"MOVE"
-        | b"COPY"
-        | b"MSETNX"
-        | b"DELIFEQ"
-        | b"XGROUP DESTROY"
-        | b"XGROUP CREATECONSUMER" => Some(ExpectedReturnType::Boolean),
+        | b"SMOVE"
+        | b"XGROUP CREATECONSUMER"
+        | b"XGROUP DESTROY" => Some(ExpectedReturnType::Boolean),
         b"SMISMEMBER" | b"SCRIPT EXISTS" => Some(ExpectedReturnType::ArrayOfBools),
         b"SMEMBERS" | b"SINTER" | b"SDIFF" | b"SUNION" => Some(ExpectedReturnType::Set),
         b"ZSCORE" | b"GEODIST" => Some(ExpectedReturnType::DoubleOrNull),
@@ -1687,19 +2314,38 @@ pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>>
         b"LMPOP" => Some(ExpectedReturnType::ArrayOfStringAndArrays),
         b"BLMPOP" => Some(ExpectedReturnType::ArrayOfStringAndArrays),
         b"HRANDFIELD" => cmd
-            .position(b"WITHVALUES")
+            .arg_idx(3)
+            .filter(|arg| core_option_eq_ignore_case(arg, b"WITHVALUES"))
             .map(|_| ExpectedReturnType::ArrayOfPairs),
         b"ZRANDMEMBER" => cmd
-            .position(b"WITHSCORES")
+            .arg_idx(3)
+            .filter(|arg| core_option_eq_ignore_case(arg, b"WITHSCORES"))
             .map(|_| ExpectedReturnType::ArrayOfMemberScorePairs),
-        b"ZADD" => cmd
-            .position(b"INCR")
-            .map(|_| ExpectedReturnType::DoubleOrNull),
-        b"ZRANGE" | b"ZDIFF" | b"ZUNION" | b"ZINTER" => cmd
-            .position(b"WITHSCORES")
-            .map(|_| ExpectedReturnType::MapOfStringToDouble),
+        b"ZADD" => option_tail_contains_flag(
+            cmd,
+            2,
+            b"INCR",
+            &[(b"NX", 0), (b"XX", 0), (b"GT", 0), (b"LT", 0), (b"CH", 0)],
+        )
+        .then_some(ExpectedReturnType::DoubleOrNull),
+        b"ZRANGE" => option_tail_contains_flag(
+            cmd,
+            4,
+            b"WITHSCORES",
+            &[
+                (b"BYSCORE", 0),
+                (b"BYLEX", 0),
+                (b"REV", 0),
+                (b"LIMIT", 2),
+                (b"XX", 0),
+            ],
+        )
+        .then_some(ExpectedReturnType::MapOfStringToDouble),
+        b"ZDIFF" | b"ZUNION" | b"ZINTER" => sorted_set_operation_has_withscores(cmd)
+            .then_some(ExpectedReturnType::MapOfStringToDouble),
         b"ZRANK" | b"ZREVRANK" => cmd
-            .position(b"WITHSCORE")
+            .arg_idx(3)
+            .filter(|arg| core_option_eq_ignore_case(arg, b"WITHSCORE"))
             .map(|_| ExpectedReturnType::ZRankReturnType),
         b"BZPOPMIN" | b"BZPOPMAX" => Some(ExpectedReturnType::KeyWithMemberAndScore),
         b"SPOP" => {
@@ -1707,6 +2353,17 @@ pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>>
                 Some(ExpectedReturnType::Set)
             } else {
                 None
+            }
+        }
+        b"SISMEMBER" => {
+            // Match "XX" by position because the key or member may itself be "XX".
+            if cmd
+                .arg_idx(3)
+                .is_some_and(|arg| arg.eq_ignore_ascii_case(b"XX"))
+            {
+                None
+            } else {
+                Some(ExpectedReturnType::Boolean)
             }
         }
         b"LOLWUT" => Some(ExpectedReturnType::SingleOrMultiNode(
@@ -1721,17 +2378,13 @@ pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>>
             Some(&is_array),
         )),
         b"GEOSEARCH" => {
-            if cmd.position(b"WITHDIST").is_some()
-                || cmd.position(b"WITHHASH").is_some()
-                || cmd.position(b"WITHCOORD").is_some()
-            {
-                Some(ExpectedReturnType::GeoSearchReturnType)
-            } else {
-                None
-            }
+            geosearch_has_reply_options(cmd).then_some(ExpectedReturnType::GeoSearchReturnType)
         }
         b"XINFO STREAM" => {
-            if cmd.position(b"FULL").is_some() {
+            if cmd
+                .arg_idx(3)
+                .is_some_and(|arg| core_option_eq_ignore_case(arg, b"FULL"))
+            {
                 Some(ExpectedReturnType::XInfoStreamFullReturnType)
             } else {
                 Some(ExpectedReturnType::Map {
@@ -1748,24 +2401,79 @@ pub(crate) fn expected_type_for_cmd(cmd: &Cmd) -> Option<ExpectedReturnType<'_>>
             &Some(ExpectedReturnType::MemoryStatsReturnType),
             Some(&is_array),
         )),
-        b"FT.AGGREGATE" => Some(ExpectedReturnType::FTAggregateReturnType),
+        b"FT.AGGREGATE" => {
+            if ft_aggregate_option_tail_contains_flag(cmd, 3, b"WITHCURSOR") {
+                Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                    ExpectedReturnType::FTAggregateReturnType,
+                )))
+            } else {
+                Some(ExpectedReturnType::FTAggregateReturnType)
+            }
+        }
+        b"FT.HYBRID" => {
+            if ft_hybrid_option_tail_contains_flag(cmd, b"WITHCURSOR") {
+                Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                    ExpectedReturnType::FTAggregateReturnType,
+                )))
+            } else {
+                Some(ExpectedReturnType::FTAggregateReturnType)
+            }
+        }
+        b"FT.CURSOR"
+            if cmd
+                .arg_idx(1)
+                .is_some_and(|a| arg_eq_ignore_case(a, b"READ")) =>
+        {
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTAggregateReturnType,
+            )))
+        }
         b"FT.SEARCH" => {
-            if cmd.position(b"WITHSORTKEYS").is_some() {
+            let has_sort_keys = ft_search_option_tail_contains_flag(cmd, 3, b"WITHSORTKEYS");
+            let has_scores = ft_search_option_tail_contains_flag(cmd, 3, b"WITHSCORES");
+            if has_sort_keys && has_scores {
+                Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
+            } else if has_sort_keys {
                 Some(ExpectedReturnType::FTSearchWithSortKeysReturnType)
+            } else if has_scores {
+                Some(ExpectedReturnType::FTSearchWithScoresReturnType)
             } else {
                 Some(ExpectedReturnType::FTSearchReturnType)
             }
         }
-        // TODO replace with tuple
         b"FT.PROFILE" => Some(ExpectedReturnType::FTProfileReturnType(
             if cmd.arg_idx(2).is_some_and(|a| a == b"SEARCH") {
-                if cmd.position(b"WITHSORTKEYS").is_some() {
+                let query_kw_idx = (0..cmd.args_iter().len()).find(|&i| {
+                    cmd.arg_idx(i)
+                        .is_some_and(|a| arg_eq_ignore_case(a, b"QUERY"))
+                });
+                let tail_start = query_kw_idx.map(|i| i + 2).unwrap_or(cmd.args_iter().len());
+                let has_sort_keys =
+                    ft_search_option_tail_contains_flag(cmd, tail_start, b"WITHSORTKEYS");
+                let has_scores =
+                    ft_search_option_tail_contains_flag(cmd, tail_start, b"WITHSCORES");
+                if has_sort_keys && has_scores {
+                    &Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
+                } else if has_sort_keys {
                     &Some(ExpectedReturnType::FTSearchWithSortKeysReturnType)
+                } else if has_scores {
+                    &Some(ExpectedReturnType::FTSearchWithScoresReturnType)
                 } else {
                     &Some(ExpectedReturnType::FTSearchReturnType)
                 }
             } else {
-                &Some(ExpectedReturnType::FTAggregateReturnType)
+                let query_kw_idx = (0..cmd.args_iter().len()).find(|&i| {
+                    cmd.arg_idx(i)
+                        .is_some_and(|a| arg_eq_ignore_case(a, b"QUERY"))
+                });
+                let tail_start = query_kw_idx.map(|i| i + 2).unwrap_or(cmd.args_iter().len());
+                if ft_aggregate_option_tail_contains_flag(cmd, tail_start, b"WITHCURSOR") {
+                    &Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                        ExpectedReturnType::FTAggregateReturnType,
+                    )))
+                } else {
+                    &Some(ExpectedReturnType::FTAggregateReturnType)
+                }
             },
         )),
         b"FT.INFO" => Some(ExpectedReturnType::FTInfoReturnType),
@@ -1799,6 +2507,246 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regression_reply_option_boundaries() {
+        use ExpectedReturnType::*;
+
+        let lcs_indices = Some(Map {
+            key_type: &Some(SimpleString),
+            value_type: &None,
+        });
+        let stream_entries = Some(Map {
+            key_type: &Some(SimpleString),
+            value_type: &Some(ArrayOfPairs),
+        });
+        let stream_info = Some(Map {
+            key_type: &Some(BulkString),
+            value_type: &None,
+        });
+        let scores = Some(MapOfStringToDouble);
+        let pairs = Some(ArrayOfPairs);
+        let member_scores = Some(ArrayOfMemberScorePairs);
+        let rank = Some(ZRankReturnType);
+        let increment = Some(DoubleOrNull);
+        let geo = Some(GeoSearchReturnType);
+        let full_stream = Some(XInfoStreamFullReturnType);
+        let ids = Some(ArrayOfStrings);
+        let autoclaim = Some(XAutoClaimReturnType);
+        // Space-separated arguments keep the option grammar visible. NUL and
+        // non-UTF8 bytes remain part of their argument, including numeric data.
+        let cases: &[(&[u8], Option<ExpectedReturnType>)] = &[
+            (b"LCS IDX other", None),
+            (b"LCS other iDx", None),
+            (b"LCS \xffIDX other", None),
+            (b"HRANDFIELD WITHVALUES 1", None),
+            (b"ZRANDMEMBER WITHSCORES 1", None),
+            (b"ZADD INCR 1 member", None),
+            (b"ZADD key 1 iNcR 2 other", None),
+            (b"ZRANGE WITHSCORES 0 -1", None),
+            (b"ZRANK WITHSCORE member", None),
+            (b"ZREVRANK key WiThScOrE", None),
+            (b"ZDIFF 1 WITHSCORES", None),
+            (b"ZUNION 2 other WiThScOrEs", None),
+            (b"ZINTER 2 WITHSCORES other", None),
+            (
+                b"GEOSEARCH WITHDIST FROMMEMBER WITHHASH BYRADIUS 1 km",
+                None,
+            ),
+            (b"GEOSEARCH key FROMMEMBER WiThCoOrD BYBOX 1 2 km", None),
+            (b"XCLAIM jUsTiD group consumer 0 1-0", stream_entries),
+            (b"XCLAIM key jUsTiD consumer 0 1-0", stream_entries),
+            (b"XCLAIM key group jUsTiD 0 1-0", stream_entries),
+            (b"XAUTOCLAIM jUsTiD group consumer 0 1-0", autoclaim),
+            (b"XAUTOCLAIM key jUsTiD consumer 0 1-0", autoclaim),
+            (b"XAUTOCLAIM key group jUsTiD 0 1-0", autoclaim),
+            (b"XINFO STREAM fUlL", stream_info),
+            (b"LCS IDX IDX LEN iDx", lcs_indices),
+            (b"LCS IDX IDX MINMATCHLEN 1 iDx", lcs_indices),
+            (b"LCS IDX IDX WITHMATCHLEN iDx", lcs_indices),
+            (b"LCS IDX IDX MINMATCHLEN\0suffix 1 iDx", lcs_indices),
+            (b"HRANDFIELD WITHVALUES 1 wItHvAlUeS", pairs),
+            (b"ZRANDMEMBER WITHSCORES 1 wItHsCoReS", member_scores),
+            (b"ZRANK WITHSCORE WITHSCORE wItHsCoRe", rank),
+            (b"ZREVRANK WITHSCORE WITHSCORE wItHsCoRe", rank),
+            (b"ZADD INCR NX iNcR 1 INCR", increment),
+            (b"ZADD INCR XX iNcR 1 INCR", increment),
+            (b"ZADD INCR GT iNcR 1 INCR", increment),
+            (b"ZADD INCR LT iNcR 1 INCR", increment),
+            (b"ZADD INCR CH iNcR 1 INCR", increment),
+            (b"ZADD INCR NX\0suffix iNcR 1 INCR", increment),
+            (b"ZRANGE WITHSCORES 0 10 BYSCORE wItHsCoReS", scores),
+            (b"ZRANGE WITHSCORES - + BYLEX wItHsCoReS", scores),
+            (b"ZRANGE WITHSCORES 0 10 REV wItHsCoReS", scores),
+            (
+                b"ZRANGE WITHSCORES 0 10 BYSCORE LIMIT 0 5 wItHsCoReS",
+                scores,
+            ),
+            (b"ZRANGE WITHSCORES 0 10 XX wItHsCoReS", scores),
+            (b"ZRANGE WITHSCORES 0 10 xX\0suffix wItHsCoReS", scores),
+            (b"ZRANGE WITHSCORES 0 10 REV\0suffix wItHsCoReS", scores),
+            (b"ZRANGE k 0 10 BYSCORE LIMIT 0 5 WITHSCORES", scores),
+            (b"ZDIFF 1 WITHSCORES wItHsCoReS", scores),
+            (b"ZUNION 2 WITHSCORES other WEIGHTS 1 2 wItHsCoReS", scores),
+            (
+                b"ZUNION 2 WITHSCORES other AGGREGATE MAX wItHsCoReS",
+                scores,
+            ),
+            (b"ZINTER 1 WITHSCORES WEIGHTS 2 wItHsCoReS", scores),
+            (b"ZINTER 1 WITHSCORES AGGREGATE MIN wItHsCoReS", scores),
+            (b"ZUNION 1 key WEIGHTS\0suffix 2 WITHSCORES", scores),
+            (b"ZINTER 1 key AGGREGATE\0suffix MAX WITHSCORES", scores),
+            (
+                b"GEOSEARCH k FROMMEMBER WITHHASH BYRADIUS 1 km wItHdIsT",
+                geo,
+            ),
+            (b"GEOSEARCH k FROMLONLAT 0 0 BYRADIUS 1 km wItHdIsT", geo),
+            (b"GEOSEARCH k FROMMEMBER m BYRADIUS 1 km wItHhAsH", geo),
+            (b"GEOSEARCH k FROMMEMBER m BYBOX 1 2 km wItHdIsT", geo),
+            (
+                b"GEOSEARCH k FROMMEMBER m BYPOLYGON 3 0 0 1 0 1 1 wItHdIsT",
+                geo,
+            ),
+            (
+                b"GEOSEARCH k FROMMEMBER m BYRADIUS 1 km COUNT 1 wItHdIsT",
+                geo,
+            ),
+            (b"GEOSEARCH k FROMMEMBER m BYRADIUS 1 km ASC wItHdIsT", geo),
+            (b"GEOSEARCH k FROMMEMBER m BYRADIUS 1 km DESC wItHdIsT", geo),
+            (
+                b"GEOSEARCH k FROMMEMBER m BYRADIUS 1 km COUNT 1 ANY wItHdIsT",
+                geo,
+            ),
+            (
+                b"GEOSEARCH k FROMMEMBER\0suffix m BYRADIUS 1 km wItHdIsT",
+                geo,
+            ),
+            (
+                b"GEOSEARCH key wItHdIsT FROMMEMBER WITHHASH BYRADIUS 1 km",
+                geo,
+            ),
+            (b"GEOSEARCH key FROMLONLAT 0 0 BYBOX 1 2 km WITHCOORD", geo),
+            (b"XINFO STREAM FULL fUlL COUNT 1", full_stream),
+            (b"XCLAIM JUSTID JUSTID JUSTID 0 1-0 IDLE 0 jUsTiD", ids),
+            (b"XCLAIM JUSTID JUSTID JUSTID 0 1-0 TIME 0 jUsTiD", ids),
+            (
+                b"XCLAIM JUSTID JUSTID JUSTID 0 1-0 RETRYCOUNT 1 jUsTiD",
+                ids,
+            ),
+            (
+                b"XCLAIM JUSTID JUSTID JUSTID 0 1-0 IDLE 0 FORCE jUsTiD",
+                ids,
+            ),
+            (b"XCLAIM JUSTID JUSTID JUSTID 0 1-0 LASTID 0-0 jUsTiD", ids),
+            (
+                b"XCLAIM JUSTID JUSTID JUSTID 0 1-0 IDLE\0suffix 0 jUsTiD",
+                ids,
+            ),
+            (
+                b"XAUTOCLAIM JUSTID JUSTID JUSTID 0 0-0 COUNT 1 jUsTiD",
+                None,
+            ),
+            (
+                b"XAUTOCLAIM key group consumer 0 0-0 COUNT\0suffix 1 JUSTID",
+                None,
+            ),
+            (b"LCS a b MINMATCHLEN IDX", None),
+            (b"ZRANGE key 0 -1 LIMIT WITHSCORES 1", None),
+            (b"ZUNION 1 key WEIGHTS WITHSCORES", None),
+            (b"ZINTER 1 key AGGREGATE WITHSCORES", None),
+            (b"GEOSEARCH key FROMMEMBER member COUNT WITHDIST", None),
+            (
+                b"GEOSEARCH key BYPOLYGON 18446744073709551615 WITHDIST",
+                None,
+            ),
+            (b"GEOSEARCH key BYPOLYGON invalid WITHDIST", None),
+            (b"ZDIFF 18446744073709551615 WITHSCORES", None),
+            (b"ZUNION invalid WITHSCORES", None),
+            (b"ZADD INCR\0suffix 1 INCR\0suffix", None),
+            (b"LCS IDX\0suffix other", None),
+            (b"ZDIFF 1\0suffix key WITHSCORES", None),
+            (
+                b"GEOSEARCH key FROMMEMBER WITHDIST\0suffix BYRADIUS 1 km",
+                None,
+            ),
+            (b"ZRANGE key 0 -1 UNKNOWN WITHSCORES", None),
+            (
+                b"XCLAIM key group consumer 0 1-0 IDLE JUSTID",
+                stream_entries,
+            ),
+            (
+                b"XCLAIM key group consumer 0 1-0 TIME JUSTID",
+                stream_entries,
+            ),
+            (
+                b"XCLAIM key group consumer 0 1-0 RETRYCOUNT JUSTID",
+                stream_entries,
+            ),
+            (
+                b"XCLAIM key group consumer 0 1-0 LASTID JUSTID",
+                stream_entries,
+            ),
+            (
+                b"XAUTOCLAIM key group consumer 0 0-0 COUNT JUSTID",
+                autoclaim,
+            ),
+            (b"HRANDFIELD WITHVALUES 1 WITHVALUES\0suffix", pairs),
+            (
+                b"ZRANDMEMBER WITHSCORES 1 WITHSCORES\0suffix",
+                member_scores,
+            ),
+            (b"ZRANK WITHSCORE member WITHSCORE\0suffix", rank),
+            (b"ZREVRANK WITHSCORE member WITHSCORE\0suffix", rank),
+            (b"ZADD INCR INCR\0suffix 1 member", increment),
+            (b"ZRANGE WITHSCORES 0 -1 WITHSCORES\0suffix", scores),
+            (b"ZDIFF 1 WITHSCORES WITHSCORES\0suffix", scores),
+            (b"ZUNION 1 WITHSCORES WITHSCORES\0suffix", scores),
+            (b"ZINTER 1 WITHSCORES WITHSCORES\0suffix", scores),
+            (
+                b"GEOSEARCH WITHDIST FROMMEMBER member BYRADIUS 1 km WITHDIST\0suffix",
+                geo,
+            ),
+            (b"XINFO STREAM FULL FULL\0suffix", full_stream),
+            (b"LCS IDX other IDX\0suffix", lcs_indices),
+            (
+                b"XAUTOCLAIM JUSTID group consumer 0 0-0 JUSTID\0suffix",
+                None,
+            ),
+            (b"XCLAIM key group consumer 0 JUSTID", ids),
+            (b"XCLAIM key group consumer 0 FORCE JUSTID", ids),
+            (b"XCLAIM key group consumer 0 jUsTiD\0suffix", ids),
+            (b"XCLAIM key group consumer 0 1-0 2-0 IDLE 0 JUSTID", ids),
+            (
+                b"XCLAIM key group consumer 0 1-0 IDLE\0suffix 0 JUSTID",
+                ids,
+            ),
+        ];
+        for (args, expected) in cases {
+            let mut words = args.split(|byte| *byte == b' ');
+            let mut cmd = redis::cmd(std::str::from_utf8(words.next().unwrap()).unwrap());
+            for word in words {
+                cmd.arg(word);
+            }
+            let actual = expected_type_for_cmd(&cmd);
+            assert_eq!(
+                actual.as_ref().map(std::mem::discriminant),
+                expected.as_ref().map(std::mem::discriminant),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_array_conversion_returns_error() {
+        for expected in [
+            ExpectedReturnType::ArrayOfStrings,
+            ExpectedReturnType::ArrayOfBools,
+            ExpectedReturnType::ArrayOfDoubleOrNull,
+        ] {
+            let invalid = Value::Array(vec![Value::Map(vec![])]);
+            assert!(convert_to_expected_type(invalid, Some(expected)).is_err());
+        }
+    }
+
+    #[test]
     fn xinfo_stream_expected_return_type() {
         assert!(matches!(
             expected_type_for_cmd(redis::cmd("XINFO").arg("STREAM").arg("key")),
@@ -1814,8 +2762,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn convert_xinfo_stream() {
+    #[rstest::rstest]
+    fn convert_xinfo_stream(#[values("group1", "consumers")] group_name: &str) {
         // Only a partial response is represented here for brevity - the rest of the response follows the same format.
         let groups_resp2_response = Value::Array(vec![
             Value::BulkString("length".to_string().into_bytes().into()),
@@ -1834,7 +2782,7 @@ mod tests {
             Value::Array(vec![
                 Value::Array(vec![
                     Value::BulkString("name".to_string().into_bytes().into()),
-                    Value::BulkString("group1".to_string().into_bytes().into()),
+                    Value::BulkString(group_name.as_bytes().to_vec().into()),
                     Value::BulkString("consumers".to_string().into_bytes().into()),
                     Value::Array(vec![
                         Value::Array(vec![
@@ -1882,7 +2830,7 @@ mod tests {
                     Value::Map(vec![
                         (
                             Value::BulkString("name".to_string().into_bytes().into()),
-                            Value::BulkString("group1".to_string().into_bytes().into()),
+                            Value::BulkString(group_name.as_bytes().to_vec().into()),
                         ),
                         (
                             Value::BulkString("consumers".to_string().into_bytes().into()),
@@ -2981,6 +3929,30 @@ mod tests {
     }
 
     #[test]
+    fn convert_sismember() {
+        assert!(matches!(
+            expected_type_for_cmd(redis::cmd("SISMEMBER").arg("key").arg("member")),
+            Some(ExpectedReturnType::Boolean)
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(redis::cmd("SISMEMBER").arg("key").arg("xx")),
+            Some(ExpectedReturnType::Boolean)
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(redis::cmd("SISMEMBER").arg("xx").arg("member")),
+            Some(ExpectedReturnType::Boolean)
+        ));
+        assert!(
+            expected_type_for_cmd(redis::cmd("SISMEMBER").arg("key").arg("member").arg("XX"))
+                .is_none()
+        );
+        assert!(
+            expected_type_for_cmd(redis::cmd("SISMEMBER").arg("key").arg("member").arg("xx"))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn convert_to_array_of_pairs_return_type() {
         assert!(matches!(
             expected_type_for_cmd(
@@ -3162,14 +4134,20 @@ mod tests {
     #[test]
     fn convert_zrange_zdiff_only_if_withsocres_is_included() {
         assert!(matches!(
-            expected_type_for_cmd(redis::cmd("zrange").arg("0").arg("-1").arg("withscores")),
+            expected_type_for_cmd(
+                redis::cmd("zrange")
+                    .arg("key")
+                    .arg("0")
+                    .arg("-1")
+                    .arg("withscores")
+            ),
             Some(ExpectedReturnType::MapOfStringToDouble)
         ));
 
         assert!(expected_type_for_cmd(redis::cmd("ZRANGE").arg("0").arg("-1")).is_none());
 
         assert!(matches!(
-            expected_type_for_cmd(redis::cmd("ZDIFF").arg("1").arg("withscores")),
+            expected_type_for_cmd(redis::cmd("ZDIFF").arg("1").arg("key").arg("withscores")),
             Some(ExpectedReturnType::MapOfStringToDouble)
         ));
 
@@ -3529,6 +4507,20 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case(Value::Array(vec![]), Value::Double(1.0))]
+    #[case(Value::BulkString(b"key".to_vec().into()), Value::BulkString(b"not-a-number".to_vec().into()))]
+    fn test_convert_to_map_of_string_to_double_propagates_errors(
+        #[case] key: Value,
+        #[case] value: Value,
+    ) {
+        let result = convert_to_expected_type(
+            Value::Map(vec![(key, value)]),
+            Some(ExpectedReturnType::MapOfStringToDouble),
+        );
+        assert!(result.is_err());
+    }
+
     #[test]
     fn test_convert_to_zrank_return_type() {
         assert_eq!(
@@ -3702,6 +4694,12 @@ mod tests {
         assert!(matches!(
             expected_type_for_cmd(
                 redis::cmd("GEOSEARCH")
+                    .arg("key")
+                    .arg("FROMMEMBER")
+                    .arg("member")
+                    .arg("BYRADIUS")
+                    .arg("1")
+                    .arg("km")
                     .arg("WITHDIST")
                     .arg("WITHHASH")
                     .arg("WITHCOORD")
@@ -3710,12 +4708,31 @@ mod tests {
         ));
 
         assert!(matches!(
-            expected_type_for_cmd(redis::cmd("GEOSEARCH").arg("WITHDIST").arg("WITHHASH")),
+            expected_type_for_cmd(
+                redis::cmd("GEOSEARCH")
+                    .arg("key")
+                    .arg("FROMMEMBER")
+                    .arg("member")
+                    .arg("BYRADIUS")
+                    .arg("1")
+                    .arg("km")
+                    .arg("WITHDIST")
+                    .arg("WITHHASH")
+            ),
             Some(ExpectedReturnType::GeoSearchReturnType)
         ));
 
         assert!(matches!(
-            expected_type_for_cmd(redis::cmd("GEOSEARCH").arg("WITHDIST")),
+            expected_type_for_cmd(
+                redis::cmd("GEOSEARCH")
+                    .arg("key")
+                    .arg("FROMMEMBER")
+                    .arg("member")
+                    .arg("BYRADIUS")
+                    .arg("1")
+                    .arg("km")
+                    .arg("WITHDIST")
+            ),
             Some(ExpectedReturnType::GeoSearchReturnType)
         ));
 
@@ -3900,6 +4917,879 @@ mod tests {
         assert_eq!(converted_count, Value::Array(vec![Value::Int(5)]));
     }
 
+    #[test]
+    fn convert_ft_search_option_tail_scanner_guards_clause_values_and_withscores() {
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.SEARCH")
+                    .arg("idx")
+                    .arg("withsortkeys")
+                    .arg("INKEYS")
+                    .arg("1")
+                    .arg("withsortkeys")
+            ),
+            Some(ExpectedReturnType::FTSearchReturnType)
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.SEARCH")
+                    .arg("idx")
+                    .arg("*")
+                    .arg("WithSortKeys")
+            ),
+            Some(ExpectedReturnType::FTSearchWithSortKeysReturnType)
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.SEARCH")
+                    .arg("idx")
+                    .arg("@title:$t")
+                    .arg("PARAMS")
+                    .arg("2")
+                    .arg("t")
+                    .arg("withscores")
+            ),
+            Some(ExpectedReturnType::FTSearchReturnType)
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.SEARCH")
+                    .arg("idx")
+                    .arg("*")
+                    .arg("RETURN")
+                    .arg("1")
+                    .arg("withscores")
+                    .arg("WITHSCORES")
+            ),
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType)
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.SEARCH")
+                    .arg("idx")
+                    .arg("*")
+                    .arg("RETURN")
+                    .arg("3")
+                    .arg("title")
+                    .arg("AS")
+                    .arg("withsortkeys")
+            ),
+            Some(ExpectedReturnType::FTSearchReturnType)
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.SEARCH")
+                    .arg("idx")
+                    .arg("@title:ordinary query text")
+            ),
+            Some(ExpectedReturnType::FTSearchReturnType)
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.SEARCH")
+                    .arg("idx")
+                    .arg("*")
+                    .arg("WITHSCORES")
+                    .arg("WITHSORTKEYS")
+            ),
+            Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.PROFILE")
+                    .arg("idx")
+                    .arg("SEARCH")
+                    .arg("QUERY")
+                    .arg("@title:$t")
+                    .arg("PARAMS")
+                    .arg("2")
+                    .arg("t")
+                    .arg("withscores")
+            ),
+            Some(ExpectedReturnType::FTProfileReturnType(&Some(
+                ExpectedReturnType::FTSearchReturnType
+            )))
+        ));
+
+        assert!(matches!(
+            expected_type_for_cmd(
+                redis::cmd("FT.PROFILE")
+                    .arg("idx")
+                    .arg("SEARCH")
+                    .arg("LIMITED")
+                    .arg("QUERY")
+                    .arg("*")
+                    .arg("WITHSCORES")
+            ),
+            Some(ExpectedReturnType::FTProfileReturnType(&Some(
+                ExpectedReturnType::FTSearchWithScoresReturnType
+            )))
+        ));
+    }
+
+    #[test]
+    fn convert_ft_search_withscores_reply_shapes() {
+        let normal = Value::Array(vec![
+            Value::Int(2),
+            Value::BulkString(b"d1".to_vec().into()),
+            Value::BulkString(b"0.5".to_vec().into()),
+            Value::Array(vec![
+                Value::BulkString(b"title".to_vec().into()),
+                Value::BulkString(b"hello".to_vec().into()),
+            ]),
+            Value::BulkString(b"d2".to_vec().into()),
+            Value::BulkString(b"0.25".to_vec().into()),
+            Value::Array(vec![
+                Value::BulkString(b"title".to_vec().into()),
+                Value::BulkString(b"world".to_vec().into()),
+            ]),
+        ]);
+        let converted = convert_to_expected_type(
+            normal,
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType),
+        )
+        .unwrap();
+        let Value::Array(ref top) = converted else {
+            panic!("expected top-level array, got {converted:?}");
+        };
+        assert_eq!(top[0], Value::Int(2));
+        let Value::Map(ref pairs) = top[1] else {
+            panic!("expected a map of key -> [score, fields], got {:?}", top[1]);
+        };
+        assert_eq!(pairs.len(), 2);
+        let (key0, val0) = &pairs[0];
+        assert_eq!(*key0, Value::BulkString(b"d1".to_vec().into()));
+        let Value::Array(row0) = val0 else {
+            panic!("expected [score, field_map], got {val0:?}");
+        };
+        assert_eq!(row0[0], Value::BulkString(b"0.5".to_vec().into()));
+        assert!(matches!(row0[1], Value::Map(_)));
+
+        let nocontent = Value::Array(vec![
+            Value::Int(2),
+            Value::BulkString(b"d1".to_vec().into()),
+            Value::BulkString(b"0.5".to_vec().into()),
+            Value::BulkString(b"d2".to_vec().into()),
+            Value::BulkString(b"0.25".to_vec().into()),
+        ]);
+        let converted = convert_to_expected_type(
+            nocontent,
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType),
+        )
+        .unwrap();
+        let Value::Array(ref top) = converted else {
+            panic!("expected top-level array, got {converted:?}");
+        };
+        let Value::Map(ref pairs) = top[1] else {
+            panic!("expected a map, got {:?}", top[1]);
+        };
+        assert_eq!(pairs.len(), 2);
+        let (key0, val0) = &pairs[0];
+        assert_eq!(*key0, Value::BulkString(b"d1".to_vec().into()));
+        let Value::Array(row0) = val0 else {
+            panic!("expected [score, empty_map], got {val0:?}");
+        };
+        assert_eq!(row0[0], Value::BulkString(b"0.5".to_vec().into()));
+        assert_eq!(row0[1], Value::Map(vec![]));
+
+        let empty = Value::Array(vec![Value::Int(0)]);
+        let converted = convert_to_expected_type(
+            empty.clone(),
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType),
+        )
+        .unwrap();
+        assert_eq!(converted, empty);
+
+        let count_only = Value::Array(vec![Value::Int(5)]);
+        let converted = convert_to_expected_type(
+            count_only.clone(),
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType),
+        )
+        .unwrap();
+        assert_eq!(converted, count_only);
+
+        let resp3_normal = Value::Array(vec![
+            Value::Int(2),
+            Value::BulkString(b"d1".to_vec().into()),
+            Value::BulkString(b"0.5".to_vec().into()),
+            Value::Array(vec![
+                Value::BulkString(b"title".to_vec().into()),
+                Value::BulkString(b"hello".to_vec().into()),
+            ]),
+            Value::BulkString(b"d2".to_vec().into()),
+            Value::BulkString(b"0.25".to_vec().into()),
+            Value::Array(vec![
+                Value::BulkString(b"title".to_vec().into()),
+                Value::BulkString(b"world".to_vec().into()),
+            ]),
+        ]);
+        let converted_resp3 = convert_to_expected_type(
+            resp3_normal,
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType),
+        )
+        .unwrap();
+        let Value::Array(ref top_resp3) = converted_resp3 else {
+            panic!("expected top-level array, got {converted_resp3:?}");
+        };
+        assert_eq!(top_resp3[0], Value::Int(2));
+        assert!(matches!(top_resp3[1], Value::Map(_)));
+    }
+
+    #[test]
+    fn ft_aggregate_withcursor_detected_and_converted() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("LOAD")
+            .arg("1")
+            .arg("price")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg("2");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+
+        let reply = Value::Array(vec![
+            Value::Array(vec![
+                Value::Int(2),
+                Value::Array(vec![
+                    Value::BulkString(b"price".to_vec().into()),
+                    Value::BulkString(b"3".to_vec().into()),
+                ]),
+                Value::Array(vec![
+                    Value::BulkString(b"price".to_vec().into()),
+                    Value::BulkString(b"4".to_vec().into()),
+                ]),
+            ]),
+            Value::Int(14058138254),
+        ]);
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTAggregateReturnType,
+            ))),
+        )
+        .unwrap();
+        let Value::Array(top) = converted else {
+            panic!("expected a 2-element array, got a different shape");
+        };
+        assert_eq!(top.len(), 2);
+        let Value::Array(ref rows) = top[0] else {
+            panic!("expected an array of row maps, got {:?}", top[0]);
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0], Value::Map(_)));
+        assert!(matches!(rows[1], Value::Map(_)));
+        assert_eq!(top[1], Value::Int(14058138254));
+    }
+
+    #[test]
+    fn ft_aggregate_without_withcursor_is_unaffected() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx").arg("*").arg("LOAD").arg("1").arg("price");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTAggregateReturnType)
+        ));
+    }
+
+    #[test]
+    fn ft_aggregate_option_tail_scanner_does_not_misdetect_withcursor_in_clause_values() {
+        let mut cmd_params = redis::cmd("FT.AGGREGATE");
+        cmd_params
+            .arg("idx")
+            .arg("*")
+            .arg("PARAMS")
+            .arg("2")
+            .arg("myparam")
+            .arg("withcursor");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd_params),
+            Some(ExpectedReturnType::FTAggregateReturnType)
+        ));
+
+        let mut cmd_load_as = redis::cmd("FT.AGGREGATE");
+        cmd_load_as
+            .arg("idx")
+            .arg("*")
+            .arg("LOAD")
+            .arg("1")
+            .arg("price")
+            .arg("AS")
+            .arg("withcursor");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd_load_as),
+            Some(ExpectedReturnType::FTAggregateReturnType)
+        ));
+
+        let mut cmd_reduce_as = redis::cmd("FT.AGGREGATE");
+        cmd_reduce_as
+            .arg("idx")
+            .arg("*")
+            .arg("GROUPBY")
+            .arg("1")
+            .arg("@title")
+            .arg("REDUCE")
+            .arg("COUNT")
+            .arg("0")
+            .arg("AS")
+            .arg("withcursor");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd_reduce_as),
+            Some(ExpectedReturnType::FTAggregateReturnType)
+        ));
+
+        let mut cmd_real = redis::cmd("FT.AGGREGATE");
+        cmd_real
+            .arg("idx")
+            .arg("*")
+            .arg("GROUPBY")
+            .arg("1")
+            .arg("@title")
+            .arg("REDUCE")
+            .arg("COUNT")
+            .arg("0")
+            .arg("AS")
+            .arg("cnt")
+            .arg("WITHCURSOR");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd_real),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn ft_aggregate_query_literally_named_withcursor_is_not_misdetected() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("WITHCURSOR")
+            .arg("LOAD")
+            .arg("1")
+            .arg("price");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTAggregateReturnType)
+        ));
+
+        let mut cmd_real = redis::cmd("FT.AGGREGATE");
+        cmd_real
+            .arg("idx")
+            .arg("WITHCURSOR")
+            .arg("LOAD")
+            .arg("1")
+            .arg("price")
+            .arg("WITHCURSOR");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd_real),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn ft_aggregate_empty_array_reply_does_not_panic() {
+        let converted = convert_to_expected_type(
+            Value::Array(vec![]),
+            Some(ExpectedReturnType::FTAggregateReturnType),
+        )
+        .unwrap();
+        assert_eq!(converted, Value::Array(vec![]));
+    }
+
+    #[test]
+    fn ft_cursor_read_detected_as_cursor_wrapped_del_is_not() {
+        let mut cmd_read = redis::cmd("FT.CURSOR");
+        cmd_read.arg("READ").arg("idx").arg("14058138254");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd_read),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+
+        let mut cmd_del = redis::cmd("FT.CURSOR");
+        cmd_del.arg("DEL").arg("idx").arg("14058138254");
+        assert!(expected_type_for_cmd(&cmd_del).is_none());
+
+        let mut cmd_read_lower = redis::cmd("FT.CURSOR");
+        cmd_read_lower.arg("read").arg("idx").arg("14058138254");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd_read_lower),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn ft_hybrid_without_withcursor_uses_aggregate_shape() {
+        let mut cmd = redis::cmd("FT.HYBRID");
+        cmd.arg("idx")
+            .arg("SEARCH")
+            .arg("hello")
+            .arg("VSIM")
+            .arg("@vec")
+            .arg("$q")
+            .arg("PARAMS")
+            .arg("2")
+            .arg("q")
+            .arg("somebytes");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTAggregateReturnType)
+        ));
+    }
+
+    #[test]
+    fn ft_hybrid_withcursor_after_combine_detected() {
+        let mut cmd = redis::cmd("FT.HYBRID");
+        cmd.arg("idx")
+            .arg("SEARCH")
+            .arg("hello")
+            .arg("VSIM")
+            .arg("@vec")
+            .arg("$q")
+            .arg("COMBINE")
+            .arg("RRF")
+            .arg("2")
+            .arg("CONSTANT")
+            .arg("60")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg("5")
+            .arg("PARAMS")
+            .arg("2")
+            .arg("q")
+            .arg("somebytes");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn ft_hybrid_withcursor_with_knn_block_and_load_detected() {
+        let mut cmd = redis::cmd("FT.HYBRID");
+        cmd.arg("idx")
+            .arg("SEARCH")
+            .arg("hello")
+            .arg("YIELD_SCORE_AS")
+            .arg("ss")
+            .arg("VSIM")
+            .arg("@vec")
+            .arg("$q")
+            .arg("KNN")
+            .arg("2")
+            .arg("K")
+            .arg("5")
+            .arg("YIELD_SCORE_AS")
+            .arg("vs")
+            .arg("LOAD")
+            .arg("1")
+            .arg("title")
+            .arg("WITHCURSOR")
+            .arg("PARAMS")
+            .arg("2")
+            .arg("q")
+            .arg("somebytes");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn ft_hybrid_withcursor_not_fooled_by_vsim_filter_or_params_value() {
+        let mut cmd = redis::cmd("FT.HYBRID");
+        cmd.arg("idx")
+            .arg("SEARCH")
+            .arg("hello")
+            .arg("VSIM")
+            .arg("@vec")
+            .arg("$q")
+            .arg("FILTER")
+            .arg("3")
+            .arg("@title:hello")
+            .arg("POLICY")
+            .arg("ADHOC")
+            .arg("PARAMS")
+            .arg("2")
+            .arg("q")
+            .arg("WITHCURSOR");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTAggregateReturnType)
+        ));
+    }
+
+    #[test]
+    fn ft_hybrid_withcursor_conversion_matches_aggregate_shape() {
+        let reply = Value::Array(vec![
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Array(vec![
+                    Value::BulkString(b"__key".to_vec().into()),
+                    Value::BulkString(b"d1".to_vec().into()),
+                ]),
+            ]),
+            Value::Int(99887766),
+        ]);
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTAggregateReturnType,
+            ))),
+        )
+        .unwrap();
+        let Value::Array(top) = converted else {
+            panic!("expected a 2-element array, got a different shape");
+        };
+        assert_eq!(top.len(), 2);
+        let Value::Array(ref rows) = top[0] else {
+            panic!("expected an array of row maps, got {:?}", top[0]);
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0], Value::Map(_)));
+        assert_eq!(top[1], Value::Int(99887766));
+    }
+
+    #[test]
+    fn ft_search_with_scores_empty_array_does_not_panic() {
+        let empty = Value::Array(vec![]);
+        assert_eq!(
+            convert_to_expected_type(
+                empty.clone(),
+                Some(ExpectedReturnType::FTSearchWithScoresReturnType)
+            )
+            .unwrap(),
+            empty.clone()
+        );
+        assert_eq!(
+            convert_to_expected_type(
+                empty.clone(),
+                Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
+            )
+            .unwrap(),
+            empty
+        );
+    }
+
+    #[test]
+    fn ft_search_return_with_alias_and_withscores_still_detects_withscores() {
+        let mut cmd = redis::cmd("FT.SEARCH");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("RETURN")
+            .arg("4")
+            .arg("title")
+            .arg("AS")
+            .arg("t")
+            .arg("price")
+            .arg("WITHSCORES");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType)
+        ));
+    }
+
+    #[test]
+    fn ft_search_return_two_aliases_then_sortby_withsortkeys_regression() {
+        let mut cmd = redis::cmd("FT.SEARCH");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("RETURN")
+            .arg("6")
+            .arg("title")
+            .arg("AS")
+            .arg("t")
+            .arg("price")
+            .arg("AS")
+            .arg("p")
+            .arg("SORTBY")
+            .arg("p")
+            .arg("WITHSORTKEYS");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTSearchWithSortKeysReturnType)
+        ));
+    }
+
+    #[test]
+    fn ft_search_return_with_oversized_count_does_not_hang() {
+        let mut cmd = redis::cmd("FT.SEARCH");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("RETURN")
+            .arg("18446744073709551615")
+            .arg("title");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_aggregate_sortby_with_oversized_count_does_not_hang() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("SORTBY")
+            .arg("18446744073709551615")
+            .arg("@price");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_aggregate_load_with_oversized_count_does_not_hang() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("LOAD")
+            .arg("18446744073709551615")
+            .arg("title");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_search_inkeys_with_oversized_count_does_not_overflow_or_wrap() {
+        let mut cmd = redis::cmd("FT.SEARCH");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("INKEYS")
+            .arg((usize::MAX - 1).to_string())
+            .arg("key1");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_search_params_with_oversized_count_does_not_overflow_or_wrap() {
+        let mut cmd = redis::cmd("FT.SEARCH");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("PARAMS")
+            .arg((usize::MAX - 1).to_string())
+            .arg("name")
+            .arg("value");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_aggregate_groupby_with_oversized_count_does_not_overflow_or_wrap() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("GROUPBY")
+            .arg((usize::MAX - 1).to_string())
+            .arg("@field");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_aggregate_groupby_reduce_with_oversized_count_does_not_overflow_or_wrap() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("GROUPBY")
+            .arg("1")
+            .arg("@field")
+            .arg("REDUCE")
+            .arg("COUNT")
+            .arg((usize::MAX - 1).to_string());
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_hybrid_knn_block_with_oversized_count_does_not_overflow_or_wrap() {
+        let mut cmd = redis::cmd("FT.HYBRID");
+        cmd.arg("idx")
+            .arg("SEARCH")
+            .arg("hello")
+            .arg("VSIM")
+            .arg("@vec")
+            .arg("$q")
+            .arg("KNN")
+            .arg((usize::MAX - 1).to_string())
+            .arg("K")
+            .arg("5");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_hybrid_filter_counted_form_with_oversized_count_does_not_overflow_or_wrap() {
+        let mut cmd = redis::cmd("FT.HYBRID");
+        cmd.arg("idx")
+            .arg("SEARCH")
+            .arg("hello")
+            .arg("VSIM")
+            .arg("@vec")
+            .arg("$q")
+            .arg("FILTER")
+            .arg((usize::MAX - 1).to_string())
+            .arg("@price:[0 10]");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_hybrid_combine_with_oversized_count_does_not_overflow_or_wrap() {
+        let mut cmd = redis::cmd("FT.HYBRID");
+        cmd.arg("idx")
+            .arg("SEARCH")
+            .arg("hello")
+            .arg("VSIM")
+            .arg("@vec")
+            .arg("$q")
+            .arg("COMBINE")
+            .arg("RRF")
+            .arg((usize::MAX - 1).to_string())
+            .arg("CONSTANT")
+            .arg("60");
+        let _ = expected_type_for_cmd(&cmd);
+    }
+
+    #[test]
+    fn ft_aggregate_cursored_with_sortby_desc_detects_withcursor() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("SORTBY")
+            .arg("2")
+            .arg("@price")
+            .arg("DESC")
+            .arg("WITHCURSOR");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn ft_aggregate_cursored_with_load_as_detects_withcursor() {
+        let mut cmd = redis::cmd("FT.AGGREGATE");
+        cmd.arg("idx")
+            .arg("*")
+            .arg("LOAD")
+            .arg("3")
+            .arg("title")
+            .arg("AS")
+            .arg("t")
+            .arg("WITHCURSOR");
+        assert!(matches!(
+            expected_type_for_cmd(&cmd),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn convert_ft_search_withsortkeys_reply_shapes_pass_through_sort_key_value() {
+        let legacy_response = Value::Array(vec![
+            Value::Int(1),
+            Value::BulkString(b"l5-1".to_vec().into()),
+            Value::BulkString(b"#zebra".to_vec().into()),
+            Value::Array(vec![
+                Value::BulkString(b"title".to_vec().into()),
+                Value::BulkString(b"zebra".to_vec().into()),
+            ]),
+        ]);
+        let legacy_converted = convert_to_expected_type(
+            legacy_response,
+            Some(ExpectedReturnType::FTSearchWithSortKeysReturnType),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_converted,
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Map(vec![(
+                    Value::BulkString(b"l5-1".to_vec().into()),
+                    Value::Array(vec![
+                        Value::BulkString(b"#zebra".to_vec().into()),
+                        Value::Map(vec![(
+                            Value::BulkString(b"title".to_vec().into()),
+                            Value::BulkString(b"zebra".to_vec().into()),
+                        )]),
+                    ]),
+                )]),
+            ])
+        );
+
+        let legacy_missing_response = Value::Array(vec![
+            Value::Int(1),
+            Value::BulkString(b"l5-2".to_vec().into()),
+            Value::BulkString(b"#".to_vec().into()),
+        ]);
+        let legacy_missing_converted = convert_to_expected_type(
+            legacy_missing_response,
+            Some(ExpectedReturnType::FTSearchWithSortKeysReturnType),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_missing_converted,
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Map(vec![(
+                    Value::BulkString(b"l5-2".to_vec().into()),
+                    Value::Array(vec![
+                        Value::BulkString(b"#".to_vec().into()),
+                        Value::Map(vec![]),
+                    ]),
+                )]),
+            ])
+        );
+
+        let fixed_response = Value::Array(vec![
+            Value::Int(1),
+            Value::BulkString(b"l5-1".to_vec().into()),
+            Value::BulkString(b"$zebra".to_vec().into()),
+            Value::Array(vec![
+                Value::BulkString(b"title".to_vec().into()),
+                Value::BulkString(b"zebra".to_vec().into()),
+            ]),
+        ]);
+        let fixed_converted = convert_to_expected_type(
+            fixed_response,
+            Some(ExpectedReturnType::FTSearchWithSortKeysReturnType),
+        )
+        .unwrap();
+        assert_eq!(
+            fixed_converted,
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Map(vec![(
+                    Value::BulkString(b"l5-1".to_vec().into()),
+                    Value::Array(vec![
+                        Value::BulkString(b"$zebra".to_vec().into()),
+                        Value::Map(vec![(
+                            Value::BulkString(b"title".to_vec().into()),
+                            Value::BulkString(b"zebra".to_vec().into()),
+                        )]),
+                    ]),
+                )]),
+            ])
+        );
+
+        let fixed_missing_response = Value::Array(vec![
+            Value::Int(1),
+            Value::BulkString(b"l5-2".to_vec().into()),
+            Value::Nil,
+        ]);
+        let fixed_missing_converted = convert_to_expected_type(
+            fixed_missing_response,
+            Some(ExpectedReturnType::FTSearchWithSortKeysReturnType),
+        )
+        .unwrap();
+        assert_eq!(
+            fixed_missing_converted,
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Map(vec![(
+                    Value::BulkString(b"l5-2".to_vec().into()),
+                    Value::Array(vec![Value::Nil, Value::Map(vec![])]),
+                )]),
+            ])
+        );
+    }
+
     // CLIENT TRACKING INFO tests
     // --------------------------
 
@@ -4012,6 +5902,59 @@ mod tests {
         ]);
 
         let result = convert_to_expected_type(multi_node_input, conversion_type).unwrap();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_memory_stats_multi_node_resp2_converts_past_a_failed_node() {
+        let cmd = redis::cmd("MEMORY STATS");
+        let node = |address: &[u8], value| (Value::BulkString(address.to_vec().into()), value);
+        let failed = Value::ServerError(redis::ServerError::ExtensionError {
+            code: redis::TIMEOUT_ERROR_CODE.into(),
+            detail: None,
+        });
+        let stat = || Value::BulkString(b"keys.count".to_vec().into());
+        let partial = Value::Map(vec![
+            node(b"node1:6379", failed.clone()),
+            node(b"node2:6379", Value::Array(vec![stat(), Value::Int(3)])),
+        ]);
+
+        assert_eq!(
+            convert_to_expected_type(partial, expected_type_for_cmd(&cmd)).unwrap(),
+            Value::Map(vec![
+                node(b"node1:6379", failed),
+                node(b"node2:6379", Value::Map(vec![(stat(), Value::Int(3))])),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_ft_aggregate_return_type_preserves_nested_array_field_value() {
+        let tolist_values = Value::Array(vec![
+            Value::BulkString(b"red".to_vec().into()),
+            Value::BulkString(b"blue".to_vec().into()),
+        ]);
+        let response = Value::Array(vec![
+            Value::BulkString(b"1".to_vec().into()),
+            Value::Array(vec![
+                Value::BulkString(b"category".to_vec().into()),
+                Value::BulkString(b"shirts".to_vec().into()),
+                Value::BulkString(b"colors".to_vec().into()),
+                tolist_values.clone(),
+            ]),
+        ]);
+
+        let result =
+            convert_to_expected_type(response, Some(ExpectedReturnType::FTAggregateReturnType))
+                .unwrap();
+
+        let expected = Value::Array(vec![Value::Map(vec![
+            (
+                Value::BulkString(b"category".to_vec().into()),
+                Value::BulkString(b"shirts".to_vec().into()),
+            ),
+            (Value::BulkString(b"colors".to_vec().into()), tolist_values),
+        ])]);
         assert_eq!(result, expected);
     }
 }

@@ -12,7 +12,10 @@ import {
 } from "@jest/globals";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
 import {
+    BaseClient,
     BaseClientConfiguration,
+    Batch,
+    ClusterBatch,
     ClusterTransaction,
     CompressionBackend,
     CompressionConfiguration,
@@ -516,245 +519,63 @@ describe("Compression", () => {
 
     // --- Incompatible commands tests ---
 
-    it.each([false, true])(
-        "compression_append_incompatible cluster_mode=%p",
-        async (clusterMode) => {
+    const setIfEqual = { conditionalSet: "onlyIfEqual", comparisonValue: "10" };
+    const setIfNotEqual = {
+        conditionalSet: "onlyIfNotEqual",
+        comparisonValue: "20",
+    };
+    const delexIfEqual = {
+        condition: "onlyIfEqual",
+        value: "10",
+    };
+
+    /** Commands that are incompatible with compression, with their arguments after the key. */
+    const INCOMPATIBLE_COMMANDS: {
+        id: string;
+        method: keyof BaseClient;
+        args: unknown[];
+    }[] = [
+        { id: "append", method: "append", args: ["0"] },
+        { id: "bitcount", method: "bitcount", args: [] },
+        { id: "bitpos", method: "bitpos", args: [1] },
+        { id: "decr", method: "decr", args: [] },
+        { id: "decrby", method: "decrBy", args: [5] },
+        { id: "delex", method: "delex", args: [delexIfEqual] },
+        { id: "delifeq", method: "delifeq", args: ["10"] },
+        { id: "getbit", method: "getbit", args: [0] },
+        { id: "getrange", method: "getrange", args: [0, 0] },
+        { id: "incr", method: "incr", args: [] },
+        { id: "incrby", method: "incrBy", args: [5] },
+        { id: "incrbyfloat", method: "incrByFloat", args: [0.5] },
+        { id: "set_ifeq", method: "set", args: ["20", setIfEqual] },
+        { id: "set_ifne", method: "set", args: ["20", setIfNotEqual] },
+        { id: "setbit", method: "setbit", args: [0, 1] },
+        { id: "setrange", method: "setrange", args: [1, "5"] },
+        { id: "strlen", method: "strlen", args: [] },
+    ];
+
+    it.each(
+        [false, true].flatMap((clusterMode) =>
+            INCOMPATIBLE_COMMANDS.map((command) => ({
+                clusterMode,
+                ...command,
+            })),
+        ),
+    )(
+        "compression_incompatible_command $id cluster_mode=$clusterMode",
+        async ({ clusterMode, method, args }) => {
             client = await createCompressedClient(clusterMode, {
                 enabled: true,
             });
-            const key = uniqueKey("append_test");
-            await client.set(key, "initial_value");
 
-            // APPEND should fail with compression enabled
-            await expect(client.append(key, "_appended")).rejects.toThrow(
-                RequestError,
-            );
-            await expect(client.append(key, "_appended")).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
+            const command = client[method] as (
+                ...args: unknown[]
+            ) => Promise<unknown>;
+            const result = command.call(client, "key", ...args);
 
-    it.each([false, true])(
-        "compression_getrange_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("getrange_test");
-            await client.set(key, TEXT_1K);
-
-            // GETRANGE should fail with compression enabled
-            await expect(client.getrange(key, 0, 10)).rejects.toThrow(
-                RequestError,
-            );
-            await expect(client.getrange(key, 0, 10)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_setrange_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("setrange_test");
-            await client.set(key, TEXT_1K);
-
-            // SETRANGE should fail with compression enabled
-            await expect(
-                client.setrange(key, 5, "replacement"),
-            ).rejects.toThrow(RequestError);
-            await expect(
-                client.setrange(key, 5, "replacement"),
-            ).rejects.toThrow(/incompatible|compression/i);
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_strlen_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("strlen_test");
-            await client.set(key, TEXT_1K);
-
-            // STRLEN should fail with compression enabled
-            await expect(client.strlen(key)).rejects.toThrow(RequestError);
-            await expect(client.strlen(key)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_incr_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("incr_test");
-            await client.set(key, "100");
-
-            // INCR should fail with compression enabled
-            await expect(client.incr(key)).rejects.toThrow(RequestError);
-            await expect(client.incr(key)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_incrby_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("incrby_test");
-            await client.set(key, "100");
-
-            // INCRBY should fail with compression enabled
-            await expect(client.incrBy(key, 10)).rejects.toThrow(RequestError);
-            await expect(client.incrBy(key, 10)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_incrbyfloat_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("incrbyfloat_test");
-            await client.set(key, "100.5");
-
-            // INCRBYFLOAT should fail with compression enabled
-            await expect(client.incrByFloat(key, 0.5)).rejects.toThrow(
-                RequestError,
-            );
-            await expect(client.incrByFloat(key, 0.5)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_decr_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("decr_test");
-            await client.set(key, "100");
-
-            // DECR should fail with compression enabled
-            await expect(client.decr(key)).rejects.toThrow(RequestError);
-            await expect(client.decr(key)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_decrby_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("decrby_test");
-            await client.set(key, "100");
-
-            // DECRBY should fail with compression enabled
-            await expect(client.decrBy(key, 10)).rejects.toThrow(RequestError);
-            await expect(client.decrBy(key, 10)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_getbit_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("getbit_test");
-            await client.set(key, "test_value");
-
-            // GETBIT should fail with compression enabled
-            await expect(client.getbit(key, 0)).rejects.toThrow(RequestError);
-            await expect(client.getbit(key, 0)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_setbit_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("setbit_test");
-            await client.set(key, "test_value");
-
-            // SETBIT should fail with compression enabled
-            await expect(client.setbit(key, 0, 1)).rejects.toThrow(
-                RequestError,
-            );
-            await expect(client.setbit(key, 0, 1)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_bitcount_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("bitcount_test");
-            await client.set(key, "test_value");
-
-            // BITCOUNT should fail with compression enabled
-            await expect(client.bitcount(key)).rejects.toThrow(RequestError);
-            await expect(client.bitcount(key)).rejects.toThrow(
-                /incompatible|compression/i,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it.each([false, true])(
-        "compression_bitpos_incompatible cluster_mode=%p",
-        async (clusterMode) => {
-            client = await createCompressedClient(clusterMode, {
-                enabled: true,
-            });
-            const key = uniqueKey("bitpos_test");
-            await client.set(key, "test_value");
-
-            // BITPOS should fail with compression enabled
-            await expect(client.bitpos(key, 1)).rejects.toThrow(RequestError);
-            await expect(client.bitpos(key, 1)).rejects.toThrow(
-                /incompatible|compression/i,
+            await expect(result).rejects.toThrow(RequestError);
+            await expect(result).rejects.toThrow(
+                /incompatible with compression/i,
             );
         },
         TIMEOUT,
@@ -771,44 +592,99 @@ describe("Compression", () => {
             );
             const key = uniqueKey("no_compression_test");
 
-            // Set initial value
-            await client.set(key, "100");
-
-            // All these commands should work without compression
-            // INCR
-            expect(await client.incr(key)).toBe(101);
-
-            // INCRBY
-            expect(await client.incrBy(key, 10)).toBe(111);
-
-            // DECR
-            expect(await client.decr(key)).toBe(110);
-
-            // DECRBY
-            expect(await client.decrBy(key, 10)).toBe(100);
-
-            // STRLEN
-            await client.set(key, "hello");
-            expect(await client.strlen(key)).toBe(5);
+            // All these commands should work without compression.
+            // Each command runs against the key set to "10".
 
             // APPEND
-            expect(await client.append(key, " world")).toBe(11);
-
-            // GETRANGE
-            expect(await client.getrange(key, 0, 4)).toBe("hello");
-
-            // SETRANGE
-            expect(await client.setrange(key, 6, "WORLD")).toBe(11);
-
-            // GETBIT
-            await client.set(key, "\x00");
-            expect(await client.getbit(key, 0)).toBe(0);
-
-            // SETBIT
-            expect(await client.setbit(key, 0, 1)).toBe(0);
+            await client.set(key, "10");
+            expect(await client.append(key, "0")).toBe(3);
 
             // BITCOUNT
-            expect(await client.bitcount(key)).toBeGreaterThanOrEqual(0);
+            await client.set(key, "10");
+            expect(await client.bitcount(key)).toBe(5);
+
+            // BITPOS
+            await client.set(key, "10");
+            expect(await client.bitpos(key, 1)).toBe(2);
+
+            // DECR
+            await client.set(key, "10");
+            expect(await client.decr(key)).toBe(9);
+
+            // DECRBY
+            await client.set(key, "10");
+            expect(await client.decrBy(key, 5)).toBe(5);
+
+            // GETBIT
+            await client.set(key, "10");
+            expect(await client.getbit(key, 0)).toBe(0);
+
+            // GETRANGE
+            await client.set(key, "10");
+            expect(await client.getrange(key, 0, 0)).toBe("1");
+
+            // INCR
+            await client.set(key, "10");
+            expect(await client.incr(key)).toBe(11);
+
+            // INCRBY
+            await client.set(key, "10");
+            expect(await client.incrBy(key, 5)).toBe(15);
+
+            // INCRBYFLOAT
+            await client.set(key, "10");
+            expect(await client.incrByFloat(key, 0.5)).toBe(10.5);
+
+            // SETBIT
+            await client.set(key, "10");
+            expect(await client.setbit(key, 0, 1)).toBe(0);
+
+            // SETRANGE
+            await client.set(key, "10");
+            expect(await client.setrange(key, 1, "5")).toBe(2);
+
+            // STRLEN
+            await client.set(key, "10");
+            expect(await client.strlen(key)).toBe(2);
+
+            if (!standaloneCluster.checkIfServerVersionLessThan("8.1.0")) {
+                // SET with IFEQ
+                await client.set(key, "10");
+                expect(
+                    await client.set(key, "20", {
+                        conditionalSet: "onlyIfEqual",
+                        comparisonValue: "10",
+                    }),
+                ).toBe("OK");
+            }
+
+            if (!standaloneCluster.checkIfServerVersionLessThan("9.0.0")) {
+                // DELIFEQ
+                await client.set(key, "10");
+                expect(await client.delifeq(key, "10")).toBe(true);
+            }
+
+            if (!standaloneCluster.checkIfServerVersionLessThan("9.2.0")) {
+                // DELEX
+                await client.set(key, "10");
+                expect(
+                    await client.delex(key, {
+                        condition: "onlyIfEqual",
+                        value: "10",
+                    }),
+                ).toBe(true);
+
+                // SET with IFNE
+                await client.set(key, "10");
+                expect(
+                    await client.set(key, "20", {
+                        conditionalSet: "onlyIfNotEqual",
+                        comparisonValue: "20",
+                    }),
+                ).toBe("OK");
+            }
+
+            await client.del([key]);
         },
         TIMEOUT,
     );
@@ -1133,6 +1009,68 @@ describe("Compression", () => {
             expect(after.total_values_decompressed).toBe(
                 before.total_values_decompressed,
             );
+        },
+        TIMEOUT,
+    );
+
+    it.each([
+        [false, false],
+        [false, true],
+        [true, false],
+        [true, true],
+    ])(
+        "compression_batch_keeps_header_shaped_neighbour cluster_mode=%p atomic=%p",
+        async (clusterMode, atomic) => {
+            client = await createCompressedClient(clusterMode, {
+                enabled: true,
+            });
+            const plainClient = clusterMode
+                ? await GlideClusterClient.createClient(
+                      getClientConfigurationOption(
+                          getAddresses(true),
+                          ProtocolVersion.RESP3,
+                      ),
+                  )
+                : await GlideClient.createClient(
+                      getClientConfigurationOption(
+                          getAddresses(false),
+                          ProtocolVersion.RESP3,
+                      ),
+                  );
+
+            try {
+                const compressedKey = uniqueKey("{batch_collision}_compressed");
+                const plainKey = uniqueKey("{batch_collision}_plain");
+                // Names a real backend so the decoder runs, on a payload it rejects.
+                const headerShapedPlain = Buffer.from([
+                    0x00, 0x01, 0x02, 0x00, 0x01, 0x7a, 0x7a, 0x7a, 0x7a,
+                ]);
+
+                await client.set(compressedKey, TEXT_1K);
+                await plainClient.set(plainKey, headerShapedPlain);
+
+                const results = clusterMode
+                    ? await (client as GlideClusterClient).exec(
+                          new ClusterBatch(atomic)
+                              .get(compressedKey)
+                              .get(plainKey),
+                          true,
+                          { decoder: Decoder.Bytes },
+                      )
+                    : await (client as GlideClient).exec(
+                          new Batch(atomic).get(compressedKey).get(plainKey),
+                          true,
+                          { decoder: Decoder.Bytes },
+                      );
+
+                expect(results).not.toBeNull();
+                expect((results![0] as Buffer).toString()).toBe(TEXT_1K);
+                expect(results![1]).toEqual(headerShapedPlain);
+
+                await plainClient.del([compressedKey, plainKey]);
+            } finally {
+                plainClient.close();
+            }
         },
         TIMEOUT,
     );
