@@ -259,6 +259,9 @@ impl CacheCore {
 
     /// Subtracts bytes from memory tracking (saturating)
     pub fn uncharge(&self, bytes: u64) {
+        // `fetch_update` is deprecated for `try_update` since Rust 1.99, but `try_update`
+        // needs Rust 1.95 and this crate's MSRV is lower.
+        #[allow(deprecated)]
         let _ = self
             .current_memory
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
