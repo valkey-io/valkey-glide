@@ -587,6 +587,11 @@ class _GlideFFI:
         # Load the shared library
         self._lib = self._ffi.dlopen(str(LIB_FILE.resolve()))
 
+        # Resolve declared symbols before any finalizer can look them up while
+        # its thread already holds a CFFI lock.
+        for name in dir(self._lib):
+            getattr(self._lib, name)
+
     @property
     def ffi(self):
         """Access to the FFI instance for creating C types and buffers."""
