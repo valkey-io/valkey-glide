@@ -8,10 +8,5 @@
     "devDependencies": {
         "@types/jest": "^29.5.14",
         "typescript": "^5.1.6"
-    },
-    "overrides": {
-        "@babel/core@<7.29.6": "^7.29.6",
-        "browserslist@<4.28.7": "^4.28.7",
-        "js-yaml@<4.3.2": "^4.3.2"
     }
 }
