@@ -109,6 +109,7 @@ import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
 import glide.api.models.configuration.ServerCredentials;
+import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.GlideException;
 import glide.api.models.exceptions.RequestException;
@@ -689,6 +690,111 @@ public class CommandTests {
                 admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
             }
         }
+    }
+
+    @Test
+    public void non_atomic_batch_returns_connection_exceptions_when_connections_are_lost() {
+        BatchWithLostConnections outcome = execBatchWhileConnectionsAreKilled(false);
+
+        assertNull(outcome.failure);
+        int failed = 0;
+        for (Object element : outcome.results) {
+            if (element instanceof Exception) {
+                assertInstanceOf(ConnectionException.class, element);
+                failed++;
+            } else {
+                assertNull(element);
+            }
+        }
+        assertTrue(failed > 0);
+    }
+
+    @Test
+    public void non_atomic_batch_raises_a_closing_exception_and_leaves_the_client_open() {
+        BatchWithLostConnections outcome = execBatchWhileConnectionsAreKilled(true);
+
+        assertInstanceOf(ClosingException.class, outcome.failure);
+        assertTrue(outcome.clientStillAnswers);
+    }
+
+    private static final class BatchWithLostConnections {
+        final Object[] results;
+        final Throwable failure;
+        final boolean clientStillAnswers;
+
+        BatchWithLostConnections(Object[] results, Throwable failure, boolean clientStillAnswers) {
+            this.results = results;
+            this.failure = failure;
+            this.clientStillAnswers = clientStillAnswers;
+        }
+    }
+
+    @SneakyThrows
+    private BatchWithLostConnections execBatchWhileConnectionsAreKilled(boolean raiseOnError) {
+        String username = "batch-" + UUID.randomUUID();
+        String password = "password";
+        try (GlideClusterClient admin =
+                GlideClusterClient.createClient(commonClusterClientConfig().build()).get()) {
+            admin
+                    .customCommand(
+                            new String[] {"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+                            ALL_NODES)
+                    .get();
+            try (GlideClusterClient cutOff =
+                    GlideClusterClient.createClient(
+                                    commonClusterClientConfig()
+                                            .requestTimeout(5000)
+                                            .credentials(
+                                                    ServerCredentials.builder().username(username).password(password).build())
+                                            .build())
+                            .get()) {
+                // Random keys spread the commands over every primary's slots.
+                ClusterBatch batch = new ClusterBatch(false);
+                for (int i = 0; i < 12; i++) {
+                    batch.customCommand(new String[] {"BLPOP", UUID.randomUUID().toString(), "1"});
+                }
+
+                // The kill lands while the first blocking command on each node is still waiting.
+                CompletableFuture<Void> killed =
+                        CompletableFuture.runAsync(
+                                () -> {
+                                    try {
+                                        Thread.sleep(500);
+                                        admin
+                                                .customCommand(new String[] {"CLIENT", "KILL", "USER", username}, ALL_NODES)
+                                                .get();
+                                    } catch (Exception e) {
+                                        throw new RuntimeException(e);
+                                    }
+                                });
+                Object[] results = null;
+                Throwable failure = null;
+                try {
+                    results = cutOff.exec(batch, raiseOnError).get();
+                } catch (ExecutionException e) {
+                    failure = e.getCause();
+                }
+                killed.get();
+                return new BatchWithLostConnections(results, failure, answersWithinTenSeconds(cutOff));
+            } finally {
+                admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
+            }
+        }
+    }
+
+    // The client reconnects in the background, so a closed client is told apart from a reconnecting
+    // one by whether it answers at all.
+    private static boolean answersWithinTenSeconds(GlideClusterClient client)
+            throws InterruptedException {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            try {
+                client.ping().get();
+                return true;
+            } catch (ExecutionException e) {
+                Thread.sleep(500);
+            }
+        }
+        return false;
     }
 
     @ParameterizedTest(autoCloseArguments = false)
