@@ -85,6 +85,7 @@
 
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
 * Core: cluster single-node fast path from the caller's task, off while server-assisted client-side caching is on ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
+* Core: a busy connection gathers more commands into each socket write. When new commands are queued and other requests are in flight, the connection waits one scheduler pass before flushing, so commands that are about to be queued join the same write. A lone sequential caller is flushed at once ([#8055](https://github.com/valkey-io/valkey-glide/pull/8055))
 
 ## 2.6.1
 
