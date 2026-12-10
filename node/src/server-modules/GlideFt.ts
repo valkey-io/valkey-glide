@@ -772,6 +772,7 @@ export class GlideFt {
         ).then(convertGlideRecordToRecord);
     }
 
+    // TODO #8014: Remove `FT.EXPLAIN`.
     /**
      * Parse a query and return information about how that query was parsed.
      *
@@ -789,7 +790,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT.EXPLAIN` is deprecated.
-     * TODO #8014: Remove `FT.EXPLAIN`.
      */
     static explain(
         client: GlideClient | GlideClusterClient,
@@ -802,6 +802,7 @@ export class GlideFt {
         return _handleCustomCommand(client, args, options);
     }
 
+    // TODO #8014: Remove `FT.EXPLAINCLI`.
     /**
      * Parse a query and return information about how that query was parsed.
      * Same as {@link explain | FT.EXPLAIN}, except that the results are
@@ -821,7 +822,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT.EXPLAINCLI` is deprecated.
-     * TODO #8014: Remove `FT.EXPLAINCLI`.
      */
     static explaincli(
         client: GlideClient | GlideClusterClient,
@@ -944,6 +944,7 @@ export class GlideFt {
         >;
     }
 
+    // TODO #8014: Remove `FT.PROFILE`.
     /**
      * Runs a search query and collects performance profiling information.
      *
@@ -967,7 +968,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT.PROFILE` is deprecated.
-     * TODO #8014: Remove `FT.PROFILE`.
      */
     static async profileSearch(
         client: GlideClient | GlideClusterClient,
@@ -999,6 +999,7 @@ export class GlideFt {
         ).then((v) => [v[0], convertGlideRecordToRecord(v[1])]);
     }
 
+    // TODO #8014: Remove `FT.PROFILE`.
     /**
      * Runs an aggregate query and collects performance profiling information.
      *
@@ -1037,7 +1038,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT.PROFILE` is deprecated.
-     * TODO #8014: Remove `FT.PROFILE`.
      */
     static async profileAggregate(
         client: GlideClient | GlideClusterClient,
@@ -1069,6 +1069,7 @@ export class GlideFt {
         ).then((v) => [v[0], convertGlideRecordToRecord(v[1])]);
     }
 
+    // TODO #8014: Remove `FT.ALIASADD`.
     /**
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is required.
      *
@@ -1084,7 +1085,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT.ALIASADD` is deprecated.
-     * TODO #8014: Remove `FT.ALIASADD`.
      */
     static async aliasadd(
         client: GlideClient | GlideClusterClient,
@@ -1097,6 +1097,7 @@ export class GlideFt {
         }) as Promise<"OK">;
     }
 
+    // TODO #8014: Remove `FT.ALIASDEL`.
     /**
      * Deletes an existing alias for an index.
      *
@@ -1111,7 +1112,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT.ALIASDEL` is deprecated.
-     * TODO #8014: Remove `FT.ALIASDEL`.
      */
     static async aliasdel(
         client: GlideClient | GlideClusterClient,
@@ -1123,6 +1123,7 @@ export class GlideFt {
         }) as Promise<"OK">;
     }
 
+    // TODO #8014: Remove `FT.ALIASUPDATE`.
     /**
      * Updates an existing alias to point to a different physical index. This command only affects future references to the alias.
      *
@@ -1138,7 +1139,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT.ALIASUPDATE` is deprecated.
-     * TODO #8014: Remove `FT.ALIASUPDATE`.
      */
     static async aliasupdate(
         client: GlideClient | GlideClusterClient,
@@ -1151,6 +1151,7 @@ export class GlideFt {
         }) as Promise<"OK">;
     }
 
+    // TODO #8014: Remove `FT._ALIASLIST`.
     /**
      * List the index aliases.
      *
@@ -1167,7 +1168,6 @@ export class GlideFt {
      * ```
      *
      * @deprecated `FT._ALIASLIST` is deprecated.
-     * TODO #8014: Remove `FT._ALIASLIST`.
      */
     static async aliaslist(
         client: GlideClient | GlideClusterClient,
