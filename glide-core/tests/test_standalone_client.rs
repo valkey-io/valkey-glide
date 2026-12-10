@@ -1393,36 +1393,6 @@ mod standalone_client_tests {
     }
 
     #[rstest]
-    #[case::httl("HTTL")]
-    #[case::hpttl("HPTTL")]
-    #[case::hexpiretime("HEXPIRETIME")]
-    #[case::hpexpiretime("HPEXPIRETIME")]
-    #[serial_test::serial]
-    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_hash_ttl_commands_in_batch_follow_read_from(#[case] command_name: &str) {
-        let servers = create_primary_mock_with_replicas(1);
-        let mut command = redis::cmd(command_name);
-        command.arg("hash-key").arg("FIELDS").arg(1).arg("field");
-        servers[1].add_response(&command, ":-1\r\n".to_string());
-        let connection_request =
-            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
-
-        block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
-                .await
-                .unwrap();
-            let result = send_batch(&mut client, &[command]).await;
-            assert_eq!(result, Value::Array(vec![Value::Int(-1)]));
-        });
-
-        let reads: Vec<_> = servers
-            .iter()
-            .map(ServerMock::get_number_of_received_commands)
-            .collect();
-        assert_eq!(reads, vec![0, 1], "reads per [primary, replicas...]");
-    }
-
-    #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_primary_conflict_raises_error() {

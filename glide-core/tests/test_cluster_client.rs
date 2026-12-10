@@ -1571,11 +1571,8 @@ mod cluster_client_tests {
             })
             .await;
 
-            let server_version = get_server_version(&mut test_basics.client).await;
-            if (server_version.0, server_version.1) < (9, 0) {
-                println!(
-                    "Skipping: {cmd_name} requires Valkey 9.0+, cluster reports {server_version:?}"
-                );
+            if !version_greater_or_equal(&mut test_basics.client, "9.0.0").await {
+                println!("Skipping: {cmd_name} requires Valkey 9.0+");
                 return;
             }
 
