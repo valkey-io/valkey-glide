@@ -430,7 +430,7 @@ func Example_ftCreateFilterScoreField() {
 	result, err := glideft.FtCreate(
 		ctx, client, index,
 		[]options.Field{
-			options.NewTextField("title").SetSortable(true),
+			options.NewTextField("title"),
 			options.NewNumericField("boost"),
 		},
 		&options.FtCreateOptions{
@@ -491,8 +491,10 @@ func Example_ftHybrid() {
 	rows, err := glideft.FtHybrid(
 		ctx, client, index,
 		options.FtHybridSearchArm{Query: "hello"},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte("\x00\x00\x80\x3f\x00\x00\x80\x3f"), K: &k},
-		nil,
+		options.FtHybridVsimArm{Field: "vec", VectorParam: "$query", K: &k},
+		&options.FtHybridOptions{
+			Params: []options.FtAggregateParam{{Key: "query", Value: "\x00\x00\x80\x3f\x00\x00\x80\x3f"}},
+		},
 	)
 	if err != nil {
 		fmt.Println("Glide example failed with an error: ", err)
@@ -546,8 +548,10 @@ func Example_clusterFtHybrid() {
 	rows, err := glideft.ClusterFtHybrid(
 		ctx, client, index,
 		options.FtHybridSearchArm{Query: "hello"},
-		options.FtHybridVsimArm{Field: "vec", Vector: []byte("\x00\x00\x80\x3f\x00\x00\x80\x3f"), K: &k},
-		nil,
+		options.FtHybridVsimArm{Field: "vec", VectorParam: "$query", K: &k},
+		&options.FtHybridOptions{
+			Params: []options.FtAggregateParam{{Key: "query", Value: "\x00\x00\x80\x3f\x00\x00\x80\x3f"}},
+		},
 	)
 	if err != nil {
 		fmt.Println("Glide example failed with an error: ", err)
@@ -583,7 +587,7 @@ func Example_clusterFtAggregateWithCursor() {
 	_, err := glideft.ClusterFtCreate(
 		ctx, client, index,
 		[]options.Field{
-			options.NewNumericField("n").SetSortable(true),
+			options.NewNumericField("n"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}},
 	)
@@ -664,7 +668,7 @@ func Example_clusterFtSearchWithScores() {
 
 	result, err := glideft.ClusterFtSearch(
 		ctx, client, index, "hello",
-		&options.FtSearchOptions{WithScores: true, Scorer: "BM25STD"},
+		&options.FtSearchOptions{WithScores: true},
 	)
 	if err != nil {
 		fmt.Println("Glide example failed with an error: ", err)

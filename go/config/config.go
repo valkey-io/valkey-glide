@@ -996,9 +996,9 @@ func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *Clu
 	return config
 }
 
-// WithSearchCoordinator configures whether the client routes FT.SEARCH, FT.AGGREGATE and FT.PROFILE (without WITHCURSOR or
-// LOCALONLY) to a random slot instead of the slot of the index name, so queries spread across shards. It changes only the
-// slot; the configured ReadFrom strategy still picks the node within that shard. Defaults to false.
+// WithSearchCoordinator configures whether the client routes FT.SEARCH and FT.AGGREGATE (without WITHCURSOR) to a random
+// slot instead of the slot of the index name, so queries spread across shards. It changes only the slot; the configured
+// ReadFrom strategy still picks the node within that shard. Defaults to false.
 //
 // Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be running on every shard. Without
 // it, queries fail with "Index not found" on shards that do not hold the index, or, when the index exists on every primary,
