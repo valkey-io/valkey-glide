@@ -128,12 +128,12 @@ class Field(ABC):
             type (FieldType): The type of the field.
             alias (Optional[TEncodable]): An alias for the field.
             sortable (bool): If set, the field value can be used for sorting. Applies to TEXT, TAG, and NUMERIC fields.
-                Deprecated: ``sortable`` is deprecated and will be removed in the next major release.
+                Deprecated: ``sortable`` is deprecated.
         """
-        # TODO #8014: Remove Field sortable in the next major release.
+        # TODO #8014: Remove Field sortable.
         if sortable:
             warnings.warn(
-                f"{self.__class__.__name__} sortable is deprecated and will be removed in the next major release.",
+                f"{self.__class__.__name__} sortable is deprecated.",
                 DeprecationWarning,
                 stacklevel=3,
             )
@@ -181,18 +181,18 @@ class TextField(Field):
             nostem (bool): If set, disables stemming when indexing the field.
             weight (Optional[float]): Declares the importance of this field when calculating result accuracy.
                 Default is 1.
-                Deprecated: ``weight`` is deprecated and will be removed in the next major release.
+                Deprecated: ``weight`` is deprecated.
             withsuffixtrie (bool): If set, keeps a suffix trie for the field to optimize contains and suffix queries.
                 Mutually exclusive with ``nosuffixtrie``.
             nosuffixtrie (bool): If set, disables the suffix trie for the field.
                 Mutually exclusive with ``withsuffixtrie``.
             sortable (bool): If set, the field value can be used for sorting.
-                Deprecated: ``sortable`` is deprecated and will be removed in the next major release.
+                Deprecated: ``sortable`` is deprecated.
         """
-        # TODO #8014: Remove TextField weight in the next major release.
+        # TODO #8014: Remove TextField weight.
         if weight is not None:
             warnings.warn(
-                "TextField weight is deprecated and will be removed in the next major release.",
+                "TextField weight is deprecated.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -245,7 +245,7 @@ class TagField(Field):
             case_sensitive (bool): Preserve the original letter cases of tags. If set to False, characters are converted to
                 lowercase by default.
             sortable (bool): If set, the field value can be used for sorting.
-                Deprecated: ``sortable`` is deprecated and will be removed in the next major release.
+                Deprecated: ``sortable`` is deprecated.
         """
         super().__init__(name, FieldType.TAG, alias, sortable)
         self.separator = separator
@@ -280,7 +280,7 @@ class NumericField(Field):
             name (TEncodable): The name of the numeric field.
             alias (Optional[TEncodable]): An alias for the field.
             sortable (bool): If set, the field value can be used for sorting.
-                Deprecated: ``sortable`` is deprecated and will be removed in the next major release.
+                Deprecated: ``sortable`` is deprecated.
         """
         super().__init__(name, FieldType.NUMERIC, alias, sortable)
 
@@ -447,7 +447,7 @@ class VectorField(Field):
                 algorithm name.
             sortable (bool): If set, the SORTABLE parameter is emitted. Accepted by the server for
                 compatibility but has no effect on vector fields.
-                Deprecated: ``sortable`` is deprecated and will be removed in the next major release.
+                Deprecated: ``sortable`` is deprecated.
         """
         super().__init__(name, FieldType.VECTOR, alias, sortable)
         self.algorithm = algorithm
@@ -517,7 +517,7 @@ class FtCreateOptions:
             skipinitialscan (bool): If set, does not scan and index existing documents on index creation.
             minstemsize (Optional[int]): Minimum word length to stem. Words shorter than this are not stemmed.
             withoffsets (bool): If set, stores term offsets for document fields. Mutually exclusive with ``nooffsets``.
-                Deprecated: ``withoffsets`` is deprecated and will be removed in the next major release.
+                Deprecated: ``withoffsets`` is deprecated.
             nooffsets (bool): If set, does not store term offsets. Mutually exclusive with ``withoffsets``.
             nostopwords (bool): If set, disables stop-word filtering. Mutually exclusive with ``stopwords``.
             stopwords (Optional[List[TEncodable]]): Custom list of stop words. Mutually exclusive with ``nostopwords``.
@@ -535,10 +535,10 @@ class FtCreateOptions:
                 `default_score` reports the literal string "1". The scoring behavior is unaffected; only
                 FT.INFO's reporting is gated. Available since Valkey 9.1.0 and Valkey Search 1.3.0.
         """
-        # TODO #8014: Remove FtCreateOptions withoffsets in the next major release.
+        # TODO #8014: Remove FtCreateOptions withoffsets.
         if withoffsets:
             warnings.warn(
-                "FtCreateOptions withoffsets is deprecated and will be removed in the next major release.",
+                "FtCreateOptions withoffsets is deprecated.",
                 DeprecationWarning,
                 stacklevel=2,
             )

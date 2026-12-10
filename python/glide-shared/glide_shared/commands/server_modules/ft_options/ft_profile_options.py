@@ -21,13 +21,13 @@ else:
     from typing_extensions import deprecated
 
 
-# TODO #8014: Remove QueryType in the next major release.
-@deprecated("QueryType is deprecated and will be removed in the next major release.")
+# TODO #8014: Remove QueryType.
+@deprecated("QueryType is deprecated.")
 class QueryType(Enum):
     """
     This class represents the query type being profiled.
 
-    Deprecated: `QueryType` is deprecated and will be removed in the next major release.
+    Deprecated: `QueryType` is deprecated.
     """
 
     AGGREGATE = "AGGREGATE"
@@ -40,18 +40,16 @@ class QueryType(Enum):
     """
 
 
-_FT_PROFILE_OPTIONS_DEPRECATION = (
-    "FtProfileOptions is deprecated and will be removed in the next major release."
-)
+_FT_PROFILE_OPTIONS_DEPRECATION = "FtProfileOptions is deprecated."
 
 
-# TODO #8014: Remove FtProfileOptions in the next major release.
+# TODO #8014: Remove FtProfileOptions.
 @deprecated(_FT_PROFILE_OPTIONS_DEPRECATION)
 class FtProfileOptions:
     """
     This class represents the arguments/options for the FT.PROFILE command.
 
-    Deprecated: `FtProfileOptions` is deprecated and will be removed in the next major release.
+    Deprecated: `FtProfileOptions` is deprecated.
     """
 
     def __init__(
@@ -125,6 +123,7 @@ class FtProfileOptions:
         limited: Optional[bool],
     ):
         warnings.warn(_FT_PROFILE_OPTIONS_DEPRECATION, DeprecationWarning, stacklevel=3)
+        # cls(...) would warn a second time from here, since @deprecated wraps __new__.
         instance = object.__new__(cls)
         cls.__init__(instance, query, query_type, query_options, limited)
         return instance

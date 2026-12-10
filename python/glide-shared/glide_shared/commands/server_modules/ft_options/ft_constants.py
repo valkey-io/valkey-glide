@@ -11,28 +11,21 @@ class CommandNames:
     FT_LIST = "FT._LIST"
     FT_SEARCH = "FT.SEARCH"
     FT_INFO = "FT.INFO"
-    # TODO #8014: Remove FT.ALIASADD in the next major release.
+    # TODO #8014: Remove FT.ALIASADD.
     FT_ALIASADD = "FT.ALIASADD"
-    """`FT.ALIASADD` is deprecated and will be removed in the next major release."""
-    # TODO #8014: Remove FT.ALIASDEL in the next major release.
+    # TODO #8014: Remove FT.ALIASDEL.
     FT_ALIASDEL = "FT.ALIASDEL"
-    """`FT.ALIASDEL` is deprecated and will be removed in the next major release."""
-    # TODO #8014: Remove FT.ALIASUPDATE in the next major release.
+    # TODO #8014: Remove FT.ALIASUPDATE.
     FT_ALIASUPDATE = "FT.ALIASUPDATE"
-    """`FT.ALIASUPDATE` is deprecated and will be removed in the next major release."""
-    # TODO #8014: Remove FT.EXPLAIN in the next major release.
+    # TODO #8014: Remove FT.EXPLAIN.
     FT_EXPLAIN = "FT.EXPLAIN"
-    """`FT.EXPLAIN` is deprecated and will be removed in the next major release."""
-    # TODO #8014: Remove FT.EXPLAINCLI in the next major release.
+    # TODO #8014: Remove FT.EXPLAINCLI.
     FT_EXPLAINCLI = "FT.EXPLAINCLI"
-    """`FT.EXPLAINCLI` is deprecated and will be removed in the next major release."""
     FT_AGGREGATE = "FT.AGGREGATE"
-    # TODO #8014: Remove FT.PROFILE in the next major release.
+    # TODO #8014: Remove FT.PROFILE.
     FT_PROFILE = "FT.PROFILE"
-    """`FT.PROFILE` is deprecated and will be removed in the next major release."""
-    # TODO #8014: Remove FT._ALIASLIST in the next major release.
+    # TODO #8014: Remove FT._ALIASLIST.
     FT_ALIASLIST = "FT._ALIASLIST"
-    """`FT._ALIASLIST` is deprecated and will be removed in the next major release."""
     FT_HYBRID = "FT.HYBRID"
     FT_CURSOR = "FT.CURSOR"
 
@@ -44,9 +37,8 @@ class FtCreateKeywords:
 
     SCHEMA = "SCHEMA"
     AS = "AS"
-    # TODO #8014: Remove SORTABLE in the next major release.
+    # TODO #8014: Remove SORTABLE.
     SORTABLE = "SORTABLE"
-    """`SORTABLE` is deprecated and will be removed in the next major release."""
     FILTER = "FILTER"
     ON = "ON"
     PREFIX = "PREFIX"
@@ -64,9 +56,8 @@ class FtCreateKeywords:
     LANGUAGE = "LANGUAGE"
     SKIPINITIALSCAN = "SKIPINITIALSCAN"
     MINSTEMSIZE = "MINSTEMSIZE"
-    # TODO #8014: Remove WITHOFFSETS in the next major release.
+    # TODO #8014: Remove WITHOFFSETS.
     WITHOFFSETS = "WITHOFFSETS"
-    """`WITHOFFSETS` is deprecated and will be removed in the next major release."""
     NOOFFSETS = "NOOFFSETS"
     NOSTOPWORDS = "NOSTOPWORDS"
     STOPWORDS = "STOPWORDS"
@@ -74,9 +65,8 @@ class FtCreateKeywords:
     NOSTEM = "NOSTEM"
     WITHSUFFIXTRIE = "WITHSUFFIXTRIE"
     NOSUFFIXTRIE = "NOSUFFIXTRIE"
-    # TODO #8014: Remove WEIGHT in the next major release.
+    # TODO #8014: Remove WEIGHT.
     WEIGHT = "WEIGHT"
-    """`WEIGHT` is deprecated and will be removed in the next major release."""
 
 
 class FtSearchKeywords:
@@ -91,9 +81,8 @@ class FtSearchKeywords:
     COUNT = "COUNT"
     AS = "AS"
     NOCONTENT = "NOCONTENT"
-    # TODO #8014: Remove DIALECT in the next major release.
+    # TODO #8014: Remove DIALECT.
     DIALECT = "DIALECT"
-    """`DIALECT` is deprecated and will be removed in the next major release."""
     VERBATIM = "VERBATIM"
     INORDER = "INORDER"
     SLOP = "SLOP"
@@ -102,9 +91,8 @@ class FtSearchKeywords:
     DESC = "DESC"
     WITHSORTKEYS = "WITHSORTKEYS"
     WITHSCORES = "WITHSCORES"
-    # TODO #8014: Remove SCORER in the next major release.
+    # TODO #8014: Remove SCORER.
     SCORER = "SCORER"
-    """`SCORER` is deprecated and will be removed in the next major release."""
     ALLSHARDS = "ALLSHARDS"
     SOMESHARDS = "SOMESHARDS"
     CONSISTENT = "CONSISTENT"
@@ -131,14 +119,12 @@ class FtAggregateKeywords:
     VERBATIM = "VERBATIM"
     INORDER = "INORDER"
     SLOP = "SLOP"
-    # TODO #8014: Remove DIALECT in the next major release.
+    # TODO #8014: Remove DIALECT.
     DIALECT = "DIALECT"
-    """`DIALECT` is deprecated and will be removed in the next major release."""
     BY = "BY"
     ADDSCORES = "ADDSCORES"
-    # TODO #8014: Remove SCORER in the next major release.
+    # TODO #8014: Remove SCORER.
     SCORER = "SCORER"
-    """`SCORER` is deprecated and will be removed in the next major release."""
     WITHCURSOR = "WITHCURSOR"
     COUNT = "COUNT"
     MAXIDLE = "MAXIDLE"
@@ -161,9 +147,8 @@ class FtHybridKeywords:
 
     SEARCH = "SEARCH"
     VSIM = "VSIM"
-    # TODO #8014: Remove SCORER in the next major release.
+    # TODO #8014: Remove SCORER.
     SCORER = "SCORER"
-    """`SCORER` is deprecated and will be removed in the next major release."""
     YIELD_SCORE_AS = "YIELD_SCORE_AS"
     KNN = "KNN"
     RANGE = "RANGE"
@@ -180,25 +165,23 @@ class FtHybridKeywords:
     ALPHA = "ALPHA"
     BETA = "BETA"
     EXPR = "EXPR"
-    # TODO #8014: Remove LOCALONLY in the next major release.
+    # TODO #8014: Remove LOCALONLY.
     LOCALONLY = "LOCALONLY"
-    """`LOCALONLY` is deprecated and will be removed in the next major release."""
     WITHCURSOR = "WITHCURSOR"
     COUNT = "COUNT"
     MAXIDLE = "MAXIDLE"
     PARAMS = "PARAMS"
-    # TODO #8014: Remove DIALECT in the next major release.
+    # TODO #8014: Remove DIALECT.
     DIALECT = "DIALECT"
-    """`DIALECT` is deprecated and will be removed in the next major release."""
     TIMEOUT = "TIMEOUT"
 
 
-# TODO #8014: Remove FtProfileKeywords in the next major release.
+# TODO #8014: Remove FtProfileKeywords.
 class FtProfileKeywords:
     """
     Keywords used in the FT.PROFILE command.
 
-    Deprecated: `FT.PROFILE` is deprecated and will be removed in the next major release.
+    Deprecated: `FT.PROFILE` is deprecated.
     """
 
     QUERY = "QUERY"
