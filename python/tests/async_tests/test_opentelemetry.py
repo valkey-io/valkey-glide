@@ -115,7 +115,7 @@ def test_wrong_opentelemetry_config():
     # Negative sample percentage
     # TODO: This should be a ValueError: Trace sample percentage must be between 0 and 100
     with pytest.raises(
-        OverflowError, match=r".*out of range integral type conversion attempted*"
+        OverflowError, match=r".*number too small to fit in target type.*"
     ):
         OpenTelemetry.init(
             OpenTelemetryConfig(
