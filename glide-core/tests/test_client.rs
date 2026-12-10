@@ -621,8 +621,6 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    // TODO #7698: Add a test that a password updated during a reconnect is used by the next
-    // reconnect attempt, for standalone and cluster.
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_update_connection_password_timeout_is_a_timeout_error() {
@@ -3068,6 +3066,20 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A cluster pipeline sent on a connection that is still reconnecting returns `Ok` with
+    /// the connection errors inside the array, so a retry has to look at each entry. The
+    /// rejected reply is printed, so a retry that times out still shows what came back.
+    fn has_server_error(value: &Value) -> bool {
+        let Value::Array(values) = value else {
+            return false;
+        };
+        let rejected = values.iter().any(|v| matches!(v, Value::ServerError(_)));
+        if rejected {
+            println!("Retrying the pipeline after: {value:?}");
+        }
+        rejected
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -3118,6 +3130,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -3275,6 +3288,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -5825,6 +5839,63 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// Updating the password via `update_connection_password` while a connection
+    /// is dropped must allow the reconnect loop to recover with the new password (#7698).
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_update_connection_password_during_reconnect_loop() {
+        block_on_all(async {
+            let (_server, mut admin_conn, proto_request) =
+                setup_password_local_server("old-password").await;
+            let mut client = Client::new(proto_request.into(), None)
+                .await
+                .expect("Client::new with initial password should succeed");
+
+            set_requirepass(&mut admin_conn, "new-password").await;
+
+            // Drop the client's connection, keeping admin_conn, so the client enters the reconnect loop
+            admin_conn
+                .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
+                .await
+                .expect("CLIENT KILL should succeed");
+
+            // Wait until the server has rejected a reconnect attempt with the old password
+            retry_until_timeout(
+                || async {
+                    let log: Vec<Value> = redis::from_owned_redis_value(
+                        admin_conn
+                            .send_packed_command(redis::cmd("ACL").arg("LOG"))
+                            .await
+                            .expect("ACL LOG should succeed"),
+                    )
+                    .expect("ACL LOG should return an array");
+                    (!log.is_empty()).then_some(())
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("update_connection_password should succeed");
+
+            retry_until_timeout(
+                || async {
+                    client
+                        .clone()
+                        .send_command(&mut redis::cmd("PING"), None)
+                        .await
+                        .ok()
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
     /// A raw `AUTH <user> <password>` sent through the Client changes what a
     /// reconnect authenticates with, so it must change what a new scope
     /// authenticates with, for the username as well as the password.
@@ -7642,46 +7713,9 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// RESET is not permitted inside an atomic transaction (#7705).
     #[rstest]
     #[serial_test::serial]
-    fn test_transaction_rejects_reset_upfront() {
-        block_on_all(async {
-            let mut test_basics = setup_test_basics(false, Default::default()).await;
-            let mut select = redis::cmd("SELECT");
-            select.arg(3);
-            test_basics
-                .client
-                .send_command(&mut select, None)
-                .await
-                .expect("SELECT 3 should succeed");
-            assert_eq!(test_basics.client.current_database(), 3);
-
-            let mut pipeline = redis::Pipeline::new();
-            pipeline.atomic();
-            pipeline.cmd("RESET");
-
-            let res = test_basics
-                .client
-                .send_transaction(&pipeline, None, None, true)
-                .await;
-            assert!(res.is_err(), "send_transaction must reject RESET upfront");
-            let err_str = format!("{:?}", res.err().unwrap());
-            assert!(
-                err_str.contains("RESET is not permitted in a transaction"),
-                "expected ClientError for RESET in transaction, got: {err_str}"
-            );
-            assert_eq!(
-                test_basics.client.current_database(),
-                3,
-                "a rejected transaction RESET must not change the selected database"
-            );
-        });
-    }
-
-    #[rstest]
-    #[serial_test::serial]
-    fn test_batch_select_is_recorded_before_pipeline_error_conversion() {
+    fn test_batch_select_is_recorded_before_error_conversion(#[values(false, true)] atomic: bool) {
         block_on_all(async {
             let mut test_basics = setup_test_basics(false, Default::default()).await;
             let key = format!("str-key-{}", generate_random_string(8));
@@ -7696,11 +7730,23 @@ pub(crate) mod shared_client_tests {
                 .arg(&key)
                 .arg("value");
 
-            let result = test_basics
-                .client
-                .send_pipeline(&pipeline, None, true, None, Default::default())
-                .await;
-            assert!(result.is_err(), "the LPUSH should return WRONGTYPE");
+            let result = if atomic {
+                pipeline.atomic();
+                test_basics
+                    .client
+                    .send_transaction(&pipeline, None, None, true)
+                    .await
+            } else {
+                test_basics
+                    .client
+                    .send_pipeline(&pipeline, None, true, None, Default::default())
+                    .await
+            };
+            let error = result.expect_err("LPUSH on a string must fail");
+            assert!(
+                error.to_string().contains("WRONGTYPE"),
+                "expected a WRONGTYPE error, got: {error}"
+            );
             assert_eq!(
                 test_basics.client.current_database(),
                 3,
@@ -7710,179 +7756,120 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[case::reset_then_select(&["RESET", "SELECT 3"], 3, "", "resp=2", false)]
+    #[case::select_then_reset(&["SELECT 3", "RESET"], 0, "", "resp=2", false)]
+    #[case::reset_then_rejected_select(
+        &["SELECT 3", "RESET", "SELECT 999"],
+        0, "", "resp=2", true
+    )]
+    #[case::select_then_rejected_select(
+        &["SELECT 3", "SELECT 999"],
+        3, "before-batch", "resp=3", true
+    )]
+    #[case::reset_then_hello(
+        &["RESET", "HELLO 3 SETNAME after-reset"],
+        0, "after-reset", "resp=3", false
+    )]
+    #[case::hello_then_reset(
+        &["HELLO 3 SETNAME cleared-by-reset", "RESET"],
+        0, "", "resp=2", false
+    )]
+    #[case::client_setname(
+        &["CLIENT SETNAME after-batch"],
+        0, "after-batch", "resp=3", false
+    )]
     #[serial_test::serial]
-    fn test_batch_select_is_recorded_before_transaction_error_conversion() {
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_connection_state_survives_reconnect(
+        #[case] commands: &[&str],
+        #[case] database: u32,
+        #[case] name: &str,
+        #[case] protocol: &str,
+        #[case] rejected_select: bool,
+    ) {
         block_on_all(async {
-            let mut test_basics = setup_test_basics(false, Default::default()).await;
-            let key = format!("tx-str-key-{}", generate_random_string(8));
-            let mut pipeline = redis::Pipeline::new();
-            pipeline
-                .atomic()
-                .cmd("SELECT")
-                .arg(3)
-                .cmd("SET")
-                .arg(&key)
-                .arg("hello")
-                .cmd("LPUSH")
-                .arg(&key)
-                .arg("value");
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    client_name: Some("before-batch".to_string()),
+                    protocol: ProtocolVersion::RESP3,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut test_basics.client, "7.0.0").await {
+                return;
+            }
 
+            let mut pipeline = redis::Pipeline::new();
+            for command in commands {
+                let mut args = command.split_ascii_whitespace();
+                pipeline.cmd(args.next().expect("test command name"));
+                for arg in args {
+                    pipeline.arg(arg);
+                }
+            }
             let result = test_basics
                 .client
-                .send_transaction(&pipeline, None, None, true)
-                .await;
-            assert!(result.is_err(), "the LPUSH should return WRONGTYPE");
-            assert_eq!(
-                test_basics.client.current_database(),
-                3,
-                "the successful transaction SELECT must be recorded before the later error is raised"
-            );
+                .send_pipeline(&pipeline, None, !rejected_select, None, Default::default())
+                .await
+                .expect("the batch should return its replies");
+            if rejected_select {
+                assert!(
+                    matches!(result, Value::Array(values) if matches!(values.last(), Some(Value::ServerError(_)))),
+                    "expected the final SELECT to be rejected"
+                );
+            }
+            assert_eq!(test_basics.client.current_database(), database);
+
+            let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            for expected in [
+                format!("db={database}"),
+                format!("name={name}"),
+                protocol.to_string(),
+            ] {
+                assert!(
+                    info.split_ascii_whitespace().any(|field| field == expected),
+                    "expected {expected} after reconnect, got: {info}"
+                );
+            }
         });
     }
 
     #[rstest]
     #[serial_test::serial]
-    fn test_batch_reset_and_hello_effects_follow_successful_reply_order() {
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_auth_user_survives_reconnect() {
         block_on_all(async {
             let mut test_basics = setup_test_basics(false, Default::default()).await;
-            let mut set_name = redis::cmd("CLIENT");
-            set_name.arg("SETNAME").arg("before-reset");
+            let mut set_user = redis::cmd("ACL");
+            set_user
+                .arg("SETUSER")
+                .arg("batch-user")
+                .arg("on")
+                .arg(">batch-password")
+                .arg("~*")
+                .arg("+@all");
             test_basics
                 .client
-                .send_command(&mut set_name, None)
+                .send_command(&mut set_user, None)
                 .await
-                .expect("CLIENT SETNAME should succeed");
-            let mut select_3 = redis::cmd("SELECT");
-            select_3.arg(3);
-            test_basics
-                .client
-                .send_command(&mut select_3, None)
-                .await
-                .expect("SELECT 3 should succeed");
+                .expect("create the test ACL user");
 
-            let mut reset_then_select = redis::Pipeline::new();
-            reset_then_select.cmd("RESET").cmd("SELECT").arg(3);
+            let mut pipeline = redis::Pipeline::new();
+            pipeline.cmd("AUTH").arg("batch-user").arg("batch-password");
             test_basics
                 .client
-                .send_pipeline(&reset_then_select, None, true, None, Default::default())
+                .send_pipeline(&pipeline, None, true, None, Default::default())
                 .await
-                .expect("RESET; SELECT 3 should succeed");
-            assert_eq!(test_basics.client.current_database(), 3);
-            let mut get_name = redis::cmd("CLIENT");
-            get_name.arg("GETNAME");
-            let name: Option<String> = redis::from_owned_redis_value(
-                test_basics
-                    .client
-                    .send_command(&mut get_name, None)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(name, None, "RESET must clear a prior client name");
+                .expect("batch AUTH should succeed");
 
-            let mut select_then_reset = redis::Pipeline::new();
-            select_then_reset.cmd("SELECT").arg(3).cmd("RESET");
-            test_basics
-                .client
-                .send_pipeline(&select_then_reset, None, true, None, Default::default())
-                .await
-                .expect("SELECT 3; RESET should succeed");
-            assert_eq!(test_basics.client.current_database(), 0);
-
-            let mut reset_then_invalid_select = redis::Pipeline::new();
-            reset_then_invalid_select
-                .cmd("SELECT")
-                .arg(3)
-                .cmd("RESET")
-                .cmd("SELECT")
-                .arg(999);
-            test_basics
-                .client
-                .send_pipeline(
-                    &reset_then_invalid_select,
-                    None,
-                    false,
-                    None,
-                    Default::default(),
-                )
-                .await
-                .expect("raise_on_error=false should return the per-command SELECT error");
-            assert_eq!(
-                test_basics.client.current_database(),
-                0,
-                "a failed later SELECT must not hide the successful RESET"
+            let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            assert!(
+                info.split_ascii_whitespace()
+                    .any(|field| field == "user=batch-user"),
+                "expected the authenticated user after reconnect, got: {info}"
             );
-
-            let mut select_then_invalid_select = redis::Pipeline::new();
-            select_then_invalid_select
-                .cmd("SELECT")
-                .arg(3)
-                .cmd("SELECT")
-                .arg(999);
-            test_basics
-                .client
-                .send_pipeline(
-                    &select_then_invalid_select,
-                    None,
-                    false,
-                    None,
-                    Default::default(),
-                )
-                .await
-                .expect("raise_on_error=false should return the per-command SELECT error");
-            assert_eq!(
-                test_basics.client.current_database(),
-                3,
-                "a rejected later SELECT must not hide the last successful SELECT"
-            );
-
-            let mut reset_then_hello = redis::Pipeline::new();
-            reset_then_hello
-                .cmd("RESET")
-                .cmd("HELLO")
-                .arg(3)
-                .arg("SETNAME")
-                .arg("after-reset");
-            test_basics
-                .client
-                .send_pipeline(&reset_then_hello, None, true, None, Default::default())
-                .await
-                .expect("RESET; HELLO should succeed");
-            let mut get_name = redis::cmd("CLIENT");
-            get_name.arg("GETNAME");
-            let name: Option<String> = redis::from_owned_redis_value(
-                test_basics
-                    .client
-                    .send_command(&mut get_name, None)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(name.as_deref(), Some("after-reset"));
-
-            let mut hello_then_reset = redis::Pipeline::new();
-            hello_then_reset
-                .cmd("HELLO")
-                .arg(3)
-                .arg("SETNAME")
-                .arg("cleared-by-reset")
-                .cmd("RESET");
-            test_basics
-                .client
-                .send_pipeline(&hello_then_reset, None, true, None, Default::default())
-                .await
-                .expect("HELLO; RESET should succeed");
-            let mut get_name = redis::cmd("CLIENT");
-            get_name.arg("GETNAME");
-            let name: Option<String> = redis::from_owned_redis_value(
-                test_basics
-                    .client
-                    .send_command(&mut get_name, None)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(name, None, "a later RESET must clear HELLO SETNAME state");
         });
     }
 }
