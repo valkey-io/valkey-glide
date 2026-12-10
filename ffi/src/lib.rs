@@ -3185,13 +3185,17 @@ fn create_client_internal(
         ClientType::AsyncClient { .. } => {
             // Async clients need a background worker thread to drive the reactor
             // since the calling thread is owned by the foreign language's event loop.
-            // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads
-            // (default 1). More workers can help concurrent large-response workloads.
-            let worker_threads = std::env::var("GLIDE_TOKIO_WORKER_THREADS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
+            // GLIDE_TOKIO_WORKER_THREADS sets the number of tokio worker threads. By default
+            // only the Go client (built with GLIDE_NAME=GlideGo) gets a second worker, with at
+            // least 4 CPUs. Python async is bound by its event-loop thread, where a second
+            // worker added CPU without throughput, and other wrappers on this library have not
+            // been measured, so they keep one.
+            let sharing = if matches!(option_env!("GLIDE_NAME"), Some("GlideGo")) {
+                glide_core::worker_pool::RuntimeSharing::PerClient
+            } else {
+                glide_core::worker_pool::RuntimeSharing::PerClientSingleConsumer
+            };
+            let worker_threads = glide_core::worker_pool::tokio_worker_threads(sharing);
             worker_runtime("Valkey-GLIDE thread", Some(worker_threads)).map_err(|err| {
                 let redis_error: redis::RedisError = err.into();
                 errors::error_message(&redis_error)

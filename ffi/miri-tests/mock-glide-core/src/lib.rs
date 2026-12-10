@@ -68,6 +68,20 @@ pub mod rdma {
     pub use glide_core::rdma::RdmaUnavailable;
 }
 
+/// Mock worker_pool module that stands in for glide_core::worker_pool in miri tests.
+pub mod worker_pool {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RuntimeSharing {
+        PerProcess,
+        PerClient,
+        PerClientSingleConsumer,
+    }
+
+    pub fn tokio_worker_threads(_sharing: RuntimeSharing) -> usize {
+        1
+    }
+}
+
 /// Mock iam module — minimal stubs needed by ffi/src/lib.rs for miri tests.
 pub mod iam {
     use std::sync::Arc;

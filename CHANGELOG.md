@@ -85,6 +85,7 @@
 
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
 * Core: cluster single-node fast path from the caller's task, off while server-assisted client-side caching is on ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
+* Java, Go: the Tokio runtime now defaults to 2 worker threads instead of 1, so a busy client is no longer capped at about two cores. Java (one runtime per process) uses one worker per CPU, up to 2; the Go client (one runtime per client) gets its second worker only with at least 4 CPUs. Python async and other wrappers on the FFI keep 1. `GLIDE_TOKIO_WORKER_THREADS` still overrides the default, and `0` now gives 1 worker instead of aborting the JVM ([#8054](https://github.com/valkey-io/valkey-glide/pull/8054))
 
 ## 2.6.1
 
