@@ -423,8 +423,14 @@ class TestGlideClients:
         await glide_client._stream.aclose()
 
         # Verify a ClosingError is raised
+        # Both are valid: with anyio 4.16 the reader task closes the client first.
         with pytest.raises(
-            ClosingError, match="The communication layer was unexpectedly closed"
+            ClosingError,
+            match=(
+                r"The communication layer was unexpectedly closed\."
+                r"|Unable to execute requests; the client is closed\. "
+                r"Please create a new client\."
+            ),
         ):
             await glide_client.get("test_key")
 
