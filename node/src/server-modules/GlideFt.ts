@@ -1055,8 +1055,8 @@ export class GlideFt {
      * Adds an alias for an index. The new alias name can be used anywhere that an index name is required.
      *
      * @param client - The client to execute the command.
-     * @param indexName - The alias to be added to the index.
-     * @param alias - The index name for which the alias has to be added.
+     * @param indexName - The index name for which the alias has to be added.
+     * @param alias - The alias to be added to the index.
      * @returns `"OK"`
      *
      * @example
