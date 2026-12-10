@@ -4,9 +4,8 @@ package glideft
 
 import (
 	"context"
-	"strings"
+	"errors"
 
-	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
 
@@ -24,9 +23,10 @@ const ftHybridCommand = "FT.HYBRID"
 //	indexName - The name of the index to query.
 //	searchArm - The text/tag/numeric query arm. See [options.FtHybridSearchArm].
 //	vsimArm   - The vector similarity search arm. See [options.FtHybridVsimArm].
-//	opts      - Optional arguments for the FT.HYBRID command, covering COMBINE, LOAD,
-//	            FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, LOCALONLY, TIMEOUT, PARAMS
-//	            and DIALECT. Pass nil to use defaults.
+//	opts      - Arguments for the FT.HYBRID command, covering COMBINE, LOAD,
+//	            FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, TIMEOUT and PARAMS.
+//	            Required: opts.Params must hold the query vector under the key that
+//	            vsimArm.VectorParam names, without the leading "$" (Key "q" for VectorParam "$q").
 //
 // Return value:
 //
@@ -119,25 +119,17 @@ func buildHybridArgs(
 	args := []string{ftHybridCommand, indexName}
 	args = append(args, searchArm.ToArgs()...)
 
-	generatedParamName := ""
-	generatedParamValue := ""
-	if vsimArm.IsParamReference() {
-		vsimArgs, err := vsimArm.ToArgs("")
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, vsimArgs...)
-	} else {
-		generatedParamName = "$" + strings.ReplaceAll(uuid.New().String(), "-", "")
-		generatedParamValue = string(vsimArm.Vector)
-		vsimArgs, err := vsimArm.ToArgs(generatedParamName)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, vsimArgs...)
+	vsimArgs, err := vsimArm.ToArgs()
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, vsimArgs...)
+
+	if opts == nil {
+		return nil, errors.New("opts is required: opts.Params must hold the query vector")
 	}
 
-	if opts != nil && opts.Combine != nil {
+	if opts.Combine != nil {
 		combineArgs, err := opts.Combine.ToArgs()
 		if err != nil {
 			return nil, err
@@ -145,15 +137,7 @@ func buildHybridArgs(
 		args = append(args, combineArgs...)
 	}
 
-	tailOpts := opts
-	if tailOpts == nil {
-		tailOpts = &options.FtHybridOptions{}
-	}
-	generatedKeyWithoutDollar := ""
-	if generatedParamName != "" {
-		generatedKeyWithoutDollar = generatedParamName[1:]
-	}
-	tailArgs, err := tailOpts.ToArgs(generatedKeyWithoutDollar, generatedParamValue)
+	tailArgs, err := opts.ToArgs()
 	if err != nil {
 		return nil, err
 	}

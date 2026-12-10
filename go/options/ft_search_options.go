@@ -96,7 +96,11 @@ type FtSearchOptions struct {
 	// at all. Serialized as LIMIT 0 0 -- a bare COUNT token is not a real FT.SEARCH keyword;
 	// valkey-search's parser rejects it outright. Mutually exclusive with Limit.
 	Count bool
+	// TODO #8014: Remove Dialect.
+
 	// Dialect sets the query dialect version. The only supported dialect is 2.
+	//
+	// Deprecated: Dialect is deprecated.
 	Dialect *int
 	// Verbatim disables stemming on text terms in the query.
 	Verbatim bool
@@ -126,11 +130,6 @@ type FtSearchOptions struct {
 	// Once SortBy is also set, documents are sorted by SortBy/SortKey instead, same as without
 	// WithScores.
 	WithScores bool
-	// Scorer is the scoring function used to rank results (valkey-search 1.3.0). "BM25STD" is
-	// the only value currently registered and selectable; any other value is rejected by the
-	// server. Has no visible effect unless combined with WithScores (or inspected indirectly via
-	// SortBy).
-	Scorer string
 }
 
 // ToArgs returns the command arguments for FtSearchOptions.
@@ -204,9 +203,6 @@ func (o *FtSearchOptions) ToArgs() ([]string, error) {
 	}
 	if o.WithScores {
 		args = append(args, "WITHSCORES")
-	}
-	if o.Scorer != "" {
-		args = append(args, "SCORER", o.Scorer)
 	}
 	if o.Dialect != nil {
 		args = append(args, "DIALECT", strconv.Itoa(*o.Dialect))

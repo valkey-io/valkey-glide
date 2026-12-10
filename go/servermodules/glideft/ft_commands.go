@@ -10,18 +10,24 @@ import (
 )
 
 const (
-	ftCreateCommand      = "FT.CREATE"
-	ftDropIndexCommand   = "FT.DROPINDEX"
-	ftListCommand        = "FT._LIST"
-	ftSearchCommand      = "FT.SEARCH"
-	ftAggregateCommand   = "FT.AGGREGATE"
-	ftInfoCommand        = "FT.INFO"
-	ftExplainCommand     = "FT.EXPLAIN"
-	ftExplainCLICommand  = "FT.EXPLAINCLI"
-	ftAliasAddCommand    = "FT.ALIASADD"
-	ftAliasDelCommand    = "FT.ALIASDEL"
+	ftCreateCommand    = "FT.CREATE"
+	ftDropIndexCommand = "FT.DROPINDEX"
+	ftListCommand      = "FT._LIST"
+	ftSearchCommand    = "FT.SEARCH"
+	ftAggregateCommand = "FT.AGGREGATE"
+	ftInfoCommand      = "FT.INFO"
+	// TODO #8014: Remove ftExplainCommand.
+	ftExplainCommand = "FT.EXPLAIN"
+	// TODO #8014: Remove ftExplainCLICommand.
+	ftExplainCLICommand = "FT.EXPLAINCLI"
+	// TODO #8014: Remove ftAliasAddCommand.
+	ftAliasAddCommand = "FT.ALIASADD"
+	// TODO #8014: Remove ftAliasDelCommand.
+	ftAliasDelCommand = "FT.ALIASDEL"
+	// TODO #8014: Remove ftAliasUpdateCommand.
 	ftAliasUpdateCommand = "FT.ALIASUPDATE"
-	ftAliasListCommand   = "FT._ALIASLIST"
+	// TODO #8014: Remove ftAliasListCommand.
+	ftAliasListCommand = "FT._ALIASLIST"
 )
 
 // standaloneClient is the interface for standalone client FT operations.

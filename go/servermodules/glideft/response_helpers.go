@@ -47,6 +47,7 @@ func toStringSliceResult(result any, err error) ([]string, error) {
 	return strs, nil
 }
 
+// TODO #8014: Remove toStringMapResult.
 func toStringMapResult(result any, err error) (map[string]string, error) {
 	if err != nil {
 		return nil, err
