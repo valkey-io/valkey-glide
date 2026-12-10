@@ -257,8 +257,8 @@ matrix_test!(zrevrange_withscores, c, {
     assert_eq!(r, vec![("a".to_string(), 1.0)]);
 });
 
-// The `*_withscores` methods send `ZRANGE ... WITHSCORES`, which glide-core returns as an ordered
-// member/score map on both RESP2 and RESP3.
+// glide-core returns each `*_withscores` reply as an ordered member/score map on both RESP2 and
+// RESP3.
 matrix_test!(withscores_generic_reply_is_map, c, {
     let k = common::key("z");
     let _: usize = c
