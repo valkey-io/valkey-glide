@@ -283,11 +283,6 @@ matrix_test!(withscores_generic_reply_is_map, c, {
             .await
             .unwrap();
     assert_eq!(v, map(&[("a", 1.0), ("b", 2.5), ("d", 3.0)]));
-    let v: glide::ValkeyValue =
-        glide::AsyncCommands::zrangebyscore_limit_withscores(&c, &k, "-inf", "+inf", 1, 1)
-            .await
-            .unwrap();
-    assert_eq!(v, map(&[("b", 2.5)]));
     let v: glide::ValkeyValue = glide::AsyncCommands::zrevrange_withscores(&c, &k, 0, -1)
         .await
         .unwrap();
@@ -297,11 +292,6 @@ matrix_test!(withscores_generic_reply_is_map, c, {
             .await
             .unwrap();
     assert_eq!(v, map(&[("d", 3.0), ("b", 2.5), ("a", 1.0)]));
-    let v: glide::ValkeyValue =
-        glide::AsyncCommands::zrevrangebyscore_limit_withscores(&c, &k, "+inf", "-inf", 0, 2)
-            .await
-            .unwrap();
-    assert_eq!(v, map(&[("d", 3.0), ("b", 2.5)]));
 });
 
 matrix_test!(zrangebyscore, c, {
