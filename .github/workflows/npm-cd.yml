@@ -205,7 +205,7 @@ jobs:
 
             # You might ask why we don't use the common action for installing Rust, the reason is many targets to install, and caching will be more efficient
             - name: Install Rust with the required target
-              uses: dtolnay/rust-toolchain@stable
+              uses: dtolnay/rust-toolchain@1.97.0
               with:
                   targets: ${{ matrix.TARGET }}
 
