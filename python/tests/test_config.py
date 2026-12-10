@@ -168,14 +168,27 @@ def test_async_pool_connection_request_lib_name(lib_name, client_info_tag, expec
     fake = _fake_ffi_instance()
     # The async pool reads the module-level _ASYNC_FFI, sets up the shared pipe
     # (module globals + native lib), and casts a buffer. Stub all of that so only
-    # the connection-request-building code runs.
+    # the connection-request-building code runs. The pool still opens a real
+    # os.pipe() into the module globals; isolate and close it so later real
+    # clients in this process still call the native init_async_pipe.
     with (
         mock.patch.object(async_pool, "_ASYNC_FFI", fake),
         mock.patch.object(async_glide_client, "_detect_fork_and_reset", lambda: None),
+        mock.patch.object(async_glide_client, "_async_pipe_read_fd", -1),
+        mock.patch.object(async_glide_client, "_async_pipe_write_fd", -1),
+        mock.patch.object(async_glide_client, "_async_pipe_init_pid", -1),
     ):
-        pool = async_pool.AsyncClientPool(
-            config, async_pool.PoolConfig(max_size=1, min_idle=0)
-        )
+        try:
+            pool = async_pool.AsyncClientPool(
+                config, async_pool.PoolConfig(max_size=1, min_idle=0)
+            )
+        finally:
+            for fd in (
+                async_glide_client._async_pipe_read_fd,
+                async_glide_client._async_pipe_write_fd,
+            ):
+                if fd >= 0:
+                    os.close(fd)
 
     assert _pool_conn_req_lib_name(pool._conn_req_bytes) == expected.format(
         default="GlidePy"
