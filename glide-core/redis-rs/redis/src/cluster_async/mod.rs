@@ -757,8 +757,7 @@ impl<C: Connect + Clone + Send + 'static> Connections<C> {
                 kill();
             }
         }
-        // Not `clear_refresh_state()`, which logs: the caller may hold the pool's lock.
-        self.refresh_conn_state.refresh_address_in_progress.clear();
+        self.refresh_conn_state.clear_refresh_state();
         for node in self.connection_map().iter() {
             kill_node(&node);
         }

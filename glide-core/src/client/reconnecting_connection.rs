@@ -13,9 +13,9 @@ use redis::{
     RedisResult, RetryStrategy,
 };
 use std::fmt;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -156,23 +156,20 @@ struct InnerReconnectingConnection {
     /// [`ReconnectingConnection::get_shared_connection`] skip the
     /// `ManualResetEvent` wait, the `state` mutex and the `GlideConnection` clone
     /// on every command.
-    live: ArcSwapOption<LiveConnection>,
+    live: ArcSwapOption<GlideConnection>,
+    /// Connections a reconnect took out of `live`. A send waiting on one holds its
+    /// `Arc`, so it stays open until the reply; `kill` closes any still alive.
+    /// Locked only while holding `state`.
+    replaced: Mutex<Vec<Weak<GlideConnection>>>,
     backend: ConnectionBackend,
-}
-
-/// What `live` holds: the connection and the generation it was installed under.
-pub(super) struct LiveConnection {
-    pub(super) connection: GlideConnection,
-    pub(super) generation: u64,
 }
 
 impl InnerReconnectingConnection {
     fn new(state: ConnectionState, backend: ConnectionBackend) -> Self {
         let live = match &state {
-            ConnectionState::Connected(connection) => ArcSwapOption::from_pointee(LiveConnection {
-                connection: connection.clone(),
-                generation: 0,
-            }),
+            ConnectionState::Connected(connection) => {
+                ArcSwapOption::from_pointee(connection.clone())
+            }
             ConnectionState::Reconnecting | ConnectionState::InitializedDisconnected => {
                 ArcSwapOption::empty()
             }
@@ -180,6 +177,7 @@ impl InnerReconnectingConnection {
         Self {
             state: Mutex::new(state),
             live,
+            replaced: Mutex::new(Vec::new()),
             backend,
         }
     }
@@ -510,6 +508,11 @@ impl ReconnectingConnection {
             if let ConnectionState::Connected(connection) = &*guard {
                 connection.kill();
             }
+            for old in self.inner.replaced.lock().unwrap().drain(..) {
+                if let Some(old) = old.upgrade() {
+                    old.kill();
+                }
+            }
         }
         self.inner.backend.kill_notify.notify_waiters();
         // Wake sends waiting for a reconnect that will not happen, so they fail.
@@ -526,7 +529,7 @@ impl ReconnectingConnection {
     }
 
     /// The live connection, or `None` while (re)connecting or after `kill`.
-    pub(super) fn try_get_live(&self) -> Option<Arc<LiveConnection>> {
+    pub(super) fn try_get_live(&self) -> Option<Arc<GlideConnection>> {
         self.inner.live.load_full()
     }
 
@@ -534,7 +537,7 @@ impl ReconnectingConnection {
     /// cloning the `GlideConnection` or taking the `state` mutex. While
     /// (re)connecting it waits for the connection-available signal, the same
     /// wait as [`Self::get_connection`].
-    pub(super) async fn get_shared_connection(&self) -> Result<Arc<LiveConnection>, RedisError> {
+    pub(super) async fn get_shared_connection(&self) -> Result<Arc<GlideConnection>, RedisError> {
         loop {
             if let Some(live) = self.try_get_live() {
                 return Ok(live);
@@ -571,18 +574,20 @@ impl ReconnectingConnection {
         self.start_reconnect(reason, None);
     }
 
-    /// [`Self::reconnect`], unless the connection of `generation` (see
-    /// [`LiveConnection`]) was already replaced.
-    pub(super) fn reconnect_if_current(&self, reason: ReconnectReason, generation: u64) {
-        self.start_reconnect(reason, Some(generation));
+    /// [`Self::reconnect`], unless `failed` (the `Arc` the caller sent on) was already replaced.
+    pub(super) fn reconnect_if_current(
+        &self,
+        reason: ReconnectReason,
+        failed: &Arc<GlideConnection>,
+    ) {
+        self.start_reconnect(reason, Some(failed));
     }
 
-    fn start_reconnect(&self, reason: ReconnectReason, failed_generation: Option<u64>) {
+    fn start_reconnect(&self, reason: ReconnectReason, failed: Option<&Arc<GlideConnection>>) {
         // Before the telemetry decrement: `mark_as_dropped` already made it.
         if self.is_dropped() {
             return;
         }
-        let next_generation;
         {
             let mut guard = self.inner.state.lock().unwrap();
             if matches!(*guard, ConnectionState::Reconnecting) {
@@ -590,22 +595,28 @@ impl ReconnectingConnection {
                 // exit early - if reconnection already started or failed, there's nothing else to do.
                 return;
             }
-            let current_generation = self.inner.live.load().as_ref().map(|l| l.generation);
             // A failure on a replaced connection says nothing about its replacement.
-            if failed_generation.is_some_and(|failed| current_generation != Some(failed)) {
+            // The caller holds `failed`, so its address can't be reused meanwhile.
+            if let Some(failed) = failed
+                && !self
+                    .inner
+                    .live
+                    .load()
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(live, failed))
+            {
                 log_trace("reconnect", "connection already replaced");
                 return;
             }
-            next_generation = current_generation.map_or(0, |g| g + 1);
             self.inner.backend.connection_available_signal.reset();
             // Clear the lock-free mirror in the same critical section as the state.
-            self.inner.live.store(None);
-            // Dropping it isn't enough: the driver keeps the socket open under a blocked command.
-            if let ConnectionState::Connected(old) =
-                std::mem::replace(&mut *guard, ConnectionState::Reconnecting)
-            {
-                old.kill();
+            // Not killed: the old connection may still be alive, so its sends finish.
+            if let Some(old) = self.inner.live.swap(None) {
+                let mut replaced = self.inner.replaced.lock().unwrap();
+                replaced.retain(|old| old.strong_count() > 0);
+                replaced.push(Arc::downgrade(&old));
             }
+            *guard = ConnectionState::Reconnecting;
         };
         log_debug("reconnect", "starting");
 
@@ -709,10 +720,7 @@ impl ReconnectingConnection {
                                 conn.backend.connection_available_signal.set();
                                 // Publish to the lock-free mirror in the same critical
                                 // section as the state.
-                                conn.live.store(Some(Arc::new(LiveConnection {
-                                    connection: connection.clone(),
-                                    generation: next_generation,
-                                })));
+                                conn.live.store(Some(Arc::new(connection.clone())));
                                 *guard = ConnectionState::Connected(connection);
                             }
 

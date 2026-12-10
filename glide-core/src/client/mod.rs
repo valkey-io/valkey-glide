@@ -7845,9 +7845,9 @@ mod tests {
     /// A send that failed on a connection the client already replaced reports a
     /// reconnect that must leave the replacement alone. Needs the internal API: a
     /// late report can't be ordered after the replacement from outside. A-B:
-    /// without the generation check, the stale report kills the held `BLPOP`.
+    /// without the `Arc::ptr_eq` check, the stale report replaces it.
     #[tokio::test]
-    async fn stale_reconnect_does_not_kill_replacement() {
+    async fn stale_reconnect_keeps_replacement() {
         use super::reconnecting_connection::{ReconnectReason, ReconnectingConnection};
         use redis::aio::ConnectionLike;
         use tokio::sync::Notify;
@@ -7889,8 +7889,8 @@ mod tests {
             panic!("connects");
         };
 
-        let replaced = connection.try_get_live().expect("connected").generation;
-        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, replaced);
+        let replaced = connection.try_get_live().expect("connected");
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &replaced);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let replacement = loop {
             if let Some(live) = connection.try_get_live() {
@@ -7902,12 +7902,11 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        assert_ne!(replacement.generation, replaced);
+        assert!(!Arc::ptr_eq(&replacement, &replaced));
 
         let in_flight = replacement.clone();
         let blpop = tokio::spawn(async move {
             in_flight
-                .connection
                 .send_packed_command(redis::cmd("BLPOP").arg("key").arg(0))
                 .await
         });
@@ -7915,17 +7914,18 @@ mod tests {
             .await
             .expect("the server receives the BLPOP");
 
-        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, replaced);
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &replaced);
         release.notify_one();
         let reply = tokio::time::timeout(Duration::from_secs(10), blpop)
             .await
             .expect("the BLPOP returns")
             .expect("the BLPOP task does not panic");
         assert_eq!(reply, Ok(redis::Value::Okay));
-        assert!(!replacement.connection.is_closed());
-        assert_eq!(
-            connection.try_get_live().map(|live| live.generation),
-            Some(replacement.generation),
+        assert!(!replacement.is_closed());
+        assert!(
+            connection
+                .try_get_live()
+                .is_some_and(|live| Arc::ptr_eq(&live, &replacement)),
             "the replacement is still installed"
         );
     }

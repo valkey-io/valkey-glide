@@ -377,14 +377,15 @@ mod standalone_client_tests {
         });
     }
 
-    /// A reconnect closes the connection it replaces, so a command blocked on that
-    /// socket doesn't outlive it. The proxy stops forwarding the first connection's
-    /// requests, which fills its send channel until a send fails and reconnects with
-    /// the socket still open. A-B: without the kill in `reconnect`, the `BLPOP` stays.
+    /// A reconnect leaves the connection it replaces open, so requests in flight on
+    /// it finish, and `kill` still closes it. The proxy stops forwarding the first
+    /// connection's requests, which fills its send channel until a send fails and
+    /// reconnects with the socket still open. A-B: with a kill in `reconnect`, the
+    /// first `BLPOP` fails; without `kill` closing replaced connections, the second stays.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_reconnect_closes_outgoing_socket() {
+    fn test_reconnect_lets_outgoing_requests_finish() {
         block_on_all(async move {
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             let server_addr = match server.get_client_addr() {
@@ -399,6 +400,8 @@ mod standalone_client_tests {
             let proxy_port = listener.local_addr().unwrap().port();
             let (stall_tx, stall_rx) = tokio::sync::watch::channel(false);
             let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+            let forwarded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let proxy_forwarded = forwarded.clone();
             let proxy = tokio::spawn(async move {
                 for n in 0..u32::MAX {
                     let (mut inbound, _) = listener.accept().await.unwrap();
@@ -406,6 +409,7 @@ mod standalone_client_tests {
                         .await
                         .unwrap();
                     let mut stall_rx = stall_rx.clone();
+                    let forwarded = proxy_forwarded.clone();
                     accepted_tx.send(()).unwrap();
                     tokio::spawn(async move {
                         if n > 0 {
@@ -432,6 +436,7 @@ mod standalone_client_tests {
                                     if out_write.write_all(&buf[..read]).await.is_err() {
                                         break;
                                     }
+                                    forwarded.fetch_add(read, std::sync::atomic::Ordering::SeqCst);
                                 }
                             }
                         }
@@ -467,12 +472,15 @@ mod standalone_client_tests {
             .unwrap();
             let blpop_count = |list: &str| list.lines().filter(|l| l.contains("cmd=blpop")).count();
 
-            let mut blocked_client = client.clone();
-            let blocked = tokio::spawn(async move {
-                let mut blpop = redis::Cmd::new();
-                blpop.arg("BLPOP").arg("reconnect_outgoing_key").arg(0);
-                blocked_client.send_command(&blpop).await
-            });
+            let blpop = |key: &'static str| {
+                let mut client = client.clone();
+                tokio::spawn(async move {
+                    let mut blpop = redis::Cmd::new();
+                    blpop.arg("BLPOP").arg(key).arg(0);
+                    client.send_command(&blpop).await
+                })
+            };
+            let first = blpop("reconnect_outgoing_a");
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let list: String = redis::cmd("CLIENT")
@@ -488,6 +496,18 @@ mod standalone_client_tests {
                     "the BLPOP never blocked: {list}"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // The server runs it once the first is served, so CLIENT LIST can't show it
+            // yet; wait for the proxy to forward it instead.
+            let before = forwarded.load(std::sync::atomic::Ordering::SeqCst);
+            let second = blpop("reconnect_outgoing_b");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while forwarded.load(std::sync::atomic::Ordering::SeqCst) == before {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the second BLPOP never reached the server"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
 
             // Fill the socket and the send channel until a send fails and reconnects.
@@ -505,9 +525,27 @@ mod standalone_client_tests {
                 .await
                 .expect("the client reconnects")
                 .expect("the reconnect's dial");
-            // Let the old socket drain, so only a close can end the BLPOP.
             stall_tx.send(false).unwrap();
 
+            let _: i64 = redis::cmd("LPUSH")
+                .arg("reconnect_outgoing_a")
+                .arg("job")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+                .await
+                .expect("the first BLPOP returns")
+                .expect("the first BLPOP task does not panic");
+            assert_eq!(
+                reply,
+                Ok(Value::Array(vec![
+                    Value::BulkString(b"reconnect_outgoing_a".to_vec().into()),
+                    Value::BulkString(b"job".to_vec().into()),
+                ]))
+            );
+
+            client.kill();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let list: String = redis::cmd("CLIENT")
@@ -520,11 +558,15 @@ mod standalone_client_tests {
                 }
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "the replaced connection still blocks on BLPOP: {list}"
+                    "the killed client's replaced connection still blocks on BLPOP: {list}"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            blocked.abort();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+                .await
+                .expect("the second BLPOP returns")
+                .expect("the second BLPOP task does not panic");
+            assert!(reply.is_err(), "the killed BLPOP returned {reply:?}");
             for sender in senders {
                 sender.abort();
             }
