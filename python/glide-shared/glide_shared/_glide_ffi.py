@@ -127,6 +127,18 @@ class _GlideFFI:
                 uint64_t span_ptr
             );
 
+            CommandResult* command_with_partial_results(
+                const void* client_adapter_ptr,
+                uintptr_t request_id,
+                int command_type,
+                unsigned long arg_count,
+                const size_t *args,
+                const unsigned long* args_len,
+                const unsigned char* route_bytes,
+                size_t route_bytes_len,
+                uint64_t span_ptr
+            );
+
             CommandResult* command_with_buffer(
                 const void* client_adapter_ptr,
                 uintptr_t request_id,
@@ -310,6 +322,7 @@ class _GlideFFI:
                 const uint8_t** args;
                 size_t arg_count;
                 const size_t* args_len;
+                const RouteInfo* route_info;
             } CmdInfo;
 
             typedef struct {
@@ -471,6 +484,12 @@ class _GlideFFI:
                 size_t length
             );
 
+            RdmaRegistration* register_rdma_cuda_region(
+                const void* client_adapter_ptr,
+                uint8_t* memory,
+                size_t length
+            );
+
             RdmaResult* rdma_get(
                 const void* client_adapter_ptr,
                 const uint8_t* key,
@@ -522,10 +541,10 @@ class _GlideFFI:
             );
             int64_t glide_pool_try_acquire(uint64_t pool_id);
             int64_t glide_pool_acquire_blocking(uint64_t pool_id, uint64_t timeout_ms);
-            int32_t glide_pool_release(uint64_t pool_id, uint64_t client_id);
+            int32_t glide_pool_release(uint64_t pool_id, uint64_t lease_id);
             int32_t glide_pool_destroy(uint64_t pool_id);
-            size_t glide_pool_get_client_ptr(uint64_t client_id);
-            int32_t glide_pool_set_pipe_client_id(uint64_t client_id, uint64_t pipe_client_id);
+            size_t glide_pool_lease_client(uint64_t pool_id, uint64_t lease_id, uint64_t *client_id_out);
+            void glide_pool_release_client_ref(size_t adapter_ptr);
             typedef enum {
                 Read = 0,
                 UnknownPool = 1
@@ -562,12 +581,6 @@ class _GlideFFI:
                 uint64_t scope_id,
                 const uint8_t* command_ptr,
                 size_t command_len
-            );
-            void glide_scope_prewarm(
-                uint64_t client_id,
-                const uint8_t* connection_request_ptr,
-                size_t connection_request_len,
-                uint32_t min_idle
             );
             """)
 

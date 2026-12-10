@@ -22,6 +22,11 @@ type SingleNodeRoute interface {
 	dummySingleNodeRoute()
 }
 
+type MultiNodeRoute interface {
+	IsMultiNode() bool
+	dummyMultiNodeRoute()
+}
+
 type (
 	SimpleNodeRoute       int
 	SimpleSingleNodeRoute SimpleNodeRoute
@@ -44,6 +49,7 @@ func (route SimpleNodeRoute) IsMultiNode() bool { return route != SimpleNodeRout
 func (route SimpleSingleNodeRoute) IsMultiNode() bool     { return false }
 func (route SimpleMultiNodeRoute) IsMultiNode() bool      { return true }
 func (route SimpleSingleNodeRoute) dummySingleNodeRoute() {}
+func (route SimpleMultiNodeRoute) dummyMultiNodeRoute()   {}
 
 func (snr SimpleSingleNodeRoute) ToPtr() *Route {
 	a := Route(snr)

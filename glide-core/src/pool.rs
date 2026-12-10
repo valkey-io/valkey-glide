@@ -34,10 +34,11 @@
 
 use crate::client::AuthGeneration;
 use crate::client::Client as GlideClient;
+use crate::fork_slot::ForkSlot;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::Notify;
@@ -161,6 +162,11 @@ pub struct ClientPool {
     pub release_notify: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     /// Only `discard_client` pushes here; bindings read it via `drain_discarded_ids`.
     discarded_ids: Vec<u64>,
+    /// Current borrow of each in-use client: lease_id → client_id, and back.
+    /// Each acquire gets a fresh lease id, so a handle that outlived its borrow
+    /// names no lease and cannot release or reach the client's next borrow.
+    leases: HashMap<u64, u64>,
+    client_leases: HashMap<u64, u64>,
 }
 
 /// Whether the serialized `ConnectionRequest` asks for RDMA. Bytes that do not
@@ -205,6 +211,8 @@ impl ClientPool {
             state: PoolState::Running,
             release_notify: Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
             discarded_ids: Vec::new(),
+            leases: HashMap::new(),
+            client_leases: HashMap::new(),
         })
     }
 
@@ -228,12 +236,13 @@ impl ClientPool {
         while let Some(mut entry) = self.idle.pop_back() {
             let idle_duration = Instant::now().duration_since(entry.last_idle_at);
             if idle_duration > self.config.idle_timeout {
-                self.discard_client(entry.client_id);
+                let client_id = entry.client_id;
+                self.discard_entry(entry);
                 glide_logger::log_debug(
                     "pool",
                     format!(
                         "Evicted idle client {} (idle {:?}, threshold {:?})",
-                        entry.client_id, idle_duration, self.config.idle_timeout
+                        client_id, idle_duration, self.config.idle_timeout
                     ),
                 );
                 continue;
@@ -242,10 +251,36 @@ impl ClientPool {
             entry.state = ClientState::InUse;
             entry.borrowed_at = Some(Instant::now());
             self.in_use.insert(client_id, entry);
+            let lease_id = self.next_id();
+            self.leases.insert(lease_id, client_id);
+            self.client_leases.insert(client_id, lease_id);
             return client_id as i64;
         }
 
         -3
+    }
+
+    /// [`try_acquire`](Self::try_acquire), returning the borrow's lease id
+    /// instead of the client id. Bindings hand the lease id to callers.
+    pub fn try_acquire_lease(&mut self) -> i64 {
+        let client_id = self.try_acquire();
+        if client_id < 0 {
+            return client_id;
+        }
+        self.client_leases[&(client_id as u64)] as i64
+    }
+
+    /// The client a current lease borrows, or `None` once the borrow ended.
+    pub fn client_for_lease(&self, lease_id: u64) -> Option<u64> {
+        self.leases.get(&lease_id).copied()
+    }
+
+    fn remove_in_use(&mut self, client_id: u64) -> Option<PooledClient> {
+        let entry = self.in_use.remove(&client_id)?;
+        if let Some(lease_id) = self.client_leases.remove(&client_id) {
+            self.leases.remove(&lease_id);
+        }
+        Some(entry)
     }
 
     /// Whether background creation should be triggered (room below max_size).
@@ -323,15 +358,22 @@ impl ClientPool {
     /// The caller is responsible for:
     /// 1. Calling `client.reset_connection_state(configured_db)` on the entry
     /// 2. Calling `return_to_idle(entry)` to put it back in the idle pool
-    ///    Or on failure, calling `discard_client(client_id)` to remove it for good.
+    ///    Or on failure, calling `discard_entry(entry)` to remove it for good.
     pub fn take_for_release(&mut self, client_id: u64) -> Option<PooledClient> {
-        self.in_use.remove(&client_id)
+        self.remove_in_use(client_id)
+    }
+
+    /// [`take_for_release`](Self::take_for_release) by lease. `None` for a
+    /// lease that already ended, so a repeated release is a no-op.
+    pub fn take_lease_for_release(&mut self, lease_id: u64) -> Option<PooledClient> {
+        let client_id = self.client_for_lease(lease_id)?;
+        self.remove_in_use(client_id)
     }
 
     /// Return a client to the idle pool after successful state reset.
     pub fn return_to_idle(&mut self, mut entry: PooledClient) {
         if self.state != PoolState::Running {
-            self.discard_client(entry.client_id);
+            self.discard_entry(entry);
             return;
         }
         entry.state = ClientState::Idle;
@@ -355,6 +397,14 @@ impl ClientPool {
         unregister_blocking_flag(client_id);
         let (_, condvar) = &*self.release_notify;
         condvar.notify_one();
+    }
+
+    /// [`discard_client`](Self::discard_client) for a client the pool still
+    /// holds: also fails every clone of it, so a borrower's handle cannot keep
+    /// using a connection the pool no longer counts.
+    pub fn discard_entry(&mut self, entry: PooledClient) {
+        entry.client.mark_pool_discarded();
+        self.discard_client(entry.client_id);
     }
 
     /// Give back a slot reserved by a binding that never became a client.
@@ -398,8 +448,13 @@ impl ClientPool {
             destroy_client_scope_pool(client_id);
         }
 
+        for entry in pool.idle.iter().chain(pool.in_use.values()) {
+            entry.client.mark_pool_discarded();
+        }
         pool.idle.clear();
         pool.in_use.clear();
+        pool.leases.clear();
+        pool.client_leases.clear();
         pool.total_count = 0;
         drop(pool);
 
@@ -467,60 +522,110 @@ pub fn pool_counts(pool_id: u64) -> Option<PoolCounts> {
 ///
 /// Call this from a spawned task. The pool_arc should already be cloned for the task.
 pub async fn release_client_async(pool_arc: Arc<PoolMutex>, client_id: u64) {
-    let (mut entry, configured_db, timeout_duration) = {
+    if let Some(release) = release_taken(pool_arc, move |pool| pool.take_for_release(client_id)) {
+        release.await;
+    }
+}
+
+/// Release by lease. Ends the lease before returning, so a later lookup or
+/// release of it finds nothing; the reset runs in the returned future.
+/// `None` for a lease whose borrow already ended.
+pub fn release_lease(
+    pool_arc: Arc<PoolMutex>,
+    lease_id: u64,
+) -> Option<impl Future<Output = ()> + Send + 'static> {
+    release_taken(pool_arc, move |pool| pool.take_lease_for_release(lease_id))
+}
+
+/// Discards a taken client unless disarmed, so a release dropped before it
+/// records its outcome loses neither the slot nor the id.
+struct LeakGuard {
+    pool: Option<Arc<PoolMutex>>,
+    client_id: u64,
+    client: GlideClient,
+}
+
+impl Drop for LeakGuard {
+    fn drop(&mut self) {
+        if let Some(pool_arc) = self.pool.take() {
+            self.client.mark_pool_discarded();
+            pool_arc.lock().discard_client(self.client_id);
+        }
+    }
+}
+
+fn release_taken(
+    pool_arc: Arc<PoolMutex>,
+    take: impl FnOnce(&mut ClientPool) -> Option<PooledClient>,
+) -> Option<impl Future<Output = ()> + Send + 'static> {
+    let (entry, configured_db, timeout_duration) = {
         let mut pool = pool_arc.lock();
         let configured_db = pool.config.configured_database_id;
         let timeout = pool.config.request_timeout * 2;
-        match pool.take_for_release(client_id) {
-            Some(e) => (e, configured_db, timeout),
-            None => return,
-        }
+        (take(&mut pool)?, configured_db, timeout)
     };
 
     // Remove client→pool mapping so refresh_activity_by_client no-ops from here on.
-    unregister_pool_client(client_id);
+    unregister_pool_client(entry.client_id);
 
-    // If this task is cancelled after take_for_release but before the outcome is
-    // recorded, the guard discards the client so neither the slot nor the id is
-    // lost.
-    let pool_for_guard = pool_arc.clone();
-    let guard_client_id = entry.client_id;
-    struct LeakGuard {
-        pool: Option<Arc<PoolMutex>>,
-        client_id: u64,
-    }
-    impl Drop for LeakGuard {
-        fn drop(&mut self) {
-            if let Some(pool_arc) = self.pool.take() {
-                pool_arc.lock().discard_client(self.client_id);
-            }
-        }
-    }
-    let mut guard = LeakGuard {
-        pool: Some(pool_for_guard),
-        client_id: guard_client_id,
+    let guard = LeakGuard {
+        pool: Some(pool_arc.clone()),
+        client_id: entry.client_id,
+        client: entry.client.clone(),
+    };
+    Some(finish_release(
+        pool_arc,
+        entry,
+        configured_db,
+        timeout_duration,
+        guard,
+    ))
+}
+
+async fn finish_release(
+    pool_arc: Arc<PoolMutex>,
+    mut entry: PooledClient,
+    configured_db: u32,
+    timeout_duration: Duration,
+    mut guard: LeakGuard,
+) {
+    // A blocking command still in flight (the caller gave up waiting) holds the
+    // node's connection, so the next borrower's commands there would queue behind
+    // it; nothing a reset sends can cancel it. Like the scope pool's
+    // `blocking_in_flight`, discard instead of resetting.
+    let reset_result = if entry.is_blocking.load(Ordering::Acquire) > 0 {
+        Ok(Err(redis::RedisError::from((
+            redis::ErrorKind::ClientError,
+            "Pooled client released with a blocking command in flight",
+        ))))
+    } else {
+        // Undo the borrow's state (see `reset_connection_state`); failure discards.
+        tokio::time::timeout(
+            timeout_duration,
+            entry.client.reset_connection_state(configured_db),
+        )
+        .await
     };
 
-    // Undo the borrow's state (see `reset_connection_state`); failure discards.
-    let reset_result = tokio::time::timeout(
-        timeout_duration,
-        entry.client.reset_connection_state(configured_db),
-    )
-    .await;
-
-    if !matches!(reset_result, Ok(Ok(_))) {
-        glide_logger::log_warn_rate_limited!(
+    match &reset_result {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => glide_logger::log_warn_rate_limited!(
             "pool",
             10,
-            "Client reset failed on release — discarding connection"
-        );
+            format!("Client reset failed on release — discarding connection: {e}")
+        ),
+        Err(_) => glide_logger::log_warn_rate_limited!(
+            "pool",
+            10,
+            "Client reset timed out on release — discarding connection"
+        ),
     }
 
     let mut pool = pool_arc.lock();
     guard.pool = None;
     match reset_result {
         Ok(Ok(_)) => pool.return_to_idle(entry),
-        _ => pool.discard_client(entry.client_id),
+        _ => pool.discard_entry(entry),
     }
 }
 
@@ -529,11 +634,11 @@ pub async fn release_client_async(pool_arc: Arc<PoolMutex>, client_id: u64) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Global pool registry: pool_id → Pool instance.
-static POOL_REGISTRY: OnceLock<DashMap<u64, Arc<PoolMutex>>> = OnceLock::new();
+static POOL_REGISTRY: ForkSlot<DashMap<u64, Arc<PoolMutex>>> = ForkSlot::new();
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 /// Abandon monitor task handles, keyed by pool_id. Stored outside the pool
 /// mutex to allow abort on destroy without locking.
-static MONITOR_HANDLES: OnceLock<DashMap<u64, tokio::task::JoinHandle<()>>> = OnceLock::new();
+static MONITOR_HANDLES: ForkSlot<DashMap<u64, tokio::task::JoinHandle<()>>> = ForkSlot::new();
 
 fn get_monitor_handles() -> &'static DashMap<u64, tokio::task::JoinHandle<()>> {
     MONITOR_HANDLES.get_or_init(DashMap::new)
@@ -553,7 +658,7 @@ fn get_monitor_handles() -> &'static DashMap<u64, tokio::task::JoinHandle<()>> {
 /// caller holds a given pooled client at a time via `try_acquire`/
 /// `release_client_async`, so in practice the counter is ≤ 1 for pool clients.
 /// The `AtomicU32` is future-proof and handles direct-client concurrent usage.
-static BLOCKING_FLAG_REGISTRY: OnceLock<DashMap<u64, Arc<AtomicU32>>> = OnceLock::new();
+static BLOCKING_FLAG_REGISTRY: ForkSlot<DashMap<u64, Arc<AtomicU32>>> = ForkSlot::new();
 
 fn get_blocking_flag_registry() -> &'static DashMap<u64, Arc<AtomicU32>> {
     BLOCKING_FLAG_REGISTRY.get_or_init(DashMap::new)
@@ -591,7 +696,7 @@ pub fn get_blocking_flag(client_id: u64) -> Option<Arc<AtomicU32>> {
 // only has the client_id readily available.
 // ─────────────────────────────────────────────────────────────────────────────
 
-static CLIENT_TO_POOL: OnceLock<DashMap<u64, u64>> = OnceLock::new();
+static CLIENT_TO_POOL: ForkSlot<DashMap<u64, u64>> = ForkSlot::new();
 
 fn get_client_to_pool() -> &'static DashMap<u64, u64> {
     CLIENT_TO_POOL.get_or_init(DashMap::new)
@@ -814,8 +919,8 @@ pub fn start_abandon_monitor(pool_id: u64, runtime_handle: &tokio::runtime::Hand
                         continue;
                     }
                 }
-                if pool.in_use.remove(&client_id).is_some() {
-                    pool.discard_client(client_id);
+                if let Some(entry) = pool.remove_in_use(client_id) {
+                    pool.discard_entry(entry);
                 }
             }
         }
@@ -1013,7 +1118,6 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
 /// Configuration for per-client scope pool.
 pub struct ScopePoolConfig {
     pub max_total: u32,
-    pub min_idle: u32,
     pub idle_timeout: Duration,
     pub request_timeout: Duration,
     /// If true, send PING on borrow to verify connection health.
@@ -1025,7 +1129,6 @@ impl Default for ScopePoolConfig {
     fn default() -> Self {
         Self {
             max_total: 64,
-            min_idle: 1,
             idle_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(5),
             test_on_borrow: false,
@@ -1427,8 +1530,7 @@ impl ScopePool {
     }
 
     /// Reserve one slot against `max_total` without consulting idle connections.
-    /// Returns `None` if closed or at capacity. Used by the prewarm path, which
-    /// wants `min_idle` distinct dials regardless of what is idle.
+    /// Returns `None` if closed or at capacity.
     pub fn reserve_slot(&mut self) -> Option<ScopeReservation> {
         self.reserve_slot_inner()
     }
@@ -1791,10 +1893,10 @@ pub fn allocate_scope_id() -> u64 {
 }
 
 /// Global scope registry: scope_id → ScopeEntry (for command dispatch).
-static SCOPE_REGISTRY: OnceLock<DashMap<u64, ScopeEntry>> = OnceLock::new();
+static SCOPE_REGISTRY: ForkSlot<DashMap<u64, ScopeEntry>> = ForkSlot::new();
 
 /// Per-client scope pools: client_id → ScopePool.
-static CLIENT_SCOPE_POOLS: OnceLock<DashMap<u64, ScopePoolHandle>> = OnceLock::new();
+static CLIENT_SCOPE_POOLS: ForkSlot<DashMap<u64, ScopePoolHandle>> = ForkSlot::new();
 
 pub fn get_scope_registry() -> &'static DashMap<u64, ScopeEntry> {
     SCOPE_REGISTRY.get_or_init(DashMap::new)
@@ -1887,7 +1989,7 @@ pub fn destroy_client_scope_pool(client_id: u64) {
 }
 
 /// Get or create a scope pool for a client (atomic via DashMap entry API).
-/// On first creation, spawns `min_idle` background connection tasks.
+/// Connections are dialed on demand by acquire.
 pub fn get_or_create_scope_pool(
     client_id: u64,
     connection_request_bytes: Vec<u8>,
@@ -2049,16 +2151,18 @@ mod client_pool_marking_tests {
         .expect("valid pool config")
     }
 
-    /// A DISCARD failure other than "DISCARD without MULTI" must fail the reset, MULTI
-    /// open or not. A lazy client to a dead port makes DISCARD fail to connect.
+    /// After the borrow sent MULTI, a DISCARD failure other than "DISCARD without
+    /// MULTI" must fail the reset; a clean borrow sends nothing and succeeds. A lazy
+    /// client to a dead port makes DISCARD fail to connect.
     #[tokio::test]
     async fn reset_fails_when_discard_fails() {
-        for multi_open in [false, true] {
+        for multi_sent in [false, true] {
             let mut client = lazy_client().await;
-            client.set_multi_active_for_test(multi_open);
-            assert!(
+            client.set_multi_sent_for_test(multi_sent);
+            assert_eq!(
                 client.reset_connection_state(0).await.is_err(),
-                "multi_open={multi_open}: a DISCARD failure must propagate so the connection is not reused"
+                multi_sent,
+                "multi_sent={multi_sent}: only a sent DISCARD can fail the reset"
             );
         }
     }
@@ -2219,7 +2323,7 @@ mod client_pool_marking_tests {
 }
 
 #[cfg(test)]
-mod scope_pool_tests {
+pub(crate) mod scope_pool_tests {
     use super::{
         Arc, AtomicU32, DashMap, Ordering, ScopeAcquire, ScopeEntry, ScopePool, ScopePoolConfig,
         ScopeReservation, ScopeTarget, saturating_dec,
@@ -2287,85 +2391,315 @@ mod scope_pool_tests {
     }
 
     /// A real Valkey server child process bound to an ephemeral port, killed on drop.
-    struct TestServer {
+    pub(crate) struct TestServer {
         child: Child,
-        port: u16,
+        pub(crate) port: u16,
+        log: tempfile::NamedTempFile,
     }
 
     impl TestServer {
-        fn start() -> Self {
-            let port = get_available_port();
-            // Use `redis-server` to match the integration harness
-            // (tests/utilities/mod.rs): it's present on every CI engine version,
-            // whereas `valkey-server` is absent on pre-rename legs (6.2).
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "127.0.0.1",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server for regression test");
-            Self { child, port }
+        pub(crate) async fn start() -> Self {
+            Self::start_on(std::net::Ipv4Addr::LOCALHOST.into(), None).await
         }
 
-        /// Like [`start`], but as a replica of the server on `primary_port`.
-        fn start_replica_of(primary_port: u16) -> Self {
-            let port = get_available_port();
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "127.0.0.1",
-                    "--replicaof",
-                    "127.0.0.1",
-                    &primary_port.to_string(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server replica for regression test");
-            Self { child, port }
+        async fn start_replica_of(primary_port: u16) -> Self {
+            Self::start_on(std::net::Ipv4Addr::LOCALHOST.into(), Some(primary_port)).await
         }
 
-        /// Like [`start`], but binds the server to the IPv6 loopback `::1`.
-        fn start_ipv6() -> Self {
-            let port = get_available_port();
-            let child = Command::new("redis-server")
-                .args([
-                    "--port",
-                    &port.to_string(),
-                    "--daemonize",
-                    "no",
-                    "--save",
-                    "",
-                    "--appendonly",
-                    "no",
-                    "--bind",
-                    "::1",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn redis-server (::1) for regression test");
-            Self { child, port }
+        async fn start_ipv6() -> Self {
+            Self::start_on(std::net::Ipv6Addr::LOCALHOST.into(), None).await
         }
+
+        async fn start_on(host: std::net::IpAddr, primary_port: Option<u16>) -> Self {
+            Self::start_with(host, || {
+                let addr = SocketAddr::new(host, get_available_port());
+                let mut cmd = Command::new("redis-server");
+                if let Some(port) = primary_port {
+                    cmd.args(["--replicaof", "127.0.0.1", &port.to_string()]);
+                }
+                Self::spawn(addr, &mut cmd)
+            })
+            .await
+            .unwrap_or_else(|message| panic!("{message}"))
+        }
+
+        fn spawn(addr: SocketAddr, cmd: &mut Command) -> Self {
+            let log = tempfile::NamedTempFile::new().expect("create Redis startup log");
+            cmd.args([
+                "--port",
+                &addr.port().to_string(),
+                "--daemonize",
+                "no",
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--bind",
+                &addr.ip().to_string(),
+            ])
+            .arg("--logfile")
+            .arg(log.path());
+            let child = cmd
+                .stdout(Stdio::from(log.reopen().unwrap()))
+                .stderr(Stdio::from(log.reopen().unwrap()))
+                .spawn()
+                .expect("spawn redis-server for pool test");
+            Self {
+                child,
+                port: addr.port(),
+                log,
+            }
+        }
+
+        async fn start_with(
+            host: std::net::IpAddr,
+            mut spawn: impl FnMut() -> Self,
+        ) -> Result<Self, String> {
+            const ATTEMPTS: usize = 5;
+            for attempt in 1..=ATTEMPTS {
+                let mut server = spawn();
+                let addr = SocketAddr::new(host, server.port);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                match server.wait_for_owner(addr, deadline).await {
+                    Ok(()) => return Ok(server),
+                    Err(problem) => {
+                        let log = server.failure_log(&problem, deadline).await;
+                        let collision = matches!(problem, StartupFailure::WrongOwner(_))
+                            || log.contains("Address already in use");
+                        if !collision || attempt == ATTEMPTS {
+                            return Err(format!(
+                                "Redis startup at {addr}, attempt {attempt}: {problem}\n{log}"
+                            ));
+                        }
+                        eprintln!(
+                            "Retrying Redis startup at {addr} after collision on attempt {attempt}: {problem}\n{log}"
+                        );
+                    }
+                }
+            }
+            unreachable!("the last failed startup attempt returns an error")
+        }
+
+        async fn failure_log(
+            &mut self,
+            problem: &StartupFailure,
+            deadline: tokio::time::Instant,
+        ) -> String {
+            use tokio::time::{Duration, Instant, sleep_until};
+
+            // A foreign server can reject the probe before our child reports its bind failure.
+            if matches!(problem, StartupFailure::Probe(_)) {
+                while Instant::now() < deadline
+                    && self
+                        .child
+                        .try_wait()
+                        .expect("check Redis child status")
+                        .is_none()
+                {
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+                }
+            }
+            std::fs::read_to_string(self.log.path()).expect("read Redis startup log")
+        }
+
+        async fn wait_for_owner(
+            &mut self,
+            addr: SocketAddr,
+            deadline: tokio::time::Instant,
+        ) -> Result<(), StartupFailure> {
+            use tokio::time::{Duration, Instant, sleep, timeout_at};
+            let client = redis::Client::open(format!("redis://{addr}")).unwrap();
+            loop {
+                if let Some(status) = self.child.try_wait().expect("check Redis child status") {
+                    return Err(StartupFailure::Exited(status));
+                }
+                let probe = async {
+                    let mut connection = client
+                        .get_multiplexed_async_connection_with_timeouts(
+                            Duration::from_millis(200),
+                            Duration::from_millis(200),
+                            Default::default(),
+                        )
+                        .await?;
+                    redis::cmd("INFO")
+                        .arg("SERVER")
+                        .query_async::<_, redis::InfoDict>(&mut connection)
+                        .await
+                };
+                match timeout_at(deadline, probe).await {
+                    Ok(Ok(info)) => {
+                        let pid = info
+                            .get::<u32>("process_id")
+                            .expect("INFO SERVER has a process_id");
+                        if pid == self.child.id() {
+                            return Ok(());
+                        }
+                        return Err(StartupFailure::WrongOwner(pid));
+                    }
+                    Ok(Err(err)) if transient_probe_error(&err) && Instant::now() < deadline => {
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                    Ok(Err(err)) => return Err(StartupFailure::Probe(err)),
+                    Err(_) => return Err(StartupFailure::Timeout),
+                }
+            }
+        }
+    }
+
+    fn transient_probe_error(err: &redis::RedisError) -> bool {
+        err.is_io_error()
+            || err.is_connection_dropped()
+            || err.kind() == redis::ErrorKind::BusyLoadingError
+    }
+
+    mod startup_tests {
+        use super::*;
+        use socket2::{Domain, Socket, Type};
+        use std::net::Ipv4Addr;
+
+        fn occupy_port() -> (Socket, u16) {
+            // Reserve the port without listening so a readiness probe gets an immediate refusal.
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            socket
+                .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+                .unwrap();
+            let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+            (socket, port)
+        }
+
+        fn spawn(port: u16) -> TestServer {
+            TestServer::spawn(
+                (Ipv4Addr::LOCALHOST, port).into(),
+                &mut Command::new("redis-server"),
+            )
+        }
+
+        #[test]
+        fn retries_only_transient_probe_errors() {
+            use redis::ErrorKind::{
+                BusyLoadingError, FatalReceiveError, FatalSendError, ResponseError,
+            };
+            for kind in [BusyLoadingError, FatalReceiveError, FatalSendError] {
+                assert!(transient_probe_error(&(kind, "probe").into()));
+            }
+            assert!(transient_probe_error(
+                &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into()
+            ));
+            assert!(!transient_probe_error(&(ResponseError, "probe").into()));
+        }
+
+        #[tokio::test]
+        async fn retries_an_occupied_port() {
+            let (_occupied, first) = occupy_port();
+            let mut ports = [first, get_available_port()].into_iter();
+            let server =
+                TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || spawn(ports.next().unwrap()))
+                    .await
+                    .unwrap();
+            assert_ne!(server.port, first);
+        }
+
+        #[tokio::test]
+        async fn rejects_a_foreign_owner() {
+            let owner = TestServer::start().await;
+            let mut child = Some(TestServer::start().await);
+            let mut attempts = 0;
+            let server = TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || {
+                attempts += 1;
+                if let Some(mut child) = child.take() {
+                    // Probe the foreign server while the spawned child is still alive.
+                    child.port = owner.port;
+                    child
+                } else {
+                    spawn(get_available_port())
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(attempts, 2);
+            assert_ne!(server.port, owner.port);
+        }
+
+        #[tokio::test]
+        async fn noauth_before_child_bind_preserves_collision_diagnostic() {
+            use tokio::time::{Duration, Instant};
+
+            let owner = TestServer::start().await;
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, owner.port));
+            let mut connection = redis::Client::open(format!("redis://{addr}"))
+                .unwrap()
+                .get_multiplexed_async_connection(Default::default())
+                .await
+                .unwrap();
+            redis::cmd("CONFIG")
+                .arg("SET")
+                .arg("requirepass")
+                .arg("fixture-password")
+                .query_async::<_, ()>(&mut connection)
+                .await
+                .unwrap();
+
+            // Redis reads its configuration from stdin before attempting to bind.
+            // Holding the pipe open forces the foreign server to answer the probe first.
+            let mut child = TestServer::spawn(
+                addr,
+                Command::new("redis-server").arg("-").stdin(Stdio::piped()),
+            );
+            let config = child.child.stdin.take().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let failure = child.wait_for_owner(addr, deadline).await.unwrap_err();
+            assert!(
+                matches!(&failure, StartupFailure::Probe(err) if err.code() == Some("NOAUTH")),
+                "{failure}"
+            );
+            assert!(child.child.try_wait().unwrap().is_none());
+
+            let (log, ()) = tokio::join!(biased;
+                child.failure_log(&failure, deadline),
+                async { drop(config) },
+            );
+            assert!(log.contains("Address already in use"), "{failure}\n{log}");
+        }
+
+        #[tokio::test]
+        async fn stops_after_five_collisions() {
+            let (_occupied, port) = occupy_port();
+            let mut attempts = 0;
+            let result = TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || {
+                attempts += 1;
+                spawn(port)
+            })
+            .await;
+            assert_eq!(attempts, 5);
+            assert!(result.err().unwrap().contains("Address already in use"));
+        }
+
+        #[tokio::test]
+        async fn invalid_configuration_fails_on_first_attempt() {
+            let mut attempts = 0;
+            let result = TestServer::start_with(Ipv4Addr::LOCALHOST.into(), || {
+                attempts += 1;
+                TestServer::spawn(
+                    (Ipv4Addr::LOCALHOST, get_available_port()).into(),
+                    Command::new("redis-server").args(["--invalid-pool-test-option", "yes"]),
+                )
+            })
+            .await;
+            assert_eq!(attempts, 1);
+            assert!(result.err().unwrap().contains("invalid-pool-test-option"));
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    enum StartupFailure {
+        #[error("child exited with {0}")]
+        Exited(std::process::ExitStatus),
+        #[error("another Redis process ({0}) owns the address")]
+        WrongOwner(u32),
+        #[error("readiness probe failed: {0}")]
+        Probe(redis::RedisError),
+        #[error("timed out waiting for Redis")]
+        Timeout,
     }
 
     /// Pick a port that is currently free on both IPv4 and IPv6, mirroring the
@@ -2374,10 +2708,21 @@ mod scope_pool_tests {
     /// without `--test-threads=1`); bind-checking avoids that and cross-process
     /// collisions on a shared runner. `valkey-server`'s `--port` needs a concrete
     /// port, so binding to port 0 and reading it back is not an option here.
+    /// Ports are drawn below Linux's ephemeral range (32768-60999), and each port is handed out
+    /// at most once per process, because the servers are spawned without waiting for them to bind.
     fn get_available_port() -> u16 {
+        use once_cell::sync::Lazy;
+        use rand::Rng;
         use socket2::{Domain, Socket, Type};
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        static HANDED_OUT: Lazy<Mutex<HashSet<u16>>> = Lazy::new(Default::default);
+        let mut handed_out = HANDED_OUT.lock().unwrap();
         for _ in 0..100 {
-            let port = rand::random::<u16>().max(6379);
+            let port = rand::thread_rng().gen_range(10000..32768);
+            if handed_out.contains(&port) {
+                continue;
+            }
             let sock4 = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
             if sock4
                 .bind(
@@ -2403,6 +2748,7 @@ mod scope_pool_tests {
             {
                 continue;
             }
+            handed_out.insert(port);
             return port;
         }
         panic!("failed to find an available port for the test server");
@@ -2415,34 +2761,6 @@ mod scope_pool_tests {
         }
     }
 
-    async fn wait_for_server_ready(port: u16) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Ok(client) = redis::Client::open(format!("redis://127.0.0.1:{port}")) {
-                let opts = redis::GlideConnectionOptions {
-                    #[cfg(feature = "rdma")]
-                    rdma_fabric: None,
-                    push_sender: None,
-                    disconnect_notifier: None,
-                    discover_az: false,
-                    connection_timeout: Some(std::time::Duration::from_millis(200)),
-                    connection_retry_strategy: None,
-                    tcp_nodelay: true,
-                    pubsub_synchronizer: None,
-                    iam_token_provider: None,
-                    cert_params_provider: None,
-                };
-                if client.get_multiplexed_async_connection(opts).await.is_ok() {
-                    return;
-                }
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("valkey-server did not become ready in time");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
-
     /// End-to-end regression test for the #6898 fix: releasing a scope whose
     /// connection had `CLIENT SETNAME` applied must clear the name before the
     /// connection is handed back out, otherwise the name leaks to the next
@@ -2452,8 +2770,7 @@ mod scope_pool_tests {
     /// command, not misclassification).
     #[tokio::test]
     async fn release_clears_client_name_set_during_the_scope() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -2574,8 +2891,7 @@ mod scope_pool_tests {
     /// configured name, empty if none".
     #[tokio::test]
     async fn release_resets_client_name_to_configured_name() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -2721,8 +3037,7 @@ mod scope_pool_tests {
     /// there and passes with the fix.
     #[tokio::test]
     async fn reused_connection_keeps_parent_runtime_database() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         // Configured database is 2; the "parent runtime database" we drive acquire with is 3.
         let configured_db: u32 = 2;
@@ -2865,8 +3180,7 @@ mod scope_pool_tests {
     /// landed on database 1 and the key on database 3 was invisible.
     #[tokio::test]
     async fn release_restores_runtime_baseline_after_scope_select() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let configured_db: u32 = 1;
         let runtime_db: u32 = 3;
@@ -3004,8 +3318,7 @@ mod scope_pool_tests {
     /// so a key written on db 5 lands on a connection still pointing at db 3.
     #[tokio::test]
     async fn idle_connection_follows_parent_database_change() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3133,8 +3446,7 @@ mod scope_pool_tests {
     /// pops first, so an acquire at db 5 could hand out the db-3 connection.
     #[tokio::test]
     async fn pool_prefers_a_matching_database_connection_over_a_mixed_one() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3277,8 +3589,7 @@ mod scope_pool_tests {
     /// = 0) on reuse/idle, so the tracker read 0 regardless of the connection's real db.
     #[tokio::test]
     async fn tracked_selected_db_matches_the_connection_across_acquire_and_release() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3377,8 +3688,7 @@ mod scope_pool_tests {
     /// looping on the broken one.
     #[tokio::test]
     async fn failed_resync_discards_the_connection_and_reclaims_the_slot() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3455,8 +3765,7 @@ mod scope_pool_tests {
     /// A-B: the pre-fix `Ok(Ok(_)) => {}` arm swallowed the error and seated it (idle == 1).
     #[tokio::test]
     async fn failed_initialization_select_seats_no_connection_and_reclaims_the_slot() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         // database_id 200 is out of range on a default-16-db server, so the init SELECT
         // is rejected by the server.
@@ -3523,8 +3832,7 @@ mod scope_pool_tests {
     /// A-B: the pre-fix `matches!(cleanup_result, Ok(Ok(_)))` check re-idled it (idle == 1).
     #[tokio::test]
     async fn failed_cleanup_select_discards_the_connection_and_reclaims_the_slot() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -3623,8 +3931,7 @@ mod scope_pool_tests {
     /// dispatch-failure direction.
     #[tokio::test]
     async fn batch_select_moves_current_database_after_successful_dispatch() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let mut client = {
             let mut request = crate::client::ConnectionRequest::default();
@@ -3694,16 +4001,15 @@ mod scope_pool_tests {
     }
 
     /// `reset_connection_state` must restore the configured db when a SELECT may
-    /// have landed untracked — not only when `current_database` shows drift. An
-    /// earlier batch SELECT that the server applied, followed by a rejected one,
-    /// leaves the connection on the new db while `current_database` still reads the
-    /// configured value; the `db_maybe_dirty` flag is what makes release fail safe
-    /// here. A-B: without the flag (drift-only check) this leaks the wrong db.
+    /// have landed untracked — not only when `current_database` shows drift. With
+    /// `raise_on_error=true`, a batch SELECT that the server applied, followed by a
+    /// rejected one, fails the batch and leaves the connection on the new db while
+    /// `current_database` still reads the configured value; the `db_maybe_dirty`
+    /// flag is what makes release fail safe here. A-B: without the flag (drift-only check) this leaks the wrong db.
     #[tokio::test]
     async fn release_restores_db_when_current_database_underreports() {
         use redis::FromRedisValue as _;
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let mut client = {
             let mut request = crate::client::ConnectionRequest::default();
@@ -3717,13 +4023,13 @@ mod scope_pool_tests {
                 .expect("client connects to the test server")
         };
 
-        // SELECT 3 applies; SELECT 99 is rejected. `last_select_db` sees only the
-        // last (99 → ServerError → not recorded), so current_database stays 0 while
-        // the connection is really on db 3.
+        // SELECT 3 applies; SELECT 99 is rejected, so with raise_on_error the batch
+        // fails and no change is recorded: current_database stays 0 while the
+        // connection is really on db 3.
         let mut pipe = redis::pipe();
         pipe.cmd("SELECT").arg(3).cmd("SELECT").arg(99);
         let _ = client
-            .send_pipeline(&pipe, None, false, None, Default::default())
+            .send_pipeline(&pipe, None, true, None, Default::default())
             .await;
         assert_eq!(
             client.current_database(),
@@ -3766,8 +4072,7 @@ mod scope_pool_tests {
     /// discarded the connection here.
     #[tokio::test]
     async fn reset_ignores_discard_without_multi_even_when_multi_flag_set() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let mut client = {
             let mut request = crate::client::ConnectionRequest::default();
@@ -3784,65 +4089,75 @@ mod scope_pool_tests {
         // The tracker believes a MULTI is open, but the connection has none, so the
         // server's DISCARD replies "DISCARD without MULTI" — the expected, ignorable
         // error. Reset must still succeed (connection is clean, reusable).
-        client.set_multi_active_for_test(true);
+        client.set_multi_sent_for_test(true);
         client
             .reset_connection_state(0)
             .await
             .expect("a DISCARD-without-MULTI reply must be ignored, not propagated");
     }
 
+    /// A max-size-1 async pool holding `client` as its one borrowed connection.
+    fn pool_with_borrowed(client: &crate::client::Client) -> (Arc<super::PoolMutex>, u64) {
+        let pool_arc = Arc::new(super::PoolMutex::new(
+            super::ClientPool::new(super::PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                idle_timeout: std::time::Duration::from_secs(60),
+                request_timeout: std::time::Duration::from_secs(1),
+                test_on_borrow: false,
+                connection_request: Vec::new(),
+                is_async: true,
+                configured_database_id: 0,
+                abandon_timeout: std::time::Duration::from_secs(300),
+            })
+            .expect("valid pool config"),
+        ));
+        let client_id = {
+            let mut pool = pool_arc.lock();
+            let id = pool.add_client(client.clone());
+            assert_eq!(pool.try_acquire(), id as i64);
+            id
+        };
+        (pool_arc, client_id)
+    }
+
+    fn request_for(ports: &[u16]) -> crate::client::ConnectionRequest {
+        let mut request = crate::client::ConnectionRequest::default();
+        for &port in ports {
+            request.addresses.push(crate::client::NodeAddress {
+                host: "127.0.0.1".into(),
+                port,
+                unix_socket_path: None,
+            });
+        }
+        request
+    }
+
     /// Release must discard a connection the borrow left unusable and still reuse a
-    /// clean one. `CLIENT REPLY OFF|SKIP` times out the reset; a RESP3 `SUBSCRIBE`
-    /// answers it normally, so only `subscribe_sent` catches it. The read-only cases
-    /// pin that read-only mode, which rejects DISCARD locally, still reuses a clean
-    /// connection. A-B: the dirty ones were re-idled when DISCARD errors counted
-    /// only with a MULTI open.
+    /// clean one; the dirty commands are flagged at dispatch (`unresettable`). The
+    /// read-only cases pin that read-only mode, which rejects DISCARD locally, still
+    /// reuses a clean connection.
     #[tokio::test]
     async fn release_discards_a_connection_left_unusable() {
-        let cases: [(bool, &[&str], bool); 6] = [
+        let cases: [(bool, &[&str], bool); 8] = [
             (false, &["PING"], true),
             (false, &["CLIENT", "REPLY", "SKIP"], false),
             (false, &["CLIENT", "REPLY", "OFF"], false),
             (false, &["SUBSCRIBE", "release-discard-test"], false),
+            (false, &["MONITOR"], false),
+            (false, &["RESET"], false),
             (true, &["PING"], true),
             (true, &["CLIENT", "REPLY", "OFF"], false),
         ];
         for (read_only, command, reused) in cases {
-            let server = TestServer::start();
-            wait_for_server_ready(server.port).await;
+            let server = TestServer::start().await;
 
-            let mut client = {
-                let mut request = crate::client::ConnectionRequest::default();
-                request.addresses.push(crate::client::NodeAddress {
-                    host: "127.0.0.1".into(),
-                    port: server.port,
-                    unix_socket_path: None,
-                });
-                request.read_only = read_only;
-                crate::client::Client::new(request, None)
-                    .await
-                    .expect("client connects to the test server")
-            };
-            let pool_arc = Arc::new(super::PoolMutex::new(
-                super::ClientPool::new(super::PoolConfig {
-                    max_size: 1,
-                    min_idle: 0,
-                    idle_timeout: std::time::Duration::from_secs(60),
-                    request_timeout: std::time::Duration::from_secs(1),
-                    test_on_borrow: false,
-                    connection_request: Vec::new(),
-                    is_async: true,
-                    configured_database_id: 0,
-                    abandon_timeout: std::time::Duration::from_secs(300),
-                })
-                .expect("valid pool config"),
-            ));
-            let client_id = {
-                let mut pool = pool_arc.lock();
-                let id = pool.add_client(client.clone());
-                assert_eq!(pool.try_acquire(), id as i64);
-                id
-            };
+            let mut request = request_for(&[server.port]);
+            request.read_only = read_only;
+            let mut client = crate::client::Client::new(request, None)
+                .await
+                .expect("client connects to the test server");
+            let (pool_arc, client_id) = pool_with_borrowed(&client);
 
             let mut cmd = redis::cmd(command[0]);
             for arg in &command[1..] {
@@ -3861,15 +4176,12 @@ mod scope_pool_tests {
         }
     }
 
-    /// With replicas, a read-routed `CLIENT REPLY OFF` lands on a replica, but
-    /// standalone DISCARD reaches only the primary; release must still discard it.
-    /// A-B: re-idled when standalone skipped the all-nodes SELECT without db drift.
+    /// With replicas and read routing, a `CLIENT REPLY OFF` must still discard the
+    /// client wherever it landed. A-B: re-idled before the reset caught replicas.
     #[tokio::test]
     async fn release_discards_a_replica_left_unusable() {
-        let primary = TestServer::start();
-        let replica = TestServer::start_replica_of(primary.port);
-        wait_for_server_ready(primary.port).await;
-        wait_for_server_ready(replica.port).await;
+        let primary = TestServer::start().await;
+        let replica = TestServer::start_replica_of(primary.port).await;
 
         for (read_only, command, reused) in [
             (false, &["PING"][..], true),
@@ -3877,41 +4189,13 @@ mod scope_pool_tests {
             (true, &["PING"][..], true),
             (true, &["CLIENT", "REPLY", "OFF"][..], false),
         ] {
-            let mut client = {
-                let mut request = crate::client::ConnectionRequest::default();
-                for port in [primary.port, replica.port] {
-                    request.addresses.push(crate::client::NodeAddress {
-                        host: "127.0.0.1".into(),
-                        port,
-                        unix_socket_path: None,
-                    });
-                }
-                request.read_from = Some(crate::client::ReadFrom::PreferReplica);
-                request.read_only = read_only;
-                crate::client::Client::new(request, None)
-                    .await
-                    .expect("client connects to primary and replica")
-            };
-            let pool_arc = Arc::new(super::PoolMutex::new(
-                super::ClientPool::new(super::PoolConfig {
-                    max_size: 1,
-                    min_idle: 0,
-                    idle_timeout: std::time::Duration::from_secs(60),
-                    request_timeout: std::time::Duration::from_secs(1),
-                    test_on_borrow: false,
-                    connection_request: Vec::new(),
-                    is_async: true,
-                    configured_database_id: 0,
-                    abandon_timeout: std::time::Duration::from_secs(300),
-                })
-                .expect("valid pool config"),
-            ));
-            let client_id = {
-                let mut pool = pool_arc.lock();
-                let id = pool.add_client(client.clone());
-                assert_eq!(pool.try_acquire(), id as i64);
-                id
-            };
+            let mut request = request_for(&[primary.port, replica.port]);
+            request.read_from = Some(crate::client::ReadFrom::PreferReplica);
+            request.read_only = read_only;
+            let mut client = crate::client::Client::new(request, None)
+                .await
+                .expect("client connects to primary and replica");
+            let (pool_arc, client_id) = pool_with_borrowed(&client);
 
             let mut cmd = redis::cmd(command[0]);
             for arg in &command[1..] {
@@ -3927,6 +4211,469 @@ mod scope_pool_tests {
                 "read_only={read_only} {command:?}: reused={reused} expected"
             );
             let _ = pool.drain_discarded_ids();
+        }
+    }
+
+    /// A replica going down must not make a clean borrow's release discard a client
+    /// that still serves commands. A-B: discarded when release probed every node
+    /// with SELECT.
+    #[tokio::test]
+    async fn release_reuses_a_client_while_a_replica_is_down() {
+        let primary = TestServer::start().await;
+        let replica = TestServer::start_replica_of(primary.port).await;
+
+        let mut request = request_for(&[primary.port, replica.port]);
+        request.read_from = Some(crate::client::ReadFrom::PreferReplica);
+        let mut client = crate::client::Client::new(request, None)
+            .await
+            .expect("client connects to primary and replica");
+        let (pool_arc, client_id) = pool_with_borrowed(&client);
+
+        drop(replica);
+        client
+            .send_command(redis::cmd("SET").arg("k").arg("v"), None)
+            .await
+            .expect("the primary still serves writes");
+
+        super::release_client_async(pool_arc.clone(), client_id).await;
+        let mut pool = pool_arc.lock();
+        assert_eq!(pool.idle_count(), 1, "a usable client must be re-idled");
+        assert!(pool.drain_discarded_ids().is_empty());
+    }
+
+    /// Creates ACL user `name` with `rules` and returns a request that logs in as it.
+    async fn acl_user_request(
+        port: u16,
+        name: &str,
+        rules: &[&str],
+    ) -> crate::client::ConnectionRequest {
+        let mut admin = crate::client::Client::new(request_for(&[port]), None)
+            .await
+            .expect("admin client connects");
+        let mut setuser = redis::cmd("ACL");
+        setuser.arg("SETUSER").arg(name).arg("on").arg("nopass");
+        for rule in rules {
+            setuser.arg(*rule);
+        }
+        admin
+            .send_command(&mut setuser, None)
+            .await
+            .expect("create ACL user");
+
+        let mut request = request_for(&[port]);
+        request.authentication_info = Some(crate::client::AuthenticationInfo {
+            username: Some(name.into()),
+            password: Some("unused".into()),
+            ..Default::default()
+        });
+        // Pin the precondition on a throwaway client (`ACL DRYRUN` needs 7.0+).
+        let mut probe = crate::client::Client::new(request.clone(), None)
+            .await
+            .expect("probe client connects as the restricted user");
+        let denied = probe.send_command(&mut redis::cmd("DISCARD"), None).await;
+        assert_eq!(
+            denied.map_err(|e| e.kind()),
+            Err(redis::ErrorKind::PermissionDenied),
+            "{name} must be denied DISCARD"
+        );
+        request
+    }
+
+    /// A clean borrow by an ACL user without `@transaction` must be reused: release
+    /// sends no DISCARD for it to be denied. A-B: discarded when release always sent
+    /// DISCARD and failed on its `NOPERM`.
+    #[tokio::test]
+    async fn release_reuses_a_client_without_transaction_permission() {
+        let server = TestServer::start().await;
+
+        let request = acl_user_request(server.port, "notx", &["+@all", "-@transaction"]).await;
+        let mut client = crate::client::Client::new(request, None)
+            .await
+            .expect("client connects as the restricted user");
+        let (pool_arc, client_id) = pool_with_borrowed(&client);
+        client
+            .send_command(&mut redis::cmd("PING"), None)
+            .await
+            .expect("PING as the restricted user");
+
+        super::release_client_async(pool_arc.clone(), client_id).await;
+        let mut pool = pool_arc.lock();
+        assert_eq!(pool.idle_count(), 1, "a clean borrow must be re-idled");
+        assert!(pool.drain_discarded_ids().is_empty());
+    }
+
+    /// A user who may MULTI but not DISCARD leaves the transaction open when their
+    /// own DISCARD is denied; release must discard the client. A-B: re-idled with
+    /// MULTI open when a denied release DISCARD counted as benign.
+    #[tokio::test]
+    async fn release_discards_a_client_whose_discard_was_denied() {
+        let server = TestServer::start().await;
+
+        let request = acl_user_request(server.port, "nodisc", &["+@all", "-discard"]).await;
+        let mut client = crate::client::Client::new(request, None)
+            .await
+            .expect("client connects as the restricted user");
+        let (pool_arc, client_id) = pool_with_borrowed(&client);
+        client
+            .send_command(&mut redis::cmd("MULTI"), None)
+            .await
+            .expect("MULTI is allowed");
+        let denied = client.send_command(&mut redis::cmd("DISCARD"), None).await;
+        assert_eq!(
+            denied.map_err(|e| e.kind()),
+            Err(redis::ErrorKind::PermissionDenied)
+        );
+
+        super::release_client_async(pool_arc.clone(), client_id).await;
+        let mut pool = pool_arc.lock();
+        assert_eq!(pool.idle_count(), 0, "an open MULTI must not be re-idled");
+        assert_eq!(pool.drain_discarded_ids(), vec![client_id]);
+    }
+
+    /// A WATCH without MULTI must not leak to the next borrower, whose EXEC would
+    /// abort on a key it never watched. A-B: leaked when release sent only DISCARD,
+    /// which doesn't unwatch without an open MULTI.
+    #[tokio::test]
+    async fn release_unwatches_a_watch_without_multi() {
+        let server = TestServer::start().await;
+
+        let mut client = crate::client::Client::new(request_for(&[server.port]), None)
+            .await
+            .expect("client connects");
+        let mut other = crate::client::Client::new(request_for(&[server.port]), None)
+            .await
+            .expect("second client connects");
+        let (pool_arc, client_id) = pool_with_borrowed(&client);
+        client
+            .send_command(redis::cmd("WATCH").arg("watched"), None)
+            .await
+            .expect("WATCH");
+
+        super::release_client_async(pool_arc.clone(), client_id).await;
+        assert_eq!(pool_arc.lock().idle_count(), 1, "WATCH alone is resettable");
+
+        other
+            .send_command(redis::cmd("SET").arg("watched").arg("changed"), None)
+            .await
+            .expect("touch the watched key from another connection");
+        client
+            .send_command(&mut redis::cmd("MULTI"), None)
+            .await
+            .expect("MULTI");
+        client
+            .send_command(redis::cmd("SET").arg("unrelated").arg("v"), None)
+            .await
+            .expect("queue SET");
+        let exec = client
+            .send_command(&mut redis::cmd("EXEC"), None)
+            .await
+            .expect("EXEC");
+        assert_ne!(
+            exec,
+            redis::Value::Nil,
+            "the next borrower's EXEC must not abort"
+        );
+    }
+
+    /// A client released with its circuit breaker open must be reused with the
+    /// breaker still open, so it keeps protecting callers, whether the borrow was
+    /// clean or sent MULTI or WATCH (the reset's DISCARD/UNWATCH skip the breaker).
+    /// A-B: discarded when release always sent DISCARD (clean) or when the breaker
+    /// refused the reset command (MULTI, WATCH).
+    #[tokio::test]
+    async fn release_keeps_a_client_whose_breaker_is_open() {
+        for sent in [None, Some("MULTI"), Some("WATCH")] {
+            let server = TestServer::start().await;
+
+            let mut request = request_for(&[server.port]);
+            request.client_circuit_breaker = Some(crate::client::ClientCircuitBreakerConfig {
+                window_size_ms: 60_000,
+                failure_rate_threshold: 0.5,
+                min_errors: 1,
+                open_timeout_ms: 60_000,
+                count_timeouts: true,
+                consecutive_successes: 1,
+            });
+            let mut client = crate::client::Client::new(request, None)
+                .await
+                .expect("client connects");
+            let (pool_arc, client_id) = pool_with_borrowed(&client);
+            if let Some(command) = sent {
+                let mut cmd = redis::cmd(command);
+                if command == "WATCH" {
+                    cmd.arg("watched");
+                }
+                client.send_command(&mut cmd, None).await.expect(command);
+            }
+            client.trip_circuit_breaker_for_test();
+
+            super::release_client_async(pool_arc.clone(), client_id).await;
+            let mut pool = pool_arc.lock();
+            assert_eq!(pool.idle_count(), 1, "{sent:?}");
+            assert!(pool.drain_discarded_ids().is_empty(), "{sent:?}");
+            assert!(
+                !client.is_circuit_breaker_healthy(),
+                "{sent:?}: the re-idled client must keep its open breaker"
+            );
+        }
+    }
+
+    /// A blocking command still in flight when the client is released (the caller
+    /// gave up waiting) holds the connection, so release must discard the client
+    /// even though the borrow sent nothing else to reset. A-B: re-idled with the
+    /// BLPOP still blocking it.
+    #[tokio::test]
+    async fn release_discards_a_client_with_a_blocking_command_in_flight() {
+        let server = TestServer::start().await;
+
+        let client = crate::client::Client::new(request_for(&[server.port]), None)
+            .await
+            .expect("client connects");
+        let (pool_arc, client_id) = pool_with_borrowed(&client);
+
+        // What a binding does around a blocking dispatch.
+        let flag = super::get_blocking_flag(client_id).expect("pooled client has a flag");
+        flag.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let mut blocked = client.clone();
+        let blpop = tokio::spawn(async move {
+            let _ = blocked
+                .send_command(redis::cmd("BLPOP").arg("empty").arg(0), None)
+                .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        super::release_client_async(pool_arc.clone(), client_id).await;
+        {
+            let mut pool = pool_arc.lock();
+            assert_eq!(
+                pool.idle_count(),
+                0,
+                "a blocked client must not be re-idled"
+            );
+            assert_eq!(pool.drain_discarded_ids(), vec![client_id]);
+        }
+        blpop.abort();
+    }
+
+    /// A blocking command that the client timed out on (the server was paused) may
+    /// leave its waiter armed, so release must discard the client even though the
+    /// binding's blocking counter already dropped to zero. One that the server
+    /// answered (nil on its own timeout) leaves nothing behind. Covers a single
+    /// command, a pipeline and a transaction. A-B: each re-idled after the
+    /// client-side timeout when its call site didn't flag it.
+    #[tokio::test]
+    async fn release_discards_a_client_whose_blocking_command_timed_out() {
+        for sent in ["command", "pipeline", "transaction"] {
+            let server = TestServer::start().await;
+
+            let mut client = crate::client::Client::new(request_for(&[server.port]), None)
+                .await
+                .expect("client connects");
+            let mut other = crate::client::Client::new(request_for(&[server.port]), None)
+                .await
+                .expect("second client connects");
+            let (pool_arc, client_id) = pool_with_borrowed(&client);
+            let mut blpop = redis::cmd("BLPOP");
+            blpop.arg("empty").arg(0.1);
+            let mut batch = redis::pipe();
+            batch.add_command(blpop.clone());
+            if sent == "transaction" {
+                batch.atomic();
+            }
+            let send = |client: &mut crate::client::Client| {
+                let (blpop, batch) = (blpop.clone(), batch.clone());
+                let mut client = client.clone();
+                async move {
+                    match sent {
+                        "command" => client.send_command(&mut blpop.clone(), None).await,
+                        "pipeline" => {
+                            client
+                                .send_pipeline(
+                                    &batch,
+                                    None,
+                                    true,
+                                    Some(1_000),
+                                    redis::PipelineRetryStrategy::default(),
+                                )
+                                .await
+                        }
+                        _ => {
+                            client
+                                .send_transaction(&batch, None, Some(1_000), true)
+                                .await
+                        }
+                    }
+                }
+            };
+
+            send(&mut client)
+                .await
+                .unwrap_or_else(|e| panic!("{sent}: the server answers BLPOP's own timeout: {e}"));
+            assert!(
+                !client.borrow_is_dirty_for_test(),
+                "{sent}: a nil BLPOP is clean"
+            );
+
+            other
+                .send_command(redis::cmd("CLIENT").arg("PAUSE").arg(3_000), None)
+                .await
+                .expect("CLIENT PAUSE");
+            let err = send(&mut client)
+                .await
+                .expect_err("the paused server never answers in time");
+            assert!(err.is_timeout(), "{sent}: client-side timeout: {err}");
+
+            super::release_client_async(pool_arc.clone(), client_id).await;
+            let mut pool = pool_arc.lock();
+            assert_eq!(
+                pool.idle_count(),
+                0,
+                "{sent}: a timed-out blocker must not be re-idled"
+            );
+            assert_eq!(pool.drain_discarded_ids(), vec![client_id], "{sent}");
+        }
+    }
+
+    /// A MULTI or WATCH the open circuit breaker refused never reached the server, so
+    /// it must not mark the borrow dirty. A-B: marked dirty when tracking ran before
+    /// the breaker check.
+    #[tokio::test]
+    async fn breaker_refused_multi_and_watch_are_not_tracked() {
+        let server = TestServer::start().await;
+
+        let mut request = request_for(&[server.port]);
+        request.client_circuit_breaker = Some(crate::client::ClientCircuitBreakerConfig {
+            window_size_ms: 60_000,
+            failure_rate_threshold: 0.5,
+            min_errors: 1,
+            open_timeout_ms: 60_000,
+            count_timeouts: true,
+            consecutive_successes: 1,
+        });
+        let mut client = crate::client::Client::new(request, None)
+            .await
+            .expect("client connects");
+        client.trip_circuit_breaker_for_test();
+
+        for (command, arg) in [("MULTI", None), ("WATCH", Some("watched"))] {
+            let mut cmd = redis::cmd(command);
+            if let Some(arg) = arg {
+                cmd.arg(arg);
+            }
+            assert!(
+                client.send_command(&mut cmd, None).await.is_err(),
+                "{command}: the open breaker must refuse it"
+            );
+        }
+        assert!(
+            !client.borrow_is_dirty_for_test(),
+            "a refused command must not mark the borrow dirty"
+        );
+    }
+
+    /// A command refused for want of an in-flight slot never reached the server, so
+    /// it must not mark the client unresettable and release must reuse it. A-B:
+    /// discarded when tracking ran before the in-flight reserve.
+    #[tokio::test]
+    async fn release_reuses_a_client_after_an_inflight_refused_command() {
+        for args in [&["MONITOR"][..], &["RESET"], &["CLIENT", "REPLY", "OFF"]] {
+            let server = TestServer::start().await;
+
+            let mut client = crate::client::Client::new(request_for(&[server.port]), None)
+                .await
+                .expect("client connects");
+            let (pool_arc, client_id) = pool_with_borrowed(&client);
+
+            let held: Vec<_> = std::iter::from_fn(|| client.reserve_inflight_request()).collect();
+            let mut cmd = redis::cmd(args[0]);
+            for arg in &args[1..] {
+                cmd.arg(*arg);
+            }
+            let err = client
+                .send_command(&mut cmd, None)
+                .await
+                .expect_err("no in-flight slot");
+            assert!(
+                err.to_string().contains("maximum inflight"),
+                "{args:?}: refused by the limit: {err}"
+            );
+            drop(held);
+
+            super::release_client_async(pool_arc.clone(), client_id).await;
+            let mut pool = pool_arc.lock();
+            assert_eq!(pool.idle_count(), 1, "{args:?}");
+            assert!(pool.drain_discarded_ids().is_empty(), "{args:?}");
+        }
+    }
+
+    /// A MULTI or WATCH that read-only mode rejects locally never reached the server,
+    /// so release must still reuse the client. A-B: discarded when the rejected
+    /// command was tracked as sent.
+    #[tokio::test]
+    async fn release_reuses_a_read_only_client_after_a_rejected_multi() {
+        for command in ["MULTI", "WATCH"] {
+            let server = TestServer::start().await;
+
+            let mut request = request_for(&[server.port]);
+            request.read_only = true;
+            let mut client = crate::client::Client::new(request, None)
+                .await
+                .expect("read-only client connects");
+            let (pool_arc, client_id) = pool_with_borrowed(&client);
+
+            let mut cmd = redis::cmd(command);
+            if command == "WATCH" {
+                cmd.arg("watched");
+            }
+            let rejected = client.send_command(&mut cmd, None).await;
+            assert_eq!(
+                rejected.map_err(|e| e.kind()),
+                Err(redis::ErrorKind::ReadOnly),
+                "{command}"
+            );
+
+            super::release_client_async(pool_arc.clone(), client_id).await;
+            let mut pool = pool_arc.lock();
+            assert_eq!(pool.idle_count(), 1, "{command}: must be re-idled");
+            assert!(pool.drain_discarded_ids().is_empty(), "{command}");
+        }
+    }
+
+    /// Read-only mode rejects a pipeline holding MULTI or WATCH before it reaches the
+    /// server, so release must re-idle the client. A-B: discarded when the rejected
+    /// batch was still tracked as sent.
+    #[tokio::test]
+    async fn release_reuses_a_read_only_client_after_a_rejected_multi_pipeline() {
+        for command in ["MULTI", "WATCH"] {
+            let server = TestServer::start().await;
+
+            let mut request = request_for(&[server.port]);
+            request.read_only = true;
+            let mut client = crate::client::Client::new(request, None)
+                .await
+                .expect("read-only client connects");
+            let (pool_arc, client_id) = pool_with_borrowed(&client);
+
+            let mut pipe = redis::pipe();
+            pipe.cmd(command);
+            if command == "WATCH" {
+                pipe.arg("watched");
+            }
+            client
+                .send_pipeline(
+                    &pipe,
+                    None,
+                    false,
+                    None,
+                    redis::PipelineRetryStrategy::default(),
+                )
+                .await
+                .expect_err("read-only mode rejects the batch");
+
+            super::release_client_async(pool_arc.clone(), client_id).await;
+            let mut pool = pool_arc.lock();
+            assert_eq!(pool.idle_count(), 1, "{command}: must be re-idled");
+            assert!(pool.drain_discarded_ids().is_empty(), "{command}");
         }
     }
 
@@ -3941,8 +4688,7 @@ mod scope_pool_tests {
     /// before the scope opens on db 0, so only a working glue path yields a db-4 scope.
     #[tokio::test]
     async fn acquire_scope_outcome_reads_the_parent_runtime_db_and_retries_to_reuse() {
-        let server = TestServer::start();
-        wait_for_server_ready(server.port).await;
+        let server = TestServer::start().await;
 
         let connection_request_bytes = {
             use protobuf::Message as _;
@@ -4162,37 +4908,7 @@ mod scope_pool_tests {
     /// `try_acquire` below panics.
     #[tokio::test]
     async fn scope_opens_against_ipv6_standalone_target() {
-        let server = TestServer::start_ipv6();
-
-        // Readiness probe. A bracketed URL here is fine — this is the harness, not
-        // the code under test.
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                if let Ok(client) = redis::Client::open(format!("redis://[::1]:{}", server.port)) {
-                    let opts = redis::GlideConnectionOptions {
-                        #[cfg(feature = "rdma")]
-                        rdma_fabric: None,
-                        push_sender: None,
-                        disconnect_notifier: None,
-                        discover_az: false,
-                        connection_timeout: Some(std::time::Duration::from_millis(200)),
-                        connection_retry_strategy: None,
-                        tcp_nodelay: true,
-                        pubsub_synchronizer: None,
-                        iam_token_provider: None,
-                        cert_params_provider: None,
-                    };
-                    if client.get_multiplexed_async_connection(opts).await.is_ok() {
-                        break;
-                    }
-                }
-                if std::time::Instant::now() > deadline {
-                    panic!("::1 server did not become ready in time");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
+        let server = TestServer::start_ipv6().await;
 
         // Both accepted IPv6 spellings must seat a connection. The bracketed form is
         // the cluster-vs-standalone asymmetry the standalone bracket-trim closes.
@@ -4428,9 +5144,10 @@ mod abandon_monitor_tests {
 
         // ── 3. Insert a test client (is_blocking stays false) ──────────────────
         let client_id: u64;
+        let glide_client = crate::client::create_test_glide_client();
+        let mut borrower = glide_client.clone();
         {
             let mut pool = pool_arc.lock();
-            let glide_client = crate::client::create_test_glide_client();
             let cid = pool.add_client(glide_client);
             client_id = cid;
 
@@ -4469,6 +5186,14 @@ mod abandon_monitor_tests {
             get_blocking_flag(client_id).is_none(),
             "Client {} should have been removed from BLOCKING_FLAG_REGISTRY by the monitor",
             client_id
+        );
+        let reclaimed = rt
+            .block_on(borrower.send_command(&mut redis::cmd("PING"), None))
+            .unwrap_err();
+        assert_eq!(
+            reclaimed.kind(),
+            redis::ErrorKind::ClientClosed,
+            "the borrower's handle must fail once its client is reclaimed"
         );
 
         // ── 7. Cleanup ─────────────────────────────────────────────────────────
@@ -4833,7 +5558,7 @@ mod client_pool_tests {
             .unwrap();
 
         // Bind then drop: nothing listens on this port, so the lazy client's
-        // first command (the DISCARD/SELECT reset) fails with a connect error.
+        // first command (the reset's DISCARD) fails with a connect error.
         let dead_port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -4845,6 +5570,8 @@ mod client_pool_tests {
                 ClientPool::new(test_pool_config(Duration::from_millis(500))).unwrap(),
             ));
             let client = lazy_client_to(dead_port).await;
+            // Dirty, so the reset sends DISCARD to the dead port.
+            client.set_multi_sent_for_test(true);
             let client_id = {
                 let mut pool = pool_arc.lock();
                 let id = pool.add_client(client);
@@ -4891,6 +5618,8 @@ mod client_pool_tests {
                 ClientPool::new(test_pool_config(Duration::from_secs(30))).unwrap(),
             ));
             let client = lazy_client_to(port).await;
+            // Dirty, so the reset sends DISCARD and waits on the silent listener.
+            client.set_multi_sent_for_test(true);
             let client_id = {
                 let mut pool = pool_arc.lock();
                 let id = pool.add_client(client);
@@ -4923,5 +5652,174 @@ mod client_pool_tests {
             assert!(get_blocking_flag(client_id).is_none());
         });
         drop(blackhole);
+    }
+
+    /// Release takes the client out of `in_use` before the reset runs, so the
+    /// active count is exact when release returns; and a reset that never runs
+    /// (dropped before its first poll) still gives the slot back.
+    #[test]
+    fn release_frees_the_slot_before_the_reset_runs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+        let pool_arc = Arc::new(PoolMutex::new(
+            ClientPool::new(test_pool_config(Duration::from_secs(5))).unwrap(),
+        ));
+        let client_id = add_idle_client(
+            &mut pool_arc.lock(),
+            crate::client::create_test_glide_client(),
+        );
+        let lease = pool_arc.lock().try_acquire_lease() as u64;
+        assert_eq!(pool_arc.lock().active_count(), 1);
+
+        let release = release_lease(pool_arc.clone(), lease).expect("current lease");
+        assert_eq!(
+            pool_arc.lock().active_count(),
+            0,
+            "the client still counted as borrowed once release returned"
+        );
+
+        drop(release);
+        let mut pool = pool_arc.lock();
+        assert_eq!(pool.total_count, 0, "an unrun reset leaked the slot");
+        assert_eq!(pool.drain_discarded_ids(), vec![client_id]);
+    }
+
+    /// Each borrow gets its own lease, and a lease ends with its borrow: a
+    /// repeated release, arriving after the client was lent again, must leave
+    /// the new borrow alone.
+    #[test]
+    fn stale_lease_cannot_release_the_next_borrow() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pool_arc = Arc::new(PoolMutex::new(
+            ClientPool::new(test_pool_config(Duration::from_secs(5))).unwrap(),
+        ));
+        let client_id = add_idle_client(
+            &mut pool_arc.lock(),
+            crate::client::create_test_glide_client(),
+        );
+
+        let first = pool_arc.lock().try_acquire_lease() as u64;
+        assert_eq!(pool_arc.lock().client_for_lease(first), Some(client_id));
+        let release = release_lease(pool_arc.clone(), first).expect("current lease");
+        assert!(
+            pool_arc.lock().client_for_lease(first).is_none(),
+            "the lease must end before the reset runs"
+        );
+        rt.block_on(release);
+        let second = pool_arc.lock().try_acquire_lease() as u64;
+        assert_ne!(first, second);
+
+        assert!(release_lease(pool_arc.clone(), first).is_none());
+
+        let pool = pool_arc.lock();
+        assert!(pool.client_for_lease(first).is_none());
+        assert!(
+            pool.in_use.contains_key(&client_id),
+            "the stale release took the new borrow"
+        );
+        assert_eq!(pool.client_for_lease(second), Some(client_id));
+    }
+
+    /// A discarded client is never lent again, so every clone of it, such as a
+    /// borrower's handle, must fail rather than send on it.
+    #[test]
+    fn discard_fails_every_clone_without_sending() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dead_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        rt.block_on(async {
+            let mut pool = ClientPool::new(test_pool_config(Duration::from_secs(5))).unwrap();
+            let client = lazy_client_to(dead_port).await;
+            let mut borrower = client.clone();
+            let client_id = pool.add_client(client);
+            let lease = pool.try_acquire_lease() as u64;
+
+            let before = borrower
+                .send_command(&mut redis::cmd("PING"), None)
+                .await
+                .unwrap_err();
+            assert_ne!(before.kind(), redis::ErrorKind::ClientClosed);
+
+            let entry = pool.remove_in_use(client_id).expect("borrowed");
+            pool.discard_entry(entry);
+
+            assert!(pool.client_for_lease(lease).is_none());
+            let after = borrower
+                .send_command(&mut redis::cmd("PING"), None)
+                .await
+                .unwrap_err();
+            assert_eq!(after.kind(), redis::ErrorKind::ClientClosed);
+            assert_eq!(
+                crate::errors::error_type(&after),
+                crate::errors::RequestErrorType::Closing
+            );
+            let pipeline = redis::pipe().cmd("PING").to_owned();
+            let batch = borrower
+                .send_pipeline(&pipeline, None, false, None, Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(batch.kind(), redis::ErrorKind::ClientClosed);
+            let auth = borrower
+                .update_connection_password(Some("secret".into()), true)
+                .await
+                .unwrap_err();
+            assert_eq!(auth.kind(), redis::ErrorKind::ClientClosed);
+        });
+    }
+}
+
+/// A forked child inherits the registries as the parent left them. A shard
+/// lock held by one of the parent's other threads at fork time is never
+/// released in the child, so the child must start with fresh registries.
+#[cfg(all(test, unix))]
+mod fork_tests {
+    use super::*;
+    use crate::fork_slot::assert_in_forked_child;
+    use serial_test::serial;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn test_pool() -> ClientPool {
+        ClientPool::new(PoolConfig {
+            max_size: 2,
+            min_idle: 0,
+            idle_timeout: Duration::from_secs(300),
+            request_timeout: Duration::from_secs(5),
+            test_on_borrow: false,
+            connection_request: vec![],
+            is_async: false,
+            configured_database_id: 0,
+            abandon_timeout: Duration::ZERO,
+        })
+        .unwrap()
+    }
+
+    /// Hold the registry shard the next pool id lands in, across the fork.
+    fn hold_next_pool_shard() -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let next_id = NEXT_POOL_ID.load(Ordering::Relaxed);
+        let holder = std::thread::spawn(move || {
+            let _shard = get_pool_registry().entry(next_id);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        (release_tx, holder)
+    }
+
+    #[test]
+    #[serial]
+    fn child_registers_a_pool_while_the_parent_holds_a_registry_lock() {
+        let (release, holder) = hold_next_pool_shard();
+        assert_in_forked_child(|| {
+            let id = register_pool(test_pool());
+            get_pool(id).is_some()
+        });
+        release.send(()).unwrap();
+        holder.join().unwrap();
     }
 }

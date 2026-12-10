@@ -39,12 +39,13 @@ fn test_shutdown_flushes_metrics() {
     // After shutdown, metrics must be flushed to the file
     let content_after =
         fs::read_to_string(&metrics_path).expect("Metrics file should exist after shutdown");
-    assert!(
-        !content_after.trim().is_empty(),
-        "Metrics file should contain exported metrics after shutdown"
-    );
-    assert!(
-        content_after.contains("glide.retry_attempts"),
-        "Exported metrics should contain glide.retry_attempts metric"
-    );
+    let report: serde_json::Value =
+        serde_json::from_str(&content_after).expect("shutdown should export a JSON metrics report");
+    let retry_attempts = report["scope_metrics"][0]["metrics"]
+        .as_array()
+        .expect("metrics array")
+        .iter()
+        .find(|metric| metric["name"] == "glide.retry_attempts")
+        .expect("shutdown should export the retry attempt");
+    assert_eq!(retry_attempts["data_points"][0]["value"].as_u64(), Some(1));
 }

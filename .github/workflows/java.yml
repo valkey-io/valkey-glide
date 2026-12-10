@@ -10,17 +10,20 @@ on:
             - release-*
             - v*
         paths:
-            - glide-core/src/**
-            - glide-core/redis-rs/redis/src/**
-            - glide-core/Cargo.toml
-            - glide-core/build.rs
-            - glide-core/redis-rs/redis/Cargo.toml
+            - glide-core/**
             - glide-logger/**
             - glide-telemetry/**
+            - glide-rdma/**
+            - .cargo/config.toml
+            - deny.toml
             - java/**
             - utils/cluster_manager.py
             - .github/workflows/java.yml
             - .github/actions/install-shared-dependencies/action.yml
+            - .github/actions/install-rust/action.yml
+            - .github/actions/install-protoc/action.yml
+            - .github/actions/install-zig/action.yml
+            - .github/actions/setup-dns-tests/**
             - .github/actions/test-benchmark/action.yml
             - .github/actions/lint-rust/action.yml
             - .github/actions/install-engine/action.yml
@@ -31,17 +34,20 @@ on:
 
     pull_request:
         paths:
-            - glide-core/src/**
-            - glide-core/redis-rs/redis/src/**
-            - glide-core/Cargo.toml
-            - glide-core/build.rs
-            - glide-core/redis-rs/redis/Cargo.toml
+            - glide-core/**
             - glide-logger/**
             - glide-telemetry/**
+            - glide-rdma/**
+            - .cargo/config.toml
+            - deny.toml
             - java/**
             - utils/cluster_manager.py
             - .github/workflows/java.yml
             - .github/actions/install-shared-dependencies/action.yml
+            - .github/actions/install-rust/action.yml
+            - .github/actions/install-protoc/action.yml
+            - .github/actions/install-zig/action.yml
+            - .github/actions/setup-dns-tests/**
             - .github/actions/test-benchmark/action.yml
             - .github/actions/lint-rust/action.yml
             - .github/actions/install-engine/action.yml
@@ -191,10 +197,10 @@ jobs:
                   language: java
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -223,8 +229,8 @@ jobs:
               shell: bash
               run: |
                   ulimit -n 65536 2>/dev/null || true
-                  export AWS_ACCESS_KEY_ID=test_access_key 
-                  export AWS_SECRET_ACCESS_KEY=test_secret_key 
+                  export AWS_ACCESS_KEY_ID=test_access_key
+                  export AWS_SECRET_ACCESS_KEY=test_secret_key
                   export AWS_SESSION_TOKEN=test_session_token
                   if [[ "${{ matrix.host.OS }}" == "windows" ]]; then
                       if [[ "${{ matrix.java }}" == "8" ]]; then
@@ -317,10 +323,10 @@ jobs:
                   language: java
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -390,10 +396,10 @@ jobs:
                   language: java
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Build and Publish valkey-glide
               working-directory: java
@@ -451,10 +457,10 @@ jobs:
                   language: java
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Run Docker Test
               working-directory: java/e2e/dns-failover-test
@@ -547,10 +553,10 @@ jobs:
                   engine-version: ${{ matrix.engine.version }}
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             # Ensure Rust is in PATH for container environments
             - name: Setup Rust Build

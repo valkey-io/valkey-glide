@@ -51,4 +51,22 @@ public class GlideClusterClientConfiguration extends BaseClientConfiguration {
      * 1000 will be used. Set to 0 to disable the recovery queue and restore fail-fast behaviour.
      */
     private final Integer recoveryRequestsQueueSize;
+
+    /**
+     * Routes {@code FT.SEARCH}, {@code FT.AGGREGATE} and {@code FT.PROFILE} to a random slot instead
+     * of the slot owned by the index, spreading queries across the shards of a cluster.
+     *
+     * <p>When {@code true}, these commands, without {@code WITHCURSOR} or {@code LOCALONLY}, are
+     * routed to a random slot. Only the slot changes; the configured {@code readFrom} still picks the
+     * node within that shard.
+     *
+     * <p>Requires the valkey-search coordinator (the module loaded with {@code --use-coordinator}) to
+     * be running on every shard. Without it, queries fail with an {@code Index not found} error on
+     * shards that do not hold the index, or, when the index exists on every primary, return only the
+     * documents of the shard they reach.
+     *
+     * <p>If not set, these commands are routed by the slot of the index (equivalent to {@code
+     * false}).
+     */
+    @Builder.Default private final boolean searchCoordinator = false;
 }

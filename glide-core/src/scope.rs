@@ -135,6 +135,17 @@ pub enum ScopeSlot {
 /// cross-check the script's declared keys explicitly to keep it consistent with the
 /// multi-key `MultiSlot` commands above.
 pub fn scope_slot_for_command(cmd_name: &str, args: &[&[u8]]) -> ScopeSlot {
+    scope_slot_for_command_with_search_coordinator(cmd_name, args, false)
+}
+
+/// Same as [`scope_slot_for_command`]. When `search_coordinator` is true, keyless
+/// search queries leave the scope unconstrained instead of pinning it to the slot of
+/// their index name.
+pub fn scope_slot_for_command_with_search_coordinator(
+    cmd_name: &str,
+    args: &[&[u8]],
+    search_coordinator: bool,
+) -> ScopeSlot {
     use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo, SingleNodeRoutingInfo};
 
     // Scripts declare their keys explicitly (`EVAL script numkeys k1 k2 ...`); the
@@ -157,6 +168,10 @@ pub fn scope_slot_for_command(cmd_name: &str, args: &[&[u8]]) -> ScopeSlot {
     cmd.arg(cmd_name.as_bytes());
     for arg in args {
         cmd.arg(*arg);
+    }
+
+    if search_coordinator && RoutingInfo::is_keyless_search_query(&cmd) {
+        return ScopeSlot::Unconstrained;
     }
 
     match RoutingInfo::for_routable(&cmd) {
@@ -238,6 +253,9 @@ pub async fn execute_scope_command(
     client: Option<&Client>,
 ) -> RedisResult<Value> {
     crate::rdma::refuse_direct(cmd_name.as_bytes())?;
+    if let Some(parent) = client {
+        parent.reject_if_pool_discarded()?;
+    }
     let registry = get_scope_registry();
     let entry = match registry.get(&scope_id) {
         Some(e) => e.connection.clone(),
@@ -248,6 +266,17 @@ pub async fn execute_scope_command(
             )));
         }
     };
+
+    // Build redis command
+    let mut cmd = Cmd::new();
+    cmd.arg(cmd_name.as_bytes());
+    for arg in args {
+        cmd.arg(arg.as_slice());
+    }
+    // Before any state tracking, so a rejected command leaves the scope untouched.
+    if let Some(c) = client {
+        c.reject_write_in_read_only(&cmd)?;
+    }
 
     let mut conn = entry.lock().await;
 
@@ -270,7 +299,12 @@ pub async fn execute_scope_command(
         None => false,
     };
     if is_cluster && !multi_active_before_command {
-        match scope_slot_for_command(cmd_name, &arg_refs) {
+        let search_coordinator = client.is_some_and(|c| c.search_coordinator());
+        match scope_slot_for_command_with_search_coordinator(
+            cmd_name,
+            &arg_refs,
+            search_coordinator,
+        ) {
             // No slot constraint (keyless, random/fan-out routing): nothing to check.
             ScopeSlot::Unconstrained => {}
             // The command's keys span slots; a single-connection scope cannot fan out.
@@ -302,13 +336,6 @@ pub async fn execute_scope_command(
                 }
             }
         }
-    }
-
-    // Build redis command
-    let mut cmd = Cmd::new();
-    cmd.arg(cmd_name.as_bytes());
-    for arg in args {
-        cmd.arg(arg.as_slice());
     }
 
     // Presume a blocking command's connection unsafe until we know the outcome;
@@ -365,7 +392,7 @@ pub async fn execute_scope_command(
 
 /// Whether a failed blocking command may have left a server-side waiter armed or the
 /// connection in an unknown state.
-fn is_poisoning_error(e: &RedisError) -> bool {
+pub(crate) fn is_poisoning_error(e: &RedisError) -> bool {
     e.is_io_error() || e.is_connection_dropped() || e.kind() == redis::ErrorKind::ProtocolDesync
 }
 
@@ -397,6 +424,9 @@ pub async fn send_scope_command(
     args: &mut [Vec<u8>],
     client: &Client,
 ) -> RedisResult<Value> {
+    // A scope must not outlive its parent's borrow once the pool discards it.
+    client.reject_if_pool_discarded()?;
+
     // 1. Circuit breaker check
     if !client.is_circuit_breaker_healthy() {
         return Err(RedisError::from((
@@ -745,6 +775,7 @@ async fn build_scope_connection(
     // the parent authenticates as an IAM identity, reject a no-TLS scope before any
     // connect or token fetch, so a misconfigured scope fails closed instead of
     // leaking the token in a cleartext AUTH on the first command / reconnect.
+    // TODO #7707: Also reject IAM authentication with `TlsMode::InsecureTls`.
     if tls_mode == crate::connection_request::TlsMode::NoTls
         && client.and_then(|c| c.iam_token_manager()).is_some()
     {
@@ -1586,7 +1617,10 @@ fn classify_acquire(
     // stale or unmapped slot never matches (or creates) a connection to the
     // wrong node. Unresolved never means "use the seed"; whether it means
     // "retry" depends on the cause (see `ScopeTargetUnresolved`).
-    let client = get_parent_client(pool.parent_client_id);
+    // A parent the pool discarded is as gone as an unregistered one; its
+    // registration lingers only until the binding drains the discard.
+    let client = get_parent_client(pool.parent_client_id)
+        .filter(|parent| parent.reject_if_pool_discarded().is_ok());
     let mut logs = Vec::new();
     let target = match try_resolve_scope_target(client.as_ref(), connection_slot) {
         Ok(target) => {
@@ -1927,8 +1961,8 @@ pub fn scope_parent_id(scope_id: u64) -> Option<u64> {
 /// Global client registry: client_id → Client.
 /// Language bindings register their Client instances here so that
 /// scope execution can access timeout, decompression, and IAM features.
-static CLIENT_REGISTRY: std::sync::OnceLock<dashmap::DashMap<u64, Client>> =
-    std::sync::OnceLock::new();
+static CLIENT_REGISTRY: crate::fork_slot::ForkSlot<dashmap::DashMap<u64, Client>> =
+    crate::fork_slot::ForkSlot::new();
 
 pub fn get_client_registry() -> &'static dashmap::DashMap<u64, Client> {
     CLIENT_REGISTRY.get_or_init(dashmap::DashMap::new)
@@ -2874,6 +2908,43 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "woke {elapsed:?} after start; the release was at 150 ms"
+        );
+    }
+
+    /// Once the pool discards a borrowed parent, its scopes are fenced like its
+    /// own commands, even while its registration lingers until the binding
+    /// drains the discard: no new scope, and no command on an existing one.
+    #[tokio::test]
+    async fn discarded_parent_cannot_acquire_or_use_a_scope() {
+        let client_id = 67_950_101_u64;
+        let (pool, held, request_bytes, endpoint) = held_single_slot_pool(client_id).await;
+        let parent = get_parent_client(client_id).expect("parent registered");
+        parent.mark_pool_discarded();
+
+        let sent = super::send_scope_command(held, "PING", &mut [], &parent).await;
+        assert!(pool.lock().release(held, crate::pool::get_scope_registry()));
+        let acquired = super::acquire_scope(
+            client_id,
+            request_bytes,
+            &tokio::runtime::Handle::current(),
+            None,
+            Duration::from_millis(500),
+        )
+        .await;
+        unregister_client(client_id);
+        get_client_scope_pools().remove(&client_id);
+        stop_endpoint(endpoint);
+
+        assert_eq!(
+            sent.expect_err("a scope of a discarded parent must not send")
+                .kind(),
+            redis::ErrorKind::ClientClosed
+        );
+        assert_eq!(
+            acquired,
+            Err(super::ScopeAcquireError::Terminal(
+                ScopeFailCause::ParentUnregistered
+            ))
         );
     }
 
@@ -3991,6 +4062,8 @@ mod tests {
 
     /// A scope off an IAM parent whose request disables TLS must fail with
     /// `IamRequiresTls` before obtaining or sending the token.
+    // TODO #7707: Add a test that a scoped connection with `TlsMode::InsecureTls` is rejected
+    // when its client uses IAM authentication.
     #[tokio::test]
     async fn scope_rejects_iam_over_plaintext() {
         let parent = lazy_iam_parent().await;
@@ -4148,6 +4221,78 @@ mod tests {
     // A cluster scope acquired for slot A must reject its very first keyed command
     // if that command hashes to a different slot, locally and before dispatch —
     // rather than accepting it unconstrained and only failing as a server MOVED.
+
+    #[test]
+    fn scope_slot_for_keyless_search_is_unconstrained_only_with_search_coordinator() {
+        use super::{
+            ScopeSlot, scope_slot_for_command, scope_slot_for_command_with_search_coordinator,
+        };
+        use crate::pool::slot_for_key;
+
+        for name in ["FT.SEARCH", "ft.search", "FT.AGGREGATE", "FT.PROFILE"] {
+            assert_eq!(
+                scope_slot_for_command_with_search_coordinator(name, &[b"idx", b"*"], true),
+                ScopeSlot::Unconstrained
+            );
+            assert_eq!(
+                scope_slot_for_command(name, &[b"idx", b"*"]),
+                ScopeSlot::Slot(slot_for_key(b"idx"))
+            );
+        }
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"*", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Unconstrained
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"*", b"INKEYS", b"1", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[
+                    b"idx",
+                    b"@f:$p",
+                    b"PARAMS",
+                    b"2",
+                    b"p",
+                    b"WITHCURSOR",
+                    b"DIALECT",
+                    b"2"
+                ],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"@f:$p", b"PARAMS", b"2", b"p", b"v", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator("FT.INFO", &[b"idx"], true),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+    }
 
     #[test]
     fn scope_slot_for_command_classifies_via_router() {
