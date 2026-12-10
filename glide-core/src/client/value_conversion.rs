@@ -2328,19 +2328,21 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
             &[(b"NX", 0), (b"XX", 0), (b"GT", 0), (b"LT", 0), (b"CH", 0)],
         )
         .then_some(ExpectedReturnType::DoubleOrNull),
-        b"ZRANGE" => option_tail_contains_flag(
-            cmd,
-            4,
-            b"WITHSCORES",
-            &[
-                (b"BYSCORE", 0),
-                (b"BYLEX", 0),
-                (b"REV", 0),
-                (b"LIMIT", 2),
-                (b"XX", 0),
-            ],
-        )
-        .then_some(ExpectedReturnType::MapOfStringToDouble),
+        b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" | b"ZREVRANGE" => {
+            option_tail_contains_flag(
+                cmd,
+                4,
+                b"WITHSCORES",
+                &[
+                    (b"BYSCORE", 0),
+                    (b"BYLEX", 0),
+                    (b"REV", 0),
+                    (b"LIMIT", 2),
+                    (b"XX", 0),
+                ],
+            )
+            .then_some(ExpectedReturnType::MapOfStringToDouble)
+        }
         b"ZDIFF" | b"ZUNION" | b"ZINTER" => sorted_set_operation_has_withscores(cmd)
             .then_some(ExpectedReturnType::MapOfStringToDouble),
         b"ZRANK" | b"ZREVRANK" => cmd
@@ -2542,6 +2544,9 @@ mod tests {
             (b"ZADD INCR 1 member", None),
             (b"ZADD key 1 iNcR 2 other", None),
             (b"ZRANGE WITHSCORES 0 -1", None),
+            (b"ZRANGEBYSCORE WITHSCORES 0 10", None),
+            (b"ZREVRANGEBYSCORE WITHSCORES 10 0", None),
+            (b"ZREVRANGE WITHSCORES 0 -1", None),
             (b"ZRANK WITHSCORE member", None),
             (b"ZREVRANK key WiThScOrE", None),
             (b"ZDIFF 1 WITHSCORES", None),
@@ -2584,6 +2589,12 @@ mod tests {
             (b"ZRANGE WITHSCORES 0 10 xX\0suffix wItHsCoReS", scores),
             (b"ZRANGE WITHSCORES 0 10 REV\0suffix wItHsCoReS", scores),
             (b"ZRANGE k 0 10 BYSCORE LIMIT 0 5 WITHSCORES", scores),
+            (
+                b"ZRANGEBYSCORE WITHSCORES 0 10 LIMIT 0 5 wItHsCoReS",
+                scores,
+            ),
+            (b"ZREVRANGEBYSCORE WITHSCORES 10 0 XX wItHsCoReS", scores),
+            (b"ZREVRANGE WITHSCORES 0 -1 wItHsCoReS", scores),
             (b"ZDIFF 1 WITHSCORES wItHsCoReS", scores),
             (b"ZUNION 2 WITHSCORES other WEIGHTS 1 2 wItHsCoReS", scores),
             (
