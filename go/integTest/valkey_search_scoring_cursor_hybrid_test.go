@@ -710,14 +710,14 @@ func (suite *GlideTestSuite) TestModuleFtHybridCombineMethodsFuseResults() {
 	}
 }
 
-func (suite *GlideTestSuite) TestModuleFtHybridVectorParamReference() {
+func (suite *GlideTestSuite) TestModuleFtHybridVsimKOneSelectsNearestDocument() {
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
 	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
 		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
 	}
 
-	prefix := "{ft-hybrid-vecparam-" + uuid.New().String() + "}:"
+	prefix := "{ft-hybrid-vsim-k1-" + uuid.New().String() + "}:"
 	index := createHybridIndex(ctx, client, prefix)
 	vec := packFloat32Vector(hybridQueryVector[0], hybridQueryVector[1])
 

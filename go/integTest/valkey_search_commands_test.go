@@ -1,7 +1,5 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-//lint:file-ignore SA1019 exercises deprecated search options and commands until their removal
-
 package integTest
 
 import (
@@ -288,6 +286,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchDialect() {
 
 	result, err := glideft.ClusterFtSearch(ctx, client, index, "*=>[KNN 1 @VEC $query_vec]",
 		&options.FtSearchOptions{
+			//lint:ignore SA1019 exercising the deprecated API
 			Dialect:      intPtr(2),
 			Params:       []options.FtSearchParam{{Key: "query_vec", Value: vec0}},
 			ReturnFields: []options.FtSearchReturnField{{FieldIdentifier: "vec"}},
@@ -576,45 +575,54 @@ func (suite *GlideTestSuite) TestModuleFtAliasOperations() {
 	assert.NoError(suite.T(), err)
 
 	// add alias1
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err := glideft.ClusterFtAliasAdd(ctx, client, alias1, indexName)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	aliases, err := glideft.ClusterFtAliasList(ctx, client)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), indexName, aliases[alias1])
 
 	// duplicate alias → error
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.ClusterFtAliasAdd(ctx, client, alias1, indexName)
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "Alias already exists")
 
 	// aliasupdate creates alias2
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err = glideft.ClusterFtAliasUpdate(ctx, client, alias2, indexName)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	aliases, err = glideft.ClusterFtAliasList(ctx, client)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), indexName, aliases[alias1])
 	assert.Equal(suite.T(), indexName, aliases[alias2])
 
 	// delete alias2
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err = glideft.ClusterFtAliasDel(ctx, client, alias2)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
 	// delete alias1
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err = glideft.ClusterFtAliasDel(ctx, client, alias1)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
 	// aliasdel on non-existent → error
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.ClusterFtAliasDel(ctx, client, alias2)
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "Alias does not exist")
 
 	// aliasadd with non-existent index → error
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.ClusterFtAliasAdd(ctx, client, alias1, "nonexistent_index")
 	assert.Error(suite.T(), err)
 	assert.True(suite.T(),
@@ -636,6 +644,7 @@ func (suite *GlideTestSuite) TestModuleFtExplain() {
 	suite.createIndexHelper(ctx, client, indexName)
 
 	query := "@price:[0 10]"
+	//lint:ignore SA1019 exercising the deprecated API
 	result, err := glideft.ClusterFtExplain(ctx, client, indexName, query)
 	assert.NoError(suite.T(), err)
 	assert.Contains(suite.T(), result, "price")
@@ -643,6 +652,7 @@ func (suite *GlideTestSuite) TestModuleFtExplain() {
 	assert.Contains(suite.T(), result, "10")
 
 	// wildcard query
+	//lint:ignore SA1019 exercising the deprecated API
 	resultAll, err := glideft.ClusterFtExplain(ctx, client, indexName, "*")
 	assert.NoError(suite.T(), err)
 	assert.Contains(suite.T(), resultAll, "*")
@@ -650,6 +660,7 @@ func (suite *GlideTestSuite) TestModuleFtExplain() {
 	glideft.ClusterFtDropIndex(ctx, client, indexName)
 
 	// missing index → error
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.ClusterFtExplain(ctx, client, uuid.New().String(), "*")
 	assert.Error(suite.T(), err)
 	assert.True(suite.T(),
@@ -669,6 +680,7 @@ func (suite *GlideTestSuite) TestModuleFtExplainCLI() {
 	suite.createIndexHelper(ctx, client, indexName)
 
 	query := "@price:[0 10]"
+	//lint:ignore SA1019 exercising the deprecated API
 	result, err := glideft.ClusterFtExplainCLI(ctx, client, indexName, query)
 	assert.NoError(suite.T(), err)
 	joined := strings.Join(result, " ")
@@ -677,6 +689,7 @@ func (suite *GlideTestSuite) TestModuleFtExplainCLI() {
 	assert.Contains(suite.T(), joined, "10")
 
 	// wildcard query
+	//lint:ignore SA1019 exercising the deprecated API
 	resultAll, err := glideft.ClusterFtExplainCLI(ctx, client, indexName, "*")
 	assert.NoError(suite.T(), err)
 	assert.Contains(suite.T(), strings.Join(resultAll, " "), "*")
@@ -684,6 +697,7 @@ func (suite *GlideTestSuite) TestModuleFtExplainCLI() {
 	glideft.ClusterFtDropIndex(ctx, client, indexName)
 
 	// missing index → error
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.ClusterFtExplainCLI(ctx, client, uuid.New().String(), "*")
 	assert.Error(suite.T(), err)
 	assert.True(suite.T(),
@@ -702,7 +716,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortBy() {
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewNumericField("price").SetSortable(true),
+			options.NewNumericField("price"),
 			options.NewTextField("name"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
@@ -751,7 +765,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeys() {
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewNumericField("price").SetSortable(true),
+			options.NewNumericField("price"),
 			options.NewTextField("name"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
@@ -919,6 +933,7 @@ func (suite *GlideTestSuite) TestModuleFtAggregateQueryFlags() {
 
 	// DIALECT
 	result, err = glideft.ClusterFtAggregate(ctx, client, index, "@score:[1 +inf]",
+		//lint:ignore SA1019 exercising the deprecated API
 		&options.FtAggregateOptions{Dialect: intPtr(2)})
 	assert.NoError(suite.T(), err)
 	require.Equal(suite.T(), 2, len(result))
@@ -1044,8 +1059,11 @@ func (suite *GlideTestSuite) TestModuleFtCreateFieldOptions() {
 	// TextField nostem + weight + sortable; NumericField sortable; TagField sortable
 	res, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
+			//lint:ignore SA1019 exercising the deprecated API
 			options.NewTextField("title").SetNoStem(true).SetWeight(1.0).SetSortable(true),
+			//lint:ignore SA1019 exercising the deprecated API
 			options.NewNumericField("price").SetSortable(true),
+			//lint:ignore SA1019 exercising the deprecated API
 			options.NewTagField("tag").SetSeparator(",").SetSortable(true),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
@@ -1373,6 +1391,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchDialectStandalone() {
 
 	result, err := glideft.FtSearch(ctx, client, index, "*=>[KNN 1 @VEC $query_vec]",
 		&options.FtSearchOptions{
+			//lint:ignore SA1019 exercising the deprecated API
 			Dialect:      intPtr(2),
 			Params:       []options.FtSearchParam{{Key: "query_vec", Value: vec0}},
 			ReturnFields: []options.FtSearchReturnField{{FieldIdentifier: "vec"}},
@@ -1669,39 +1688,48 @@ func (suite *GlideTestSuite) TestModuleFtAliasOperationsStandalone() {
 		[]options.Field{options.NewVectorFieldFlat("vec", constants.DistanceMetricL2, 2)}, nil)
 	assert.NoError(suite.T(), err)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err := glideft.FtAliasAdd(ctx, client, alias1, indexName)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	aliases, err := glideft.FtAliasList(ctx, client)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), indexName, aliases[alias1])
 
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.FtAliasAdd(ctx, client, alias1, indexName)
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "Alias already exists")
 
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err = glideft.FtAliasUpdate(ctx, client, alias2, indexName)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	aliases, err = glideft.FtAliasList(ctx, client)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), indexName, aliases[alias1])
 	assert.Equal(suite.T(), indexName, aliases[alias2])
 
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err = glideft.FtAliasDel(ctx, client, alias2)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	res, err = glideft.FtAliasDel(ctx, client, alias1)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), glide.OK, res)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.FtAliasDel(ctx, client, alias2)
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "Alias does not exist")
 
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.FtAliasAdd(ctx, client, alias1, "nonexistent_index")
 	assert.Error(suite.T(), err)
 	assert.True(suite.T(),
@@ -1726,18 +1754,21 @@ func (suite *GlideTestSuite) TestModuleFtExplainStandalone() {
 	suite.createIndexHelperStandalone(ctx, client, indexName)
 
 	query := "@price:[0 10]"
+	//lint:ignore SA1019 exercising the deprecated API
 	result, err := glideft.FtExplain(ctx, client, indexName, query)
 	assert.NoError(suite.T(), err)
 	assert.Contains(suite.T(), result, "price")
 	assert.Contains(suite.T(), result, "0")
 	assert.Contains(suite.T(), result, "10")
 
+	//lint:ignore SA1019 exercising the deprecated API
 	resultAll, err := glideft.FtExplain(ctx, client, indexName, "*")
 	assert.NoError(suite.T(), err)
 	assert.Contains(suite.T(), resultAll, "*")
 
 	glideft.FtDropIndex(ctx, client, indexName)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.FtExplain(ctx, client, uuid.New().String(), "*")
 	assert.Error(suite.T(), err)
 	assert.True(suite.T(),
@@ -1760,6 +1791,7 @@ func (suite *GlideTestSuite) TestModuleFtExplainCLIStandalone() {
 	suite.createIndexHelperStandalone(ctx, client, indexName)
 
 	query := "@price:[0 10]"
+	//lint:ignore SA1019 exercising the deprecated API
 	result, err := glideft.FtExplainCLI(ctx, client, indexName, query)
 	assert.NoError(suite.T(), err)
 	joined := strings.Join(result, " ")
@@ -1767,12 +1799,14 @@ func (suite *GlideTestSuite) TestModuleFtExplainCLIStandalone() {
 	assert.Contains(suite.T(), joined, "0")
 	assert.Contains(suite.T(), joined, "10")
 
+	//lint:ignore SA1019 exercising the deprecated API
 	resultAll, err := glideft.FtExplainCLI(ctx, client, indexName, "*")
 	assert.NoError(suite.T(), err)
 	assert.Contains(suite.T(), strings.Join(resultAll, " "), "*")
 
 	glideft.FtDropIndex(ctx, client, indexName)
 
+	//lint:ignore SA1019 exercising the deprecated API
 	_, err = glideft.FtExplainCLI(ctx, client, uuid.New().String(), "*")
 	assert.Error(suite.T(), err)
 	assert.True(suite.T(),
@@ -1794,7 +1828,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByStandalone() {
 
 	_, err := glideft.FtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewNumericField("price").SetSortable(true),
+			options.NewNumericField("price"),
 			options.NewTextField("name"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
@@ -1846,7 +1880,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeysStandalone() {
 
 	_, err := glideft.FtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewNumericField("price").SetSortable(true),
+			options.NewNumericField("price"),
 			options.NewTextField("name"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
@@ -1974,6 +2008,7 @@ func (suite *GlideTestSuite) TestModuleFtAggregateQueryFlagsStandalone() {
 
 	// DIALECT
 	result, err = glideft.FtAggregate(ctx, client, index, "@score:[1 +inf]",
+		//lint:ignore SA1019 exercising the deprecated API
 		&options.FtAggregateOptions{Dialect: intPtr(2)})
 	assert.NoError(suite.T(), err)
 	require.Equal(suite.T(), 2, len(result))
@@ -2104,8 +2139,11 @@ func (suite *GlideTestSuite) TestModuleFtCreateFieldOptionsStandalone() {
 
 	res, err := glideft.FtCreate(ctx, client, index,
 		[]options.Field{
+			//lint:ignore SA1019 exercising the deprecated API
 			options.NewTextField("title").SetNoStem(true).SetWeight(1.0).SetSortable(true),
+			//lint:ignore SA1019 exercising the deprecated API
 			options.NewNumericField("price").SetSortable(true),
+			//lint:ignore SA1019 exercising the deprecated API
 			options.NewTagField("tag").SetSeparator(",").SetSortable(true),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
@@ -2235,8 +2273,8 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortField() {
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewNumericField("price").SetSortable(true),
-			options.NewTextField("name").SetSortable(true),
+			options.NewNumericField("price"),
+			options.NewTextField("name"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	assert.NoError(suite.T(), err)
@@ -2327,8 +2365,8 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortFieldStan
 
 	_, err := glideft.FtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewNumericField("price").SetSortable(true),
-			options.NewTextField("name").SetSortable(true),
+			options.NewNumericField("price"),
+			options.NewTextField("name"),
 		},
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	assert.NoError(suite.T(), err)
@@ -2657,7 +2695,7 @@ func (suite *GlideTestSuite) TestModuleFtCreateFilterScoreField() {
 
 	_, err := glideft.ClusterFtCreate(ctx, client, index,
 		[]options.Field{
-			options.NewTextField("title").SetSortable(true),
+			options.NewTextField("title"),
 			options.NewNumericField("boost"),
 		},
 		&options.FtCreateOptions{

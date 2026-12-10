@@ -69,10 +69,8 @@ func (a *FtHybridSearchArm) ToArgs() []string {
 // FtHybridVsimArm is the VSIM arm of an FT.HYBRID query: a vector similarity search against a
 // vector field, run alongside the SEARCH arm and fused with it.
 //
-// The query vector is passed through VectorParam: a "$name" reference to an entry the caller has
-// placed in [FtHybridOptions.Params], exactly like [FtSearchOptions.Params]/[FtAggregateOptions.Params]
-// already work for every other PARAMS-driven query. FT.HYBRID's VSIM clause has no wire-level
-// inline vector literal.
+// The query vector is passed by reference: VectorParam names an entry in [FtHybridOptions.Params],
+// as with [FtSearchOptions.Params] and [FtAggregateOptions.Params].
 type FtHybridVsimArm struct {
 	// Field is the vector field's identifier, without the leading "@" (added automatically).
 	Field string
@@ -287,18 +285,16 @@ type FtHybridOptions struct {
 	// is freely reachable from these clauses (APPLY, SORTBY, GROUPBY/REDUCE) -- only the LOAD
 	// clause has the restriction described above. FT.HYBRID also applies its own default LIMIT
 	// of 10 rows when no FtAggregateLimit clause is given here -- FT.AGGREGATE has no such
-	// default and returns everything. ToArgs always emits Clauses after Params's own serialized
-	// arguments. PARAMS is written only when Params is non-empty, so Clauses are not always
-	// preceded by a PARAMS token. The guarantee is the relative order of the two, not PARAMS's
-	// presence. Emitting a leading FILTER clause right after the VSIM
-	// arm would otherwise let the server's VSIM parser claim it as a VSIM pre-filter instead.
+	// default and returns everything. ToArgs emits Clauses after PARAMS, so a leading FILTER
+	// clause is not parsed as a VSIM pre-filter.
 	Clauses []FtAggregateClause
 	// WithCursor requests a paged reply. See [FtWithCursor].
 	WithCursor *FtWithCursor
 	// Timeout overrides the module timeout, in milliseconds.
 	Timeout *int
 	// Params are key/value pairs referenced from within the SEARCH query, a VsimArm's VectorParam
-	// reference, or any clause's expression text.
+	// reference, or any clause's expression text. Required: it must hold the query vector under
+	// the key that [FtHybridVsimArm.VectorParam] names, without the leading "$".
 	Params []FtAggregateParam
 }
 

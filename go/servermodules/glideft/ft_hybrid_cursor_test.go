@@ -39,6 +39,14 @@ func TestBuildHybridArgs_PropagatesVsimArmValidationError(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestBuildHybridArgs_RejectsNilOptions(t *testing.T) {
+	searchArm := options.FtHybridSearchArm{Query: "hello"}
+	vsimArm := options.FtHybridVsimArm{Field: "vec", VectorParam: "$q"}
+
+	_, err := buildHybridArgs("idx", searchArm, vsimArm, nil)
+	assert.ErrorContains(t, err, "opts is required")
+}
+
 func TestBuildCursorReadArgs_WithCount(t *testing.T) {
 	count := 25
 	args := buildCursorReadArgs("idx", 12345, &count)

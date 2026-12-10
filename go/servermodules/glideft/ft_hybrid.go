@@ -4,6 +4,7 @@ package glideft
 
 import (
 	"context"
+	"errors"
 
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
@@ -22,11 +23,10 @@ const ftHybridCommand = "FT.HYBRID"
 //	indexName - The name of the index to query.
 //	searchArm - The text/tag/numeric query arm. See [options.FtHybridSearchArm].
 //	vsimArm   - The vector similarity search arm. See [options.FtHybridVsimArm].
-//	opts      - Optional arguments for the FT.HYBRID command, covering COMBINE, LOAD,
+//	opts      - Arguments for the FT.HYBRID command, covering COMBINE, LOAD,
 //	            FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR, TIMEOUT and PARAMS.
-//	            opts.Params must hold the query vector under the name vsimArm.VectorParam refers to,
-//	            without the leading "$": Key "q" for VectorParam "$q". With nil opts that
-//	            reference is unresolved.
+//	            Required: opts.Params must hold the query vector under the key that
+//	            vsimArm.VectorParam names, without the leading "$" (Key "q" for VectorParam "$q").
 //
 // Return value:
 //
@@ -125,7 +125,11 @@ func buildHybridArgs(
 	}
 	args = append(args, vsimArgs...)
 
-	if opts != nil && opts.Combine != nil {
+	if opts == nil {
+		return nil, errors.New("opts is required: opts.Params must hold the query vector")
+	}
+
+	if opts.Combine != nil {
 		combineArgs, err := opts.Combine.ToArgs()
 		if err != nil {
 			return nil, err
@@ -133,11 +137,7 @@ func buildHybridArgs(
 		args = append(args, combineArgs...)
 	}
 
-	tailOpts := opts
-	if tailOpts == nil {
-		tailOpts = &options.FtHybridOptions{}
-	}
-	tailArgs, err := tailOpts.ToArgs()
+	tailArgs, err := opts.ToArgs()
 	if err != nil {
 		return nil, err
 	}
