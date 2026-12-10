@@ -13,8 +13,8 @@ interface BaseField {
     /**
      * If set, the field value can be used for sorting. Applies to TEXT, TAG, and NUMERIC fields.
      *
-     * @deprecated `SORTABLE` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `SORTABLE` in the next major release.
+     * @deprecated `SORTABLE` is deprecated.
+     * TODO #8014: Remove `SORTABLE`.
      */
     sortable?: boolean;
 }
@@ -30,8 +30,8 @@ export type TextField = BaseField & {
     /**
      * Declares the importance of this field when calculating result accuracy. Default is 1.
      *
-     * @deprecated `WEIGHT` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `WEIGHT` in the next major release.
+     * @deprecated `WEIGHT` is deprecated.
+     * TODO #8014: Remove `WEIGHT`.
      */
     weight?: number;
     /**
@@ -172,8 +172,8 @@ export interface FtCreateOptions {
      * If set, stores term offsets for document fields.
      * Mutually exclusive with `noOffsets`.
      *
-     * @deprecated `WITHOFFSETS` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `WITHOFFSETS` in the next major release.
+     * @deprecated `WITHOFFSETS` is deprecated.
+     * TODO #8014: Remove `WITHOFFSETS`.
      */
     withOffsets?: boolean;
     /**
@@ -241,8 +241,8 @@ export type FtAggregateOptions = {
     /**
      * The query dialect version to use.
      *
-     * @deprecated `DIALECT` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `DIALECT` in the next major release.
+     * @deprecated `DIALECT` is deprecated.
+     * TODO #8014: Remove `DIALECT`.
      */
     dialect?: number;
     /**
@@ -526,8 +526,8 @@ export type FtSearchOptions = {
     /**
      * Query dialect version. Only dialect 2 is currently supported in valkey-search.
      *
-     * @deprecated `DIALECT` is deprecated and will be removed in the next major release.
-     * TODO #8014: Remove `DIALECT` in the next major release.
+     * @deprecated `DIALECT` is deprecated.
+     * TODO #8014: Remove `DIALECT`.
      */
     dialect?: number;
 
