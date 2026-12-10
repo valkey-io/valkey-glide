@@ -2051,8 +2051,11 @@ pub(crate) mod shared_client_tests {
         block_on_all(async move {
             let key = generate_random_string(10);
             let (scope, parent_err, mut checker) = read_only_scope(&key).await;
-            let Ok(Value::Int(id)) = scope.send("CLIENT", &mut [b"ID".to_vec()]).await else {
-                panic!("CLIENT ID through the scope");
+            let id = match scope.send("CLIENT", &mut [b"ID".to_vec()]).await {
+                Ok(Value::Int(id)) => id,
+                other => panic!(
+                    "expected CLIENT ID through the scope to return an integer, got {other:?}"
+                ),
             };
             let err = scope
                 .send("set", &mut [key.clone().into_bytes(), b"v".to_vec()])
