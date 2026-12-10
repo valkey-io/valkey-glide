@@ -521,9 +521,15 @@ class TestGlideClients:
         # Force close the UDS connection to simulate socket failure
         await glide_client._stream.aclose()
 
-        # Verify a ClosingError is raised
+        # Verify a ClosingError is raised. Either message is valid: since anyio 4.16,
+        # aclose() lets the reader loop close the client before this request is sent.
         with pytest.raises(
-            ClosingError, match="The communication layer was unexpectedly closed"
+            ClosingError,
+            match=(
+                r"The communication layer was unexpectedly closed\."
+                r"|Unable to execute requests; the client is closed\. "
+                r"Please create a new client\."
+            ),
         ):
             await glide_client.get("test_key")
 
