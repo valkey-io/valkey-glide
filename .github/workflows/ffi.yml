@@ -113,6 +113,10 @@ jobs:
               with:
                   persist-credentials: false
 
+            - uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
             - name: Run glide-ffi MIRI tests
               working-directory: ./ffi/miri-tests
               run: cargo miri test --locked
