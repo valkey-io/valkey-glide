@@ -1534,8 +1534,8 @@ func (suite *GlideTestSuite) TestScopeAcquireEndsWhenClientClosesMidWait() {
 	_, err = client.ScopedConnection(context.Background(), 5*time.Second, "")
 	elapsed := time.Since(started)
 
-	var disconnect *glide.DisconnectError
-	require.ErrorAs(t, err, &disconnect)
+	var closing *glide.ClosingError
+	require.ErrorAs(t, err, &closing)
 	assert.Less(t, elapsed, 2*time.Second, "waited %v past the close for a 5s deadline", elapsed)
 }
 

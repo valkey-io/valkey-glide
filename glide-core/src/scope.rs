@@ -1205,16 +1205,16 @@ pub enum ScopeAcquireError {
 }
 
 impl ScopeAcquireError {
-    /// `Timeout` for the deadline. Terminal causes are `Disconnect` when the
-    /// parent or pool is gone (every binding maps that to its closed-client
-    /// error) and `Unspecified` for a configuration problem (the generic request
-    /// error, whose message carries the specifics). No new variant is added to
-    /// the `#[repr(C)]` enum, so the native interfaces are unchanged here.
+    /// `Timeout` for the deadline. Terminal causes are `Closing` when the
+    /// parent or pool is gone (it will never serve again, so the caller gets
+    /// the same closed-client error as a command on a closed client) and
+    /// `Unspecified` for a configuration problem (the generic request error,
+    /// whose message carries the specifics).
     pub fn request_error_type(self) -> RequestErrorType {
         match self {
             Self::DeadlineExceeded { .. } | Self::RuntimeStalled => RequestErrorType::Timeout,
             Self::Terminal(ScopeFailCause::ParentUnregistered | ScopeFailCause::PoolClosed) => {
-                RequestErrorType::Disconnect
+                RequestErrorType::Closing
             }
             Self::Terminal(
                 ScopeFailCause::ParentCertMaterialUnavailable
@@ -1227,7 +1227,7 @@ impl ScopeAcquireError {
 
 /// The native interfaces deliver every command failure as a `RedisError` run
 /// through [`crate::errors::error_type`], so the acquire error travels the same
-/// way rather than growing a second delivery path per language. The `io` kinds
+/// way rather than growing a second delivery path per language. The error kinds
 /// are chosen so `error_type` lands on the same [`RequestErrorType`] as
 /// [`ScopeAcquireError::request_error_type`]; a test pins the two together.
 impl From<ScopeAcquireError> for RedisError {
@@ -1237,8 +1237,8 @@ impl From<ScopeAcquireError> for RedisError {
             RequestErrorType::Timeout => {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, message).into()
             }
-            RequestErrorType::Disconnect => {
-                std::io::Error::new(std::io::ErrorKind::NotConnected, message).into()
+            RequestErrorType::Closing => {
+                RedisError::from((redis::ErrorKind::ClientClosed, "scope acquire", message))
             }
             _ => RedisError::from((redis::ErrorKind::ClientError, "scope acquire", message)),
         }
@@ -2051,6 +2051,24 @@ mod tests {
             assert!(
                 converted.to_string().contains(&err.to_string()),
                 "message lost: {converted}"
+            );
+        }
+    }
+
+    /// A parent or pool that is gone will never serve again, so the acquire
+    /// reports the closed-client error, not a disconnect that promises a
+    /// reconnect. The test above carries the type through the `RedisError`.
+    #[test]
+    fn scope_acquire_on_a_closed_parent_or_pool_reports_closing() {
+        for cause in [
+            ScopeFailCause::ParentUnregistered,
+            ScopeFailCause::PoolClosed,
+        ] {
+            let err = super::ScopeAcquireError::Terminal(cause);
+            assert_eq!(
+                err.request_error_type(),
+                crate::errors::RequestErrorType::Closing,
+                "{err}"
             );
         }
     }
