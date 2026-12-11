@@ -770,7 +770,7 @@ describe("GlideFt", () => {
                     }
                 });
 
-                it("FT.SEARCH WITHSCORES and SCORER rank by relevance", async () => {
+                it("FT.SEARCH WITHSCORES ranks by relevance", async () => {
                     if (!capability) return;
 
                     client = await GlideClusterClient.createClient(
@@ -806,7 +806,6 @@ describe("GlideFt", () => {
                             "hello",
                             {
                                 withScores: true,
-                                scorer: "BM25STD",
                             },
                         );
                         expect(result[0]).toBe(2);
@@ -839,44 +838,6 @@ describe("GlideFt", () => {
                     }
                 });
 
-                it("FT.SEARCH rejects an unregistered SCORER value (TFIDF)", async () => {
-                    if (!capability) return;
-
-                    client = await GlideClusterClient.createClient(
-                        getClientConfigurationOption(
-                            cluster.getAddresses(),
-                            protocol,
-                        ),
-                    );
-                    const prefix = "{" + getRandomKey() + "}:";
-                    const indexName = prefix + "scorer_tfidf_idx";
-                    await GlideFt.create(
-                        client,
-                        indexName,
-                        [{ type: "TEXT", name: "title" }],
-                        {
-                            dataType: "HASH",
-                            prefixes: [prefix],
-                        },
-                    );
-
-                    try {
-                        await client.hset(prefix + "1", {
-                            title: "hello world",
-                        });
-                        await sleep();
-
-                        await expect(
-                            GlideFt.search(client, indexName, "hello", {
-                                withScores: true,
-                                scorer: "TFIDF",
-                            }),
-                        ).rejects.toThrow(/SCORER/);
-                    } finally {
-                        await client.customCommand(["FT.DROPINDEX", indexName]);
-                    }
-                });
-
                 it("FT.SEARCH WITHSCORES + WITHSORTKEYS combined shape", async () => {
                     if (!capability) return;
 
@@ -895,12 +856,10 @@ describe("GlideFt", () => {
                             {
                                 type: "TEXT",
                                 name: "title",
-                                sortable: true,
                             },
                             {
                                 type: "NUMERIC",
                                 name: "price",
-                                sortable: true,
                             },
                         ],
                         {
@@ -1047,7 +1006,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         {
                             dataType: "HASH",
                             prefixes: [prefix],
@@ -1170,7 +1129,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         {
                             dataType: "HASH",
                             prefixes: [prefix],
@@ -1538,7 +1497,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         {
                             dataType: "HASH",
                             prefixes: [prefix],
@@ -1803,8 +1762,16 @@ describe("GlideFt", () => {
                                 { query: "hello" },
                                 {
                                     field: "vec",
-                                    vector: packVector2f(1.0, 1.0),
+                                    vector: "$vec",
                                     k: 5,
+                                },
+                                {
+                                    params: [
+                                        {
+                                            key: "vec",
+                                            value: packVector2f(1.0, 1.0),
+                                        },
+                                    ],
                                 },
                             );
                             expect(result.length).toBe(2);
@@ -1870,10 +1837,16 @@ describe("GlideFt", () => {
                                 },
                                 {
                                     field: "vec",
-                                    vector: packVector2f(1.0, 1.0),
+                                    vector: "$vec",
                                     k: 5,
                                 },
                                 {
+                                    params: [
+                                        {
+                                            key: "vec",
+                                            value: packVector2f(1.0, 1.0),
+                                        },
+                                    ],
                                     clauses: [
                                         {
                                             type: "FILTER",
@@ -1954,11 +1927,17 @@ describe("GlideFt", () => {
                                     },
                                     {
                                         field: "vec",
-                                        vector: packVector2f(1.0, 1.0),
+                                        vector: "$vec",
                                         k: 5,
                                         yieldScoreAs: HYBRID_VSIM_ALIAS,
                                     },
                                     {
+                                        params: [
+                                            {
+                                                key: "vec",
+                                                value: packVector2f(1.0, 1.0),
+                                            },
+                                        ],
                                         combine,
                                     },
                                 );
@@ -1980,107 +1959,6 @@ describe("GlideFt", () => {
                             }
                         },
                     );
-
-                    it("vector as inline bytes and as a $-reference produce the same result", async () => {
-                        if (!capability) return;
-
-                        client = await GlideClusterClient.createClient(
-                            getClientConfigurationOption(
-                                cluster.getAddresses(),
-                                protocol,
-                            ),
-                        );
-                        const prefix = "{" + getRandomKey() + "}:";
-                        const indexName = await createHybridIndex(
-                            client,
-                            prefix,
-                        );
-                        const vectorBytes = packVector2f(1.0, 1.0);
-
-                        try {
-                            const inlineResult = await GlideFt.hybrid(
-                                client,
-                                indexName,
-                                { query: "hello" },
-                                {
-                                    field: "vec",
-                                    vector: vectorBytes,
-                                    k: 1,
-                                    yieldScoreAs: HYBRID_VSIM_ALIAS,
-                                },
-                            );
-                            const paramResult = await GlideFt.hybrid(
-                                client,
-                                indexName,
-                                { query: "hello" },
-                                {
-                                    field: "vec",
-                                    vector: "$myvec",
-                                    k: 1,
-                                    yieldScoreAs: HYBRID_VSIM_ALIAS,
-                                },
-                                {
-                                    params: [
-                                        { key: "myvec", value: vectorBytes },
-                                    ],
-                                },
-                            );
-
-                            const inlineKeys = new Set(
-                                inlineResult.map((row) =>
-                                    readRowField(
-                                        row as unknown as {
-                                            key: GlideString;
-                                            value: GlideString;
-                                        }[],
-                                        "__key",
-                                    ),
-                                ),
-                            );
-                            const paramKeys = new Set(
-                                paramResult.map((row) =>
-                                    readRowField(
-                                        row as unknown as {
-                                            key: GlideString;
-                                            value: GlideString;
-                                        }[],
-                                        "__key",
-                                    ),
-                                ),
-                            );
-                            expect(inlineKeys).toEqual(paramKeys);
-                            expect(inlineResult.length).toBe(2);
-                            expect(paramResult.length).toBe(2);
-
-                            for (const result of [inlineResult, paramResult]) {
-                                const rowsWithVs = result.filter(
-                                    (row) =>
-                                        readRowField(
-                                            row as unknown as {
-                                                key: GlideString;
-                                                value: GlideString;
-                                            }[],
-                                            HYBRID_VSIM_ALIAS,
-                                        ) !== undefined,
-                                );
-                                expect(rowsWithVs.length).toBe(1);
-                                expect(
-                                    readRowField(
-                                        rowsWithVs[0] as unknown as {
-                                            key: GlideString;
-                                            value: GlideString;
-                                        }[],
-                                        "__key",
-                                    ),
-                                ).toBe(prefix + HYBRID_DOC_VECTOR_WINNER);
-                            }
-                        } finally {
-                            await client.customCommand([
-                                "FT.DROPINDEX",
-                                indexName,
-                            ]);
-                        }
-                    });
 
                     it.each(["ADHOC", "BATCHES"] as const)(
                         "VSIM FILTER with POLICY %s narrows the vector candidate set",
@@ -2106,12 +1984,20 @@ describe("GlideFt", () => {
                                     { query: "nonexistentterm12345" },
                                     {
                                         field: "vec",
-                                        vector: packVector2f(1.0, 1.0),
+                                        vector: "$vec",
                                         k: 5,
                                         filter: {
                                             expression: "@title:hello",
                                             policy,
                                         },
+                                    },
+                                    {
+                                        params: [
+                                            {
+                                                key: "vec",
+                                                value: packVector2f(1.0, 1.0),
+                                            },
+                                        ],
                                     },
                                 );
                                 expect(result.length).toBe(1);
@@ -2158,11 +2044,17 @@ describe("GlideFt", () => {
                                 },
                                 {
                                     field: "vec",
-                                    vector: packVector2f(1.0, 1.0),
+                                    vector: "$vec",
                                     k: 5,
                                     yieldScoreAs: HYBRID_VSIM_ALIAS,
                                 },
                                 {
+                                    params: [
+                                        {
+                                            key: "vec",
+                                            value: packVector2f(1.0, 1.0),
+                                        },
+                                    ],
                                     combine: {
                                         method: "RRF",
                                         yieldScoreAs: "fused",
@@ -2216,59 +2108,6 @@ describe("GlideFt", () => {
                         }
                     });
 
-                    it("LOCALONLY is accepted, no shape change on a single shard", async () => {
-                        if (!capability) return;
-
-                        client = await GlideClusterClient.createClient(
-                            getClientConfigurationOption(
-                                cluster.getAddresses(),
-                                protocol,
-                            ),
-                        );
-                        const prefix = "{" + getRandomKey() + "}:";
-                        const indexName = await createHybridIndex(
-                            client,
-                            prefix,
-                        );
-
-                        try {
-                            const result = await GlideFt.hybrid(
-                                client,
-                                indexName,
-                                { query: "hello" },
-                                {
-                                    field: "vec",
-                                    vector: packVector2f(1.0, 1.0),
-                                    k: 5,
-                                },
-                                { localOnly: true },
-                            );
-                            expect(result.length).toBe(2);
-                            const keys = new Set(
-                                result.map((row) =>
-                                    readRowField(
-                                        row as unknown as {
-                                            key: GlideString;
-                                            value: GlideString;
-                                        }[],
-                                        "__key",
-                                    ),
-                                ),
-                            );
-                            expect(keys).toEqual(
-                                new Set([
-                                    prefix + HYBRID_DOC_TEXT_WINNER,
-                                    prefix + HYBRID_DOC_VECTOR_WINNER,
-                                ]),
-                            );
-                        } finally {
-                            await client.customCommand([
-                                "FT.DROPINDEX",
-                                indexName,
-                            ]);
-                        }
-                    });
-
                     it("WITHCURSOR paging on FT.HYBRID is pinned to PRIMARY and reaches exhaustion", async () => {
                         if (!capability) return;
 
@@ -2294,10 +2133,16 @@ describe("GlideFt", () => {
                                 { query: "hello" },
                                 {
                                     field: "vec",
-                                    vector: packVector2f(1.0, 1.0),
+                                    vector: "$vec",
                                     k: 5,
                                 },
                                 {
+                                    params: [
+                                        {
+                                            key: "vec",
+                                            value: packVector2f(1.0, 1.0),
+                                        },
+                                    ],
                                     withCursor: { count: 1 },
                                 },
                             );
@@ -2394,8 +2239,14 @@ describe("GlideFt", () => {
                                 client,
                                 indexName,
                                 { query: "nonexistentterm2" },
-                                { field: "vec", vector: packVector2f(0, 0) },
+                                { field: "vec", vector: "$vec" },
                                 {
+                                    params: [
+                                        {
+                                            key: "vec",
+                                            value: packVector2f(0, 0),
+                                        },
+                                    ],
                                     clauses: [
                                         { type: "LIMIT", offset: 0, count: 20 },
                                     ],
@@ -2468,7 +2319,7 @@ describe("GlideFt", () => {
                     }
                 });
 
-                it("FT.SEARCH WITHSCORES/SCORER standalone smoke test", async () => {
+                it("FT.SEARCH WITHSCORES standalone smoke test", async () => {
                     if (!standalone) {
                         console.warn(
                             "skipping: no --standalone-endpoints provided",
@@ -2507,7 +2358,6 @@ describe("GlideFt", () => {
                             "hello",
                             {
                                 withScores: true,
-                                scorer: "BM25STD",
                             },
                         );
                         expect(result[0]).toBe(2);
@@ -2547,7 +2397,7 @@ describe("GlideFt", () => {
                     await GlideFt.create(
                         client,
                         indexName,
-                        [{ type: "NUMERIC", name: "n", sortable: true }],
+                        [{ type: "NUMERIC", name: "n" }],
                         { dataType: "HASH" },
                     );
 
@@ -2669,8 +2519,16 @@ describe("GlideFt", () => {
                             { query: "hello" },
                             {
                                 field: "vec",
-                                vector: packVector2f(1.0, 1.0),
+                                vector: "$vec",
                                 k: 5,
+                            },
+                            {
+                                params: [
+                                    {
+                                        key: "vec",
+                                        value: packVector2f(1.0, 1.0),
+                                    },
+                                ],
                             },
                         );
                         expect(result.length).toBe(2);

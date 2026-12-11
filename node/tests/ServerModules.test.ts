@@ -3699,7 +3699,7 @@ describe("Server Module Tests", () => {
                     client,
                     index,
                     [
-                        { type: "NUMERIC", name: "price", sortable: true },
+                        { type: "NUMERIC", name: "price" },
                         { type: "TEXT", name: "name" },
                     ],
                     { dataType: "HASH", prefixes: [prefix] },
@@ -3765,7 +3765,7 @@ describe("Server Module Tests", () => {
                     client,
                     index,
                     [
-                        { type: "NUMERIC", name: "price", sortable: true },
+                        { type: "NUMERIC", name: "price" },
                         { type: "TEXT", name: "name" },
                     ],
                     { dataType: "HASH", prefixes: [prefix] },

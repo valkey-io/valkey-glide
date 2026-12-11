@@ -64,12 +64,11 @@ describe("GlideFt query option argv serialization", () => {
             expect(args.slice(i, i + 3)).toEqual(["LIMIT", "0", "0"]);
         });
 
-        it("omits WITHSCORES and SCORER by default", async () => {
+        it("omits WITHSCORES by default", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.search(client, "idx", "*");
             const args = customCommand.mock.calls[0][0] as string[];
             expect(args).not.toContain("WITHSCORES");
-            expect(args).not.toContain("SCORER");
         });
 
         it("emits WITHSCORES when withScores is set", async () => {
@@ -78,29 +77,6 @@ describe("GlideFt query option argv serialization", () => {
             await GlideFt.search(client, "idx", "*", options);
             const args = customCommand.mock.calls[0][0] as string[];
             expect(args).toContain("WITHSCORES");
-        });
-
-        it("emits SCORER with its value", async () => {
-            const { client, customCommand } = mockClient();
-            const options: FtSearchOptions = { scorer: "BM25STD" };
-            await GlideFt.search(client, "idx", "*", options);
-            const args = customCommand.mock.calls[0][0] as string[];
-            const i = args.indexOf("SCORER");
-            expect(args.slice(i, i + 2)).toEqual(["SCORER", "BM25STD"]);
-        });
-
-        it("emits WITHSCORES before SCORER when both are set", async () => {
-            const { client, customCommand } = mockClient();
-            const options: FtSearchOptions = {
-                withScores: true,
-                scorer: "BM25STD",
-            };
-            await GlideFt.search(client, "idx", "*", options);
-            const args = customCommand.mock.calls[0][0] as string[];
-            const withScoresIdx = args.indexOf("WITHSCORES");
-            const scorerIdx = args.indexOf("SCORER");
-            expect(withScoresIdx).toBeGreaterThanOrEqual(0);
-            expect(scorerIdx).toBeGreaterThan(withScoresIdx);
         });
 
         it("sends unchanged argv for withScores: true", async () => {
@@ -154,12 +130,11 @@ describe("GlideFt query option argv serialization", () => {
     });
 
     describe("FT.AGGREGATE scoring and cursor", () => {
-        it("omits ADDSCORES, SCORER, and WITHCURSOR by default", async () => {
+        it("omits ADDSCORES and WITHCURSOR by default", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.aggregate(client, "idx", "*");
             const args = customCommand.mock.calls[0][0] as string[];
             expect(args).not.toContain("ADDSCORES");
-            expect(args).not.toContain("SCORER");
             expect(args).not.toContain("WITHCURSOR");
         });
 
@@ -168,24 +143,6 @@ describe("GlideFt query option argv serialization", () => {
             await GlideFt.aggregate(client, "idx", "*", { addScores: true });
             const args = customCommand.mock.calls[0][0] as string[];
             expect(args).toContain("ADDSCORES");
-        });
-
-        it("emits SCORER with its value, after ADDSCORES and other clauses", async () => {
-            const { client, customCommand } = mockClient();
-            await GlideFt.aggregate(client, "idx", "*", {
-                loadFields: ["price"],
-                addScores: true,
-                scorer: "BM25STD",
-            });
-            const args = customCommand.mock.calls[0][0] as string[];
-            expect(args.slice(3)).toEqual([
-                "LOAD",
-                "1",
-                "price",
-                "ADDSCORES",
-                "SCORER",
-                "BM25STD",
-            ]);
         });
 
         it("emits LOAD with a LoadField alias as a 3-token budget entry (field AS alias)", async () => {
@@ -255,19 +212,16 @@ describe("GlideFt query option argv serialization", () => {
             ]);
         });
 
-        it("emits DIALECT last, after ADDSCORES, SCORER, and WITHCURSOR (ordering-bug proof)", async () => {
+        it("emits DIALECT last, after ADDSCORES and WITHCURSOR (ordering-bug proof)", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.aggregate(client, "idx", "*", {
                 addScores: true,
-                scorer: "BM25STD",
                 withCursor: { count: 5 },
                 dialect: 2,
             });
             const args = customCommand.mock.calls[0][0] as string[];
             expect(args.slice(3)).toEqual([
                 "ADDSCORES",
-                "SCORER",
-                "BM25STD",
                 "WITHCURSOR",
                 "COUNT",
                 "5",
@@ -328,99 +282,18 @@ describe("GlideFt query option argv serialization", () => {
             ]);
         });
 
-        it("generates an internal $-param for a raw bytes vector, never treating it as a reference", async () => {
-            const { client, customCommand } = mockClient();
-            const vectorBytes = Buffer.from([0x24, 0x01, 0x02]);
-            await GlideFt.hybrid(
-                client,
-                "idx",
-                { query: "hello" },
-                { field: "vec", vector: vectorBytes },
-            );
-            const args = customCommand.mock.calls[0][0] as string[];
-            const vsimIdx = args.indexOf("VSIM");
-            const generatedParamName = args[vsimIdx + 2] as string;
-            expect(generatedParamName.startsWith("$")).toBe(true);
-            expect(generatedParamName).not.toBe("$myvec");
-            const paramsIdx = args.indexOf("PARAMS");
-            expect(args[paramsIdx + 1]).toBe("2");
-            expect(args[paramsIdx + 2]).toBe(generatedParamName.slice(1));
-            expect(args[paramsIdx + 3]).toBe(vectorBytes);
-        });
-
-        it("a string vector not starting with $ also gets a generated param, never sent inline", async () => {
+        it("emits SEARCH arm yieldScoreAs", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
                 client,
                 "idx",
-                { query: "hello" },
-                { field: "vec", vector: "rawvectorstring" },
-            );
-            const args = customCommand.mock.calls[0][0] as string[];
-            const vsimIdx = args.indexOf("VSIM");
-            const generatedParamName = args[vsimIdx + 2] as string;
-            expect(generatedParamName.startsWith("$")).toBe(true);
-            const paramsIdx = args.indexOf("PARAMS");
-            expect(args[paramsIdx + 3]).toBe("rawvectorstring");
-        });
-
-        it("merges a generated VSIM param with caller-supplied params", async () => {
-            const { client, customCommand } = mockClient();
-            await GlideFt.hybrid(
-                client,
-                "idx",
-                { query: "hello" },
-                { field: "vec", vector: Buffer.from([1, 2]) },
-                { params: [{ key: "q", value: "value" }] },
-            );
-            const args = customCommand.mock.calls[0][0] as string[];
-            const paramsIdx = args.indexOf("PARAMS");
-            expect(args[paramsIdx + 1]).toBe("4");
-            const entries = args.slice(paramsIdx + 2, paramsIdx + 6);
-            expect(entries).toContain("q");
-            expect(entries).toContain("value");
-        });
-
-        it("throws if a generated VSIM param name collides with a caller-supplied one", async () => {
-            jest.resetModules();
-            const fixedUuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-            jest.doMock("crypto", () => ({
-                randomUUID: () => "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-            }));
-
-            const { GlideFt: MockedGlideFt } = await import("../build-ts");
-            const { client } = mockClient();
-
-            try {
-                await expect(
-                    MockedGlideFt.hybrid(
-                        client,
-                        "idx",
-                        { query: "hello" },
-                        { field: "vec", vector: Buffer.from([1, 2]) },
-                        { params: [{ key: fixedUuid, value: "explicit" }] },
-                    ),
-                ).rejects.toThrow(/collides/);
-            } finally {
-                jest.dontMock("crypto");
-                jest.resetModules();
-            }
-        });
-
-        it("emits SEARCH arm scorer and yieldScoreAs in order", async () => {
-            const { client, customCommand } = mockClient();
-            await GlideFt.hybrid(
-                client,
-                "idx",
-                { query: "hello", scorer: "BM25STD", yieldScoreAs: "ss" },
+                { query: "hello", yieldScoreAs: "ss" },
                 { field: "vec", vector: "$v" },
             );
             const args = customCommand.mock.calls[0][0] as string[];
-            expect(args.slice(2, 8)).toEqual([
+            expect(args.slice(2, 6)).toEqual([
                 "SEARCH",
                 "hello",
-                "SCORER",
-                "BM25STD",
                 "YIELD_SCORE_AS",
                 "ss",
             ]);
@@ -796,36 +669,6 @@ describe("GlideFt query option argv serialization", () => {
             expect(args).not.toContain("LOAD");
         });
 
-        it("emits LOCALONLY before LOAD, DIALECT, and PARAMS regardless of field order", async () => {
-            const { client, customCommand } = mockClient();
-            await GlideFt.hybrid(
-                client,
-                "idx",
-                { query: "hello" },
-                { field: "vec", vector: "$v" },
-                {
-                    dialect: 2,
-                    loadFields: ["title"],
-                    localOnly: true,
-                    params: [{ key: "q", value: "value" }],
-                },
-            );
-            const args = customCommand.mock.calls[0][0] as string[];
-            const tail = args.slice(args.indexOf("VSIM") + 3);
-            expect(tail).toEqual([
-                "LOCALONLY",
-                "LOAD",
-                "1",
-                "title",
-                "PARAMS",
-                "2",
-                "q",
-                "value",
-                "DIALECT",
-                "2",
-            ]);
-        });
-
         it("emits PARAMS before clauses even with nothing else in the tail (ordering-bug proof)", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
@@ -850,7 +693,7 @@ describe("GlideFt query option argv serialization", () => {
             ]);
         });
 
-        it("pins the full tail order: LOCALONLY, LOAD, PARAMS, clauses", async () => {
+        it("pins the full tail order: LOAD, PARAMS, clauses", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
                 client,
@@ -858,7 +701,6 @@ describe("GlideFt query option argv serialization", () => {
                 { query: "hello" },
                 { field: "vec", vector: "$v" },
                 {
-                    localOnly: true,
                     loadFields: ["title"],
                     params: [{ key: "q", value: "value" }],
                     clauses: [{ type: "LIMIT", offset: 0, count: 10 }],
@@ -867,7 +709,6 @@ describe("GlideFt query option argv serialization", () => {
             const args = customCommand.mock.calls[0][0] as string[];
             const tail = args.slice(args.indexOf("VSIM") + 3);
             expect(tail).toEqual([
-                "LOCALONLY",
                 "LOAD",
                 "1",
                 "title",
@@ -914,7 +755,7 @@ describe("GlideFt query option argv serialization", () => {
             ]);
         });
 
-        it("emits WITHCURSOR after clauses, before DIALECT", async () => {
+        it("emits WITHCURSOR after clauses", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
                 client,
@@ -924,13 +765,11 @@ describe("GlideFt query option argv serialization", () => {
                 {
                     clauses: [{ type: "LIMIT", offset: 0, count: 10 }],
                     withCursor: { count: 5 },
-                    dialect: 2,
                 },
             );
             const args = customCommand.mock.calls[0][0] as string[];
             const limitIdx = args.indexOf("LIMIT");
             const cursorIdx = args.indexOf("WITHCURSOR");
-            const dialectIdx = args.indexOf("DIALECT");
             expect(limitIdx).toBeGreaterThanOrEqual(0);
             expect(cursorIdx).toBeGreaterThan(limitIdx);
             expect(args.slice(cursorIdx, cursorIdx + 3)).toEqual([
@@ -938,7 +777,6 @@ describe("GlideFt query option argv serialization", () => {
                 "COUNT",
                 "5",
             ]);
-            expect(dialectIdx).toBeGreaterThan(cursorIdx);
         });
     });
 
