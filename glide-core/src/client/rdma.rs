@@ -316,6 +316,26 @@ impl Client {
             .register(|| unsafe { rdma_fabric.register_device_raw(memory, runtime, owner) })
     }
 
+    /// [`Self::register_rdma_device_region_raw`] for host memory registered as
+    /// device memory, so tests run the device path without a GPU, on the tcp
+    /// provider. Only in builds with the `rdma-tcp-dev` feature.
+    ///
+    /// # Safety
+    ///
+    /// The same as [`Self::register_rdma_region_raw`].
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[doc(hidden)]
+    pub unsafe fn register_rdma_system_as_device_raw(
+        &self,
+        memory: std::ptr::NonNull<[u8]>,
+        owner: impl Send + 'static,
+    ) -> Result<glide_rdma::RdmaBuffer<glide_rdma::Device>, redis::RedisError> {
+        let rdma_fabric = self.require_rdma_fabric()?;
+        // SAFETY: the caller upholds `register_system_as_device`'s contract.
+        self.rdma_regions
+            .register(|| unsafe { rdma_fabric.register_system_as_device(memory, owner) })
+    }
+
     /// Bytes of registered memory this client is holding back because transfers
     /// ended before the server was known to be done with them, so the server might
     /// still write into them. Only grows while the client lives.

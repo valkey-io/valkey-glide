@@ -31,4 +31,5 @@ path = "../src/lib.rs"
 [features]
 pool-support = []
 rdma = []
+rdma-tcp-dev = ["rdma"]
 mimalloc = []

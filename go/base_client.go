@@ -659,6 +659,8 @@ func createCmdInfo(pinner *pinner, cmd internal.Cmd) C.CmdInfo {
 		info.args = (**C.uchar)(pinner.Pin(unsafe.Pointer(&cArgsPtr[0])))
 		info.args_len = (*C.ulong)(pinner.Pin(unsafe.Pointer(&argLengthsPtr[0])))
 	}
+	// No per-command route
+	info.route_info = nil
 	return info
 }
 
@@ -4429,7 +4431,7 @@ func (client *baseClient) Exists(ctx context.Context, keys []string) (int64, err
 //
 // [valkey.io]: https://valkey.io/commands/expire/
 func (client *baseClient) Expire(ctx context.Context, key string, expireTime time.Duration) (bool, error) {
-	result, err := client.executeCommand(ctx, C.Expire, []string{key, utils.FloatToString(expireTime.Seconds())})
+	result, err := client.executeCommand(ctx, C.Expire, []string{key, utils.DurationToSecondsString(expireTime)})
 	if err != nil {
 		return models.DefaultBoolResponse, err
 	}
@@ -4471,7 +4473,7 @@ func (client *baseClient) ExpireWithOptions(
 	result, err := client.executeCommand(
 		ctx,
 		C.Expire,
-		[]string{key, utils.FloatToString(expireTime.Seconds()), expireConditionStr},
+		[]string{key, utils.DurationToSecondsString(expireTime), expireConditionStr},
 	)
 	if err != nil {
 		return models.DefaultBoolResponse, err

@@ -1845,6 +1845,8 @@ mod tests {
             "SCAN",
             "SSCAN",
             "ZSCAN",
+            // FalkorDB: readonly, but sent to every node.
+            "GRAPH.CONFIG SET",
         ] {
             assert!(is_readonly_cmd(command.as_bytes()), "{command}");
             let mut words = command.split(' ');
@@ -1865,6 +1867,17 @@ mod tests {
                 .cmd(words.next().unwrap())
                 .arg(words.collect::<Vec<_>>());
             assert!(is_readonly_nonatomic_pipeline(&admin_read), "{command}");
+        }
+
+        // FalkorDB's readonly graph commands may use replicas too.
+        for args in [
+            &["GRAPH.RO_QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.LIST"],
+            &["GRAPH.CONFIG", "GET", "TIMEOUT"],
+        ] {
+            let mut graph_read = redis::Pipeline::new();
+            graph_read.cmd(args[0]).arg(&args[1..]);
+            assert!(is_readonly_nonatomic_pipeline(&graph_read), "{args:?}");
         }
 
         // Not yet in `is_readonly_cmd` (#7703), so they keep a batch on the primary,
