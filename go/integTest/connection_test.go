@@ -334,9 +334,7 @@ func (suite *GlideTestSuite) TestLazyConnectionEstablishesOnFirstCommand() {
 
 func (suite *GlideTestSuite) TestLazyConnectionToDeadPortReturnsDisconnectError() {
 	client, err := glide.NewClient(
-		config.NewClientConfiguration().
-			WithAddress(&config.NodeAddress{Host: "127.0.0.1", Port: 1}).
-			WithLazyConnect(true),
+		plaintextClientConfigFor(config.NodeAddress{Host: "127.0.0.1", Port: 1}).WithLazyConnect(true),
 	)
 	suite.Require().NoError(err)
 	defer client.Close()
