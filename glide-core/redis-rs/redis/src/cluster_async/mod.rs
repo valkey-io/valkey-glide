@@ -66,7 +66,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{self, AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     task::{self, Poll},
     time::SystemTime,
@@ -364,6 +364,19 @@ where
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
+        self.route_command_with_event_loop_copy(cmd, routing, &OnceLock::new())
+            .await
+    }
+
+    /// Same as [`Self::route_command`]. If the fast path does not send `cmd`, the copy of it that
+    /// the event loop routes is stored in `event_loop_cmd` before the event loop gets it, so the
+    /// caller can read that copy's watchdog fields while the request runs.
+    pub async fn route_command_with_event_loop_copy(
+        &mut self,
+        cmd: &Cmd,
+        routing: cluster_routing::RoutingInfo,
+        event_loop_cmd: &OnceLock<Arc<Cmd>>,
+    ) -> RedisResult<Value> {
         log_trace_lazy!("cluster", "route_command");
         // The fast path sends the caller's command as it is: only the event loop needs an `Arc`
         // of it.
@@ -371,7 +384,8 @@ where
             Ok(value) => return Ok(value),
             Err(first_attempt_error) => first_attempt_error,
         };
-        self.route_on_event_loop(Arc::new(cmd.clone()), routing, None, first_attempt_error)
+        let cmd = event_loop_cmd.get_or_init(|| Arc::new(cmd.clone())).clone();
+        self.route_on_event_loop(cmd, routing, None, first_attempt_error)
             .await
     }
 
