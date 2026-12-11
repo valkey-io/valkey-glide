@@ -3504,6 +3504,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
 ///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
+///   - `disable_management_connections`: Cluster only: keep one connection per node, with topology queries sent on it instead of on a separate management connection (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)
@@ -4100,6 +4101,20 @@ mod tests_create_client_from_uri_internal {
     }
 
     #[test]
+    fn disable_management_connections_option_defaults_off_and_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        assert!(!request.disable_management_connections);
+        apply_json_options(&mut request, r#"{"disable_management_connections": true}"#).unwrap();
+        assert!(request.disable_management_connections);
+        let err = apply_json_options(&mut request, r#"{"disable_management_connections": 1}"#)
+            .expect_err("expected type error");
+        assert!(
+            err.contains("disable_management_connections must be a boolean"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn search_coordinator_option_rejects_non_boolean() {
         let mut request = connection_request::ConnectionRequest::new();
         let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
@@ -4344,6 +4359,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "tcp_nodelay"
             | "lazy_connect"
             | "search_coordinator"
+            | "disable_management_connections"
             | "read_only"
             | "node_discovery_mode"
             | "pubsub_reconciliation_interval_ms"
@@ -4610,6 +4626,14 @@ fn apply_json_options(
             .as_bool()
             .ok_or_else(|| "search_coordinator must be a boolean".to_string())?;
         request.search_coordinator = enabled;
+    }
+
+    // Handle disable_management_connections
+    if let Some(disable) = obj.get("disable_management_connections") {
+        let disabled = disable
+            .as_bool()
+            .ok_or_else(|| "disable_management_connections must be a boolean".to_string())?;
+        request.disable_management_connections = disabled;
     }
 
     // Handle read_only
