@@ -39,42 +39,38 @@ def handed_out_ports(monkeypatch):
     return ports
 
 
-def free_ports(handed_out_ports, count=1):
-    """Ports whose listening ports are free now and not handed out yet."""
-    ports = [next_free_port(cluster_mode=True) for _ in range(count)]
+def free_port(handed_out_ports):
+    """A port whose listening ports are free now and not handed out yet."""
+    port = next_free_port(cluster_mode=True)
     handed_out_ports.clear()
-    return ports
+    return port
 
 
 class TestNextFreePort:
     def test_accepts_a_candidate_it_just_found_free(self, handed_out_ports):
         """Positive control for the held-bus-port test below."""
-        [port] = free_ports(handed_out_ports)
+        port = free_port(handed_out_ports)
         assert next_free_port(port, port, timeout=1, cluster_mode=True) == port
 
     def test_rejects_a_candidate_whose_bus_port_is_held(self, handed_out_ports, caplog):
-        [port] = free_ports(handed_out_ports)
+        port = free_port(handed_out_ports)
         with hold(port + CLUSTER_BUS_PORT_OFFSET):
             with pytest.raises(Exception, match="No free port"):
                 next_free_port(port, port, timeout=0.3, cluster_mode=True)
         assert f"port {port + CLUSTER_BUS_PORT_OFFSET}:" in caplog.text
 
     def test_ignores_the_bus_port_outside_cluster_mode(self, handed_out_ports):
-        [port] = free_ports(handed_out_ports)
+        port = free_port(handed_out_ports)
         with hold(port + CLUSTER_BUS_PORT_OFFSET):
             assert next_free_port(port, port, timeout=1, cluster_mode=False) == port
 
-    def test_never_hands_out_a_port_twice(self, handed_out_ports, monkeypatch):
+    def test_never_hands_out_a_port_twice(self, handed_out_ports):
         """The previous node may not have bound its port yet, so the probe
         alone would hand the same port to two nodes of one cluster."""
-        first, second = free_ports(handed_out_ports, count=2)
-        draws = iter([first, first, second])
-        # The pause between attempts also draws from randint(0, 9).
-        monkeypatch.setattr(
-            cluster_manager.random, "randint", lambda a, b: 0 if b == 9 else next(draws)
-        )
-        assert next_free_port(cluster_mode=True) == first
-        assert next_free_port(cluster_mode=True) == second
+        port = free_port(handed_out_ports)
+        assert next_free_port(port, port, timeout=1, cluster_mode=True) == port
+        with pytest.raises(Exception, match="No free port"):
+            next_free_port(port, port, timeout=0.3, cluster_mode=True)
 
     def test_listening_ports(self):
         assert listening_ports(6379, cluster_mode=False) == [6379]
