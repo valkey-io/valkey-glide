@@ -261,15 +261,15 @@ jobs:
                     esac
                   done < "$changed_paths_file"
                   if (( ${#unexpected_paths[@]} > 0 )); then
-                    echo "Unexpected tracked changes in Go generated release files:"
-                    echo "Tracked status (first 200 entries):"
-                    git status --short --untracked-files=no | sed -n '1,200p'
+                    echo "Unexpected changes in Go generated release files:"
+                    echo "Status (first 200 entries):"
+                    git status --short --untracked-files=all | sed -n '1,200p'
                     echo "Unexpected paths (first 200 entries):"
                     printf '  %s\n' "${unexpected_paths[@]}" | sed -n '1,200p'
                     exit 1
                   fi
-                  echo "Tracked status (first 200 entries):"
-                  git status --short --untracked-files=no | sed -n '1,200p'
+                  echo "Status (first 200 entries):"
+                  git status --short --untracked-files=all | sed -n '1,200p'
             - name: Commit generated release files
               run: |
                   git config user.name github-actions
