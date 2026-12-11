@@ -1080,6 +1080,100 @@ public class ValkeySearchLiveTests {
         }
     }
 
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void ft_aggregate_count_distinctish_and_quantile_reducers(BaseClient client) {
+        assumeInkeysSupported(client);
+
+        String tag = "{" + UUID.randomUUID() + "}";
+        String prefix = tag + ":";
+        String indexName = prefix + "distinctish_quantile_idx";
+        FieldInfo categoryField = new FieldInfo("category", new TextField());
+        FieldInfo priceField = new FieldInfo("price", new NumericField());
+
+        assertEquals(
+                OK,
+                FT.create(
+                                client,
+                                indexName,
+                                new FieldInfo[] {categoryField, priceField},
+                                FTCreateOptions.builder()
+                                        .dataType(DataType.HASH)
+                                        .prefixes(new String[] {prefix})
+                                        .build())
+                        .get());
+
+        try {
+            String[] prices = {"10", "20", "30", "40", "50", "50"};
+            for (int i = 0; i < prices.length; i++) {
+                Map<String, String> row = new HashMap<>();
+                row.put("category", "a");
+                row.put("price", prices[i]);
+                if (client instanceof GlideClusterClient) {
+                    ((GlideClusterClient) client).hset(prefix + i, row).get();
+                } else {
+                    ((GlideClient) client).hset(prefix + i, row).get();
+                }
+            }
+            Thread.sleep(1000);
+
+            FTAggregateOptions options =
+                    FTAggregateOptions.builder()
+                            .addClause(
+                                    new FTAggregateOptions.GroupBy(
+                                            new String[] {"@category"},
+                                            new FTAggregateOptions.GroupBy.Reducer[] {
+                                                FTAggregateOptions.GroupBy.Reducer.countDistinctish("@price", "approx"),
+                                                FTAggregateOptions.GroupBy.Reducer.quantile("@price", 0.0, "q_min"),
+                                                FTAggregateOptions.GroupBy.Reducer.quantile("@price", 0.5, "q_mid"),
+                                                FTAggregateOptions.GroupBy.Reducer.quantile("@price", 1.0, "q_max")
+                                            }))
+                            .build();
+
+            Map<GlideString, Object>[] result;
+            try {
+                result = FT.aggregate(client, indexName, "*", options).get();
+            } catch (ExecutionException e) {
+                Assumptions.assumeFalse(
+                        e.getMessage() != null
+                                && e.getMessage().contains("reducer function `COUNT_DISTINCTISH` not found"),
+                        "search module lacks the COUNT_DISTINCTISH reducer");
+                throw e;
+            }
+            assertEquals(1, result.length);
+            Map<GlideString, Object> row = result[0];
+            assertEquals(5.0, Double.parseDouble(row.get(gs("approx")).toString()));
+            assertEquals(10.0, Double.parseDouble(row.get(gs("q_min")).toString()));
+            assertEquals(30.0, Double.parseDouble(row.get(gs("q_mid")).toString()));
+            assertEquals(50.0, Double.parseDouble(row.get(gs("q_max")).toString()));
+
+            FTAggregateOptions outOfRange =
+                    FTAggregateOptions.builder()
+                            .addClause(
+                                    new FTAggregateOptions.GroupBy(
+                                            new String[] {"@category"},
+                                            new FTAggregateOptions.GroupBy.Reducer[] {
+                                                new FTAggregateOptions.GroupBy.Reducer(
+                                                        "QUANTILE", new String[] {"@price", "2"}, "bad")
+                                            }))
+                            .build();
+            assertThrows(
+                    ExecutionException.class, () -> FT.aggregate(client, indexName, "*", outOfRange).get());
+        } finally {
+            FT.dropindex(client, indexName).get();
+            String[] keys = new String[6];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = prefix + i;
+            }
+            if (client instanceof GlideClusterClient) {
+                ((GlideClusterClient) client).del(keys).get();
+            } else {
+                ((GlideClient) client).del(keys).get();
+            }
+        }
+    }
+
     // ---- Helpers shared by the scoring/cursor/FT.HYBRID tests below ----
 
     private static final String HYBRID_DOC_TEXT_WINNER = "hybrid-text-winner";

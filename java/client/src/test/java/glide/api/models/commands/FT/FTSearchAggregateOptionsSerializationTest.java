@@ -348,4 +348,93 @@ public class FTSearchAggregateOptionsSerializationTest {
                 },
                 Arrays.copyOfRange(args, i, i + 7));
     }
+
+    @Test
+    public void testReducer_countDistinctish() {
+        FTAggregateOptions.GroupBy.Reducer reducer =
+                FTAggregateOptions.GroupBy.Reducer.countDistinctish("@price", "approx");
+        GlideString[] args =
+                new FTAggregateOptions.GroupBy(
+                                new String[] {"@category"}, new FTAggregateOptions.GroupBy.Reducer[] {reducer})
+                        .toArgs();
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("GROUPBY"),
+                    gs("1"),
+                    gs("@category"),
+                    gs("REDUCE"),
+                    gs("COUNT_DISTINCTISH"),
+                    gs("1"),
+                    gs("@price"),
+                    gs("AS"),
+                    gs("approx")
+                },
+                args);
+    }
+
+    @Test
+    public void testReducer_quantile() {
+        FTAggregateOptions.GroupBy.Reducer reducer =
+                FTAggregateOptions.GroupBy.Reducer.quantile("@price", 0.5, "median");
+        GlideString[] args =
+                new FTAggregateOptions.GroupBy(
+                                new String[] {"@category"}, new FTAggregateOptions.GroupBy.Reducer[] {reducer})
+                        .toArgs();
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("GROUPBY"),
+                    gs("1"),
+                    gs("@category"),
+                    gs("REDUCE"),
+                    gs("QUANTILE"),
+                    gs("2"),
+                    gs("@price"),
+                    gs("0.5"),
+                    gs("AS"),
+                    gs("median")
+                },
+                args);
+    }
+
+    @Test
+    public void testReducer_quantileBoundsAndPlainNotation() {
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0"), gs("AS"), gs("lo")
+                },
+                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 0.0, "lo").toArgs());
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("1"), gs("AS"), gs("hi")
+                },
+                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 1.0, "hi").toArgs());
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0.0001"), gs("AS"), gs("tiny")
+                },
+                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 0.0001, "tiny").toArgs());
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0.0000001"), gs("AS"), gs("micro")
+                },
+                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 1e-7, "micro").toArgs());
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0"), gs("AS"), gs("negzero")
+                },
+                FTAggregateOptions.GroupBy.Reducer.quantile("@p", -0.0, "negzero").toArgs());
+    }
+
+    @Test
+    public void testReducer_quantileOutOfRangeThrows() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", -0.1, "q"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", 1.1, "q"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", Double.NaN, "q"));
+    }
 }
