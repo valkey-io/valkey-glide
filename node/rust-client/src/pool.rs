@@ -34,7 +34,7 @@ fn get_pool_runtime() -> &'static tokio::runtime::Runtime {
     POOL_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(glide_core::worker_pool::tokio_worker_threads_override().unwrap_or(2))
             .thread_name("glide-node-pool")
             .build()
             .expect("Failed to create pool runtime")

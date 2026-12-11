@@ -3201,7 +3201,11 @@ fn create_client_internal(
     // current_thread runtime which only polls tasks inside block_on.
     let background_runtime = match &client_type {
         ClientType::SyncClient => Some(
-            worker_runtime("Valkey-GLIDE background", Some(1)).map_err(|err| {
+            worker_runtime(
+                "Valkey-GLIDE background",
+                Some(glide_core::worker_pool::tokio_worker_threads()),
+            )
+            .map_err(|err| {
                 let redis_error: redis::RedisError = err.into();
                 errors::error_message(&redis_error)
             })?,
@@ -8775,7 +8779,10 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         }));
     }
 
-    let runtime = match worker_runtime("Valkey-GLIDE monitor", None) {
+    let runtime = match worker_runtime(
+        "Valkey-GLIDE monitor",
+        glide_core::worker_pool::tokio_worker_threads_override(),
+    ) {
         Ok(r) => r,
         Err(e) => {
             let err_msg =
