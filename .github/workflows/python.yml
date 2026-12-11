@@ -20,6 +20,7 @@ on:
             - deny.toml
             - .cargo/config.toml
             - .github/workflows/python.yml
+            - .github/actions/prepare-python-test-wrapper/**
             - .github/actions/build-python-wrapper/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
@@ -47,6 +48,7 @@ on:
             - deny.toml
             - .cargo/config.toml
             - .github/workflows/python.yml
+            - .github/actions/prepare-python-test-wrapper/**
             - .github/actions/build-python-wrapper/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
@@ -198,17 +200,10 @@ jobs:
               run: |
                   python -m pip install --upgrade pip
 
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            - name: Prepare Python test wrapper
+              uses: ./.github/actions/prepare-python-test-wrapper
               with:
-                  path: |
-                      python/target
-                  key: ${{ matrix.host.TARGET }}-python-v2-${{ hashFiles('python/glide-async/Cargo.lock', 'python/glide-shared/Cargo.lock', 'ffi/Cargo.lock') }}
-                  restore-keys: |
-                      ${{ matrix.host.TARGET }}-python-v2-
-
-            - name: Build Python wrapper
-              uses: ./.github/actions/build-python-wrapper
-              with:
+                  python: ${{ matrix.python }}
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -368,21 +363,17 @@ jobs:
               with:
                   python-version: ${{ matrix.python }}
 
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            - name: Prepare Python test wrapper
+              id: prepare_wrapper
+              uses: ./.github/actions/prepare-python-test-wrapper
               with:
-                  path: |
-                      python/target
-                  key: ${{ matrix.host.TARGET }}-python-v2-${{ hashFiles('python/glide-async/Cargo.lock', 'python/glide-shared/Cargo.lock', 'ffi/Cargo.lock') }}
-                  restore-keys: |
-                      ${{ matrix.host.TARGET }}-python-v2-
-
-            - name: Build Python wrapper
-              uses: ./.github/actions/build-python-wrapper
-              with:
+                  python: ${{ matrix.python }}
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
+                  # One async job publishes per Python version and target.
+                  publish-wheels: ${{ env.PUBSUB_GROUP == 'async' && matrix.engine.version == fromJson(needs.get-matrices.outputs.engine-matrix-output)[0].version }}
 
             - name: Test pubsub with pytest
               if: ${{ env.RUN_FULL_MATRIX != 'true' && env.RUN_SYNC_ONLY == 'false' && env.RUN_ASYNC_ONLY == 'false' }}
@@ -444,6 +435,7 @@ jobs:
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
+                  cache-cargo-target: ${{ steps.prepare_wrapper.outputs.reused-wheels }}
                   features: mock-pubsub
 
             - name: Test dynamic pubsub with mock
