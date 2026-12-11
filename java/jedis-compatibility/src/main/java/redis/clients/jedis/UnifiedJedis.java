@@ -403,7 +403,8 @@ public class UnifiedJedis implements Closeable {
                     .password(baseConfig.getPassword())
                     .database(baseConfig.getDatabase())
                     .clientName(baseConfig.getClientName())
-                    .ssl(baseConfig.isSsl());
+                    .ssl(baseConfig.isSsl())
+                    .sslOptions(baseConfig.getSslOptions());
         }
 
         // Override with URI parameters
