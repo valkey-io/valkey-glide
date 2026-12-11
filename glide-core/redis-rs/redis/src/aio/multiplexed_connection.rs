@@ -342,6 +342,10 @@ pin_project! {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
 
+            // Before the fields drop: dropping `in_flight` fails every pending
+            // request, and a caller woken by that must not read `false`.
+            this.is_stream_closed.store(true, Ordering::Relaxed);
+
             // The read loop flushes on EOF. This covers a connection that closes without one:
             // killed, or its last handle dropped.
             flush_if_tracking(this.tracking_on, this.cache.as_deref());
@@ -1059,13 +1063,12 @@ where
 
     /// Whether the pipeline can no longer carry a request.
     ///
-    /// The flag is set before a failure that ends the driver (write error, read
-    /// error, EOF) is reported to any caller, so a caller woken by that failure
-    /// reads `true`. The channel covers every other end of the driver: the driver
-    /// owns the receiver, so a driver that was aborted or dropped unfinished
-    /// closes it without running any code of its own.
+    /// Set before any caller can observe the failure that ended the connection:
+    /// by the sink before it fails a request (write error, read error, EOF), by
+    /// the sink's destructor before its in-flight requests are dropped (a driver
+    /// aborted or dropped unfinished), and by [`Self::kill`].
     pub fn is_closed(&self) -> bool {
-        self.is_stream_closed.load(Ordering::Relaxed) || self.sender.is_closed()
+        self.is_stream_closed.load(Ordering::Relaxed)
     }
 
     /// Tears the connection down immediately by aborting the driver task.
@@ -1896,6 +1899,65 @@ mod tests {
             *at_wake.seen.lock().unwrap(),
             Some(true),
             "the caller woken by the failure must read is_closed() == true"
+        );
+    }
+
+    /// A driver dropped unfinished fails its in-flight requests by dropping their
+    /// reply senders, with no error path run first.
+    #[test]
+    fn dropped_sink_marks_closed_before_in_flight_requests_are_failed() {
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        let is_stream_closed = Arc::new(AtomicBool::new(false));
+        let sink = PipelineSink::new::<crate::cmd::SendBuf>(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
+            None,
+            is_stream_closed.clone(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut sink = Box::pin(sink);
+        let noop = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&noop);
+        assert!(matches!(
+            sink.as_mut().poll_ready(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        let (output, mut reply) = oneshot::channel();
+        let at_wake = Arc::new(FlagAtWake {
+            flag: is_stream_closed.clone(),
+            seen: std::sync::Mutex::new(None),
+        });
+        let reply_waker = std::task::Waker::from(at_wake.clone());
+        assert!(
+            Pin::new(&mut reply)
+                .poll(&mut Context::from_waker(&reply_waker))
+                .is_pending(),
+            "the reply waker must be registered before the sink is dropped"
+        );
+        let sent = sink.as_mut().start_send(PipelineMessage {
+            input: crate::cmd::SendBuf::from(crate::cmd("PING").get_packed_command()),
+            output,
+            pipeline_response_count: None,
+            is_transaction: false,
+            is_fenced: false,
+            asking: false,
+        });
+        assert!(sent.is_ok(), "the request must be in flight");
+
+        drop(sink);
+
+        assert!(reply.try_recv().is_err(), "the request must be failed");
+        assert_eq!(
+            *at_wake.seen.lock().unwrap(),
+            Some(true),
+            "the caller woken by the dropped sink must read is_closed() == true"
         );
     }
 
