@@ -41,8 +41,13 @@ public class FTSearchOptions {
      */
     @Builder.Default private final Map<GlideString, GlideString> params = new HashMap<>();
 
-    /** Query dialect version. Only dialect 2 is currently supported. */
-    private final Integer dialect;
+    // TODO #8014: Remove DIALECT.
+    /**
+     * Query dialect version. Only dialect 2 is currently supported.
+     *
+     * @deprecated DIALECT is deprecated.
+     */
+    @Deprecated private final Integer dialect;
 
     @Builder.Default private final boolean verbatim = false;
 
@@ -71,14 +76,6 @@ public class FTSearchOptions {
      * sortKey, fieldMap]}.
      */
     @Builder.Default private final boolean withScores = false;
-
-    /**
-     * The scoring function used to rank results (valkey-search 1.3.0, {@code
-     * src/indexes/scoring/scorer.h}). {@code "BM25STD"} is the only value currently registered and
-     * selectable; any other value is rejected by the server. Has no visible effect unless combined
-     * with {@link #withScores} (or inspected indirectly via {@code sortBy}).
-     */
-    private final GlideString scorer;
 
     /** Sort order for SORTBY clause. */
     public enum SortOrder {
@@ -193,10 +190,6 @@ public class FTSearchOptions {
         if (withScores) {
             args.add(gs("WITHSCORES"));
         }
-        if (scorer != null) {
-            args.add(gs("SCORER"));
-            args.add(scorer);
-        }
         if (dialect != null) {
             args.add(gs("DIALECT"));
             args.add(gs(dialect.toString()));
@@ -285,11 +278,14 @@ public class FTSearchOptions {
             return this;
         }
 
+        // TODO #8014: Remove DIALECT.
         /**
          * Set the query dialect version.
          *
          * @param dialect The dialect version (currently, only dialect 2 is supported in valkey-search).
+         * @deprecated DIALECT is deprecated.
          */
+        @Deprecated
         public FTSearchOptionsBuilder dialect(int dialect) {
             this.dialect = dialect;
             return this;
@@ -404,28 +400,6 @@ public class FTSearchOptions {
         public FTSearchOptionsBuilder withScores() {
             this.withScores$value = true;
             this.withScores$set = true;
-            return this;
-        }
-
-        /**
-         * Set the scoring function used to rank results. {@code "BM25STD"} is the only value currently
-         * registered and selectable.
-         *
-         * @param scorer The scoring function name.
-         */
-        public FTSearchOptionsBuilder scorer(@NonNull String scorer) {
-            this.scorer = gs(scorer);
-            return this;
-        }
-
-        /**
-         * Set the scoring function used to rank results. {@code "BM25STD"} is the only value currently
-         * registered and selectable.
-         *
-         * @param scorer The scoring function name.
-         */
-        public FTSearchOptionsBuilder scorer(@NonNull GlideString scorer) {
-            this.scorer = scorer;
             return this;
         }
     }

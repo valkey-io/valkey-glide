@@ -121,7 +121,7 @@ public class FTSearchAggregateOptionsSerializationTest {
                 () -> FTSearchOptions.builder().count().limit(0, 10).build().toArgs());
     }
 
-    // ---- FTSearchOptions scoring (WITHSCORES/SCORER) ----
+    // ---- FTSearchOptions scoring (WITHSCORES) ----
 
     @Test
     public void testFTSearchOptions_withScoresAbsentByDefault() {
@@ -135,19 +135,7 @@ public class FTSearchAggregateOptionsSerializationTest {
         assertTrue(Arrays.asList(args).contains(gs("WITHSCORES")));
     }
 
-    @Test
-    public void testFTSearchOptions_scorerEmitsKeywordAndValue() {
-        GlideString[] args = FTSearchOptions.builder().scorer("BM25STD").build().toArgs();
-        assertArrayEquals(new GlideString[] {gs("SCORER"), gs("BM25STD")}, args);
-    }
-
-    @Test
-    public void testFTSearchOptions_withScoresAndScorerCombined() {
-        GlideString[] args = FTSearchOptions.builder().withScores().scorer("BM25STD").build().toArgs();
-        assertArrayEquals(new GlideString[] {gs("WITHSCORES"), gs("SCORER"), gs("BM25STD")}, args);
-    }
-
-    // ---- FTAggregateOptions scoring (ADDSCORES/SCORER) ----
+    // ---- FTAggregateOptions scoring (ADDSCORES) ----
 
     @Test
     public void testFTAggregateOptions_addScoresAbsentByDefault() {
@@ -162,25 +150,14 @@ public class FTSearchAggregateOptionsSerializationTest {
     }
 
     @Test
-    public void testFTAggregateOptions_scorerEmitsKeywordAndValue() {
-        GlideString[] args = FTAggregateOptions.builder().scorer("BM25STD").build().toArgs();
-        assertArrayEquals(new GlideString[] {gs("SCORER"), gs("BM25STD")}, args);
-    }
-
-    @Test
-    public void testFTAggregateOptions_addScoresAndScorerCombinedAfterOtherClauses() {
+    public void testFTAggregateOptions_addScoresAfterOtherClauses() {
         GlideString[] args =
                 FTAggregateOptions.builder()
                         .addScores()
-                        .scorer("BM25STD")
                         .loadFields(new String[] {"price"})
                         .build()
                         .toArgs();
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("LOAD"), gs("1"), gs("price"), gs("ADDSCORES"), gs("SCORER"), gs("BM25STD")
-                },
-                args);
+        assertArrayEquals(new GlideString[] {gs("LOAD"), gs("1"), gs("price"), gs("ADDSCORES")}, args);
     }
 
     // ---- FTAggregateOptions WITHCURSOR ----

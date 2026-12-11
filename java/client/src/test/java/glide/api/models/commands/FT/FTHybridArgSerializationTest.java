@@ -3,7 +3,6 @@ package glide.api.models.commands.FT;
 
 import static glide.api.models.GlideString.gs;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -33,27 +32,18 @@ public class FTHybridArgSerializationTest {
     }
 
     @Test
-    public void testSearchArm_scorer() {
-        assertArrayEquals(
-                new GlideString[] {gs("SEARCH"), gs("hello"), gs("SCORER"), gs("BM25STD")},
-                FTHybridSearchArm.withScorer("hello", "BM25STD").toArgs());
+    public void testSearchArm_yieldScoreAsConstructors() {
+        GlideString[] expected =
+                new GlideString[] {gs("SEARCH"), gs("hello"), gs("YIELD_SCORE_AS"), gs("ss")};
+        assertArrayEquals(expected, new FTHybridSearchArm("hello", "ss").toArgs());
+        assertArrayEquals(expected, new FTHybridSearchArm(gs("hello"), gs("ss")).toArgs());
     }
 
     @Test
-    public void testSearchArm_yieldScoreAs() {
-        assertArrayEquals(
-                new GlideString[] {gs("SEARCH"), gs("hello"), gs("YIELD_SCORE_AS"), gs("ss")},
-                FTHybridSearchArm.withYieldScoreAs("hello", "ss").toArgs());
-    }
-
-    @Test
-    public void testSearchArm_scorerAndYieldScoreAsCombined() {
-        GlideString[] args = new FTHybridSearchArm(gs("hello"), gs("BM25STD"), gs("ss")).toArgs();
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("SEARCH"), gs("hello"), gs("SCORER"), gs("BM25STD"), gs("YIELD_SCORE_AS"), gs("ss")
-                },
-                args);
+    public void testSearchArm_nullYieldScoreAsRejected() {
+        assertThrows(NullPointerException.class, () -> new FTHybridSearchArm("hello", (String) null));
+        assertThrows(
+                NullPointerException.class, () -> new FTHybridSearchArm(gs("hello"), (GlideString) null));
     }
 
     // ---- FTHybridVsimArm ----
@@ -66,39 +56,10 @@ public class FTHybridArgSerializationTest {
     }
 
     @Test
-    public void testVsimArm_rawBytesVectorRequiresGeneratedParamName() {
-        GlideString[] args = new FTHybridVsimArm("vec", "rawbytes".getBytes()).toArgs(gs("$generated"));
-        assertArrayEquals(new GlideString[] {gs("VSIM"), gs("@vec"), gs("$generated")}, args);
-    }
-
-    @Test
-    public void testVsimArm_isParamReferenceDetectsDollarPrefixedString() {
-        assertTrue(new FTHybridVsimArm("vec", "$myvec").isParamReference());
-        assertThrows(IllegalArgumentException.class, () -> new FTHybridVsimArm("vec", "notaparam"));
-    }
-
-    @Test
-    public void testVsimArm_byteArrayAlwaysRawVectorDataEvenStartingWithDollarByte() {
-        // A raw vector's packed binary representation is arbitrary and can legitimately start
-        // with the byte 0x24 ('$') by coincidence. byte[] must never be treated as a $name
-        // parameter reference regardless of its first byte -- this is decided purely by which
-        // constructor overload (String vs byte[]) was called, never by inspecting content.
-        byte[] rawVectorStartingWithDollarByte = {0x24, 0x01, 0x02, 0x03};
-        assertEquals((byte) '$', rawVectorStartingWithDollarByte[0]);
-        FTHybridVsimArm arm = new FTHybridVsimArm("vec", rawVectorStartingWithDollarByte);
-        assertFalse(arm.isParamReference());
-        assertArrayEquals(rawVectorStartingWithDollarByte, arm.getRawVector());
-
-        FTHybridVsimArm dollarBytesArm = new FTHybridVsimArm("vec", "$myvec".getBytes());
-        assertFalse(dollarBytesArm.isParamReference());
-    }
-
-    @Test
-    public void testVsimArm_toArgsRequiresGeneratedParamNameForRawBytes() {
-        FTHybridVsimArm arm = new FTHybridVsimArm("vec", "rawbytes".getBytes());
-        assertThrows(IllegalStateException.class, arm::toArgs);
-        GlideString[] args = arm.toArgs(gs("$generated"));
-        assertArrayEquals(new GlideString[] {gs("VSIM"), gs("@vec"), gs("$generated")}, args);
+    public void testVsimArm_dollarPrefixedStringAccepted() {
+        assertArrayEquals(
+                new GlideString[] {gs("VSIM"), gs("@vec"), gs("$myvec")},
+                new FTHybridVsimArm("vec", "$myvec").toArgs());
     }
 
     @Test
@@ -215,21 +176,6 @@ public class FTHybridArgSerializationTest {
     public void testVsimArmBuilder_paramReferenceEquivalentToConstructor() {
         GlideString[] args = FTHybridVsimArm.builder("vec", "$myvec").build().toArgs();
         assertArrayEquals(new GlideString[] {gs("VSIM"), gs("@vec"), gs("$myvec")}, args);
-    }
-
-    @Test
-    public void testVsimArmBuilder_rawBytesEquivalentToConstructor() {
-        GlideString[] args =
-                FTHybridVsimArm.builder("vec", "rawbytes".getBytes()).build().toArgs(gs("$generated"));
-        assertArrayEquals(new GlideString[] {gs("VSIM"), gs("@vec"), gs("$generated")}, args);
-    }
-
-    @Test
-    public void testVsimArmBuilder_byteArrayAlwaysRawVectorDataEvenStartingWithDollarByte() {
-        byte[] rawVectorStartingWithDollarByte = {0x24, 0x01, 0x02, 0x03};
-        FTHybridVsimArm arm = FTHybridVsimArm.builder("vec", rawVectorStartingWithDollarByte).build();
-        assertFalse(arm.isParamReference());
-        assertArrayEquals(rawVectorStartingWithDollarByte, arm.getRawVector());
     }
 
     @Test
@@ -509,22 +455,6 @@ public class FTHybridArgSerializationTest {
     }
 
     @Test
-    public void testHybridOptions_localOnlyEmittedFirstRegardlessOfFieldOrder() {
-        GlideString[] args =
-                FTHybridOptions.builder()
-                        .localOnly()
-                        .loadFields(new String[] {"title"})
-                        .dialect(2)
-                        .build()
-                        .toArgs();
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("LOCALONLY"), gs("LOAD"), gs("1"), gs("title"), gs("DIALECT"), gs("2")
-                },
-                args);
-    }
-
-    @Test
     public void testHybridOptions_withCursor() {
         GlideString[] args = FTHybridOptions.builder().withCursor(new FTWithCursor(5)).build().toArgs();
         assertArrayEquals(new GlideString[] {gs("WITHCURSOR"), gs("COUNT"), gs("5")}, args);
@@ -536,33 +466,6 @@ public class FTHybridArgSerializationTest {
         params.put("q", gs("value"));
         GlideString[] args = FTHybridOptions.builder().params(params).build().toArgs();
         assertArrayEquals(new GlideString[] {gs("PARAMS"), gs("2"), gs("q"), gs("value")}, args);
-    }
-
-    @Test
-    public void testHybridOptions_generatedVsimParamMergedWithCallerParams() {
-        Map<String, GlideString> params = new HashMap<>();
-        params.put("other", gs("x"));
-        Map<String, GlideString> generated = new HashMap<>();
-        generated.put("generated123", gs("rawbytes"));
-        GlideString[] args = FTHybridOptions.builder().params(params).build().toArgs(generated);
-        assertEquals(gs("PARAMS"), args[0]);
-        assertEquals(gs("4"), args[1]);
-        Map<GlideString, GlideString> pairs = new HashMap<>();
-        pairs.put(args[2], args[3]);
-        pairs.put(args[4], args[5]);
-        assertEquals(gs("x"), pairs.get(gs("other")));
-        assertEquals(gs("rawbytes"), pairs.get(gs("generated123")));
-    }
-
-    @Test
-    public void testHybridOptions_generatedVsimParamNameCollisionRaises() {
-        Map<String, GlideString> params = new HashMap<>();
-        params.put("q", gs("caller value"));
-        Map<String, GlideString> generated = new HashMap<>();
-        generated.put("q", gs("generated value"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> FTHybridOptions.builder().params(params).build().toArgs(generated));
     }
 
     @Test
@@ -580,7 +483,7 @@ public class FTHybridArgSerializationTest {
 
     @Test
     public void testHybridOptions_paramsEmittedBeforeClauses() {
-        // Regression test: with no combine/localOnly/load/timeout, a leading clause used to land
+        // Regression test: with no combine/load/timeout, a leading clause used to land
         // right after the VSIM arm's own tokens, where the server's VSIM parser claims a leading
         // FILTER as its own pre-filter instead. PARAMS is always present for FT.HYBRID, so
         // toArgs() must always put it ahead of clauses regardless of field-construction order.
@@ -600,13 +503,11 @@ public class FTHybridArgSerializationTest {
     }
 
     @Test
-    public void testHybridOptions_localOnlyParamsAndClausesOrder() {
-        // Pins the full tail order end to end: LOCALONLY, then LOAD, then PARAMS, then clauses.
+    public void testHybridOptions_loadParamsAndClausesOrder() {
         Map<String, GlideString> params = new HashMap<>();
         params.put("q", gs("value"));
         GlideString[] args =
                 FTHybridOptions.builder()
-                        .localOnly()
                         .loadFields(new String[] {"title"})
                         .params(params)
                         .addClause(new FTAggregateOptions.Limit(0, 10))
@@ -614,7 +515,6 @@ public class FTHybridArgSerializationTest {
                         .toArgs();
         assertArrayEquals(
                 new GlideString[] {
-                    gs("LOCALONLY"),
                     gs("LOAD"),
                     gs("1"),
                     gs("title"),
@@ -629,18 +529,18 @@ public class FTHybridArgSerializationTest {
                 args);
     }
 
-    // ---- FT.HYBRID full-command regression test: post-fusion FILTER, no LOAD, no PARAMS set
-    // by caller -- the server's VSIM parser must not claim this FILTER as its own pre-filter. ----
+    // ---- FT.HYBRID full-command regression test: post-fusion FILTER, no LOAD -- the server's VSIM
+    // parser must not claim this FILTER as its own pre-filter. ----
 
     @Test
     public void testHybridFullArgv_postFusionFilterWithNoLoadBetweenRegressionCase() {
         // Builds the exact same argv glide.api.commands.servermodules.FT#hybrid would produce,
-        // without going through a live client: SEARCH arm, VSIM arm (param reference, so no
-        // generated PARAMS entry), then FTHybridOptions.toArgs() -- which must emit the caller's
+        // without going through a live client: SEARCH arm, VSIM arm (param reference), then
+        // FTHybridOptions.toArgs() -- which must emit the caller's
         // own PARAMS before the FILTER clause even though no LOAD clause separates the VSIM arm's
         // own argv from the FILTER. A LOAD clause in between would mask the bug even if PARAMS
         // were missing, so this test deliberately omits one.
-        FTHybridSearchArm searchArm = FTHybridSearchArm.withYieldScoreAs("goodbye", "ss");
+        FTHybridSearchArm searchArm = new FTHybridSearchArm("goodbye", "ss");
         FTHybridVsimArm vsimArm = new FTHybridVsimArm("vec", "$q", 5, null);
         Map<String, GlideString> params = new HashMap<>();
         params.put("q", gs("rawbytesforvec"));

@@ -43,8 +43,13 @@ public class FTCreateOptions {
     /** Minimum word length to stem. Words shorter than this are not stemmed. */
     private final Integer minStemSize;
 
-    /** If set, stores term offsets for document fields. Mutually exclusive with {@code noOffsets}. */
-    @Builder.Default private final boolean withOffsets = false;
+    // TODO #8014: Remove WITHOFFSETS.
+    /**
+     * If set, stores term offsets for document fields. Mutually exclusive with {@code noOffsets}.
+     *
+     * @deprecated WITHOFFSETS is deprecated.
+     */
+    @Deprecated @Builder.Default private final boolean withOffsets = false;
 
     /** If set, does not store term offsets. Mutually exclusive with {@code withOffsets}. */
     @Builder.Default private final boolean noOffsets = false;
@@ -207,6 +212,7 @@ public class FTCreateOptions {
 
     /** Field contains a number. */
     public static class NumericField implements Field {
+        // TODO #8014: Remove SORTABLE.
         private final boolean sortable;
 
         /** Create a {@code NUMERIC} field. */
@@ -214,11 +220,14 @@ public class FTCreateOptions {
             this.sortable = false;
         }
 
+        // TODO #8014: Remove SORTABLE.
         /**
          * Create a {@code NUMERIC} field.
          *
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated SORTABLE is deprecated. Use {@link #NumericField()}.
          */
+        @Deprecated
         public NumericField(boolean sortable) {
             this.sortable = sortable;
         }
@@ -237,9 +246,12 @@ public class FTCreateOptions {
     /** Field contains any blob of data. */
     public static class TextField implements Field {
         private final boolean noStem;
+        // TODO #8014: Remove WEIGHT.
         private final Double weight;
         private final boolean withSuffixTrie;
+        // TODO #8139: Remove NOSUFFIXTRIE.
         private final boolean noSuffixTrie;
+        // TODO #8014: Remove SORTABLE.
         private final boolean sortable;
 
         /** Create a {@code TEXT} field. */
@@ -251,6 +263,8 @@ public class FTCreateOptions {
             this.sortable = false;
         }
 
+        // TODO #8014: Remove WEIGHT and SORTABLE.
+        // TODO #8139: Remove NOSUFFIXTRIE.
         /**
          * Create a {@code TEXT} field.
          *
@@ -262,7 +276,9 @@ public class FTCreateOptions {
          * @param noSuffixTrie If set, disables the suffix trie for the field. Mutually exclusive with
          *     {@code withSuffixTrie}.
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated WEIGHT and SORTABLE are deprecated. Use {@link #TextField(boolean, boolean)}.
          */
+        @Deprecated
         public TextField(
                 boolean noStem,
                 Double weight,
@@ -274,6 +290,21 @@ public class FTCreateOptions {
             this.withSuffixTrie = withSuffixTrie;
             this.noSuffixTrie = noSuffixTrie;
             this.sortable = sortable;
+        }
+
+        /**
+         * Create a {@code TEXT} field.
+         *
+         * @param noStem If set, disables stemming when indexing the field.
+         * @param withSuffixTrie If set, keeps a suffix trie for the field to optimize contains and
+         *     suffix queries.
+         */
+        public TextField(boolean noStem, boolean withSuffixTrie) {
+            this.noStem = noStem;
+            this.weight = null;
+            this.withSuffixTrie = withSuffixTrie;
+            this.noSuffixTrie = false;
+            this.sortable = false;
         }
 
         @Override
@@ -311,6 +342,7 @@ public class FTCreateOptions {
     public static class TagField implements Field {
         private Optional<Character> separator;
         private final boolean caseSensitive;
+        // TODO #8014: Remove SORTABLE.
         private final boolean sortable;
 
         /** Create a <code>TAG</code> field. */
@@ -358,18 +390,22 @@ public class FTCreateOptions {
             this.sortable = false;
         }
 
+        // TODO #8014: Remove SORTABLE.
         /**
          * Create a <code>TAG</code> field.
          *
          * @param caseSensitive Preserve the original letter cases of tags.
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated SORTABLE is deprecated. Use {@link #TagField(boolean)}.
          */
+        @Deprecated
         public TagField(boolean caseSensitive, boolean sortable) {
             this.separator = Optional.empty();
             this.caseSensitive = caseSensitive;
             this.sortable = sortable;
         }
 
+        // TODO #8014: Remove SORTABLE.
         /**
          * Create a <code>TAG</code> field.
          *
@@ -377,7 +413,9 @@ public class FTCreateOptions {
          *     single character.
          * @param caseSensitive Preserve the original letter cases of tags.
          * @param sortable If set, the field value can be used for sorting.
+         * @deprecated SORTABLE is deprecated. Use {@link #TagField(char, boolean)}.
          */
+        @Deprecated
         public TagField(char separator, boolean caseSensitive, boolean sortable) {
             this.separator = Optional.of(separator);
             this.caseSensitive = caseSensitive;
