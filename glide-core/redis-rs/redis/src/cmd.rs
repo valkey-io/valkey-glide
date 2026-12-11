@@ -64,6 +64,10 @@ pub struct Cmd {
     /// waits that are within the blocking window, because long waits are expected
     /// and not indicative of a slow connection.
     is_blocking: bool,
+    /// Whether glide-core's graph hook builds and decodes this command: set only
+    /// for typed graph calls, never for a raw `GRAPH.*` command. Batches and
+    /// scoped connections refuse a marked command.
+    is_typed_graph_call: bool,
     /// Per-command response timeout. When set, overrides the connection-level
     /// response_timeout for this specific command. Used to propagate the
     /// caller's request_timeout into the multiplexed connection layer.
@@ -96,6 +100,7 @@ impl Clone for Cmd {
             is_fenced: self.is_fenced,
             asking: self.asking,
             is_blocking: self.is_blocking,
+            is_typed_graph_call: self.is_typed_graph_call,
             response_timeout: self.response_timeout,
             allow_partial_results: self.allow_partial_results,
             #[cfg(feature = "cluster-async")]
@@ -562,6 +567,7 @@ impl Cmd {
             is_fenced: false,
             asking: false,
             is_blocking: false,
+            is_typed_graph_call: false,
             response_timeout: None,
             allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
@@ -582,6 +588,7 @@ impl Cmd {
             is_fenced: false,
             asking: false,
             is_blocking: false,
+            is_typed_graph_call: false,
             response_timeout: None,
             allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
@@ -1018,6 +1025,20 @@ impl Cmd {
         self.is_blocking
     }
 
+    /// Mark this command as a typed graph call, which glide-core's graph hook
+    /// builds and decodes. Raw `GRAPH.*` commands must not set it.
+    #[inline]
+    pub fn set_typed_graph_call(&mut self, typed: bool) -> &mut Cmd {
+        self.is_typed_graph_call = typed;
+        self
+    }
+
+    /// Check whether this command is a typed graph call.
+    #[inline]
+    pub fn is_typed_graph_call(&self) -> bool {
+        self.is_typed_graph_call
+    }
+
     /// Set a per-command response timeout that overrides the connection default.
     #[inline]
     pub fn set_response_timeout(&mut self, timeout: Option<std::time::Duration>) {
@@ -1295,6 +1316,22 @@ mod tests {
         // a larger size class, and 64-task SET/GET throughput drops by about 5%.
         let size = std::mem::size_of::<Cmd>();
         assert!(size <= 104, "Cmd is {size} bytes");
+    }
+
+    #[test]
+    fn test_typed_graph_call_defaults_to_false_and_round_trips() {
+        let mut cmd = Cmd::new();
+        cmd.arg("GRAPH.QUERY");
+        assert!(!cmd.is_typed_graph_call());
+        cmd.set_typed_graph_call(true);
+        assert!(cmd.is_typed_graph_call());
+        assert!(
+            cmd.clone().is_typed_graph_call(),
+            "clone must keep the typed-call flag"
+        );
+        cmd.set_typed_graph_call(false);
+        assert!(!cmd.is_typed_graph_call());
+        assert!(!crate::cmd("GRAPH.QUERY").is_typed_graph_call());
     }
 
     #[test]

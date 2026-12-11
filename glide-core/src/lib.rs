@@ -36,6 +36,7 @@ pub mod compression;
 pub mod credential_provider_registry;
 pub mod errors;
 pub mod fork_slot;
+pub mod graph;
 pub mod rdma;
 pub mod scripts_container;
 pub mod timeout_watchdog;

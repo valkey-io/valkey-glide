@@ -447,6 +447,10 @@ pub enum RequestType {
     FtInfo = 2111,
     FtProfile = 2112,
     FtSearch = 2113,
+
+    //// FalkorDB graph commands (typed calls; glide-core builds and decodes them)
+    GraphQuery = 2201,
+    GraphRoQuery = 2202,
 }
 
 fn get_two_word_command(first: &str, second: &str) -> Cmd {
@@ -583,6 +587,8 @@ impl From<::protobuf::EnumOrUnknown<ProtobufRequestType>> for RequestType {
             ProtobufRequestType::FtList => RequestType::FtList,
             ProtobufRequestType::FtProfile => RequestType::FtProfile,
             ProtobufRequestType::FtSearch => RequestType::FtSearch,
+            ProtobufRequestType::GraphQuery => RequestType::GraphQuery,
+            ProtobufRequestType::GraphRoQuery => RequestType::GraphRoQuery,
             ProtobufRequestType::FunctionDelete => RequestType::FunctionDelete,
             ProtobufRequestType::FunctionDump => RequestType::FunctionDump,
             ProtobufRequestType::FunctionFlush => RequestType::FunctionFlush,
@@ -1186,6 +1192,8 @@ impl RequestType {
             RequestType::FtList => Some(cmd("FT._LIST")),
             RequestType::FtProfile => Some(cmd("FT.PROFILE")),
             RequestType::FtSearch => Some(cmd("FT.SEARCH")),
+            RequestType::GraphQuery => Some(crate::graph::typed_command("GRAPH.QUERY")),
+            RequestType::GraphRoQuery => Some(crate::graph::typed_command("GRAPH.RO_QUERY")),
             RequestType::FunctionDelete => Some(get_two_word_command("FUNCTION", "DELETE")),
             RequestType::FunctionDump => Some(get_two_word_command("FUNCTION", "DUMP")),
             RequestType::FunctionFlush => Some(get_two_word_command("FUNCTION", "FLUSH")),
