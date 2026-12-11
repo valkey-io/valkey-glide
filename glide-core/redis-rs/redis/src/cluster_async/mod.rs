@@ -35,7 +35,7 @@ use crate::{
     client::GlideConnectionOptions,
     cluster,
     cluster::ReadyToDialAddress,
-    cluster_routing::{Routable, RoutingInfo, ShardUpdateResult},
+    cluster_routing::{is_cursor_cmd, Routable, RoutingInfo, ShardUpdateResult},
     cluster_slotmap::SlotMap,
     cluster_topology::{
         calculate_topology, SlotRefreshState, TopologyHash,
@@ -4247,15 +4247,19 @@ where
                     //   as it wouldn't result in MOVED hints and can lead to unwanted results
                     //   (e.g., sending management command to a different node than the user asked for); instead, raise the error.
                     let routable_cmd = cmd.and_then(|cmd| Routable::command(&*cmd));
-                    if routable_cmd.is_some()
-                        && !RoutingInfo::is_key_routing_command(&routable_cmd.unwrap())
-                    {
-                        return Err((
+                    let not_found = || -> RedisError {
+                        (
                             ErrorKind::ConnectionNotFoundForRoute,
                             "Requested connection not found for route",
                             format!("{route:?}"),
                         )
-                            .into());
+                            .into()
+                    };
+                    if routable_cmd
+                        .as_deref()
+                        .is_some_and(|cmd| !RoutingInfo::is_key_routing_command(cmd))
+                    {
+                        return Err(not_found());
                     }
 
                     log_debug_lazy!(
@@ -4300,6 +4304,10 @@ where
 
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
+                    } else if routable_cmd.as_deref().is_some_and(is_cursor_cmd) {
+                        // A random node may be a READONLY replica, which would answer with a
+                        // cursor it did not issue. Failing refreshes the slot map instead.
+                        return Err(not_found());
                     } else {
                         log_debug_lazy!(
                             "cluster",
