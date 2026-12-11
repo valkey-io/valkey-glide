@@ -4264,10 +4264,11 @@ where
                         )
                             .into()
                     };
-                    if routable_cmd
-                        .as_deref()
-                        .is_some_and(|cmd| !RoutingInfo::is_key_routing_command(cmd))
-                    {
+                    // Cursor commands wait for a pending reconnect like key commands. `SCAN` has
+                    // no key, but it still must not go to a random node.
+                    if routable_cmd.as_deref().is_some_and(|cmd| {
+                        !RoutingInfo::is_key_routing_command(cmd) && !is_cursor_cmd(cmd)
+                    }) {
                         return Err(not_found());
                     }
 
@@ -8180,33 +8181,37 @@ pub(super) mod refresh_task_resolution_tests {
 
         let _guard = gated_test_guard().await;
         let address = "resolved-node:6381";
-        let core = core_with_single_node_slot_map(address);
         let route = Route::new(0, SlotAddr::Master);
-        let mut hscan = crate::cmd::cmd("HSCAN");
-        hscan.arg("key").arg("0");
-        let hscan = Arc::new(hscan);
-        let lookup = |core: &Arc<InnerCore<RecordingConnection>>| {
-            Box::pin(ClusterConnInner::get_connection(
-                InternalSingleNodeRouting::SpecificNode(route),
-                core.clone(),
-                Some(hscan.clone()),
-            ))
-        };
+        // `SCAN` has no key, so it is not a key-routing command, but it waits all the same.
+        for name in ["HSCAN", "SCAN"] {
+            let core = core_with_single_node_slot_map(address);
+            let mut scan = crate::cmd::cmd(name);
+            scan.arg("key").arg("0");
+            let scan = Arc::new(scan);
+            let lookup = |core: &Arc<InnerCore<RecordingConnection>>| {
+                Box::pin(ClusterConnInner::get_connection(
+                    InternalSingleNodeRouting::SpecificNode(route),
+                    core.clone(),
+                    Some(scan.clone()),
+                ))
+            };
 
-        // Without a refresh in progress, the scan fails instead of going to a random node.
-        let Some(Err(err)) = lookup(&core).now_or_never() else {
-            panic!("expected no connection for the route");
-        };
-        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute);
+            // Without a refresh in progress, the scan fails instead of going to a random node.
+            let Some(Err(err)) = lookup(&core).now_or_never() else {
+                panic!("{name}: expected no connection for the route");
+            };
+            assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{name}");
 
-        // With a refresh in progress, the scan waits for it.
-        insert_in_progress_refresh(&core, address, false);
-        let mut pending = lookup(&core);
-        assert!((&mut pending).now_or_never().is_none());
-        complete_refresh(&core, address, 6381);
-        let (found_address, connection) = pending.await.expect("connection found after refresh");
-        assert_eq!(found_address, address);
-        assert_eq!(connection.port, 6381);
+            // With a refresh in progress, the scan waits for it.
+            insert_in_progress_refresh(&core, address, false);
+            let mut pending = lookup(&core);
+            assert!((&mut pending).now_or_never().is_none(), "{name}");
+            complete_refresh(&core, address, 6381);
+            let (found_address, connection) =
+                pending.await.expect("connection found after refresh");
+            assert_eq!(found_address, address, "{name}");
+            assert_eq!(connection.port, 6381, "{name}");
+        }
     }
 
     #[test]
