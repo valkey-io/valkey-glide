@@ -23,6 +23,7 @@ on:
             - python/tests/sync_tests/tests_server_modules/**
             - .github/workflows/python-modules.yml
             - .github/actions/build-python-wrapper/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -39,6 +40,7 @@ on:
             - python/tests/sync_tests/tests_server_modules/**
             - .github/workflows/python-modules.yml
             - .github/actions/build-python-wrapper/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
