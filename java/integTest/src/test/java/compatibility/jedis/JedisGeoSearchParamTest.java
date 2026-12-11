@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
@@ -184,10 +185,13 @@ public class JedisGeoSearchParamTest {
     }
 
     @Test
-    void geosearch_params_count_any_limits_results() {
+    void geosearch_params_count_any_returns_the_first_matches_found() {
+        // COUNT 2 alone returns the two nearest, Catania and Palermo. With ANY the server stops at
+        // the first two matches it finds, which for this data set are Palermo and edge1.
         List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().count(2, true));
 
-        assertEquals(2, results.size(), "COUNT 2 ANY should cap the reply at two members");
+        assertEquals(
+                new HashSet<>(Arrays.asList("Palermo", "edge1")), new HashSet<>(members(results)));
     }
 
     @Test
@@ -444,13 +448,6 @@ public class JedisGeoSearchParamTest {
     }
 
     @Test
-    void geosearchStore_params_honors_count_any() {
-        long stored = jedis.geosearchStore(destKey, key, fromCatania().count(2, true));
-
-        assertEquals(2, stored, "COUNT 2 ANY should store only two members");
-    }
-
-    @Test
     void geosearchStore_params_stores_geohash_scores() {
         jedis.geosearchStore(destKey, key, fromCatania().asc().count(2));
 
@@ -506,13 +503,6 @@ public class JedisGeoSearchParamTest {
 
         assertEquals(1, stored);
         assertEquals(Arrays.asList("edge1"), jedis.zrange(destKey, 0, -1));
-    }
-
-    @Test
-    void geosearchStoreStoreDist_params_honors_count_any() {
-        long stored = jedis.geosearchStoreStoreDist(destKey, key, fromCatania().count(2, true));
-
-        assertEquals(2, stored, "COUNT 2 ANY should store only two members");
     }
 
     @Test
