@@ -678,10 +678,12 @@ pub unsafe extern "C" fn free_command_result(command_result_ptr: *mut CommandRes
     }
 }
 
-/// Opt a sync client into value results. A reply with no caller-provided buffer then comes
-/// back as `CommandResult.value`, a leaked `Box<Value>`, instead of a `CommandResponse`
-/// tree, for a binding that converts the parsed value itself. Errors and the buffer entry
-/// points are unchanged. Async clients ignore the flag.
+/// Opt a sync client into value results. A reply that goes through the client's request
+/// path with no caller-provided buffer then comes back as `CommandResult.value`, a leaked
+/// `Box<Value>`, instead of a `CommandResponse` tree, for a binding that converts the parsed
+/// value itself. Errors, the buffer entry points, `get_cache_metrics` and scoped commands still
+/// return `response`, so a caller checks `value` first and falls back to `response`. Async
+/// clients ignore the flag.
 ///
 /// # Safety
 ///
