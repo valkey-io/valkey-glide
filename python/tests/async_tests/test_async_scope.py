@@ -207,6 +207,29 @@ class TestAsyncIsolatedScopePoolReuse:
         await scope2.close()
 
 
+class TestAsyncIsolatedScopeClosedConnection:
+    """A scope whose connection the server closed reports it as closed, and the
+    pool does not hand that connection to the next scope."""
+
+    async def test_killed_scope_connection_is_reported_and_not_reused(self, client):
+        scope = await client.scoped_connection()
+        scope_client_id = await scope.execute_command("CLIENT", "ID")
+        assert (
+            await client.custom_command(["CLIENT", "KILL", "ID", scope_client_id]) == 1
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match=r"^Scope command error: Scope connection closed - ClientClosed: "
+            r"`.*`\. Release the scope and acquire a new one$",
+        ):
+            await scope.ping()
+        await scope.close()
+
+        async with await client.scoped_connection() as fresh:
+            assert await fresh.ping() == "PONG"
+
+
 # Any certificate serves as root material here: the client is lazy and never
 # dials, so the bytes are stored, not verified. Read the committed glide-core
 # fixture rather than utils/tls_crts/, which exists only after a TLS server start.

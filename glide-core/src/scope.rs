@@ -387,7 +387,7 @@ pub async fn execute_scope_command(
         conn.state.blocking_in_flight = already_poisoned || poisoned;
     }
 
-    result
+    result.map_err(|error| conn.command_error(error))
 }
 
 /// Whether a failed blocking command may have left a server-side waiter armed or the
@@ -1667,7 +1667,9 @@ fn classify_acquire(
         };
     };
     let acquisition_slot = acquisition_slot_for(&target, routing_slot);
-    let next = match pool.try_acquire(registry, target.clone(), runtime_db, acquisition_slot) {
+    let acquired = pool.try_acquire(registry, target.clone(), runtime_db, acquisition_slot);
+    logs.extend(dropped_closed_logs(&mut pool));
+    let next = match acquired {
         ScopeAcquire::Reused(scope_id) => {
             // Parent teardown unregisters the pool before sweeping the registry,
             // so if the pool is gone here the sweep may have missed this entry.
@@ -1749,19 +1751,21 @@ pub(crate) async fn resync_idle_connection_database(
     // `reidle_after_resync` nor the failure decrement runs). `commit()` on success
     // keeps the count (connection returns to idle); `Drop` reclaims the slot when
     // the connection is discarded or the task unwinds.
-    let (mut conn, request_timeout, reservation) = {
+    let (taken, logs) = {
         let mut guard = pool.lock();
-        match guard.take_idle_for_resync(target, runtime_db) {
-            Some(c) => {
-                let reservation = crate::pool::ScopeReservation::for_slot(
-                    guard.total_count.clone(),
-                    guard.wakeup.clone(),
-                );
-                (c, guard.config.request_timeout, reservation)
-            }
-            // Another acquire raced us and took or fixed it; nothing to do.
-            None => return,
-        }
+        let taken = guard.take_idle_for_resync(target, runtime_db).map(|c| {
+            let reservation = crate::pool::ScopeReservation::for_slot(
+                guard.total_count.clone(),
+                guard.wakeup.clone(),
+            );
+            (c, guard.config.request_timeout, reservation)
+        });
+        (taken, dropped_closed_logs(&mut guard))
+    };
+    logs.into_iter().for_each(DeferredLog::write);
+    // Another acquire raced us and took or fixed it; nothing to do.
+    let Some((mut conn, request_timeout, reservation)) = taken else {
+        return;
     };
 
     // SELECT onto the runtime database off-lock (single round-trip).
@@ -1827,6 +1831,22 @@ pub fn release_scope(scope_id: u64, client_id: u64, runtime: &tokio::runtime::Ha
 pub fn get_parent_client(client_id: u64) -> Option<Client> {
     let registry = get_client_registry();
     registry.get(&client_id).map(|e| e.value().clone())
+}
+
+/// One debug line per closed idle connection the pool dropped under the lock.
+#[cfg(feature = "proto")]
+fn dropped_closed_logs(pool: &mut ScopePool) -> Vec<DeferredLog> {
+    pool.drain_dropped_closed()
+        .into_iter()
+        .map(|dropped| DeferredLog {
+            identifier: "pool",
+            level: glide_logger::Level::Debug,
+            message: format!(
+                "Dropped closed idle scope connection to {:?} (idle {:?})",
+                dropped.target, dropped.idle_for
+            ),
+        })
+        .collect()
 }
 
 /// The log line for an unresolved scope target, chosen so the log is not flooded.
@@ -3504,7 +3524,7 @@ mod tests {
             .expect("release must stop the in-flight command")
             .expect("command task");
         let err = result.expect_err("a released command fails");
-        assert!(err.is_connection_dropped(), "{err}");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
     }
 
     /// Release closes the socket under a blocking command
