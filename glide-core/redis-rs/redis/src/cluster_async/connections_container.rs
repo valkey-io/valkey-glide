@@ -723,6 +723,37 @@ where
         })
     }
 
+    /// Connected nodes that currently have no management connection, as `(address, node)`. The
+    /// caller dials a management connection out of band and attaches it with
+    /// [`Self::attach_management_connection_if_absent`], leaving the user connection in place.
+    pub(crate) fn nodes_without_management_connection(
+        &self,
+    ) -> Vec<(String, ClusterNode<Connection>)> {
+        self.connection_map
+            .iter()
+            .filter(|item| item.value().management_connection.is_none())
+            .map(|item| (item.key().clone(), item.value().clone()))
+            .collect()
+    }
+
+    /// Attaches `management_connection` to the node at `address`, but only if it is still present
+    /// and still has no management connection, and reports whether it did. The update is atomic
+    /// against other connection-map writers, and the node's user connection is left untouched.
+    pub(crate) fn attach_management_connection_if_absent(
+        &self,
+        address: &str,
+        management_connection: ConnectionDetails<Connection>,
+    ) -> bool {
+        if let Some(mut node) = self.connection_map.get_mut(address) {
+            if node.management_connection.is_none() {
+                node.management_connection = Some(management_connection);
+                Telemetry::incr_total_connections(1);
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn all_primary_connections(
         &self,
     ) -> impl Iterator<Item = ConnectionAndAddress<Connection>> + '_ {
@@ -1951,6 +1982,60 @@ mod tests {
             ClusterNode::new_only_with_user_conn(4),
         );
         assert_eq!(container.len(), 6);
+    }
+
+    #[test]
+    fn nodes_without_management_connection_lists_only_user_only_nodes() {
+        let container = create_container_with_strategy(ReadFromReplicaStrategy::RoundRobin, true);
+        container
+            .connection_map
+            .get_mut("primary2")
+            .unwrap()
+            .management_connection = None;
+
+        let nodes = container.nodes_without_management_connection();
+        assert_eq!(
+            nodes,
+            vec![("primary2".to_owned(), create_cluster_node(2, false, None))]
+        );
+    }
+
+    #[test]
+    fn attach_management_connection_if_absent_attaches_to_a_user_only_node() {
+        let container = create_container();
+
+        assert!(
+            container.attach_management_connection_if_absent("primary1", (99, None, None).into())
+        );
+        let node = container.connection_map.get("primary1").unwrap();
+        assert_eq!(node.management_connection.as_ref().unwrap().conn, 99);
+        assert_eq!(
+            node.user_connection.conn, 1,
+            "the user connection must be kept"
+        );
+    }
+
+    #[test]
+    fn attach_management_connection_if_absent_keeps_an_existing_management_connection() {
+        let container = create_container_with_strategy(ReadFromReplicaStrategy::RoundRobin, true);
+
+        assert!(
+            !container.attach_management_connection_if_absent("primary1", (99, None, None).into())
+        );
+        let node = container.connection_map.get("primary1").unwrap();
+        assert_eq!(node.management_connection.as_ref().unwrap().conn, 10);
+        assert_eq!(node.user_connection.conn, 1);
+    }
+
+    #[test]
+    fn attach_management_connection_if_absent_ignores_a_node_that_left() {
+        let container = create_container();
+        container.remove_node(&"primary1".into());
+
+        assert!(
+            !container.attach_management_connection_if_absent("primary1", (99, None, None).into())
+        );
+        assert!(container.connection_map.get("primary1").is_none());
     }
 
     #[test]
