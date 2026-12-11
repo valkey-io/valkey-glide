@@ -16,7 +16,9 @@ use std::sync::{RwLock, RwLockWriteGuard};
 #[derive(Clone)]
 pub(crate) enum Redirect {
     Moved(String),
-    /// (addr, should_exec_asking) - if `should_exec_asking` is true,  the `ASKING` command would be executed as part of `get_connection`.
+    /// (addr, should_exec_asking) - if `should_exec_asking` is true, the request is preceded by `ASKING`.
+    /// The sync client sends it first. The async client writes it in the same write as the command,
+    /// or as a request of its own (see `cluster_async::Connect::sends_asking_with_command`).
     Ask(String, bool),
 }
 
@@ -117,6 +119,16 @@ pub enum MultipleNodeRoutingInfo {
     /// The `MultiSlotArgPattern` specifies the pattern of the command’s arguments, indicating how they are organized
     /// (e.g., only keys, key-value pairs, etc).
     MultiSlot((Vec<(Route, Vec<usize>)>, MultiSlotArgPattern)),
+}
+
+impl MultipleNodeRoutingInfo {
+    /// Whether [`crate::Cmd::set_allow_partial_results`] applies to a command
+    /// sent to these nodes with `response_policy`: all nodes or all primaries,
+    /// with the `Special` response policy or none.
+    pub fn allows_partial_results(&self, response_policy: Option<ResponsePolicy>) -> bool {
+        matches!(self, Self::AllNodes | Self::AllMasters)
+            && matches!(response_policy, None | Some(ResponsePolicy::Special))
+    }
 }
 
 /// Takes a routable and an iterator of indices, which is assued to be created from`MultipleNodeRoutingInfo::MultiSlot`,
@@ -600,13 +612,15 @@ impl ResponsePolicy {
             | b"CLIENT REPLY" | b"CLIENT SETNAME" | b"CLIENT SETINFO" | b"CLIENT UNPAUSE"
             | b"CONFIG SET" | b"CONFIG RESETSTAT" | b"CONFIG REWRITE" | b"FLUSHALL"
             | b"FLUSHDB" | b"FUNCTION DELETE" | b"FUNCTION FLUSH" | b"FUNCTION LOAD"
-            | b"FUNCTION RESTORE" | b"MEMORY PURGE" | b"MSET" | b"JSON.MSET" | b"PING"
-            | b"SCRIPT FLUSH" | b"SCRIPT LOAD" | b"SELECT" | b"SLOWLOG RESET" | b"UNWATCH"
-            | b"WATCH" | b"RESET" | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
+            | b"FUNCTION RESTORE" | b"GRAPH.CONFIG SET" | b"GRAPH.UDF DELETE"
+            | b"GRAPH.UDF FLUSH" | b"GRAPH.UDF LOAD" | b"MEMORY PURGE" | b"MSET" | b"JSON.MSET"
+            | b"PING" | b"SCRIPT FLUSH" | b"SCRIPT LOAD" | b"SELECT" | b"SLOWLOG RESET"
+            | b"UNWATCH" | b"WATCH" | b"RESET" | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
 
             b"KEYS"
             | b"FT._ALIASLIST"
             | b"FT._LIST"
+            | b"GRAPH.LIST"
             | b"MGET"
             | b"JSON.MGET"
             | b"SLOWLOG GET"
@@ -636,12 +650,44 @@ impl ResponsePolicy {
     }
 }
 
+fn has_cursor_option<R>(r: &R) -> bool
+where
+    R: Routable + ?Sized,
+{
+    has_search_flag(r, b"WITHCURSOR")
+}
+
+fn has_search_flag<R>(r: &R, flag: &[u8]) -> bool
+where
+    R: Routable + ?Sized,
+{
+    let mut found = false;
+    r.visit_args_from(3, &mut |arg| {
+        found = arg.eq_ignore_ascii_case(flag);
+        !found
+    });
+    found
+}
+
+fn is_keyless_search_command<R>(cmd: &[u8], r: &R) -> bool
+where
+    R: Routable + ?Sized,
+{
+    if has_search_flag(r, b"LOCALONLY") {
+        return false;
+    }
+    cmd.eq_ignore_ascii_case(b"FT.PROFILE")
+        || ((cmd.eq_ignore_ascii_case(b"FT.SEARCH") || cmd.eq_ignore_ascii_case(b"FT.AGGREGATE"))
+            && !has_cursor_option(r))
+}
+
 enum RouteBy {
     AllNodes,
     AllPrimaries,
     FirstKey,
     MultiShard(MultiSlotArgPattern),
     Random,
+    RandomPrimary,
     SecondArg,
     SecondArgAfterKeyCount,
     SecondArgSlot,
@@ -665,6 +711,8 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"CONFIG SET"
         | b"FUNCTION KILL"
         | b"FUNCTION STATS"
+        // FalkorDB neither replicates nor persists its configuration.
+        | b"GRAPH.CONFIG SET"
         | b"PUBSUB CHANNELS"
         | b"PUBSUB NUMPAT"
         | b"PUBSUB NUMSUB"
@@ -693,6 +741,10 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"FUNCTION FLUSH"
         | b"FUNCTION LOAD"
         | b"FUNCTION RESTORE"
+        | b"GRAPH.LIST"
+        | b"GRAPH.UDF DELETE"
+        | b"GRAPH.UDF FLUSH"
+        | b"GRAPH.UDF LOAD"
         | b"INFO"
         | b"KEYS"
         | b"LATENCY DOCTOR"
@@ -740,7 +792,21 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"OBJECT FREQ"
         | b"OBJECT IDLETIME"
         | b"OBJECT REFCOUNT"
-        | b"JSON.DEBUG" => RouteBy::SecondArg,
+        | b"JSON.DEBUG"
+        // GRAPH.CONSTRAINT CREATE|DROP <key> ... and GRAPH.MEMORY USAGE <key>.
+        | b"GRAPH.CONSTRAINT"
+        | b"GRAPH.MEMORY" => RouteBy::SecondArg,
+
+        // FalkorDB graph commands keyed by their first argument. They are the
+        // default, listed so the graph routing reads in one place. GRAPH.COPY
+        // names two keys; the server rejects them with CROSSSLOT unless both
+        // share a slot. GRAPH.RO_QUERY goes to a replica under a read-from-replica
+        // setting, through `is_readonly_cmd`.
+        b"GRAPH.COPY" | b"GRAPH.DELETE" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE"
+        | b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" => RouteBy::FirstKey,
+
+        // FalkorDB flags GRAPH.UDF as a write, so replicas reject even its LIST.
+        b"GRAPH.UDF LIST" => RouteBy::RandomPrimary,
 
         b"MIGRATE" => RouteBy::ThirdArg,
 
@@ -798,6 +864,7 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"CONFIG GET"
         | b"ECHO"
         | b"FUNCTION LIST"
+        | b"GRAPH.CONFIG GET"
         | b"LASTSAVE"
         | b"LOLWUT"
         | b"MODULE LIST"
@@ -862,10 +929,22 @@ impl RoutingInfo {
                     true
                 }
             }
-            RouteBy::AllNodes | RouteBy::AllPrimaries | RouteBy::Random | RouteBy::Undefined => {
-                false
-            }
+            RouteBy::AllNodes
+            | RouteBy::AllPrimaries
+            | RouteBy::Random
+            | RouteBy::RandomPrimary
+            | RouteBy::Undefined => false,
         }
+    }
+
+    /// Returns true when `r` is a search query that any shard can coordinate and that
+    /// is therefore routed to a random slot rather than the slot of its index name.
+    pub fn is_keyless_search_query<R>(r: &R) -> bool
+    where
+        R: Routable + ?Sized,
+    {
+        r.arg_idx(0)
+            .is_some_and(|cmd| is_keyless_search_command(cmd, r))
     }
 
     /// Returns the routing info for `r`.
@@ -873,71 +952,22 @@ impl RoutingInfo {
     where
         R: Routable + ?Sized,
     {
+        Self::for_routable_with_search_coordinator(r, false)
+    }
+
+    /// Returns the routing info for `r`. When `search_coordinator` is true, keyless search
+    /// queries are routed to a random replica-eligible slot instead of the index-name slot.
+    pub fn for_routable_with_search_coordinator<R>(
+        r: &R,
+        search_coordinator: bool,
+    ) -> Option<RoutingInfo>
+    where
+        R: Routable + ?Sized,
+    {
         let cmd = &r.command()?[..];
 
-        // FT.CURSOR and FT.AGGREGATE/FT.HYBRID ...
-        // WITHCURSOR must land on the PRIMARY of the index-name slot,
-        // regardless of ReadFrom, because a cursor is a per-process,
-        // main-thread-only singleton on the server that created it
-        // (src/cursor.h "Main thread only") -- confirmed against the
-        // maintainers' own cluster test
-        // (valkey-search integration/test_cursor.py:305,
-        // TestCursorCluster.test_cursor_is_node_local), which runs a query
-        // on one primary, then shows FT.CURSOR READ succeeding there and
-        // failing on every other node in the shard. A read sent to a
-        // replica -- which PREFER_REPLICA/AZAffinity would otherwise do for
-        // any plain readonly command -- would reach a node that never
-        // created the cursor and get "Cursor not found" partway through
-        // paging. Pinning to the slot's primary deterministically keeps the
-        // query node and the read node the same, and is also the only
-        // option that survives a replica resync (which the server's own
-        // design note lists as an event that discards a replica's cursors;
-        // primaries are not subject to that).
-        //
-        // FT.CURSOR itself is in the READ ACL category and absent from the
-        // is_readonly_cmd() list below (it falls through to `_ =>
-        // RouteBy::FirstKey` with is_readonly_cmd returning false, so it
-        // already resolves to SlotAddr::Master today) -- routed explicitly
-        // here anyway so this stays correct and documented even if a future
-        // change adds it to that list without noticing the cursor
-        // implication. FT.HYBRID is handled the same way for the same
-        // reason, ahead of its own typed API landing.
-        //
-        // FT.AGGREGATE IS in the is_readonly_cmd() list (plain FT.AGGREGATE
-        // genuinely has no cursor-affinity requirement and benefits from
-        // replica routing like any other read), so only the WITHCURSOR case
-        // needs to be pulled out of that path -- detected with a plain
-        // position() scan rather than the full option-tail scanner
-        // value_conversion.rs uses for reply-type dispatch: a false
-        // positive here (e.g. an INKEYS/PARAMS/LOAD value happening to
-        // equal "WITHCURSOR") only ever means "routed to the primary when
-        // it didn't strictly need to be" -- a availability/distribution
-        // cost, not a correctness bug, unlike reply-shape dispatch mistakes
-        // (which can misparse the actual response). glide-core's own full scanner isn't reachable from
-        // this crate anyway (glide-core depends on this one, not the other
-        // way around), so duplicating that level of rigor here would cost
-        // more than it returns for a routing-only decision.
-        //
-        // FT.SEARCH WITHCURSOR is deliberately NOT covered: it is a
-        // Valkey-only extension, out of scope here, and GLIDE's typed
-        // API never emits it.
-        //
-        // This branch is not just a primary pin on top of what `_ =>
-        // RouteBy::FirstKey` would already compute correctly -- it also
-        // fixes the SLOT itself (affonsov review #7335). FirstKey reads
-        // `arg_idx(1)` as the key. For `FT.CURSOR READ index cursor_id` and
-        // `FT.CURSOR DEL index cursor_id`, argument 1 is the subcommand
-        // token (`READ`/`DEL`), not the index name -- the index name is
-        // argument 2. Routing on `arg_idx(1)` would have hashed the
-        // subcommand token's slot instead of the index's, sending the
-        // command to a shard that most likely isn't the one holding the
-        // cursor at all, not just skipping the primary pin above. FT.HYBRID
-        // has no subcommand token (`FT.HYBRID index ...`), so its index
-        // name genuinely is argument 1, same as FirstKey would already
-        // compute -- only FT.CURSOR needs the different offset. A future
-        // cleanup must not fold this branch away as redundant with
-        // FirstKey: FirstKey was never correct for FT.CURSOR to begin with.
         if cmd.eq_ignore_ascii_case(b"FT.CURSOR") || cmd.eq_ignore_ascii_case(b"FT.HYBRID") {
+            // FT.CURSOR: index name is arg 2 (arg 1 is READ/DEL), so FirstKey would hash the subcommand
             return r
                 .arg_idx(if cmd.eq_ignore_ascii_case(b"FT.CURSOR") {
                     2
@@ -950,10 +980,21 @@ impl RoutingInfo {
                     )))
                 });
         }
-        if cmd.eq_ignore_ascii_case(b"FT.AGGREGATE") && r.position(b"WITHCURSOR").is_some() {
+        if (cmd.eq_ignore_ascii_case(b"FT.AGGREGATE") || cmd.eq_ignore_ascii_case(b"FT.SEARCH"))
+            && has_cursor_option(r)
+        {
             return r.arg_idx(1).map(|key| {
                 RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(get_route(false, key)))
             });
+        }
+
+        if search_coordinator && is_keyless_search_command(cmd, r) {
+            return Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    random_slot(),
+                    SlotAddr::ReplicaOptional,
+                )),
+            ));
         }
 
         match base_routing(cmd) {
@@ -970,6 +1011,10 @@ impl RoutingInfo {
             RouteBy::MultiShard(arg_pattern) => multi_shard(r, cmd, 1, arg_pattern),
 
             RouteBy::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
+
+            RouteBy::RandomPrimary => Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::RandomPrimary,
+            )),
 
             RouteBy::ThirdArgAfterKeyCount => {
                 let key_count = r
@@ -1036,6 +1081,7 @@ impl RoutingInfo {
             RouteBy::AllNodes
             | RouteBy::AllPrimaries
             | RouteBy::Random
+            | RouteBy::RandomPrimary
             | RouteBy::SecondArgSlot
             | RouteBy::Undefined => None,
 
@@ -1092,10 +1138,67 @@ pub fn is_readonly(routable: &impl Routable) -> bool {
     }
 }
 
+/// Returns `true` if resending `routable` after an error that doesn't say whether
+/// the server got it could do harm, so the cluster client must not resend it
+/// immediately. Two kinds of command qualify:
+/// - an RDMA transfer, which may still be using the client's memory;
+/// - a graph write, which may already have been applied.
+///
+/// Read-only graph commands such as `GRAPH.RO_QUERY` stay resendable. The name
+/// is read through [`Routable::command`], so its case doesn't matter.
+pub fn is_resend_unsafe(routable: &impl Routable) -> bool {
+    routable
+        .command()
+        .is_some_and(|cmd| is_resend_unsafe_cmd(&cmd))
+}
+
+/// [`is_resend_unsafe`] for a name in [`Routable::command`] form: upper case,
+/// with a container command's subcommand, e.g. `GRAPH.UDF LOAD`. Any other
+/// form returns `false`, which is why this function is private.
+fn is_resend_unsafe_cmd(cmd: &[u8]) -> bool {
+    lends_memory(cmd) || is_graph_write(cmd)
+}
+
 /// Returns `true` if the given `cmd` is an RDMA transfer, which lends the
 /// client's memory to the server until the server replies.
-pub(crate) fn lends_memory(cmd: &[u8]) -> bool {
+fn lends_memory(cmd: &[u8]) -> bool {
     matches!(cmd, b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET")
+}
+
+/// Returns `true` if the given `cmd` is a FalkorDB graph command that may change
+/// data or server state, so running it twice is not the same as running it once.
+///
+/// The list is every `GRAPH.*` command FalkorDB 6.2.1 flags `write` in
+/// `COMMAND INFO`, with three exceptions:
+/// - `GRAPH.EXPLAIN` is flagged `write` but only plans its query;
+/// - `GRAPH.UDF LIST` only reads, though one flag covers every `GRAPH.UDF`
+///   subcommand;
+/// - `GRAPH.CONFIG SET` changes server state, though `GRAPH.CONFIG` is flagged
+///   `readonly`.
+///
+/// `GRAPH.PROFILE` is a write: it runs its query, so profiling a `CREATE` creates
+/// the data. Every other graph command, such as `GRAPH.RO_QUERY` or `GRAPH.INFO`,
+/// is resendable. `test_graph_write_list_matches_server_flags` in glide-core checks
+/// this list against a live server, so a new `write` command fails that test until
+/// it is added here or listed as an exception.
+fn is_graph_write(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"GRAPH.QUERY"
+            | b"GRAPH.PROFILE"
+            | b"GRAPH.DELETE"
+            | b"GRAPH.COPY"
+            | b"GRAPH.CONSTRAINT"
+            | b"GRAPH.BULK"
+            | b"GRAPH.RESTORE"
+            | b"GRAPH.EFFECT"
+            | b"GRAPH.RECORD"
+            | b"GRAPH.DEBUG"
+            | b"GRAPH.UDF LOAD"
+            | b"GRAPH.UDF DELETE"
+            | b"GRAPH.UDF FLUSH"
+            | b"GRAPH.CONFIG SET"
+    )
 }
 
 /// Returns `true` if the given `cmd` is a readonly command.
@@ -1197,6 +1300,13 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
             | b"GET"
             | b"GETBIT"
             | b"GETRANGE"
+            // FalkorDB flags these readonly, so replicas accept them.
+            | b"GRAPH.CONFIG GET"
+            // Also in `is_graph_write`: replicas accept it, but it changes server
+            // state, so it is not resent after an ambiguous I/O error.
+            | b"GRAPH.CONFIG SET"
+            | b"GRAPH.LIST"
+            | b"GRAPH.RO_QUERY"
             | b"HELLO"
             | b"HEXISTS"
             | b"HGET"
@@ -1340,20 +1450,43 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
     )
 }
 
+/// Whether `primary` (an ASCII-uppercased first argument) names a container
+/// command, for which [`Routable::command`] appends the subcommand
+/// (`CLIENT SETNAME`, `CONFIG GET`, ...). Exposed so callers that build the same
+/// name without allocating share this one list.
+pub fn is_container_command(primary: &[u8]) -> bool {
+    matches!(
+        primary,
+        b"XGROUP"
+            | b"OBJECT"
+            | b"SLOWLOG"
+            | b"FUNCTION"
+            | b"MODULE"
+            | b"COMMAND"
+            | b"PUBSUB"
+            | b"CONFIG"
+            | b"MEMORY"
+            | b"XINFO"
+            | b"CLIENT"
+            | b"ACL"
+            | b"SCRIPT"
+            | b"CLUSTER"
+            | b"LATENCY"
+            | b"SENTINEL"
+            | b"GRAPH.CONFIG"
+            | b"GRAPH.UDF"
+    )
+}
+
 /// Objects that implement this trait define a request that can be routed by a cluster client to different nodes in the cluster.
 pub trait Routable {
     /// Convenience function to return ascii uppercase version of the
     /// the first argument (i.e., the command).
     fn command(&self) -> Option<Vec<u8>> {
-        let primary_command = self.arg_idx(0).map(|x| x.to_ascii_uppercase())?;
-        let mut primary_command = match primary_command.as_slice() {
-            b"XGROUP" | b"OBJECT" | b"SLOWLOG" | b"FUNCTION" | b"MODULE" | b"COMMAND"
-            | b"PUBSUB" | b"CONFIG" | b"MEMORY" | b"XINFO" | b"CLIENT" | b"ACL" | b"SCRIPT"
-            | b"CLUSTER" | b"LATENCY" | b"SENTINEL" => primary_command,
-            _ => {
-                return Some(primary_command);
-            }
-        };
+        let mut primary_command = self.arg_idx(0).map(|x| x.to_ascii_uppercase())?;
+        if !is_container_command(&primary_command) {
+            return Some(primary_command);
+        }
 
         Some(match self.arg_idx(1) {
             Some(secondary_command) => {
@@ -1374,6 +1507,16 @@ pub trait Routable {
 
     /// Returns index of argument that matches `candidate`, if it exists
     fn position(&self, candidate: &[u8]) -> Option<usize>;
+
+    /// Calls `visit` with each argument from index `start` on, in order, until it
+    /// returns false. Arguments that are not plain data are visited as empty slices.
+    fn visit_args_from(&self, start: usize, visit: &mut dyn FnMut(&[u8]) -> bool) {
+        for arg in (start..).map_while(|idx| self.arg_idx(idx)) {
+            if !visit(arg) {
+                break;
+            }
+        }
+    }
 }
 
 impl Routable for Cmd {
@@ -1386,6 +1529,18 @@ impl Routable for Cmd {
             Arg::Simple(d) => d.eq_ignore_ascii_case(candidate),
             _ => false,
         })
+    }
+
+    fn visit_args_from(&self, start: usize, visit: &mut dyn FnMut(&[u8]) -> bool) {
+        for arg in self.args_iter().skip(start) {
+            let keep_going = match arg {
+                Arg::Simple(data) => visit(data),
+                _ => visit(&[]),
+            };
+            if !keep_going {
+                break;
+            }
+        }
     }
 }
 
@@ -1407,6 +1562,20 @@ impl Routable for Value {
                 _ => false,
             }),
             _ => None,
+        }
+    }
+
+    fn visit_args_from(&self, start: usize, visit: &mut dyn FnMut(&[u8]) -> bool) {
+        if let Value::Array(args) = self {
+            for arg in args.iter().skip(start) {
+                let keep_going = match arg {
+                    Value::BulkString(data) => visit(data),
+                    _ => visit(&[]),
+                };
+                if !keep_going {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1664,7 +1833,10 @@ mod tests_routing {
         command_for_multi_slot_indices, AggregateOp, MultiSlotArgPattern, MultipleNodeRoutingInfo,
         ResponsePolicy, Route, RoutingInfo, ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
     };
-    use crate::cluster_routing::{is_readonly, is_readonly_cmd, Routable, ShardUpdateResult};
+    use crate::cluster_routing::{
+        is_graph_write, is_readonly, is_readonly_cmd, is_resend_unsafe, is_resend_unsafe_cmd,
+        Routable, ShardUpdateResult,
+    };
     use crate::{cluster_topology::slot, cmd, parser::parse_redis_value, Cmd, Value};
     use core::panic;
     use std::sync::{Arc, RwLock};
@@ -1733,6 +1905,14 @@ mod tests_routing {
             }
             other => panic!("expected a single specific node, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn allows_partial_results_only_with_a_per_node_response_policy() {
+        use MultipleNodeRoutingInfo::{AllMasters, AllNodes};
+        assert!(AllMasters.allows_partial_results(Some(ResponsePolicy::Special)));
+        assert!(AllNodes.allows_partial_results(None));
+        assert!(!AllNodes.allows_partial_results(Some(ResponsePolicy::AllSucceeded)));
     }
 
     #[test]
@@ -2384,6 +2564,273 @@ mod tests_routing {
         );
     }
 
+    /// Builds a command from space-separated words, e.g. `graph("GRAPH.UDF LOAD lib code")`.
+    fn graph(words: &str) -> Cmd {
+        let mut words = words.split(' ');
+        let mut command = cmd(words.next().unwrap());
+        for word in words {
+            command.arg(word);
+        }
+        command
+    }
+
+    #[test]
+    fn test_graph_two_word_command_names() {
+        for (command, name) in [
+            ("GRAPH.UDF LOAD lib code", "GRAPH.UDF LOAD"),
+            ("graph.udf list", "GRAPH.UDF LIST"),
+            ("GRAPH.CONFIG SET TIMEOUT_DEFAULT 0", "GRAPH.CONFIG SET"),
+            ("Graph.Config get TIMEOUT", "GRAPH.CONFIG GET"),
+            // Other graph commands keep a one-word name: their argument 1 is a key.
+            ("GRAPH.QUERY udf RETURN 1", "GRAPH.QUERY"),
+            ("GRAPH.CONSTRAINT CREATE g", "GRAPH.CONSTRAINT"),
+            ("GRAPH.UDF", "GRAPH.UDF"),
+        ] {
+            assert_eq!(
+                Routable::command(&graph(command)).unwrap(),
+                name.as_bytes(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_graph_key_commands_route_by_their_key() {
+        // (command, key, routes by the read setting)
+        for (command, key, readonly) in [
+            ("GRAPH.QUERY g MATCH (n) RETURN n", "g", false),
+            ("GRAPH.RO_QUERY g MATCH (n) RETURN n", "g", true),
+            ("graph.ro_query g MATCH (n) RETURN n", "g", true),
+            ("GRAPH.DELETE g", "g", false),
+            ("GRAPH.EXPLAIN g MATCH (n) RETURN n", "g", false),
+            ("GRAPH.PROFILE g MATCH (n) RETURN n", "g", false),
+            ("GRAPH.COPY {g}src {g}dst", "{g}src", false),
+            // The key is argument 2: argument 1 is a subcommand.
+            (
+                "GRAPH.CONSTRAINT CREATE g UNIQUE NODE P PROPERTIES 1 v",
+                "g",
+                false,
+            ),
+            (
+                "GRAPH.CONSTRAINT DROP g UNIQUE NODE P PROPERTIES 1 v",
+                "g",
+                false,
+            ),
+            ("GRAPH.MEMORY USAGE g", "g", false),
+        ] {
+            let routable = graph(command);
+            let expected = Route::new(
+                crate::cluster_topology::get_slot(key.as_bytes()),
+                if readonly {
+                    SlotAddr::ReplicaOptional
+                } else {
+                    SlotAddr::Master
+                },
+            );
+            assert_eq!(
+                RoutingInfo::for_routable(&routable),
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(expected)
+                )),
+                "{command}"
+            );
+            assert_eq!(
+                RoutingInfo::key_for_command(&routable),
+                Some(key.as_bytes()),
+                "{command}"
+            );
+            assert!(
+                RoutingInfo::is_key_routing_command(&Routable::command(&routable).unwrap()),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_graph_keyless_commands_routing() {
+        for (command, expected) in [
+            (
+                "GRAPH.LIST",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::CombineArrays),
+                )),
+            ),
+            (
+                "GRAPH.UDF LOAD lib code",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "graph.udf load REPLACE lib code",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "GRAPH.UDF DELETE lib",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "GRAPH.UDF FLUSH",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "GRAPH.UDF LIST",
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary),
+            ),
+            (
+                "GRAPH.CONFIG GET TIMEOUT",
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+            ),
+            (
+                "GRAPH.CONFIG SET TIMEOUT_DEFAULT 0",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+        ] {
+            let routable = graph(command);
+            assert_eq!(
+                RoutingInfo::for_routable(&routable),
+                Some(expected),
+                "{command}"
+            );
+            assert_eq!(RoutingInfo::key_for_command(&routable), None, "{command}");
+            assert!(
+                !RoutingInfo::is_key_routing_command(&Routable::command(&routable).unwrap()),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_graph_write() {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.DELETE",
+            "GRAPH.COPY",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.UDF LOAD",
+            "GRAPH.UDF DELETE",
+            "GRAPH.UDF FLUSH",
+            "GRAPH.CONFIG SET",
+            "GRAPH.BULK",
+            "GRAPH.RESTORE",
+            "GRAPH.EFFECT",
+            "GRAPH.RECORD",
+            "GRAPH.DEBUG",
+            // Runs its query, which may write.
+            "GRAPH.PROFILE",
+        ] {
+            assert!(is_graph_write(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "GRAPH.RO_QUERY",
+            // Flagged `write` by the server, but only plans its query.
+            "GRAPH.EXPLAIN",
+            "GRAPH.LIST",
+            "GRAPH.UDF LIST",
+            "GRAPH.CONFIG GET",
+            "GRAPH.MEMORY",
+            "GRAPH.SLOWLOG",
+            "GRAPH.INFO",
+            // Not on the list: test_graph_write_list_matches_server_flags in
+            // glide-core catches a new server command flagged `write`.
+            "GRAPH.SOMETHING_NEW",
+            "SET",
+            "INCR",
+            "BLOB.RDMA_SET",
+        ] {
+            assert!(!is_graph_write(name.as_bytes()), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_is_resend_unsafe() {
+        for command in [
+            "BLOB.RDMA_GET k",
+            "BLOB.RDMA_SET k",
+            "GRAPH.QUERY g q",
+            "GRAPH.PROFILE g q",
+            "GRAPH.UDF LOAD lib code",
+            // The name is read through `Routable::command`, so case doesn't matter.
+            "graph.query g q",
+            "Graph.Udf load lib code",
+        ] {
+            assert!(is_resend_unsafe(&graph(command)), "{command}");
+        }
+        for command in [
+            "GRAPH.RO_QUERY g q",
+            "GRAPH.EXPLAIN g q",
+            "GRAPH.UDF LIST",
+            "graph.udf list",
+            "GRAPH.INFO",
+            "GET k",
+            "SET k v",
+            "INCR k",
+        ] {
+            assert!(!is_resend_unsafe(&graph(command)), "{command}");
+        }
+        assert!(!is_resend_unsafe(&Cmd::new()), "no command name");
+    }
+
+    /// The byte form expects `Routable::command` form; any other form reads as
+    /// resendable, which is why only the `Routable` form is public.
+    #[test]
+    fn test_is_resend_unsafe_cmd_expects_routable_form() {
+        assert!(is_resend_unsafe_cmd(b"GRAPH.QUERY"));
+        assert!(is_resend_unsafe_cmd(b"GRAPH.UDF LOAD"));
+        assert!(!is_resend_unsafe_cmd(b"graph.query"));
+        assert!(!is_resend_unsafe_cmd(b"GRAPH.UDF"));
+    }
+
+    #[test]
+    fn test_graph_commands_replicas_accept() {
+        for name in [
+            "GRAPH.RO_QUERY",
+            "GRAPH.LIST",
+            "GRAPH.CONFIG GET",
+            "GRAPH.CONFIG SET",
+        ] {
+            assert!(is_readonly_cmd(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.DELETE",
+            "GRAPH.COPY",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.EXPLAIN",
+            "GRAPH.PROFILE",
+            "GRAPH.MEMORY",
+            "GRAPH.UDF LOAD",
+            "GRAPH.UDF LIST",
+        ] {
+            assert!(!is_readonly_cmd(name.as_bytes()), "{name}");
+        }
+        assert!(is_readonly(&graph("graph.config get TIMEOUT")));
+        assert!(!is_readonly(&graph("graph.udf list")));
+    }
+
+    /// Replicas accept `GRAPH.CONFIG SET`, since FalkorDB flags `GRAPH.CONFIG`
+    /// `readonly`, but it changes server state, so it is not resent.
+    #[test]
+    fn test_graph_config_set_is_readonly_and_resend_unsafe() {
+        assert!(is_readonly_cmd(b"GRAPH.CONFIG SET"));
+        assert!(is_graph_write(b"GRAPH.CONFIG SET"));
+        assert!(is_resend_unsafe(&graph("GRAPH.CONFIG SET TIMEOUT 1000")));
+    }
+
     #[test]
     fn test_is_read_only() {
         assert!(is_readonly_cmd(b"SENTINEL MASTERS"));
@@ -2418,12 +2865,12 @@ mod tests_routing {
         ));
     }
 
-    /// Helper asserting a command resolves to SingleNode(SpecificNode(Route
-    /// { slot, SlotAddr::Master })), i.e. the primary of the slot the given
-    /// key would hash to -- the pinning this module adds for
-    /// FT.CURSOR/FT.HYBRID/FT.AGGREGATE WITHCURSOR.
     fn assert_routes_to_primary_of_key(cmd: &Cmd, key_arg: &str) {
-        let routing = RoutingInfo::for_routable(cmd);
+        assert_routes_to_primary_of_key_with(cmd, key_arg, false);
+    }
+
+    fn assert_routes_to_primary_of_key_with(cmd: &Cmd, key_arg: &str, search_coordinator: bool) {
+        let routing = RoutingInfo::for_routable_with_search_coordinator(cmd, search_coordinator);
         let expected_slot = crate::cluster_topology::get_slot(key_arg.as_bytes());
         match routing {
             Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
@@ -2471,12 +2918,18 @@ mod tests_routing {
     }
 
     #[test]
+    fn test_ft_search_withcursor_routes_to_primary() {
+        let mut cmd = cmd("FT.SEARCH");
+        cmd.arg("myindex")
+            .arg("*")
+            .arg("WITHCURSOR")
+            .arg("COUNT")
+            .arg("10");
+        assert_routes_to_primary_of_key(&cmd, "myindex");
+    }
+
+    #[test]
     fn test_ft_aggregate_without_withcursor_still_prefers_replica() {
-        // Plain FT.AGGREGATE (no WITHCURSOR) must NOT be forced to the
-        // primary -- it has no cursor-affinity requirement and should keep
-        // benefiting from replica routing like any other read, via the
-        // ordinary is_readonly_cmd() path this special case must not
-        // disturb.
         let mut cmd = cmd("FT.AGGREGATE");
         cmd.arg("myindex").arg("*");
         let routing = RoutingInfo::for_routable(&cmd);
@@ -2492,12 +2945,243 @@ mod tests_routing {
         }
     }
 
+    fn assert_routes_to_random_replica_optional_slots(build: impl Fn() -> Cmd) {
+        let mut slots = std::collections::HashSet::new();
+        for _ in 0..200 {
+            match RoutingInfo::for_routable_with_search_coordinator(&build(), true) {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    assert_eq!(route.slot_addr(), SlotAddr::ReplicaOptional);
+                    slots.insert(route.slot());
+                }
+                other => panic!("expected SpecificNode(ReplicaOptional), got {other:?}"),
+            }
+        }
+        assert!(
+            slots.len() > 1,
+            "routing must not be pinned to a single slot"
+        );
+    }
+
+    #[test]
+    fn test_ft_search_routes_to_random_slot() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("FT.SEARCH");
+            c.arg("myindex").arg("*");
+            c
+        });
+    }
+
+    #[test]
+    fn test_ft_profile_routes_to_random_slot() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("FT.PROFILE");
+            c.arg("myindex").arg("SEARCH").arg("QUERY").arg("*");
+            c
+        });
+    }
+
+    #[test]
+    fn test_ft_aggregate_without_withcursor_routes_to_random_slot() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("FT.AGGREGATE");
+            c.arg("myindex").arg("*");
+            c
+        });
+    }
+
+    #[test]
+    fn test_keyless_search_routes_by_index_slot_without_search_coordinator() {
+        for (name, args) in [
+            ("FT.SEARCH", vec!["myindex", "*"]),
+            ("FT.AGGREGATE", vec!["myindex", "*"]),
+            ("FT.PROFILE", vec!["myindex", "SEARCH", "QUERY", "*"]),
+        ] {
+            let mut c = cmd(name);
+            for arg in &args {
+                c.arg(*arg);
+            }
+            let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+            for _ in 0..50 {
+                match RoutingInfo::for_routable(&c) {
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                        assert_eq!(route.slot(), expected_slot, "{name}");
+                        assert_eq!(route.slot_addr(), SlotAddr::ReplicaOptional, "{name}");
+                    }
+                    other => panic!("{name}: expected SpecificNode, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_withcursor_as_query_text_is_not_a_cursor_option() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("WITHCURSOR");
+            assert!(RoutingInfo::is_keyless_search_query(&c), "{name}");
+            assert_routes_to_random_replica_optional_slots(|| {
+                let mut c = cmd(name);
+                c.arg("myindex").arg("WITHCURSOR");
+                c
+            });
+        }
+    }
+
+    #[test]
+    fn test_withcursor_option_after_query_pins_to_index_primary() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("WITHCURSOR").arg("WITHCURSOR");
+            assert!(!RoutingInfo::is_keyless_search_query(&c), "{name}");
+            assert_routes_to_primary_of_key(&c, "myindex");
+        }
+    }
+
+    #[test]
+    fn test_withcursor_option_pins_to_index_primary_with_search_coordinator() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex")
+                .arg("*")
+                .arg("WITHCURSOR")
+                .arg("COUNT")
+                .arg("10");
+            assert_routes_to_primary_of_key_with(&c, "myindex", true);
+            let mut c = cmd(name);
+            c.arg("myindex").arg("*").arg("LOAD").arg("1");
+            c.arg(b"@f".as_slice());
+            c.arg("WITHCURSOR");
+            assert_routes_to_primary_of_key_with(&c, "myindex", true);
+        }
+    }
+
+    #[test]
+    fn test_withcursor_as_query_text_routes_by_index_slot_without_search_coordinator() {
+        for name in ["FT.SEARCH", "FT.AGGREGATE"] {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("WITHCURSOR");
+            let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+            match RoutingInfo::for_routable(&c) {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    assert_eq!(route.slot(), expected_slot, "{name}");
+                    assert_eq!(route.slot_addr(), SlotAddr::ReplicaOptional, "{name}");
+                }
+                other => panic!("{name}: expected SpecificNode, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_withcursor_token_after_the_query_always_pins_to_index_primary() {
+        let cases: [(&str, &[&str]); 8] = [
+            ("FT.SEARCH", &["INKEYS", "1", "WITHCURSOR"]),
+            ("FT.SEARCH", &["SORTBY", "WITHCURSOR", "DESC"]),
+            ("FT.SEARCH", &["LIMIT", "WITHCURSOR", "10"]),
+            ("FT.SEARCH", &["PARAMS", "2", "p", "WITHCURSOR"]),
+            ("FT.AGGREGATE", &["LOAD", "1", "params", "WITHCURSOR"]),
+            (
+                "FT.AGGREGATE",
+                &[
+                    "GROUPBY",
+                    "0",
+                    "REDUCE",
+                    "COUNT",
+                    "0",
+                    "AS",
+                    "limit",
+                    "WITHCURSOR",
+                ],
+            ),
+            ("FT.AGGREGATE", &["SORTBY", "WITHCURSOR"]),
+            ("FT.AGGREGATE", &["WITHCURSOR", "COUNT", "1"]),
+        ];
+        for (name, tail) in cases {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("*");
+            for a in tail {
+                c.arg(*a);
+            }
+            assert!(!RoutingInfo::is_keyless_search_query(&c), "{name} {tail:?}");
+            assert_routes_to_primary_of_key_with(&c, "myindex", true);
+            assert_routes_to_primary_of_key_with(&c, "myindex", false);
+        }
+    }
+    #[test]
+    fn test_localonly_search_keeps_index_slot_route_with_search_coordinator() {
+        let cases: [(&str, &[&str]); 4] = [
+            ("FT.SEARCH", &["myindex", "*", "LOCALONLY"]),
+            ("FT.AGGREGATE", &["myindex", "*", "LOCALONLY"]),
+            (
+                "FT.PROFILE",
+                &["myindex", "SEARCH", "QUERY", "*", "LOCALONLY"],
+            ),
+            ("FT.SEARCH", &["myindex", "*", "INKEYS", "1", "LOCALONLY"]),
+        ];
+        for (name, args) in cases {
+            let mut c = cmd(name);
+            for a in args {
+                c.arg(*a);
+            }
+            assert!(!RoutingInfo::is_keyless_search_query(&c), "{name} {args:?}");
+            let routing = RoutingInfo::for_routable_with_search_coordinator(&c, true);
+            let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+            match routing {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    assert_eq!(route.slot(), expected_slot, "{name} {args:?}");
+                }
+                other => panic!("{name} {args:?}: expected index slot route, got {other:?}"),
+            }
+        }
+        let mut c = cmd("FT.SEARCH");
+        c.arg("myindex").arg("@t:{LOCALONLY}");
+        assert!(RoutingInfo::is_keyless_search_query(&c));
+    }
+    #[test]
+    fn test_ft_info_still_routes_by_index_slot() {
+        let mut c = cmd("FT.INFO");
+        c.arg("myindex");
+        let expected_slot = crate::cluster_topology::get_slot(b"myindex");
+        match RoutingInfo::for_routable(&c) {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                assert_eq!(route.slot(), expected_slot);
+            }
+            other => panic!("expected SpecificNode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ft_search_commands_route_case_insensitively() {
+        assert_routes_to_random_replica_optional_slots(|| {
+            let mut c = cmd("ft.search");
+            c.arg("myindex").arg("*");
+            c
+        });
+        let mut c = cmd("ft.search");
+        c.arg("myindex").arg("*").arg("withcursor");
+        assert_routes_to_primary_of_key(&c, "myindex");
+    }
+
+    #[test]
+    fn test_is_keyless_search_query_classification() {
+        let search = |name: &str, extra: &[&str]| {
+            let mut c = cmd(name);
+            c.arg("myindex").arg("*");
+            for a in extra {
+                c.arg(*a);
+            }
+            RoutingInfo::is_keyless_search_query(&c)
+        };
+        assert!(search("FT.SEARCH", &[]));
+        assert!(search("FT.AGGREGATE", &[]));
+        assert!(search("FT.PROFILE", &[]));
+        assert!(!search("FT.SEARCH", &["WITHCURSOR"]));
+        assert!(!search("FT.AGGREGATE", &["WITHCURSOR"]));
+        assert!(!search("FT.INFO", &[]));
+        assert!(!search("GET", &[]));
+    }
+
     #[test]
     fn test_ft_aggregate_withcursor_detection_is_not_fooled_by_other_commands() {
-        // A sibling command that merely contains "WITHCURSOR" as a
-        // substring of something else must not trip this -- position()
-        // matches whole arguments, not substrings, so this is really just
-        // confirming that property holds for this specific keyword too.
         let mut cmd = cmd("FT.AGGREGATE");
         cmd.arg("myindex")
             .arg("*")
@@ -2520,14 +3204,6 @@ mod tests_routing {
 
     #[test]
     fn test_ft_aggregate_withcursor_false_positive_from_exact_value_still_routes_to_primary() {
-        // The comment above this routing special-case concedes a
-        // false positive is possible when a caller-controlled VALUE (not
-        // just a substring) happens to equal "WITHCURSOR" exactly -- e.g. a
-        // LOAD field or an INKEYS key literally named that. This confirms
-        // that scenario really does happen (position() matches it) and that
-        // the only consequence is routing to the primary rather than any
-        // misdirection or data leak, exactly as documented: an
-        // availability/distribution cost, not a correctness bug.
         let mut cmd = cmd("FT.AGGREGATE");
         cmd.arg("myindex")
             .arg("*")

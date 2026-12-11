@@ -36,18 +36,16 @@ def test_rdma_is_absent_from_the_request_unless_configured():
 
 
 @pytest.mark.parametrize(
-    "config_class",
+    "config_class,position",
     [
-        BaseClientConfiguration,
-        GlideClientConfiguration,
-        GlideClusterClientConfiguration,
+        (BaseClientConfiguration, 20),
+        (GlideClientConfiguration, 23),
+        (GlideClusterClientConfiguration, 23),
     ],
 )
-def test_rdma_is_the_last_parameter(config_class):
-    # A parameter added anywhere else moves every later one, so code that
-    # passes those by position would set the wrong field.
+def test_rdma_keeps_its_positional_index(config_class, position):
     parameters = list(inspect.signature(config_class.__init__).parameters)
-    assert parameters[-1] == "rdma"
+    assert parameters.index("rdma") == position
 
 
 def test_a_positional_argument_after_compression_keeps_its_field():
@@ -91,6 +89,22 @@ def test_interface_is_optional():
     request = _request(RdmaConfiguration(provider=RdmaProvider.EfaDirect()))
 
     assert request.rdma_config.HasField("interface") is False
+
+
+def test_device_memory_is_off_unless_asked_for():
+    # Left unset, the core opens the fabric for host memory only, so a host
+    # without FI_HMEM keeps working.
+    request = _request(RdmaConfiguration(provider=RdmaProvider.EfaDirect()))
+
+    assert request.rdma_config.HasField("device_memory") is False
+
+
+def test_device_memory_reaches_the_request():
+    request = _request(
+        RdmaConfiguration(provider=RdmaProvider.EfaDirect(), device_memory=True)
+    )
+
+    assert request.rdma_config.device_memory is True
 
 
 def test_efa_direct_has_no_bind_to_set():

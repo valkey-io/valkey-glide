@@ -24,7 +24,27 @@ import org.junit.jupiter.api.Timeout;
 
 @Timeout(5)
 public class IamTokenCallbackTest {
-    private static final long SHORT_TIMEOUT_MILLIS = 50;
+    /**
+     * Deadline for cases that deliberately exercise the timeout path (a future that never completes
+     * or a method body that blocks), where the test asserts the deadline fires. The deadline starts
+     * before the call is handed to the invoker worker, and a call that times out before the worker
+     * picks it up is cancelled without running the body. It must therefore sit well above worker
+     * scheduling latency on a loaded runner (which exceeds 50 ms on Windows CI), or these tests see a
+     * body that never started instead of the timeout they assert.
+     */
+    private static final long SHORT_TIMEOUT_MILLIS = 1000;
+
+    /** How long a timed-out call may take, past {@link #SHORT_TIMEOUT_MILLIS}, to return. */
+    private static final long RETURN_MARGIN_MILLIS = 1000;
+
+    /**
+     * Generous deadline for cases whose provider is expected to run to completion (already-completed
+     * futures, bodies that throw immediately, or deterministic marshalling errors). The outcome of
+     * these cases does not depend on the deadline value, so a large bound removes CI scheduling
+     * jitter as a source of flakiness without changing what the test validates. A genuine native hang
+     * is still caught deterministically by the class-level {@code @Timeout(5)}.
+     */
+    private static final long COMPLETION_TIMEOUT_MILLIS = 2000;
 
     @BeforeAll
     static void loadNativeLibrary() {
@@ -45,7 +65,7 @@ public class IamTokenCallbackTest {
         GlideCredentialProvider provider =
                 () -> CompletableFuture.completedFuture(credentials("completed-access-key"));
 
-        assertEquals("completed-access-key", invokeOnce(provider, SHORT_TIMEOUT_MILLIS));
+        assertEquals("completed-access-key", invokeOnce(provider, COMPLETION_TIMEOUT_MILLIS));
     }
 
     @Test
@@ -59,7 +79,7 @@ public class IamTokenCallbackTest {
                                         .sessionToken(new String(new char[8192]).replace('\0', 't'))
                                         .build());
 
-        assertEquals("large-token-access-key", invokeOnce(provider, SHORT_TIMEOUT_MILLIS));
+        assertEquals("large-token-access-key", invokeOnce(provider, COMPLETION_TIMEOUT_MILLIS));
     }
 
     @Test
@@ -70,7 +90,7 @@ public class IamTokenCallbackTest {
                 };
 
         RuntimeException error =
-                assertThrows(RuntimeException.class, () -> invokeOnce(provider, SHORT_TIMEOUT_MILLIS));
+                assertThrows(RuntimeException.class, () -> invokeOnce(provider, COMPLETION_TIMEOUT_MILLIS));
 
         assertTrue(error.getMessage().contains("method body failure"), error.getMessage());
     }
@@ -83,7 +103,8 @@ public class IamTokenCallbackTest {
                         "provider failure", new IllegalArgumentException("root provider cause")));
 
         RuntimeException error =
-                assertThrows(RuntimeException.class, () -> invokeOnce(() -> failed, SHORT_TIMEOUT_MILLIS));
+                assertThrows(
+                        RuntimeException.class, () -> invokeOnce(() -> failed, COMPLETION_TIMEOUT_MILLIS));
 
         assertTrue(error.getMessage().contains("provider failure"), error.getMessage());
         assertTrue(error.getMessage().contains("root provider cause"), error.getMessage());
@@ -99,7 +120,10 @@ public class IamTokenCallbackTest {
 
         assertTrue(error.getMessage().contains("CompletableFuture"), error.getMessage());
         assertTrue(never.isCancelled(), "Timed-out provider future was not cancelled");
-        assertReturnsPromptly(started, 1000, "JNI callback future wait did not return promptly");
+        assertReturnsPromptly(
+                started,
+                SHORT_TIMEOUT_MILLIS + RETURN_MARGIN_MILLIS,
+                "JNI callback future wait did not return promptly");
     }
 
     @Test
@@ -125,7 +149,10 @@ public class IamTokenCallbackTest {
         assertTrue(entered.await(1, TimeUnit.SECONDS));
         assertTrue(error.getMessage().contains("method body"), error.getMessage());
         assertTrue(waitUntilTrue(interrupted, 1000), "Timed-out method body was not interrupted");
-        assertReturnsPromptly(started, 1000, "Blocked method-body invocation was not bounded");
+        assertReturnsPromptly(
+                started,
+                SHORT_TIMEOUT_MILLIS + RETURN_MARGIN_MILLIS,
+                "Blocked method-body invocation was not bounded");
     }
 
     @Test
@@ -163,7 +190,10 @@ public class IamTokenCallbackTest {
             }
 
             assertEquals(1, invocations.get(), "Blocked provider was invoked more than once");
-            assertReturnsPromptly(started, 1000, "Rejected callbacks did not fail promptly");
+            assertReturnsPromptly(
+                    started,
+                    SHORT_TIMEOUT_MILLIS + RETURN_MARGIN_MILLIS,
+                    "Rejected callbacks did not fail promptly");
 
             callback.close();
             assertTrue(
@@ -182,7 +212,7 @@ public class IamTokenCallbackTest {
                         CompletableFuture.completedFuture(
                                 credentials(Boolean.toString(Thread.currentThread().isDaemon())));
 
-        assertEquals("true", invokeOnce(provider, SHORT_TIMEOUT_MILLIS));
+        assertEquals("true", invokeOnce(provider, COMPLETION_TIMEOUT_MILLIS));
     }
 
     @Test
@@ -222,9 +252,10 @@ public class IamTokenCallbackTest {
     @Test
     @Timeout(15)
     void methodBodyAndFutureShareOneDeadline() throws Exception {
-        long timeoutMillis = 3000;
+        long timeoutMillis = 4000;
         long methodBodyHoldMillis = 1000;
-        long sharedDeadlineCompletionBoundMillis = 2500;
+        long methodBodyStartBoundMillis = timeoutMillis - methodBodyHoldMillis - RETURN_MARGIN_MILLIS;
+        long sharedDeadlineCompletionBoundMillis = 3500;
         CountDownLatch methodBodyEntered = new CountDownLatch(1);
         CountDownLatch releaseMethodBody = new CountDownLatch(1);
         CompletableFuture<AwsCredentials> returnedFuture = new CompletableFuture<>();
@@ -259,7 +290,7 @@ public class IamTokenCallbackTest {
         try {
             invocation.start();
             assertTrue(
-                    methodBodyEntered.await(1, TimeUnit.SECONDS),
+                    methodBodyEntered.await(methodBodyStartBoundMillis, TimeUnit.MILLISECONDS),
                     "Credentials provider method body did not start");
             sleepUnchecked(methodBodyHoldMillis);
             Instant methodBodyReleased = Instant.now();
@@ -278,7 +309,7 @@ public class IamTokenCallbackTest {
             assertFalse(invocation.isAlive(), "Callback invocation thread did not terminate");
             RuntimeException error = invocationError.get();
             assertTrue(error != null, "Callback unexpectedly returned credentials");
-            assertTrue(error.getMessage().contains("3000 ms total"), error.getMessage());
+            assertTrue(error.getMessage().contains(timeoutMillis + " ms total"), error.getMessage());
             assertTrue(returnedFuture.isCancelled(), "Returned future was not cancelled");
         } catch (Throwable failure) {
             testFailure = failure;
@@ -323,7 +354,7 @@ public class IamTokenCallbackTest {
                                         .expiresAt(Instant.EPOCH.minusMillis(1))
                                         .build());
 
-        assertEquals("nonpositive-expiry-access-key", invokeOnce(provider, SHORT_TIMEOUT_MILLIS));
+        assertEquals("nonpositive-expiry-access-key", invokeOnce(provider, COMPLETION_TIMEOUT_MILLIS));
     }
 
     @Test
@@ -338,7 +369,7 @@ public class IamTokenCallbackTest {
                                         .build());
 
         RuntimeException error =
-                assertThrows(RuntimeException.class, () -> invokeOnce(provider, SHORT_TIMEOUT_MILLIS));
+                assertThrows(RuntimeException.class, () -> invokeOnce(provider, COMPLETION_TIMEOUT_MILLIS));
 
         assertTrue(error.getMessage().contains("expiresAt cannot be represented"), error.getMessage());
     }
@@ -393,7 +424,10 @@ public class IamTokenCallbackTest {
 
     private static void assertReturnsPromptly(
             Instant started, long boundMillis, String failureMessage) {
-        assertTrue(Duration.between(started, Instant.now()).toMillis() < boundMillis, failureMessage);
+        long elapsedMillis = Duration.between(started, Instant.now()).toMillis();
+        assertTrue(
+                elapsedMillis < boundMillis,
+                failureMessage + " (took " + elapsedMillis + " ms, bound " + boundMillis + " ms)");
     }
 
     private static void sleepUnchecked(long millis) {

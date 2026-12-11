@@ -84,7 +84,11 @@ import static glide.utils.Java8Utils.createSet;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -95,6 +99,7 @@ import command_request.CommandRequestOuterClass.RequestType;
 import glide.api.models.ClusterBatch;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
+import glide.api.models.NodeResult;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.FlushMode;
@@ -117,13 +122,17 @@ import glide.api.models.commands.scan.ClusterScanCursor;
 import glide.api.models.commands.scan.ScanOptions;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
+import glide.api.models.exceptions.GlideException;
+import glide.api.models.exceptions.TimeoutException;
 import glide.managers.CommandManager;
 import glide.managers.GlideExceptionCheckedFunction;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -657,6 +666,92 @@ public class GlideClusterClientTest {
         assertTrue(clusterValue.hasMultiData());
         Map<String, String> payload = clusterValue.getMultiValue();
         assertEquals(testPayload, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void infoWithPartialResults_sends_the_sections() {
+        // setup
+        Map<String, NodeResult> testPayload =
+                NodeResult.ofMultiValue(createMap("addr1", "addr1 result"));
+        String[] arguments = new String[] {"STATS"};
+        when(commandManager.<Map<String, NodeResult>>submitNewCommandWithPartialResults(
+                        eq(Info), eq(arguments), eq(null), any()))
+                .thenReturn(CompletableFuture.completedFuture(testPayload));
+
+        // exercise and verify
+        assertSame(testPayload, service.infoWithPartialResults(new Section[] {Section.STATS}).get());
+    }
+
+    @SneakyThrows
+    @Test
+    public void infoWithPartialResults_without_sections_sends_no_sections() {
+        // setup
+        Map<String, NodeResult> primariesPayload =
+                NodeResult.ofMultiValue(createMap("addr1", "addr1 result"));
+        Map<String, NodeResult> allNodesPayload =
+                NodeResult.ofMultiValue(createMap("addr2", "addr2 result"));
+        when(commandManager.<Map<String, NodeResult>>submitNewCommandWithPartialResults(
+                        eq(Info), eq(new String[0]), eq(null), any()))
+                .thenReturn(CompletableFuture.completedFuture(primariesPayload));
+        when(commandManager.<Map<String, NodeResult>>submitNewCommandWithPartialResults(
+                        eq(Info), eq(new String[0]), eq(ALL_NODES), any()))
+                .thenReturn(CompletableFuture.completedFuture(allNodesPayload));
+
+        // exercise and verify
+        assertSame(primariesPayload, service.infoWithPartialResults().get());
+        assertSame(allNodesPayload, service.infoWithPartialResults(ALL_NODES).get());
+    }
+
+    @Test
+    public void nodeResult_ofMultiValue_holds_each_reply_or_error_in_order() {
+        TimeoutException timeout = new TimeoutException("timed out");
+        Map<String, Object> nodes = new LinkedHashMap<>();
+        nodes.put("addr2", timeout);
+        nodes.put("addr1", "addr1 result");
+        // Enough addresses, added in reverse, that a hash order would not match the native order.
+        for (int i = 20; i > 2; i--) {
+            nodes.put("addr" + i, "addr" + i + " result");
+        }
+        Map<String, NodeResult> results = NodeResult.ofMultiValue(nodes);
+        assertArrayEquals(nodes.keySet().toArray(), results.keySet().toArray());
+
+        NodeResult reply = results.get("addr1");
+        assertInstanceOf(NodeResult.Reply.class, reply);
+        assertEquals("addr1 result", ((NodeResult.Reply) reply).reply());
+        assertFalse(reply.isError());
+        assertEquals("addr1 result", reply.getReply());
+        assertNull(reply.getError());
+        assertEquals("reply addr1 result", reply.match(r -> "reply " + r, e -> "failure"));
+
+        NodeResult error = results.get("addr2");
+        assertInstanceOf(NodeResult.Failure.class, error);
+        assertSame(timeout, ((NodeResult.Failure) error).error());
+        assertTrue(error.isError());
+        assertSame(timeout, error.getError());
+        assertSame(timeout, error.match(r -> null, e -> e));
+        // getReply() throws a new error of the same class, from the caller, caused by the stored one.
+        TimeoutException thrown = assertThrows(TimeoutException.class, () -> error.getReply());
+        assertEquals(TimeoutException.class, thrown.getClass());
+        assertEquals(timeout.getMessage(), thrown.getMessage());
+        assertSame(timeout, thrown.getCause());
+        StackTraceElement caller =
+                Arrays.stream(thrown.getStackTrace())
+                        .filter(frame -> !frame.getClassName().equals(NodeResult.class.getName()))
+                        .findFirst()
+                        .get();
+        assertEquals(GlideClusterClientTest.class.getName(), caller.getClassName());
+        assertTrue(caller.getMethodName().contains("nodeResult_ofMultiValue"));
+        // A GlideException subclass the client does not know is thrown as is, so its type is kept.
+        GlideException unknown = new TimeoutException("unknown") {};
+        NodeResult unknownFailure = NodeResult.ofMultiValue(createMap("addr1", unknown)).get("addr1");
+        assertSame(unknown, assertThrows(TimeoutException.class, unknownFailure::getReply));
+
+        IllegalStateException unexpected =
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> NodeResult.ofMultiValue(createMap("addr1", "addr1 result", "addr2", 5L)));
+        assertTrue(unexpected.getMessage().contains("addr2"));
     }
 
     @SneakyThrows

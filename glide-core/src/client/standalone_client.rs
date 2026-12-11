@@ -174,6 +174,13 @@ struct DropWrapper {
 
 impl Drop for DropWrapper {
     fn drop(&mut self) {
+        // The client was dropped: reduce the number of clients. This lives on the
+        // shared `DropWrapper`, which drops once, when the last `StandaloneClient`
+        // clone goes. `StandaloneClient` is cloned out of the client wrapper on
+        // every command, so a decrement on `StandaloneClient` itself fired once per
+        // command, took the global telemetry write lock each time, and drove
+        // `total_clients` to zero after the first command.
+        Telemetry::decr_total_clients(1);
         for node in self.nodes.iter() {
             node.mark_as_dropped();
         }
@@ -183,13 +190,6 @@ impl Drop for DropWrapper {
 #[derive(Clone, Debug)]
 pub struct StandaloneClient {
     inner: Arc<DropWrapper>,
-}
-
-impl Drop for StandaloneClient {
-    fn drop(&mut self) {
-        // Client was dropped, reduce the number of clients
-        Telemetry::decr_total_clients(1);
-    }
 }
 
 pub enum StandaloneClientConnectionError {
@@ -272,7 +272,7 @@ impl StandaloneClient {
     /// As [`Self::create_client`], with every node connection able to open an RDMA
     /// session over `rdma_fabric`. `None` behaves exactly like `create_client`.
     pub(crate) async fn create_client_with_rdma(
-        connection_request: ConnectionRequest,
+        mut connection_request: ConnectionRequest,
         push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
         iam_token_manager: Option<&Arc<crate::iam::IAMTokenManager>>,
         pubsub_synchronizer: Option<Arc<dyn crate::pubsub::PubSubSynchronizer>>,
@@ -281,6 +281,11 @@ impl StandaloneClient {
         if connection_request.addresses.is_empty() {
             return Err(StandaloneClientConnectionError::NoAddressesProvided);
         }
+
+        // `Client::new` already did this; it is repeated for direct callers of `create_client`.
+        connection_request.read_from = connection_request
+            .read_from
+            .map(ClientReadFrom::with_trimmed_client_az);
 
         super::validate_unix_socket_addresses(&connection_request).map_err(|message| {
             StandaloneClientConnectionError::FailedConnection(vec![(
@@ -1035,7 +1040,9 @@ impl StandaloneClient {
         // Mark command as sent for watchdog diagnostics
         cmd.watchdog_phase
             .store(redis::PHASE_SENT, std::sync::atomic::Ordering::Release);
-        let mut connection = reconnecting_connection.get_connection().await?;
+        // Shared (`Arc`) handle: no per-command `GlideConnection` clone, `state`
+        // mutex or connection-available wait while connected.
+        let connection = reconnecting_connection.get_shared_connection().await?;
         let result = connection.send_packed_command(cmd).await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {
@@ -1151,24 +1158,37 @@ impl StandaloneClient {
     }
 
     pub async fn send_command(&mut self, cmd: &redis::Cmd) -> RedisResult<Value> {
-        let Some(cmd_bytes) = Routable::command(cmd) else {
+        let name = Routable::command(cmd);
+        self.send_command_with_name(cmd, name.as_deref()).await
+    }
+
+    /// [`Self::send_command`] with the uppercased command name
+    /// (`Routable::command()` bytes, `None` iff `cmd` has no arguments) already
+    /// computed by the caller, so the `Client::send_command` path does not
+    /// allocate it again.
+    pub(crate) async fn send_command_with_name(
+        &mut self,
+        cmd: &redis::Cmd,
+        cmd_name: Option<&[u8]>,
+    ) -> RedisResult<Value> {
+        let Some(cmd_bytes) = cmd_name else {
             return self.send_request_to_single_node(cmd, false).await;
         };
 
         if self.inner.read_only {
-            reject_write_command(cmd_bytes.as_slice())?;
+            reject_write_command(cmd_bytes)?;
         }
 
-        if RoutingInfo::is_all_nodes(cmd_bytes.as_slice()) {
-            let response_policy = ResponsePolicy::for_command(cmd_bytes.as_slice());
-            if matches!(cmd_bytes.as_slice(), b"SELECT" | b"RESET") {
+        if RoutingInfo::is_all_nodes(cmd_bytes) {
+            let response_policy = ResponsePolicy::for_command(cmd_bytes);
+            if matches!(cmd_bytes, b"SELECT" | b"RESET") {
                 return self
                     .send_database_change_to_all_nodes(cmd, response_policy)
                     .await;
             }
             return self.send_request_to_all_nodes(cmd, response_policy).await;
         }
-        self.send_request_to_single_node(cmd, is_readonly_cmd(cmd_bytes.as_slice()))
+        self.send_request_to_single_node(cmd, is_readonly_cmd(cmd_bytes))
             .await
     }
 
@@ -1247,8 +1267,7 @@ impl StandaloneClient {
                     return;
                 }
 
-                let Some(mut connection) = reconnecting_connection.try_get_connection().await
-                else {
+                let Some(connection) = reconnecting_connection.try_get_connection().await else {
                     log_debug(
                         "StandaloneClient",
                         "heartbeat stopped while connection is reconnecting",
@@ -1455,7 +1474,7 @@ async fn get_connection_and_replication_info(
     )
     .await?;
 
-    let mut multiplexed_connection = match reconnecting_connection.get_connection().await {
+    let multiplexed_connection = match reconnecting_connection.get_connection().await {
         Ok(multiplexed_connection) => multiplexed_connection,
         Err(err) => {
             reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
@@ -1527,7 +1546,7 @@ async fn select_database_on_replicas(
             *index != inner.primary_index && !sync.node_has_applied(*index, generation)
         });
         future::join_all(stale_replicas.map(|(index, node)| async move {
-            let Some(mut connection) = node.try_get_connection().await else {
+            let Some(connection) = node.try_get_connection().await else {
                 return Err(RedisError::from((
                     redis::ErrorKind::AllConnectionsUnavailable,
                     "replica is reconnecting",
@@ -1682,7 +1701,7 @@ fn requires_primary_pipeline_routing(command: &redis::Cmd, command_name: &[u8]) 
         // round-robin strategy may pick another replica.
         || matches!(command_name, b"SCAN" | b"HSCAN" | b"SSCAN" | b"ZSCAN")
         // `FT.AGGREGATE ... WITHCURSOR`, which cluster routing sends to a primary.
-        || (command_name == b"FT.AGGREGATE"
+        || (matches!(command_name, b"FT.AGGREGATE" | b"FT.SEARCH")
             && matches!(
                 RoutingInfo::for_routable(command),
                 Some(RoutingInfo::SingleNode(
@@ -1826,6 +1845,8 @@ mod tests {
             "SCAN",
             "SSCAN",
             "ZSCAN",
+            // FalkorDB: readonly, but sent to every node.
+            "GRAPH.CONFIG SET",
         ] {
             assert!(is_readonly_cmd(command.as_bytes()), "{command}");
             let mut words = command.split(' ');
@@ -1848,6 +1869,17 @@ mod tests {
             assert!(is_readonly_nonatomic_pipeline(&admin_read), "{command}");
         }
 
+        // FalkorDB's readonly graph commands may use replicas too.
+        for args in [
+            &["GRAPH.RO_QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.LIST"],
+            &["GRAPH.CONFIG", "GET", "TIMEOUT"],
+        ] {
+            let mut graph_read = redis::Pipeline::new();
+            graph_read.cmd(args[0]).arg(&args[1..]);
+            assert!(is_readonly_nonatomic_pipeline(&graph_read), "{args:?}");
+        }
+
         // Not yet in `is_readonly_cmd` (#7703), so they keep a batch on the primary,
         // as the binding docs state.
         for command in ["HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME"] {
@@ -1866,6 +1898,12 @@ mod tests {
         assert!(is_readonly_nonatomic_pipeline(&aggregate));
         aggregate.arg("WITHCURSOR");
         assert!(!is_readonly_nonatomic_pipeline(&aggregate));
+
+        let mut search = redis::Pipeline::new();
+        search.cmd("FT.SEARCH").arg("index").arg("*");
+        assert!(is_readonly_nonatomic_pipeline(&search));
+        search.arg("WITHCURSOR");
+        assert!(!is_readonly_nonatomic_pipeline(&search));
 
         readonly.atomic();
         assert!(!is_readonly_nonatomic_pipeline(&readonly));

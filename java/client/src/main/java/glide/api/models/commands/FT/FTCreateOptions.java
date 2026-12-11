@@ -59,6 +59,23 @@ public class FTCreateOptions {
     private final String punctuation;
 
     /**
+     * A filter expression limiting which documents the index applies to (valkey-search 1.3.0). A
+     * document that doesn't match this expression is excluded from the index even if its key matches
+     * a configured prefix. Cannot be an empty string.
+     */
+    private final String filter;
+
+    /**
+     * The name of a document field whose numeric value is used as the document's custom score,
+     * multiplying into the final relevance score (valkey-search 1.3.0). The field must already exist
+     * in the document; it is not itself a schema definition. FT.INFO only reports this option back
+     * under {@code index_definition}'s {@code score_field} key when {@code search.emulate-release} is
+     * at least 1.3.0; below that level the pair is omitted and {@code default_score} reports the
+     * literal string "1" regardless of this option.
+     */
+    private final String scoreField;
+
+    /**
      * Backward-compatible convenience constructor for callers that only need {@code dataType} and
      * {@code prefixes}. All other options use their defaults.
      *
@@ -77,6 +94,8 @@ public class FTCreateOptions {
         this.noStopWords = false;
         this.stopWords = null;
         this.punctuation = null;
+        this.filter = null;
+        this.scoreField = null;
     }
 
     public static FTCreateOptionsBuilder builder() {
@@ -89,6 +108,9 @@ public class FTCreateOptions {
         }
         if (noStopWords && stopWords != null) {
             throw new IllegalArgumentException("noStopWords and stopWords are mutually exclusive.");
+        }
+        if (filter != null && filter.isEmpty()) {
+            throw new IllegalArgumentException("filter cannot be empty.");
         }
         ArrayList<GlideString> args = new ArrayList<GlideString>();
         if (dataType != null) {
@@ -132,6 +154,14 @@ public class FTCreateOptions {
         if (punctuation != null) {
             args.add(gs("PUNCTUATION"));
             args.add(gs(punctuation));
+        }
+        if (filter != null) {
+            args.add(gs("FILTER"));
+            args.add(gs(filter));
+        }
+        if (scoreField != null) {
+            args.add(gs("SCORE_FIELD"));
+            args.add(gs(scoreField));
         }
         return args.toArray(new GlideString[0]);
     }
@@ -197,7 +227,9 @@ public class FTCreateOptions {
         public String[] toArgs() {
             ArrayList<String> args = new ArrayList<String>();
             args.add(FieldType.NUMERIC.toString());
-            if (sortable) args.add("SORTABLE");
+            if (sortable) {
+                args.add("SORTABLE");
+            }
             return args.toArray(new String[0]);
         }
     }
@@ -262,7 +294,9 @@ public class FTCreateOptions {
             } else if (noSuffixTrie) {
                 args.add("NOSUFFIXTRIE");
             }
-            if (sortable) args.add("SORTABLE");
+            if (sortable) {
+                args.add("SORTABLE");
+            }
             return args.toArray(new String[0]);
         }
     }
@@ -409,6 +443,26 @@ public class FTCreateOptions {
         FLAT
     }
 
+    /** Type for the vector field. */
+    public enum VectorType {
+        /** 4 bytes per element, IEEE 754 single precision. */
+        FLOAT32,
+        /**
+         * 2 bytes per element, IEEE 754 half precision. Added in valkey-search 1.3.0. Callers must pass
+         * already-encoded bytes, the same way {@code FLOAT32} works today -- GLIDE does not encode
+         * vectors on the caller's behalf.
+         */
+        FLOAT16,
+        /**
+         * 2 bytes per element, truncated IEEE 754 single precision (the top 16 bits of a FLOAT32 --
+         * sign, 8-bit exponent, 7-bit mantissa). Added in valkey-search 1.3.0. Callers must pass
+         * already-encoded bytes; there is no built-in Java packer for this format. The engine may
+         * refuse to create or load a BFLOAT16 index on a host whose CPU lacks a SIMD BF16 code path --
+         * this is a server-side capability check, not a GLIDE-side restriction.
+         */
+        BFLOAT16
+    }
+
     private enum VectorAlgorithmParam {
         M,
         EF_CONSTRUCTION,
@@ -528,9 +582,19 @@ public class FTCreateOptions {
         final Map<VectorAlgorithmParam, String> params = new HashMap<>();
 
         VectorFieldBuilder(DistanceMetric distanceMetric, int dimensions) {
-            params.put(VectorAlgorithmParam.TYPE, "FLOAT32");
+            params.put(VectorAlgorithmParam.TYPE, VectorType.FLOAT32.toString());
             params.put(VectorAlgorithmParam.DIM, Integer.toString(dimensions));
             params.put(VectorAlgorithmParam.DISTANCE_METRIC, distanceMetric.toString());
+        }
+
+        /**
+         * Vector type: {@code FLOAT32} (the default if unset), {@code FLOAT16}, or {@code BFLOAT16}.
+         * Equivalent to {@code TYPE} on the module API.
+         */
+        @SuppressWarnings("unchecked")
+        public T type(@NonNull VectorType type) {
+            params.put(VectorAlgorithmParam.TYPE, type.toString());
+            return (T) this;
         }
 
         /**

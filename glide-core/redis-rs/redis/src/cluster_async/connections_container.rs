@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use futures::FutureExt;
 use glide_telemetry::Telemetry;
 use rand::seq::IteratorRandom;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -619,23 +619,36 @@ where
                     self.round_robin_read_from_all_nodes_with_az_awareness(slot_map_value, az)
                 }
             },
-            // when the user strategy per command is replica_preffered
+            // Explicit replica routes stay in the replica rotation for every strategy:
+            // in-AZ replicas first for the AZ strategies, then any replica, and the
+            // primary only if no replica is connected.
             SlotAddr::ReplicaRequired => match &self.read_from_replica_strategy {
-                ReadFromReplicaStrategy::AZAffinity(az) => {
-                    self.round_robin_read_from_replica_with_az_awareness(slot_map_value, az)
-                }
-                ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(az) => self
-                    .round_robin_read_from_replica_with_az_awareness_replicas_and_primary(
-                        slot_map_value,
-                        az,
-                    ),
-                // Explicit replica routes stay in the replica rotation for this strategy:
-                // in-AZ replicas first, then any replica, primary only if no replica is connected.
-                ReadFromReplicaStrategy::AZAffinityAllNodes(az) => {
+                ReadFromReplicaStrategy::AZAffinity(az)
+                | ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(az)
+                | ReadFromReplicaStrategy::AZAffinityAllNodes(az) => {
                     self.round_robin_read_from_replica_with_az_awareness(slot_map_value, az)
                 }
                 _ => self.round_robin_read_from_replica(slot_map_value),
             },
+        }
+    }
+
+    /// Whether looking `route` up may read and advance a slot's round-robin node index
+    /// (`last_used_node_index`), i.e. whether `lookup_route` may pick one of several nodes.
+    /// Only primary-only lookups return `false`. Conservative: a slot without replicas returns
+    /// `true` here although its lookup never rotates.
+    ///
+    /// The round-robin index is advanced with a single optimistic compare-exchange, which is
+    /// exact only while one task makes all lookups (the cluster event loop). Callers that look
+    /// routes up concurrently from many tasks use this to leave rotating lookups to that task.
+    pub(crate) fn route_uses_node_rotation(&self, route: &Route) -> bool {
+        match route.slot_addr() {
+            SlotAddr::Master => false,
+            SlotAddr::ReplicaOptional => !matches!(
+                self.read_from_replica_strategy,
+                ReadFromReplicaStrategy::AlwaysFromPrimary
+            ),
+            SlotAddr::ReplicaRequired => true,
         }
     }
 
@@ -717,6 +730,49 @@ where
             .addresses_for_all_primaries()
             .into_iter()
             .flat_map(|addr| self.connection_for_address(&addr))
+    }
+
+    /// The connections of all nodes (only primaries if `primaries_only`), and
+    /// the slot-map nodes among them with no connection, which
+    /// `all_node_connections` and `all_primary_connections` skip. Each address
+    /// is in exactly one of the two, even while nodes connect or leave.
+    pub(crate) fn connections_and_unconnected_nodes(
+        &self,
+        primaries_only: bool,
+    ) -> (Vec<ConnectionAndAddress<Connection>>, Vec<String>) {
+        // All nodes also covers connected nodes the slot map does not list.
+        let (connections, nodes): (Vec<_>, _) = if primaries_only {
+            let nodes = self.slot_map.addresses_for_all_primaries();
+            let connections = nodes
+                .iter()
+                .filter_map(|address| self.connection_for_address(address))
+                .collect();
+            (connections, nodes)
+        } else {
+            let connections = self.all_node_connections().collect();
+            (connections, self.slot_map.all_node_addresses())
+        };
+        let connected: HashSet<&str> = connections
+            .iter()
+            .map(|(address, _)| address.as_str())
+            .collect();
+        let unconnected = nodes
+            .into_iter()
+            .filter(|address| !connected.contains(address.as_str()))
+            .map(|address| address.to_string())
+            .collect();
+        (connections, unconnected)
+    }
+
+    /// Takes over the reconnect tasks of slot-map nodes that have no connection here, so a
+    /// node that is still down is reconnected when it comes back. The other tasks are
+    /// dropped, which aborts them.
+    pub(crate) fn adopt_reconnect_tasks(&mut self, mut tasks: HashMap<String, RefreshTaskState>) {
+        let slot_map_nodes = self.slot_map.all_node_addresses();
+        tasks.retain(|address, _| {
+            slot_map_nodes.contains(address) && !self.connection_map.contains_key(address)
+        });
+        self.refresh_conn_state.refresh_address_in_progress = tasks;
     }
 
     pub(crate) fn node_for_address(&self, address: &str) -> Option<ClusterNode<Connection>> {
@@ -1044,6 +1100,39 @@ mod tests {
 
     fn create_container() -> ConnectionsContainer<usize> {
         create_container_with_strategy(ReadFromReplicaStrategy::RoundRobin, false)
+    }
+
+    #[test]
+    fn route_uses_node_rotation_only_for_lookups_that_may_pick_a_replica() {
+        let route = |slot_addr| Route::new(1500, slot_addr);
+        let primary_only =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+        assert!(!primary_only.route_uses_node_rotation(&route(SlotAddr::Master)));
+        assert!(!primary_only.route_uses_node_rotation(&route(SlotAddr::ReplicaOptional)));
+        // An explicit replica route rotates over replicas even with AlwaysFromPrimary.
+        assert!(primary_only.route_uses_node_rotation(&route(SlotAddr::ReplicaRequired)));
+
+        for strategy in [
+            ReadFromReplicaStrategy::RoundRobin,
+            ReadFromReplicaStrategy::AllNodes,
+            ReadFromReplicaStrategy::AZAffinity("use-1a".to_owned()),
+            ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary("use-1a".to_owned()),
+            ReadFromReplicaStrategy::AZAffinityAllNodes("use-1a".to_owned()),
+        ] {
+            let container = create_container_with_strategy(strategy.clone(), false);
+            assert!(
+                !container.route_uses_node_rotation(&route(SlotAddr::Master)),
+                "{strategy:?}"
+            );
+            assert!(
+                container.route_uses_node_rotation(&route(SlotAddr::ReplicaOptional)),
+                "{strategy:?}"
+            );
+            assert!(
+                container.route_uses_node_rotation(&route(SlotAddr::ReplicaRequired)),
+                "{strategy:?}"
+            );
+        }
     }
 
     #[test]
@@ -1433,6 +1522,41 @@ mod tests {
     }
 
     #[test]
+    fn get_replica_connection_for_replica_route_with_az_affinity_replicas_and_primary_when_only_the_primary_is_in_az(
+    ) {
+        let container: ConnectionsContainer<usize> = create_container_with_az_strategy(
+            false,
+            Some(ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(
+                "use-1a".to_string(),
+            )),
+        );
+        // Slot 2001: the primary is in the client's AZ, all three connected replicas are not.
+        for (node, az) in [
+            ("primary3", "use-1a"),
+            ("replica3-1", "use-1b"),
+            ("replica3-3", "use-1b"),
+        ] {
+            container
+                .connection_map
+                .get_mut(node)
+                .unwrap()
+                .user_connection
+                .az = Some(az.to_string());
+        }
+
+        let mut addresses: Vec<usize> = (0..6)
+            .map(|_| {
+                container
+                    .connection_for_route(&Route::new(2001, SlotAddr::ReplicaRequired))
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        addresses.sort();
+        assert_eq!(addresses, vec![31, 31, 32, 32, 33, 33]);
+    }
+
+    #[test]
     fn get_connection_for_az_affinity_all_nodes_route_round_robin() {
         // Create a container with AZAffinityAllNodes strategy
         let container: ConnectionsContainer<usize> = create_container_with_az_strategy(
@@ -1740,6 +1864,60 @@ mod tests {
         connections.sort();
 
         assert_eq!(vec![2, 3], connections);
+    }
+
+    #[tokio::test]
+    async fn adopt_reconnect_tasks_keeps_only_unconnected_slot_map_nodes() {
+        let mut container = create_container();
+        remove_nodes(&container, &["primary1"]);
+        let task = || {
+            RefreshTaskState::new(
+                tokio::spawn(futures::future::pending()),
+                RefreshTaskNotifier::new(),
+                Arc::new(()),
+                false,
+            )
+        };
+
+        container.adopt_reconnect_tasks(HashMap::from([
+            // In the slot map with no connection: kept.
+            ("primary1".to_owned(), task()),
+            // Connected: dropped.
+            ("primary2".to_owned(), task()),
+            // Not in the slot map: dropped.
+            ("removed".to_owned(), task()),
+        ]));
+
+        let kept: Vec<_> = container
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .keys()
+            .collect();
+        assert_eq!(kept, vec!["primary1"]);
+    }
+
+    #[test]
+    fn connections_and_unconnected_nodes_split_slot_map_nodes() {
+        let container = create_container();
+        let (connections, unconnected) = container.connections_and_unconnected_nodes(true);
+        assert_eq!(connections.len(), 3);
+        assert!(unconnected.is_empty());
+
+        remove_nodes(&container, &["primary1", "replica3-1"]);
+
+        let (connections, unconnected) = container.connections_and_unconnected_nodes(true);
+        let mut connected: Vec<_> = connections
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        connected.sort();
+        assert_eq!(connected, vec!["primary2", "primary3"]);
+        assert_eq!(unconnected, vec!["primary1"]);
+
+        let (connections, mut unconnected) = container.connections_and_unconnected_nodes(false);
+        unconnected.sort();
+        assert_eq!(connections.len(), 4);
+        assert_eq!(unconnected, vec!["primary1", "replica3-1"]);
     }
 
     #[test]

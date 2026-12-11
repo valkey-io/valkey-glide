@@ -2,6 +2,7 @@
 
 use super::rdma_connection::GlideConnection;
 use super::{NodeAddress, TlsMode};
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use futures_intrusive::sync::ManualResetEvent;
 use glide_logger::{log_debug, log_error, log_trace, log_warn};
@@ -141,7 +142,36 @@ enum ConnectionState {
 
 struct InnerReconnectingConnection {
     state: Mutex<ConnectionState>,
+    /// Lock-free mirror of `state` for the command path: `Some(conn)` exactly while
+    /// `state` is `Connected(conn)`. Every write to `state` updates this in the same
+    /// critical section (`InnerReconnectingConnection::new` and the two
+    /// transitions in `reconnect`), so a load after a transition sees it. A reader
+    /// that loaded the connection just before `reconnect` keeps using that `Arc`
+    /// for its one send, the same window as the per-command clone this replaces
+    /// (the send fails on the dead connection and is reported as before). It lets
+    /// [`ReconnectingConnection::get_shared_connection`] skip the
+    /// `ManualResetEvent` wait, the `state` mutex and the `GlideConnection` clone
+    /// on every command.
+    live: ArcSwapOption<GlideConnection>,
     backend: ConnectionBackend,
+}
+
+impl InnerReconnectingConnection {
+    fn new(state: ConnectionState, backend: ConnectionBackend) -> Self {
+        let live = match &state {
+            ConnectionState::Connected(connection) => {
+                ArcSwapOption::from_pointee(connection.clone())
+            }
+            ConnectionState::Reconnecting | ConnectionState::InitializedDisconnected => {
+                ArcSwapOption::empty()
+            }
+        };
+        Self {
+            state: Mutex::new(state),
+            live,
+            backend,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -313,10 +343,10 @@ async fn create_connection(
             );
             Telemetry::incr_total_connections(1);
             Ok(ReconnectingConnection {
-                inner: Arc::new(InnerReconnectingConnection {
-                    state: Mutex::new(ConnectionState::Connected(connection)),
-                    backend: connection_backend,
-                }),
+                inner: Arc::new(InnerReconnectingConnection::new(
+                    ConnectionState::Connected(connection),
+                    connection_backend,
+                )),
                 connection_options,
             })
         }
@@ -336,10 +366,10 @@ async fn create_connection(
                 ),
             );
             let connection = ReconnectingConnection {
-                inner: Arc::new(InnerReconnectingConnection {
-                    state: Mutex::new(ConnectionState::InitializedDisconnected),
-                    backend: connection_backend,
-                }),
+                inner: Arc::new(InnerReconnectingConnection::new(
+                    ConnectionState::InitializedDisconnected,
+                    connection_backend,
+                )),
                 connection_options,
             };
             connection.reconnect(ReconnectReason::CreateError);
@@ -463,6 +493,17 @@ impl ReconnectingConnection {
         }
     }
 
+    /// Command-path accessor: the live connection behind an `Arc`, without
+    /// cloning the `GlideConnection` or taking the `state` mutex. While
+    /// (re)connecting it falls back to [`Self::get_connection`]'s wait for the
+    /// connection-available signal, so waiting during a reconnect is unchanged.
+    pub(super) async fn get_shared_connection(&self) -> Result<Arc<GlideConnection>, RedisError> {
+        if let Some(connection) = self.inner.live.load_full() {
+            return Ok(connection);
+        }
+        self.get_connection().await.map(Arc::new)
+    }
+
     pub(super) async fn get_connection(&self) -> Result<GlideConnection, RedisError> {
         loop {
             self.inner.backend.connection_available_signal.wait().await;
@@ -484,6 +525,8 @@ impl ReconnectingConnection {
                 return;
             }
             self.inner.backend.connection_available_signal.reset();
+            // Clear the lock-free mirror in the same critical section as the state.
+            self.inner.live.store(None);
             *guard = ConnectionState::Reconnecting;
         };
         log_debug("reconnect", "starting");
@@ -499,29 +542,6 @@ impl ReconnectingConnection {
         // The reconnect task is spawned instead of awaited here, so that the reconnect attempt will continue in the
         // background, regardless of whether the calling task is dropped or not.
         task::spawn(async move {
-            let has_iam = connection_clone.inner.backend.iam_token_handle.is_some();
-            let has_cert_reload = connection_clone
-                .inner
-                .backend
-                .cert_material_handle
-                .is_some();
-
-            // TODO #7698: Re-read the stored client on every attempt so a password updated during a reconnect is used.
-            // For connections without dynamic credentials, clone the client once
-            // before the loop to preserve the original reconnection behavior
-            // (password/TLS material is fixed at reconnect start). For IAM or
-            // cert-reload connections, the client is cloned inside the loop so each
-            // retry picks up the freshest token / certificate written into the
-            // stored client below.
-            let static_client = if !has_iam && !has_cert_reload {
-                Some({
-                    let guard = connection_clone.inner.backend.get_backend_client();
-                    guard.clone()
-                })
-            } else {
-                None
-            };
-
             let infinite_backoff_dur_iterator = connection_clone
                 .connection_options
                 .connection_retry_strategy
@@ -574,19 +594,14 @@ impl ReconnectingConnection {
                     );
                 }
 
-                let client = if let Some(ref c) = static_client {
-                    c.clone()
-                } else {
-                    // IAM / cert-reload path: re-read from backend to pick up the
-                    // token and/or TLS params update applied above.
-                    let guard = connection_clone.inner.backend.get_backend_client();
-                    guard.clone()
-                };
+                // Re-read the stored client every attempt. The IAM token and certificate updates above
+                // write into it, and so can `update_connection_password` while the loop runs.
+                let client = connection_clone.inner.backend.get_backend_client().clone();
 
                 match get_multiplexed_connection(&client, &connection_clone.connection_options)
                     .await
                 {
-                    Ok(mut connection) => {
+                    Ok(connection) => {
                         if connection
                             .send_packed_command(&redis::cmd("PING"))
                             .await
@@ -603,6 +618,12 @@ impl ReconnectingConnection {
                                 .backend
                                 .connection_available_signal
                                 .set();
+                            // Publish to the lock-free mirror in the same critical
+                            // section as the state.
+                            connection_clone
+                                .inner
+                                .live
+                                .store(Some(Arc::new(connection.clone())));
                             *guard = ConnectionState::Connected(connection);
                         }
 

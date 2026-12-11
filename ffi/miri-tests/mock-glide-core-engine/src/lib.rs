@@ -32,6 +32,7 @@ pub use cluster_topology::*;
 
 pub use redis::SHARED_ARG_INLINE_MAX;
 pub use redis::ToRedisArgs;
+pub use redis::{ServerError, TIMEOUT_ERROR_CODE, parse_redis_value};
 
 pub struct Cmd {
     command_bytes: Vec<u8>,
@@ -64,6 +65,10 @@ impl Cmd {
         None
     }
 
+    pub fn set_allow_partial_results(&mut self, _allow: bool) -> &mut Cmd {
+        self
+    }
+
     pub fn command(&self) -> Option<Vec<u8>> {
         Some(self.command_bytes.clone())
     }
@@ -85,6 +90,14 @@ impl Pipeline {
     }
 
     pub fn add_command(&mut self, _cmd: Cmd) -> &mut Self {
+        self
+    }
+
+    pub fn add_command_with_route(
+        &mut self,
+        _cmd: Cmd,
+        _route: cluster_routing::SingleNodeRoutingInfo,
+    ) -> &mut Self {
         self
     }
 

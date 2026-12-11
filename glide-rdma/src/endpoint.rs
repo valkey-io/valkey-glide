@@ -27,7 +27,7 @@ use crate::error::RdmaError;
 use crate::fabric::RdmaFabric;
 use crate::libfabric_dl::header_api_version;
 use crate::memory::DeviceRuntime;
-#[cfg(test)]
+#[cfg(any(test, feature = "tcp-dev"))]
 use glide_libfabric_sys::bindgen::fi_hmem_iface_FI_HMEM_SYSTEM;
 
 /// Turn a libfabric return code into a `Result`: 0 for success, negative `-errno` otherwise.
@@ -435,6 +435,7 @@ impl RegistrationState {
         let fid = unsafe { &raw mut (*open.memory_region.as_ptr()).fid };
         let code = open.fabric.fi_close(fid);
         if let Err(error) = check(code, "fi_close") {
+            open.fabric.note_abandoned_region();
             *region = RegionState::Abandoned {
                 code,
                 _fabric: open.fabric,
@@ -814,7 +815,7 @@ impl LibfabricEndpoint {
             DeviceRuntime::Cuda => {
                 attributes.iface = fi_hmem_iface_FI_HMEM_CUDA;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "tcp-dev"))]
             DeviceRuntime::SystemForTests => {
                 attributes.iface = fi_hmem_iface_FI_HMEM_SYSTEM;
             }

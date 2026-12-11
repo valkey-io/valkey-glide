@@ -132,6 +132,13 @@ Starts standalone and cluster Valkey servers with modules (Search, JSON, Bloom, 
 |------|----------|---------|-------------|
 | `engine-version` | Yes | - | Valkey engine version (e.g., `9.1`) |
 | `cluster-port-start` | No | `8001` | Starting port for cluster nodes (uses 6 consecutive ports) |
+| `image` | No | pinned `valkey/valkey-bundle` tag | Override the Docker image tag; leave unset unless reproducing against a different module version |
+
+#### Environment Variables Read
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SEARCH_MODULE_ARGS` | empty | Extra arguments appended to the Search module's `loadmodule` line on the standalone server and every cluster node, for example `--emulate-release 1.3.0`. Use the bare config name (`emulate-release`), not `search.emulate-release`. Set it in the `env:` of the step that uses this action. |
 
 #### Outputs
 
@@ -150,9 +157,10 @@ Starts standalone and cluster Valkey servers with modules (Search, JSON, Bloom, 
 #### Behavior
 
 - Pulls `valkey/valkey-bundle:9.1.3` Docker image
-- Starts a standalone Valkey server with modules on the configured port
+- Starts a standalone Valkey server with modules on port 6389, bound to loopback
 - Starts a 6-node Valkey cluster (3 primaries, 3 replicas) on consecutive ports
 - Waits for all servers to be ready (PING returns PONG)
+- Fails if any node is missing the `search`, `json`, `bf` or `ldap` module
 - Fails with container logs if servers don't start within 15 seconds
 
 #### Example Usage
@@ -239,7 +247,7 @@ jobs:
 
 ### install-protoc
 
-Installs the protobuf compiler (protoc).
+Installs the protobuf compiler (protoc), retrying twice if the GitHub release lookup or download fails.
 
 **Location:** `.github/actions/install-protoc/action.yml`
 
@@ -248,6 +256,7 @@ Installs the protobuf compiler (protoc).
 | Name | Required | Default | Description |
 |------|----------|---------|-------------|
 | `github-token` | Yes | - | GitHub token for downloading protoc release (typically `${{ secrets.GITHUB_TOKEN }}`) |
+| `version` | No | `25.1` | protoc release to install |
 
 #### Example Usage
 

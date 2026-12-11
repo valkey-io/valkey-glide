@@ -87,6 +87,7 @@ import {
     TimeUnit,
     TimeoutError,
     ValkeyError,
+    DelexOptions,
     ZAddOptions,
     ZScanOptions,
     convertFieldsAndValuesToHashDataType,
@@ -107,6 +108,7 @@ import {
     createDecr,
     createDecrBy,
     createDel,
+    createDelEx,
     createDelIfEq,
     createDump,
     createExists,
@@ -1263,6 +1265,11 @@ export interface BaseClientConfiguration {
      * automatically compressed before being sent to the server and
      * decompressed when retrieved.
      *
+     * Some commands are rejected when compression is enabled because they
+     * operate on compressed bytes. For incompatible commands and their reasons,
+     * see
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @example
      * ```typescript
      * const client = await GlideClient.createClient({
@@ -1525,6 +1532,10 @@ function getRequestErrorClass(
         return CircuitBreakerError;
     }
 
+    if (type === response.RequestErrorType.Closing) {
+        return ClosingError;
+    }
+
     if (type === response.RequestErrorType.Unspecified) {
         return RequestError;
     }
@@ -1553,6 +1564,26 @@ export interface PubSubMsg {
 type BaseOptions = RouteOption & DecoderOption;
 type WritePromiseOptions =
     BaseOptions | (BaseOptions & (ClusterBatchOptions | BatchOptions));
+
+/**
+ * @internal
+ * Errors inside a reply come from the native layer as plain `Error` objects
+ * whose `name` is the GLIDE error class. Gives such an error that class's
+ * prototype, so `instanceof` checks work. Other values are left as they are.
+ */
+export function restoreErrorPrototype(value: unknown): void {
+    // Compare by name: the native `Error` can come from another realm (e.g. jest's VM).
+    const error = value as Error | undefined;
+    if (error?.constructor?.name !== "Error") return;
+
+    if (error.name === "TimeoutError") {
+        Object.setPrototypeOf(error, TimeoutError.prototype);
+    } else if (error.name === "ConnectionError") {
+        Object.setPrototypeOf(error, ConnectionError.prototype);
+    } else if (error.name === "RequestError") {
+        Object.setPrototypeOf(error, RequestError.prototype);
+    }
+}
 
 /**
  * Base client interface for GLIDE
@@ -1890,6 +1921,7 @@ export class BaseClient {
      * @param options - Optional settings for the write operation, including route, batch options and decoder.
      * @param isAtomic - Indicates whether the operation should be executed atomically (AKA as a Transaction, in the case of a batch). Defaults to `false`.
      * @param raiseOnError - Determines whether to raise an error if any of the commands fails, in the case of a Batch and not a single command. Defaults to `false`.
+     * @param allowPartialResults - Whether a single command sent to several nodes returns each node's reply or error instead of failing on the first node error. Defaults to `false`.
      * @returns A promise that resolves with the result of the command(s) or rejects with an error.
      */
     protected createWritePromise<T>(
@@ -1899,30 +1931,21 @@ export class BaseClient {
         isAtomic = false,
 
         raiseOnError = false,
+
+        allowPartialResults = false,
     ): Promise<T> {
         this.ensureClientIsUsable();
 
         if (!Array.isArray(command)) {
-            return this.sendCommand<T>(command, options);
+            return this.sendCommand<T>(command, options, allowPartialResults);
         }
 
         // Batch commands
         return this.sendBatch<T>(command, options, isAtomic, raiseOnError).then(
             (result: T) => {
                 // Patch error prototypes in batch results.
-                // The Rust NAPI layer returns errors as plain JS Error objects with
-                // name="RequestError". We need to re-class them as RequestError instances
-                // so that `instanceof RequestError` checks work correctly.
                 if (Array.isArray(result)) {
-                    for (const item of result) {
-                        if (
-                            item?.constructor?.name === "Error" &&
-                            /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
-                            (item as any).name === "RequestError"
-                        ) {
-                            Object.setPrototypeOf(item, RequestError.prototype);
-                        }
-                    }
+                    result.forEach(restoreErrorPrototype);
                 }
 
                 return result;
@@ -2061,6 +2084,7 @@ export class BaseClient {
     private sendCommand<T>(
         command: command_request.Command,
         options: WritePromiseOptions = {},
+        allowPartialResults = false,
     ): Promise<T> {
         let routeBytes: Uint8Array | undefined;
 
@@ -2127,6 +2151,7 @@ export class BaseClient {
                 argsPointerLow,
                 spanPtr,
                 routeBytes,
+                allowPartialResults,
             );
 
             if (command.argsVecPointer) {
@@ -9720,7 +9745,31 @@ export class BaseClient {
         return this.createWritePromise(createAppend(key, value));
     }
 
-    // TODO #7238: Add DELEX command support.
+    /**
+     * Deletes `key` if its value meets the given condition.
+     *
+     * @see {@link https://valkey.io/commands/delex/|valkey.io} for more details.
+     *
+     * @param key - The key to delete.
+     * @param options - The condition for deleting the key.
+     * @returns `true` if `key` was deleted, `false` otherwise.
+     *
+     * @example
+     * ```typescript
+     * await client.set("key", "value");
+     * console.log(await client.delex("key", { condition: "onlyIfEqual", value: "other_value" })); // Output: false
+     * console.log(await client.delex("key", { condition: "onlyIfNotEqual", value: "value" })); // Output: false
+     * console.log(await client.delex("key", { condition: "onlyIfEqual", value: "value" })); // Output: true
+     * ```
+     *
+     * @since Valkey 9.2.0
+     */
+    public async delex(
+        key: GlideString,
+        options: DelexOptions,
+    ): Promise<boolean> {
+        return this.createWritePromise(createDelEx(key, options));
+    }
 
     /**
      * Deletes `key` if its value equals `value`.
@@ -9728,10 +9777,8 @@ export class BaseClient {
      * @see {@link https://valkey.io/commands/delifeq/|valkey.io} for more details.
      *
      * @param key - The key to delete.
-     * @param value - The comparison value. The key is only deleted if its current value matches
-     *     exactly.
-     * @returns `true` if `key` was deleted, or `false` if `key` did not exist or its value did
-     *     not match `value`.
+     * @param value - The value to compare against the key.
+     * @returns `true` if `key` was deleted, `false` otherwise.
      *
      * @example
      * ```typescript
