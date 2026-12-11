@@ -1089,7 +1089,10 @@ mod cluster_client_tests {
     }
 
     /// A cluster command the server holds is diagnosed as sent and the server as
-    /// unresponsive. A multi-slot command is sent as one part per slot.
+    /// unresponsive. A multi-slot command is sent as one part per slot. The
+    /// connection's response timer has the same duration as the watchdog and can
+    /// fire first; the command then waits for the event loop and reads queued, so
+    /// that line is skipped and the command is sent again.
     #[rstest]
     #[case::single_slot(&["{k}1"])]
     #[case::multi_slot(&["a", "b", "c", "d", "e", "f"])]
@@ -1111,12 +1114,12 @@ mod cluster_client_tests {
                 }
                 cmd
             };
-            let any_line = |_: &str| true;
+            let sent_line = |line: &str| line.contains("phase=Sent");
             let line = timeout_diagnosis(
                 &mut test_basics.client,
                 &capture,
                 "MSET",
-                any_line,
+                sent_line,
                 cmd,
                 || {
                     let mut pauser = pauser.clone();
