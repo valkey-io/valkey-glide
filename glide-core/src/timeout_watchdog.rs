@@ -445,7 +445,7 @@ pub struct TimeoutEvent {
     pub inflight_at_register: Option<usize>,
     /// Number of inflight requests when the timeout fired.
     pub inflight_at_timeout: Option<usize>,
-    /// Number of retries attempted before this timeout.
+    /// Number of failed attempts before this timeout.
     pub retry_count: u8,
 }
 
