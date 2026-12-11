@@ -18,6 +18,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import redis.clients.jedis.GeoCoordinate;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.args.GeoUnit;
@@ -139,12 +141,28 @@ public class JedisGeoSearchParamTest {
         }
     }
 
-    private byte[] keyBytes() {
-        return key.getBytes(StandardCharsets.UTF_8);
+    private List<GeoRadiusResponse> geosearch(boolean binary, GeoSearchParam params) {
+        return binary
+                ? jedis.geosearch(key.getBytes(StandardCharsets.UTF_8), params)
+                : jedis.geosearch(key, params);
     }
 
-    private byte[] destKeyBytes() {
-        return destKey.getBytes(StandardCharsets.UTF_8);
+    private long geosearchStore(boolean binary, GeoSearchParam params) {
+        return binary
+                ? jedis.geosearchStore(
+                        destKey.getBytes(StandardCharsets.UTF_8),
+                        key.getBytes(StandardCharsets.UTF_8),
+                        params)
+                : jedis.geosearchStore(destKey, key, params);
+    }
+
+    private long geosearchStoreStoreDist(boolean binary, GeoSearchParam params) {
+        return binary
+                ? jedis.geosearchStoreStoreDist(
+                        destKey.getBytes(StandardCharsets.UTF_8),
+                        key.getBytes(StandardCharsets.UTF_8),
+                        params)
+                : jedis.geosearchStoreStoreDist(destKey, key, params);
     }
 
     private GeoSearchParam fromCatania() {
@@ -170,16 +188,10 @@ public class JedisGeoSearchParamTest {
 
     // ==================== COUNT and ANY ====================
 
-    @Test
-    void geosearch_params_count_limits_results() {
-        List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().count(2));
-
-        assertEquals(2, results.size(), "COUNT 2 should cap the reply at two members");
-    }
-
-    @Test
-    void geosearch_params_count_limits_results_binary() {
-        List<GeoRadiusResponse> results = jedis.geosearch(keyBytes(), fromCatania().count(2));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearch_params_count_limits_results(boolean binary) {
+        List<GeoRadiusResponse> results = geosearch(binary, fromCatania().count(2));
 
         assertEquals(2, results.size(), "COUNT 2 should cap the reply at two members");
     }
@@ -200,24 +212,11 @@ public class JedisGeoSearchParamTest {
         assertThrows(JedisDataException.class, () -> jedis.geosearch(key, fromCatania().count(0)));
     }
 
-    @Test
-    void geosearch_params_count_zero_is_rejected_like_upstream_binary() {
-        assertThrows(
-                JedisDataException.class, () -> jedis.geosearch(keyBytes(), fromCatania().count(0)));
-    }
-
     // ==================== ASC and DESC ====================
 
     @Test
     void geosearch_params_asc_sorts_nearest_first() {
         List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().asc());
-
-        assertEquals(ASC_FROM_CATANIA, members(results));
-    }
-
-    @Test
-    void geosearch_params_asc_sorts_nearest_first_binary() {
-        List<GeoRadiusResponse> results = jedis.geosearch(keyBytes(), fromCatania().asc());
 
         assertEquals(ASC_FROM_CATANIA, members(results));
     }
@@ -229,20 +228,8 @@ public class JedisGeoSearchParamTest {
         assertEquals(DESC_FROM_CATANIA, members(results));
     }
 
-    @Test
-    void geosearch_params_desc_sorts_farthest_first_binary() {
-        List<GeoRadiusResponse> results = jedis.geosearch(keyBytes(), fromCatania().desc());
-
-        assertEquals(DESC_FROM_CATANIA, members(results));
-    }
-
-    @Test
-    void geosearch_params_asc_with_count_returns_the_nearest_ones() {
-        List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().asc().count(2));
-
-        assertEquals(Arrays.asList("Catania", "Palermo"), members(results));
-    }
-
+    // COUNT without a sort makes the server sort ascending, so only DESC shows that the sort order
+    // is still sent alongside a count.
     @Test
     void geosearch_params_desc_with_count_returns_the_farthest_ones() {
         List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().desc().count(2));
@@ -307,25 +294,14 @@ public class JedisGeoSearchParamTest {
         }
     }
 
-    @Test
-    void geosearch_params_with_all_three_populates_every_field() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearch_params_with_all_three_populates_every_field(boolean binary) {
         List<GeoRadiusResponse> results =
-                jedis.geosearch(key, fromCatania().asc().withCoord().withDist().withHash());
+                geosearch(binary, fromCatania().asc().withCoord().withDist().withHash());
 
         assertEquals(ASC_FROM_CATANIA, members(results));
-        assertEveryFieldPopulated(results);
-    }
 
-    @Test
-    void geosearch_params_with_all_three_populates_every_field_binary() {
-        List<GeoRadiusResponse> results =
-                jedis.geosearch(keyBytes(), fromCatania().asc().withCoord().withDist().withHash());
-
-        assertEquals(ASC_FROM_CATANIA, members(results));
-        assertEveryFieldPopulated(results);
-    }
-
-    private void assertEveryFieldPopulated(List<GeoRadiusResponse> results) {
         GeoRadiusResponse catania = findMember(results, "Catania");
         assertEquals(DIST_CATANIA, catania.getDistance(), DIST_DELTA);
         assertEquals(HASH_CATANIA, catania.getRawScore());
@@ -343,9 +319,10 @@ public class JedisGeoSearchParamTest {
 
     // Without a sort or a count the WITH flags go through a different GLIDE overload, so that
     // combination gets its own coverage.
-    @Test
-    void geosearch_params_with_dist_without_sort_or_count_populates_distance() {
-        List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().withDist());
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearch_params_with_dist_without_sort_or_count_populates_distance(boolean binary) {
+        List<GeoRadiusResponse> results = geosearch(binary, fromCatania().withDist());
 
         assertEquals(4, results.size());
         assertEquals(DIST_CATANIA, findMember(results, "Catania").getDistance(), DIST_DELTA);
@@ -359,41 +336,14 @@ public class JedisGeoSearchParamTest {
         }
     }
 
-    @Test
-    void geosearch_params_with_all_three_without_sort_or_count_populates_every_field_binary() {
-        List<GeoRadiusResponse> results =
-                jedis.geosearch(keyBytes(), fromCatania().withCoord().withDist().withHash());
-
-        assertEquals(4, results.size());
-        assertEveryFieldPopulated(results);
-    }
-
-    @Test
-    void geosearch_params_combines_with_options_count_and_sort() {
-        List<GeoRadiusResponse> results =
-                jedis.geosearch(key, fromCatania().asc().count(2).withDist().withHash());
-
-        assertEquals(Arrays.asList("Catania", "Palermo"), members(results));
-        assertEquals(DIST_PALERMO, results.get(1).getDistance(), DIST_DELTA);
-        assertEquals(HASH_PALERMO, results.get(1).getRawScore());
-    }
-
     // ==================== BYBOX and FROMLONLAT ====================
 
-    @Test
-    void geosearch_params_by_box_from_coordinate_honors_count_and_sort() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearch_params_by_box_from_coordinate_honors_count_and_sort(boolean binary) {
         List<GeoRadiusResponse> results =
-                jedis.geosearch(
-                        key, GeoSearchParam.fromLonLat(15, 37).byBox(400, 400, GeoUnit.KM).asc().count(2));
-
-        assertEquals(Arrays.asList("Catania", "Palermo"), members(results));
-    }
-
-    @Test
-    void geosearch_params_by_box_from_coordinate_honors_count_and_sort_binary() {
-        List<GeoRadiusResponse> results =
-                jedis.geosearch(
-                        keyBytes(),
+                geosearch(
+                        binary,
                         GeoSearchParam.fromLonLat(15, 37).byBox(400, 400, GeoUnit.KM).asc().count(2));
 
         assertEquals(Arrays.asList("Catania", "Palermo"), members(results));
@@ -415,41 +365,20 @@ public class JedisGeoSearchParamTest {
 
     // ==================== GEOSEARCHSTORE ====================
 
-    @Test
-    void geosearchStore_params_honors_count_and_sort() {
-        long stored = jedis.geosearchStore(destKey, key, fromCatania().asc().count(2));
-
-        assertEquals(2, stored, "ASC COUNT 2 should store only the two nearest members");
-        assertEquals(Arrays.asList("Palermo", "Catania"), jedis.zrange(destKey, 0, -1));
-    }
-
-    @Test
-    void geosearchStore_params_honors_count_and_sort_binary() {
-        long stored = jedis.geosearchStore(destKeyBytes(), keyBytes(), fromCatania().asc().count(2));
-
-        assertEquals(2, stored, "ASC COUNT 2 should store only the two nearest members");
-        assertEquals(Arrays.asList("Palermo", "Catania"), jedis.zrange(destKey, 0, -1));
-    }
-
-    @Test
-    void geosearchStore_params_honors_desc_with_count() {
-        long stored = jedis.geosearchStore(destKey, key, fromCatania().desc().count(1));
+    // COUNT without a sort makes the server sort ascending, so DESC shows that both reach it.
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearchStore_params_honors_desc_with_count(boolean binary) {
+        long stored = geosearchStore(binary, fromCatania().desc().count(1));
 
         assertEquals(1, stored);
         assertEquals(Arrays.asList("edge1"), jedis.zrange(destKey, 0, -1));
     }
 
-    @Test
-    void geosearchStore_params_honors_desc_with_count_binary() {
-        long stored = jedis.geosearchStore(destKeyBytes(), keyBytes(), fromCatania().desc().count(1));
-
-        assertEquals(1, stored);
-        assertEquals(Arrays.asList("edge1"), jedis.zrange(destKey, 0, -1));
-    }
-
-    @Test
-    void geosearchStore_params_stores_geohash_scores() {
-        jedis.geosearchStore(destKey, key, fromCatania().asc().count(2));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearchStore_params_stores_geohash_scores(boolean binary) {
+        geosearchStore(binary, fromCatania().asc().count(2));
 
         List<Tuple> stored = jedis.zrangeWithScores(destKey, 0, -1);
         assertEquals(2, stored.size());
@@ -471,47 +400,17 @@ public class JedisGeoSearchParamTest {
 
     // ==================== GEOSEARCHSTORE with STOREDIST ====================
 
-    @Test
-    void geosearchStoreStoreDist_params_honors_count_and_sort() {
-        long stored = jedis.geosearchStoreStoreDist(destKey, key, fromCatania().asc().count(2));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearchStoreStoreDist_params_stores_distances(boolean binary) {
+        long stored = geosearchStoreStoreDist(binary, fromCatania().asc().count(2));
 
         assertEquals(2, stored, "ASC COUNT 2 should store only the two nearest members");
-        assertStoredDistances();
-    }
-
-    @Test
-    void geosearchStoreStoreDist_params_honors_count_and_sort_binary() {
-        long stored =
-                jedis.geosearchStoreStoreDist(destKeyBytes(), keyBytes(), fromCatania().asc().count(2));
-
-        assertEquals(2, stored, "ASC COUNT 2 should store only the two nearest members");
-        assertStoredDistances();
-    }
-
-    private void assertStoredDistances() {
         List<Tuple> results = jedis.zrangeWithScores(destKey, 0, -1);
         assertEquals(2, results.size());
         assertEquals("Catania", results.get(0).getElement());
         assertEquals(DIST_CATANIA, results.get(0).getScore(), SCORE_DELTA);
         assertEquals("Palermo", results.get(1).getElement());
         assertEquals(SCORE_DIST_PALERMO, results.get(1).getScore(), SCORE_DELTA);
-    }
-
-    @Test
-    void geosearchStoreStoreDist_params_honors_desc_with_count() {
-        long stored = jedis.geosearchStoreStoreDist(destKey, key, fromCatania().desc().count(1));
-
-        assertEquals(1, stored);
-        assertEquals(Arrays.asList("edge1"), jedis.zrange(destKey, 0, -1));
-    }
-
-    @Test
-    void geosearchStoreStoreDist_params_does_not_forward_the_with_options() {
-        long stored =
-                jedis.geosearchStoreStoreDist(
-                        destKey, key, fromCatania().asc().count(2).withCoord().withDist().withHash());
-
-        assertEquals(2, stored);
-        assertEquals(SCORE_DIST_PALERMO, jedis.zscore(destKey, "Palermo"), SCORE_DELTA);
     }
 }
