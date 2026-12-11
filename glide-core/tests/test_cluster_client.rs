@@ -1555,6 +1555,43 @@ mod cluster_client_tests {
         });
     }
 
+    async fn command_calls_by_role(client: &mut Client, command: &str) -> (usize, usize) {
+        let mut info = redis::cmd("INFO");
+        info.arg("COMMANDSTATS").arg("REPLICATION");
+        let response = client
+            .send_command(
+                &mut info,
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    None,
+                ))),
+            )
+            .await
+            .unwrap();
+        let nodes: HashMap<String, String> = redis::from_owned_redis_value(response).unwrap();
+        let prefix = format!("cmdstat_{}:calls=", command.to_ascii_lowercase());
+        let (mut primary, mut replica) = (0, 0);
+        for (node, details) in nodes {
+            let calls = details
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .map_or(0, |stats| {
+                    stats
+                        .split(',')
+                        .next()
+                        .unwrap()
+                        .parse::<usize>()
+                        .expect("invalid command call count")
+                });
+            match count_primary_or_replica(&details) {
+                (1, 0) => primary += calls,
+                (0, 1) => replica += calls,
+                _ => panic!("Unknown node role in INFO response from {node}"),
+            }
+        }
+        (primary, replica)
+    }
+
     #[rstest]
     #[case::httl("HTTL")]
     #[case::hpttl("HPTTL")]
@@ -1593,52 +1630,8 @@ mod cluster_client_tests {
                 .await
                 .unwrap();
 
-            let stat_prefix = format!("cmdstat_{}:calls=", cmd_name.to_lowercase());
-            let get_counts = |info_map: HashMap<String, String>| -> (usize, usize) {
-                let mut primary_calls = 0;
-                let mut replica_calls = 0;
-                for (_node, info) in info_map {
-                    let is_primary = if info.contains("role:master") {
-                        true
-                    } else if info.contains("role:slave") {
-                        false
-                    } else {
-                        panic!("Unknown node role in INFO response");
-                    };
-                    for line in info.lines() {
-                        if let Some(rest) = line.strip_prefix(&stat_prefix) {
-                            let count = rest
-                                .split(',')
-                                .next()
-                                .unwrap_or("0")
-                                .parse::<usize>()
-                                .unwrap_or(0);
-                            if is_primary {
-                                primary_calls += count;
-                            } else {
-                                replica_calls += count;
-                            }
-                        }
-                    }
-                }
-                (primary_calls, replica_calls)
-            };
-
-            let mut info_cmd = redis::cmd("INFO");
-            info_cmd.arg("COMMANDSTATS").arg("REPLICATION");
-            let res = test_basics
-                .client
-                .send_command(
-                    &mut info_cmd,
-                    Some(RoutingInfo::MultiNode((
-                        MultipleNodeRoutingInfo::AllNodes,
-                        None,
-                    ))),
-                )
-                .await
-                .unwrap();
-            let info_before: HashMap<String, String> = redis::from_owned_redis_value(res).unwrap();
-            let (prim_before, repl_before) = get_counts(info_before);
+            let (prim_before, repl_before) =
+                command_calls_by_role(&mut test_basics.client, cmd_name).await;
 
             let mut test_cmd = redis::cmd(cmd_name);
             test_cmd.arg(&key).arg("FIELDS").arg(1).arg("f1");
@@ -1648,22 +1641,8 @@ mod cluster_client_tests {
                 .await
                 .unwrap();
 
-            let mut info_cmd_after = redis::cmd("INFO");
-            info_cmd_after.arg("COMMANDSTATS").arg("REPLICATION");
-            let res_after = test_basics
-                .client
-                .send_command(
-                    &mut info_cmd_after,
-                    Some(RoutingInfo::MultiNode((
-                        MultipleNodeRoutingInfo::AllNodes,
-                        None,
-                    ))),
-                )
-                .await
-                .unwrap();
-            let info_after: HashMap<String, String> =
-                redis::from_owned_redis_value(res_after).unwrap();
-            let (prim_after, repl_after) = get_counts(info_after);
+            let (prim_after, repl_after) =
+                command_calls_by_role(&mut test_basics.client, cmd_name).await;
 
             assert_eq!(
                 prim_after, prim_before,
