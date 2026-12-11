@@ -417,9 +417,14 @@ mod cluster_client_tests {
             })
             .await;
 
+            // Client IDs are per node, so pin CLIENT INFO to a single node.
+            let client_info_route = Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(0, SlotAddr::Master)),
+            ));
+
             let client_info = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await
                 .unwrap();
             let client_info_str = match client_info {
@@ -437,7 +442,7 @@ mod cluster_client_tests {
 
             let res = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route)
                 .await;
             match res {
                 Err(err) => {
