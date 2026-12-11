@@ -17,7 +17,6 @@
 
 ### Fixes
 
-* Java: A command that fails because the connection dropped while it was in flight now completes with `ConnectionException` instead of `ClosingException`, matching the documented meaning of the two classes and the other clients. Callers can tell a dropped connection (retry later) apart from a closed client (stop using it) ([#7896](https://github.com/valkey-io/valkey-glide/issues/7896))
 * Core: handle groups named consumers in XINFO STREAM FULL ([#7781](https://github.com/valkey-io/valkey-glide/pull/7781))
 * Core: respect command option boundaries in reply conversion ([#7748](https://github.com/valkey-io/valkey-glide/pull/7748))
 * Core, Rust: reject an OpenTelemetry config with no exporter ([#7718](https://github.com/valkey-io/valkey-glide/pull/7718))
