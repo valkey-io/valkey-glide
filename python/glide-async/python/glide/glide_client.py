@@ -1630,10 +1630,6 @@ class BaseClient(CoreCommands):
 
         try:
             scope_id = await fut
-        except ClosingError as e:
-            response._abandon()
-            # close() fails every pending future, usually with an empty message.
-            raise ClosingError(str(e) or "Client closed while waiting") from e
         except BaseException:
             response._abandon()
             raise
