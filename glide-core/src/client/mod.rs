@@ -131,6 +131,93 @@ fn extract_request_type_from_cmd(cmd: &Cmd) -> Option<RequestType> {
     }
 }
 
+fn should_route_multislot_mget_as_pipeline(cmd_name: Option<&[u8]>, routing: &RoutingInfo) -> bool {
+    cmd_name.is_some_and(|name| name.eq_ignore_ascii_case(b"MGET"))
+        && matches!(
+            routing,
+            RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::MultiSlot(_),
+                Some(ResponsePolicy::CombineArrays)
+            ))
+        )
+}
+
+trait ClusterCommandRouter {
+    async fn route_command(&mut self, cmd: &Cmd, routing: RoutingInfo) -> RedisResult<Value>;
+
+    fn multislot_routes_share_primary_connection(&self, routing: &RoutingInfo) -> bool;
+
+    async fn route_pipeline(
+        &mut self,
+        pipeline: &redis::Pipeline,
+        offset: usize,
+        count: usize,
+        route: Option<SingleNodeRoutingInfo>,
+        retry_strategy: Option<PipelineRetryStrategy>,
+    ) -> RedisResult<Vec<Value>>;
+}
+
+impl ClusterCommandRouter for ClusterConnection<GlideConnection> {
+    async fn route_command(&mut self, cmd: &Cmd, routing: RoutingInfo) -> RedisResult<Value> {
+        self.route_command(cmd, routing).await
+    }
+
+    fn multislot_routes_share_primary_connection(&self, routing: &RoutingInfo) -> bool {
+        let RoutingInfo::MultiNode((MultipleNodeRoutingInfo::MultiSlot((routes, _)), _)) = routing
+        else {
+            return false;
+        };
+        self.routes_share_primary_connection(routes.iter().map(|(route, _)| route))
+    }
+
+    async fn route_pipeline(
+        &mut self,
+        pipeline: &redis::Pipeline,
+        offset: usize,
+        count: usize,
+        route: Option<SingleNodeRoutingInfo>,
+        retry_strategy: Option<PipelineRetryStrategy>,
+    ) -> RedisResult<Vec<Value>> {
+        self.route_pipeline(pipeline, offset, count, route, retry_strategy)
+            .await
+    }
+}
+
+async fn execute_cluster_command_owned(
+    client: &mut impl ClusterCommandRouter,
+    cmd: &Cmd,
+    cmd_name: Option<&[u8]>,
+    final_routing: RoutingInfo,
+) -> RedisResult<Value> {
+    let can_batch_multislot_mget =
+        should_route_multislot_mget_as_pipeline(cmd_name, &final_routing)
+            && client.multislot_routes_share_primary_connection(&final_routing);
+
+    if !can_batch_multislot_mget {
+        return client.route_command(cmd, final_routing).await;
+    }
+
+    let mut pipeline = redis::Pipeline::with_capacity(1);
+    pipeline.add_command(cmd.clone());
+    let mut values = client
+        .route_pipeline(
+            &pipeline,
+            0,
+            1,
+            None,
+            Some(PipelineRetryStrategy::new(true, true)),
+        )
+        .await?;
+    if values.len() != 1 {
+        return Err(RedisError::from((
+            ErrorKind::ResponseError,
+            "Unexpected number of responses from multi-slot MGET pipeline",
+        )));
+    }
+    let value = values.pop().expect("response count was checked");
+    value.extract_error()
+}
+
 /// A static Glide runtime instance
 static RUNTIME: OnceCell<GlideRt> = OnceCell::new();
 
@@ -1567,7 +1654,10 @@ impl Client {
                         .unwrap_or(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
                 };
                 match fan_out {
-                    None => client.route_command(cmd, final_routing).await,
+                    None => {
+                        execute_cluster_command_owned(&mut client, cmd, cmd_name, final_routing)
+                            .await
+                    }
                     Some((shared_cmd, deadline)) => {
                         client
                             .route_command_with_fan_out_deadline(
@@ -4921,7 +5011,8 @@ pub fn create_test_glide_client() -> Client {
 mod tests {
     use std::time::Duration;
 
-    use redis::Cmd;
+    use redis::cluster_routing::Routable;
+    use redis::{Cmd, PipelineRetryStrategy, RedisResult, Value, parse_redis_value};
 
     /// A command's reply can land after the pool discarded its client and
     /// swapped in the placeholder; its bookkeeping must not panic.
@@ -4949,12 +5040,298 @@ mod tests {
     };
 
     use super::{
-        AddressResolver, Client, ClientWrapper, ConnectionError, LazyClient, credentials,
+        AddressResolver, Client, ClientWrapper, ClusterCommandRouter, ConnectionError, ErrorKind,
+        LazyClient, MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo,
+        counts_as_connection_failure, credentials, execute_cluster_command_owned,
         get_connection_info, get_timeout_from_cmd_arg, sanitized_request_string,
-        validate_effective_lib_name, validate_effective_lib_ver, validate_unix_socket_addresses,
+        should_route_multislot_mget_as_pipeline, validate_effective_lib_name,
+        validate_effective_lib_ver, validate_unix_socket_addresses,
     };
     use crate::errors::{RequestErrorType, error_type};
     use std::sync::{Arc, Weak};
+
+    const MULTISLOT_MGET_TEST_KEY_COUNT: usize = 3;
+
+    fn multislot_mget_cmd() -> Cmd {
+        let mut mget = redis::cmd("MGET");
+        for key_index in 0..MULTISLOT_MGET_TEST_KEY_COUNT {
+            mget.arg(format!("key-{key_index}"));
+        }
+        mget
+    }
+
+    fn multislot_mget() -> (Cmd, RoutingInfo) {
+        let mget = multislot_mget_cmd();
+        let routing = RoutingInfo::for_routable(&mget)
+            .expect("MGET keys must produce multi-slot routing information");
+        (mget, routing)
+    }
+
+    #[test]
+    fn multi_slot_mget_pipeline_path_requires_mget_with_combine_arrays_routing() {
+        use redis::cluster_routing::MultiSlotArgPattern;
+
+        let mget = multislot_mget_cmd();
+        let routing = RoutingInfo::MultiNode((
+            MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
+            Some(ResponsePolicy::CombineArrays),
+        ));
+
+        assert!(should_route_multislot_mget_as_pipeline(
+            mget.command().as_deref(),
+            &routing
+        ));
+
+        let mut get = redis::cmd("GET");
+        get.arg("key-1");
+        assert!(!should_route_multislot_mget_as_pipeline(
+            get.command().as_deref(),
+            &routing
+        ));
+
+        let other_routings = [
+            RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
+                Some(ResponsePolicy::OneSucceeded),
+            )),
+            RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
+                None,
+            )),
+            RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::AllMasters,
+                Some(ResponsePolicy::CombineArrays),
+            )),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        ];
+        for other_routing in other_routings {
+            assert!(
+                !should_route_multislot_mget_as_pipeline(mget.command().as_deref(), &other_routing),
+                "{other_routing:?} must not be batched"
+            );
+        }
+        assert!(!should_route_multislot_mget_as_pipeline(None, &routing));
+    }
+
+    enum MockClusterCall {
+        Pipeline(Vec<u8>),
+        Command(Vec<u8>, RoutingInfo),
+    }
+
+    struct PipelineMockCluster {
+        calls: Vec<MockClusterCall>,
+        pipeline_values: Vec<Value>,
+        command_value: Value,
+        routes_share_primary_connection: bool,
+    }
+
+    impl ClusterCommandRouter for PipelineMockCluster {
+        async fn route_command(&mut self, cmd: &Cmd, routing: RoutingInfo) -> RedisResult<Value> {
+            self.calls
+                .push(MockClusterCall::Command(cmd.get_packed_command(), routing));
+            Ok(self.command_value.clone())
+        }
+
+        fn multislot_routes_share_primary_connection(&self, _: &RoutingInfo) -> bool {
+            self.routes_share_primary_connection
+        }
+
+        async fn route_pipeline(
+            &mut self,
+            pipeline: &redis::Pipeline,
+            offset: usize,
+            count: usize,
+            route: Option<SingleNodeRoutingInfo>,
+            retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisResult<Vec<Value>> {
+            assert_eq!(offset, 0);
+            assert_eq!(count, 1);
+            assert!(route.is_none());
+            let retry_strategy =
+                retry_strategy.expect("pipeline retry strategy must be configured");
+            assert!(retry_strategy.retry_server_error);
+            assert!(retry_strategy.retry_connection_error);
+            self.calls.push(MockClusterCall::Pipeline(
+                pipeline
+                    .cmd_iter()
+                    .next()
+                    .expect("pipeline must contain the MGET command")
+                    .get_packed_command(),
+            ));
+            Ok(self.pipeline_values.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn eligible_multislot_mget_pipeline_returns_a_server_error_without_a_direct_retry() {
+        let (mget, routing) = multislot_mget();
+        let expected_command = mget.get_packed_command();
+        let mut client = PipelineMockCluster {
+            calls: Vec::new(),
+            pipeline_values: vec![
+                parse_redis_value(b"-READONLY replica is read-only\r\n").unwrap(),
+            ],
+            command_value: Value::Array(vec![Value::Nil; MULTISLOT_MGET_TEST_KEY_COUNT]),
+            routes_share_primary_connection: true,
+        };
+
+        let error =
+            execute_cluster_command_owned(&mut client, &mget, mget.command().as_deref(), routing)
+                .await
+                .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ReadOnly);
+        assert!(matches!(
+            client.calls.as_slice(),
+            [MockClusterCall::Pipeline(command)] if command == &expected_command
+        ));
+    }
+
+    #[tokio::test]
+    async fn multislot_mget_with_multiple_primary_connections_uses_direct_route() {
+        let (mget, routing) = multislot_mget();
+        assert!(should_route_multislot_mget_as_pipeline(
+            mget.command().as_deref(),
+            &routing
+        ));
+        let expected_command = mget.get_packed_command();
+        let expected_routing = routing.clone();
+        let mut client = PipelineMockCluster {
+            calls: Vec::new(),
+            pipeline_values: Vec::new(),
+            command_value: Value::Array(vec![Value::Nil; MULTISLOT_MGET_TEST_KEY_COUNT]),
+            routes_share_primary_connection: false,
+        };
+
+        let result =
+            execute_cluster_command_owned(&mut client, &mget, mget.command().as_deref(), routing)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            result,
+            Value::Array(vec![Value::Nil; MULTISLOT_MGET_TEST_KEY_COUNT])
+        );
+        assert!(matches!(
+            client.calls.as_slice(),
+            [MockClusterCall::Command(command, routing)]
+                if command == &expected_command && routing == &expected_routing
+        ));
+    }
+
+    #[tokio::test]
+    async fn eligible_multislot_mget_pipeline_returns_single_value_unchanged() {
+        let (mget, routing) = multislot_mget();
+        let expected_command = mget.get_packed_command();
+        let expected_value = Value::Array(vec![
+            Value::BulkString(b"value".to_vec().into()),
+            Value::Nil,
+        ]);
+        let mut client = PipelineMockCluster {
+            calls: Vec::new(),
+            pipeline_values: vec![expected_value.clone()],
+            command_value: Value::Nil,
+            routes_share_primary_connection: true,
+        };
+
+        let result =
+            execute_cluster_command_owned(&mut client, &mget, mget.command().as_deref(), routing)
+                .await
+                .unwrap();
+
+        assert_eq!(result, expected_value);
+        assert!(matches!(
+            client.calls.as_slice(),
+            [MockClusterCall::Pipeline(command)] if command == &expected_command
+        ));
+    }
+
+    #[tokio::test]
+    async fn eligible_multislot_mget_pipeline_rejects_unexpected_response_counts() {
+        for pipeline_values in [Vec::new(), vec![Value::Nil, Value::Nil]] {
+            let (mget, routing) = multislot_mget();
+            let mut client = PipelineMockCluster {
+                calls: Vec::new(),
+                pipeline_values,
+                command_value: Value::Nil,
+                routes_share_primary_connection: true,
+            };
+
+            let error = execute_cluster_command_owned(
+                &mut client,
+                &mget,
+                mget.command().as_deref(),
+                routing,
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ResponseError);
+            assert!(
+                error
+                    .to_string()
+                    .contains("Unexpected number of responses from multi-slot MGET pipeline")
+            );
+            assert!(matches!(
+                client.calls.as_slice(),
+                [MockClusterCall::Pipeline(_)]
+            ));
+        }
+    }
+
+    async fn mget_pipeline_error_for_failed_node(
+        node_error: redis::RedisError,
+    ) -> redis::RedisError {
+        let (mget, routing) = multislot_mget();
+        let mut client = PipelineMockCluster {
+            calls: Vec::new(),
+            pipeline_values: vec![Value::ServerError(
+                redis::ServerError::from_error_keeping_kind(node_error),
+            )],
+            command_value: Value::Nil,
+            routes_share_primary_connection: true,
+        };
+
+        execute_cluster_command_owned(&mut client, &mget, mget.command().as_deref(), routing)
+            .await
+            .unwrap_err()
+    }
+
+    /// A lost node connection reaches the caller with the error type, and the circuit breaker
+    /// accounting, that the direct path gives it.
+    #[tokio::test]
+    async fn eligible_multislot_mget_pipeline_reports_a_lost_connection_as_a_connection_error() {
+        let io_error = |kind| -> redis::RedisError { std::io::Error::from(kind).into() };
+        let lost_connections = [
+            io_error(std::io::ErrorKind::ConnectionReset),
+            io_error(std::io::ErrorKind::BrokenPipe),
+            (ErrorKind::FatalReceiveError, "lost").into(),
+            (ErrorKind::FatalSendError, "lost").into(),
+        ];
+        for node_error in lost_connections {
+            let description = format!("{node_error:?}");
+
+            let error = mget_pipeline_error_for_failed_node(node_error).await;
+
+            assert_eq!(
+                error_type(&error),
+                RequestErrorType::Disconnect,
+                "{description}"
+            );
+            assert!(counts_as_connection_failure(&error), "{description}");
+        }
+    }
+
+    #[tokio::test]
+    async fn eligible_multislot_mget_pipeline_reports_a_node_timeout_as_a_timeout() {
+        let node_error: redis::RedisError =
+            std::io::Error::from(std::io::ErrorKind::TimedOut).into();
+
+        let error = mget_pipeline_error_for_failed_node(node_error).await;
+
+        assert!(error.is_timeout());
+        assert_eq!(error_type(&error), RequestErrorType::Timeout);
+    }
 
     #[test]
     fn test_validate_effective_lib_name_accepts_supported_values() {

@@ -315,6 +315,69 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsReturnsADisconnectErrorFo
 	assert.Empty(t, replies[primaries[0]].Reply)
 }
 
+func (suite *GlideTestSuite) TestNonAtomicBatchReturnsDisconnectErrorsWhenConnectionsAreLost() {
+	t := suite.T()
+	results, err := suite.execBatchWhileConnectionsAreKilled(false)
+	require.NoError(t, err)
+	disconnected := 0
+	for _, result := range results {
+		if resultErr := glide.IsError(result); resultErr != nil {
+			var disconnectErr *glide.DisconnectError
+			assert.ErrorAs(t, resultErr, &disconnectErr)
+			disconnected++
+		} else {
+			assert.Nil(t, result)
+		}
+	}
+	assert.NotZero(t, disconnected)
+}
+
+func (suite *GlideTestSuite) TestNonAtomicBatchRaisesADisconnectErrorWhenConnectionsAreLost() {
+	_, err := suite.execBatchWhileConnectionsAreKilled(true)
+	var disconnectErr *glide.DisconnectError
+	assert.ErrorAs(suite.T(), err, &disconnectErr)
+}
+
+func (suite *GlideTestSuite) execBatchWhileConnectionsAreKilled(raiseOnError bool) ([]any, error) {
+	t := suite.T()
+	ctx := context.Background()
+	admin := suite.defaultClusterClient()
+	username := "batch-" + uuid.NewString()
+	password := "password"
+	_, err := admin.CustomCommandWithRoute(
+		ctx,
+		[]string{"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+		config.AllNodes,
+	)
+	require.NoError(t, err)
+	defer func() {
+		_, err := admin.CustomCommandWithRoute(ctx, []string{"ACL", "DELUSER", username}, config.AllNodes)
+		assert.NoError(t, err)
+	}()
+	cutOff, err := suite.clusterClient(
+		suite.defaultClusterClientConfig().WithCredentials(config.NewServerCredentials(username, password)),
+	)
+	require.NoError(t, err)
+	defer cutOff.Close()
+
+	// Random keys spread the commands over every primary's slots.
+	batch := pipeline.NewClusterBatch(false)
+	for i := 0; i < 12; i++ {
+		batch.CustomCommand([]string{"BLPOP", uuid.NewString(), "1"})
+	}
+
+	// The kill lands while the first blocking command on each node is still waiting.
+	killed := make(chan error, 1)
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		_, err := admin.CustomCommandWithRoute(ctx, []string{"CLIENT", "KILL", "USER", username}, config.AllNodes)
+		killed <- err
+	}()
+	results, execErr := cutOff.Exec(ctx, *batch, raiseOnError)
+	require.NoError(t, <-killed)
+	return results, execErr
+}
+
 func (suite *GlideTestSuite) TestClusterRegisterCustomClientInfoTag() {
 	suite.SkipIfServerVersionLowerThan("7.2.0", suite.T())
 

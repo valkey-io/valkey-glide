@@ -627,6 +627,16 @@ where
         self.inner_core.conn_lock.read().address_for_route(&route)
     }
 
+    /// Returns whether all routes resolve to one connected primary. Returns false when a
+    /// client-side cache or a replica read strategy is configured, and instead of waiting
+    /// when a topology refresh holds or awaits the slot map's lock.
+    pub fn routes_share_primary_connection<'a>(
+        &self,
+        routes: impl IntoIterator<Item = &'a Route>,
+    ) -> bool {
+        self.inner_core.routes_share_primary_connection(routes)
+    }
+
     /// [`ClusterConnection::address_for_slot`] for a caller that must not wait:
     /// `Err(SlotMapLocked)` when a topology refresh holds, or is waiting for, the
     /// slot map's lock; `Ok(None)` when the slot is not mapped.
@@ -753,6 +763,10 @@ pub(crate) struct InnerCore<C> {
     /// reads it without taking `cluster_params`' lock. While it is set, every request goes
     /// through the event loop (see `InnerCore::fast_path_connection`).
     server_assisted_cache: bool,
+    /// Whether `ClusterParams::cache` is set, fixed for the client's life. Only a single command
+    /// sent through a connection consults the cache, so a pipeline would bypass it
+    /// (see `InnerCore::routes_share_primary_connection`).
+    client_side_cache: bool,
     cluster_params: ParkingLotRwLock<ClusterParams>,
     pending_requests_tx: mpsc::UnboundedSender<PendingRequest<C>>,
     pending_requests_rx: std::sync::Mutex<mpsc::UnboundedReceiver<PendingRequest<C>>>,
@@ -805,6 +819,20 @@ where
         // exactly when read() would block.
         let conn_lock = self.conn_lock.try_read().ok_or(SlotMapLocked)?;
         Ok(conn_lock.address_for_route(&route))
+    }
+
+    fn routes_share_primary_connection<'a>(
+        &self,
+        routes: impl IntoIterator<Item = &'a Route>,
+    ) -> bool {
+        if self.client_side_cache {
+            return false;
+        }
+        // Declining sends the request down the direct path, which waits for the slot map's
+        // lock on the event loop instead of on the caller's task.
+        self.conn_lock
+            .try_read()
+            .is_some_and(|conn_lock| conn_lock.routes_share_primary_connection(routes))
     }
 
     fn reverse_lookup_address(&self, address: &str) -> Option<String> {
@@ -1661,6 +1689,7 @@ mod iam_token_refresh_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::default())),
             cluster_params: ParkingLotRwLock::new(params),
             pending_requests_tx,
@@ -2225,6 +2254,7 @@ where
         let inner = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: cluster_params.server_assisted_cache,
+            client_side_cache: cluster_params.cache.is_some(),
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 Default::default(),
                 connections,
@@ -4176,7 +4206,7 @@ where
                     response_policy,
                 ) {
                     Ok(value) => value,
-                    Err(err) => Value::ServerError(err.into()),
+                    Err(err) => Value::ServerError(ServerError::from_error_keeping_kind(err)),
                 };
 
                 final_responses.push(aggregated_response);
@@ -6154,7 +6184,7 @@ mod pipeline_routing_tests {
             vec![
                 Value::ServerError(ServerError::KnownError {
                     kind: ServerErrorKind::Moved,
-                    detail: Some("An error was signalled by the server: 127.0.0.1".to_string()),
+                    detail: Some("127.0.0.1".to_string()),
                 }),
                 Value::BulkString(b"unchanged".to_vec().into()),
             ]
@@ -6611,6 +6641,7 @@ mod circular_moved_address_normalization_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -6709,6 +6740,7 @@ mod circular_moved_address_normalization_tests {
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -6992,6 +7024,7 @@ pub(super) mod refresh_task_resolution_tests {
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 connection_map,
@@ -7166,6 +7199,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -7221,6 +7255,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -7348,6 +7383,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 connections,
@@ -8065,6 +8101,7 @@ pub(super) mod refresh_task_resolution_tests {
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 ConnectionsMap(DashMap::new()),
@@ -8303,6 +8340,126 @@ pub(super) mod refresh_task_resolution_tests {
                 "{routing:?} must take the event loop"
             );
         }
+    }
+
+    /// The routes a multi-slot MGET gets: one per slot, readable from a replica.
+    fn mget_routes(slots: &[u16]) -> Vec<crate::cluster_routing::Route> {
+        use crate::cluster_routing::{Route, SlotAddr};
+        slots
+            .iter()
+            .map(|slot| Route::new(*slot, SlotAddr::ReplicaOptional))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn routes_share_primary_connection_accepts_routes_on_one_connected_primary() {
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+
+        assert!(core.routes_share_primary_connection(&mget_routes(&[100, 200, 300])));
+        assert!(
+            !core.routes_share_primary_connection(&mget_routes(&[100])),
+            "a single route is not a multi-slot request"
+        );
+    }
+
+    #[tokio::test]
+    async fn routes_share_primary_connection_declines_routes_on_different_primaries() {
+        let core = core_with_non_idempotent_resolver();
+        core.conn_lock.write().slot_map = SlotMap::new(
+            vec![
+                Slot::new(0, 8191, "resolved-node:6381".to_owned(), vec![]),
+                Slot::new(8192, 16383, "resolved-node:6382".to_owned(), vec![]),
+            ],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        complete_refresh(&core, "resolved-node:6381", 6381);
+        complete_refresh(&core, "resolved-node:6382", 6382);
+
+        assert!(core.routes_share_primary_connection(&mget_routes(&[100, 200])));
+        assert!(core.routes_share_primary_connection(&mget_routes(&[9000, 9100])));
+        assert!(!core.routes_share_primary_connection(&mget_routes(&[100, 9000])));
+    }
+
+    #[tokio::test]
+    async fn routes_share_primary_connection_declines_when_a_cache_is_configured() {
+        let address = "resolved-node:6381";
+        let mut core = core_with_single_node_slot_map(address);
+        Arc::get_mut(&mut core)
+            .expect("the core has no other owner yet")
+            .client_side_cache = true;
+        complete_refresh(&core, address, 6381);
+
+        assert!(!core.routes_share_primary_connection(&mget_routes(&[100, 200, 300])));
+    }
+
+    #[tokio::test]
+    async fn aggregating_a_multi_slot_pipeline_command_keeps_the_kind_of_a_timeout() {
+        use crate::cluster_routing::{MultiSlotArgPattern, MultipleNodeRoutingInfo};
+
+        let timeout: RedisError = std::io::Error::from(std::io::ErrorKind::TimedOut).into();
+        let pipeline_responses = vec![vec![(
+            Some("resolved-node:6381".to_owned()),
+            Value::ServerError(ServerError::from_error_keeping_kind(timeout)),
+        )]];
+        let response_policies = HashMap::from([(
+            0,
+            (
+                MultipleNodeRoutingInfo::MultiSlot((Vec::new(), MultiSlotArgPattern::KeysOnly)),
+                Some(ResponsePolicy::CombineArrays),
+            ),
+        )]);
+
+        let mut aggregated =
+            ClusterConnInner::<RecordingConnection>::aggregate_pipeline_multi_node_commands(
+                pipeline_responses,
+                response_policies,
+            )
+            .await;
+
+        let Value::ServerError(error) = aggregated.remove(0) else {
+            panic!("a failed command aggregates to a server error");
+        };
+        assert!(RedisError::from(error).is_timeout());
+    }
+
+    #[tokio::test]
+    async fn routes_share_primary_connection_declines_a_primary_without_a_connection() {
+        let core = core_with_single_node_slot_map("resolved-node:6381");
+
+        assert!(!core.routes_share_primary_connection(&mget_routes(&[100, 200])));
+    }
+
+    /// While a writer holds the slot map's write lock, the check declines at once
+    /// instead of blocking the caller's thread; the request takes the direct path.
+    #[tokio::test]
+    async fn routes_share_primary_connection_declines_while_the_slot_map_is_write_locked() {
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        complete_refresh(&core, address, 6381);
+        let routes = mget_routes(&[100, 200]);
+
+        let write_guard = core.conn_lock.write();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let check_core = core.clone();
+        let check_routes = routes.clone();
+        let check_thread = std::thread::spawn(move || {
+            result_tx
+                .send(check_core.routes_share_primary_connection(&check_routes))
+                .unwrap();
+        });
+        let locked_result = result_rx.recv_timeout(Duration::from_secs(2));
+        drop(write_guard);
+        check_thread.join().unwrap();
+        assert_eq!(
+            locked_result,
+            Ok(false),
+            "the check must not wait for the write lock"
+        );
+
+        assert!(core.routes_share_primary_connection(&routes));
     }
 
     #[tokio::test]

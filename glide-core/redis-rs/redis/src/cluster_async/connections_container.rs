@@ -671,6 +671,43 @@ where
         })
     }
 
+    /// Returns whether every route resolves to the same connected primary.
+    ///
+    /// Replica read strategies can select a different connection for each route. Do not use a
+    /// pre-dispatch grouping decision in that case: the pipeline routing path performs its own
+    /// selection later and may resolve a different topology.
+    pub(crate) fn routes_share_primary_connection<'a>(
+        &self,
+        routes: impl IntoIterator<Item = &'a Route>,
+    ) -> bool {
+        if self.read_from_replica_strategy != ReadFromReplicaStrategy::AlwaysFromPrimary {
+            return false;
+        }
+
+        let mut route_count = 0;
+        let mut address = None;
+        for route in routes {
+            let Some(slot_map_value) = self.slot_map.slot_value_for_route(route) else {
+                return false;
+            };
+            let route_address = slot_map_value.addrs.primary();
+            if !self.connection_map.contains_key(route_address.as_str()) {
+                return false;
+            }
+
+            if let Some(address) = &address {
+                if address != &route_address {
+                    return false;
+                }
+            } else {
+                address = Some(route_address);
+            }
+            route_count += 1;
+        }
+
+        route_count > 1
+    }
+
     // Fetches the master address for a given route.
     // Returns `None` if no master address can be resolved.
     pub(crate) fn address_for_route(&self, route: &Route) -> Option<String> {
@@ -936,6 +973,63 @@ mod tests {
             }
         }
     }
+    fn mget_routes(slots: &[u16]) -> Vec<Route> {
+        slots
+            .iter()
+            .map(|slot| Route::new(*slot, SlotAddr::ReplicaOptional))
+            .collect()
+    }
+
+    #[test]
+    fn routes_share_primary_connection_accepts_only_routes_of_one_primary() {
+        let container =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+
+        assert!(container.routes_share_primary_connection(&mget_routes(&[1500, 1600, 1999])));
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[500, 1500])));
+        assert!(
+            !container.routes_share_primary_connection(&mget_routes(&[1500])),
+            "a single route is not a multi-slot request"
+        );
+    }
+
+    #[test]
+    fn routes_share_primary_connection_declines_every_replica_read_strategy() {
+        for strategy in [
+            ReadFromReplicaStrategy::RoundRobin,
+            ReadFromReplicaStrategy::AZAffinity("us-east-1a".to_owned()),
+            ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary("us-east-1a".to_owned()),
+            ReadFromReplicaStrategy::AllNodes,
+            ReadFromReplicaStrategy::AZAffinityAllNodes("us-east-1a".to_owned()),
+        ] {
+            let container = create_container_with_strategy(strategy.clone(), false);
+
+            assert!(
+                !container.routes_share_primary_connection(&mget_routes(&[1500, 1600])),
+                "{strategy:?} must not be batched"
+            );
+        }
+    }
+
+    #[test]
+    fn routes_share_primary_connection_declines_a_slot_no_primary_serves() {
+        let container =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[1500, 1600, 1001])));
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[1001, 1500, 1600])));
+    }
+
+    #[test]
+    fn routes_share_primary_connection_declines_a_primary_without_a_connection() {
+        let container =
+            create_container_with_strategy(ReadFromReplicaStrategy::AlwaysFromPrimary, false);
+        remove_nodes(&container, &["primary2"]);
+
+        assert!(!container.routes_share_primary_connection(&mget_routes(&[1500, 1600])));
+        assert!(container.routes_share_primary_connection(&mget_routes(&[2100, 2200])));
+    }
+
     fn remove_nodes(container: &ConnectionsContainer<usize>, addresses: &[&str]) {
         for address in addresses {
             container.remove_node(&(*address).into());

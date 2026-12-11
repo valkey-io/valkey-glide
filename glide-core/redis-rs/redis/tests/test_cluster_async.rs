@@ -7070,9 +7070,9 @@ mod cluster_async {
         );
         // The server may have applied the write before the error, so the batch
         // is not sent again and the error goes back to the caller. A non-atomic
-        // batch gives each command the node's error, so it fails with code `IoError`.
+        // batch gives each command the node's error, so it fails with an `IoError`.
         let err = result.unwrap_err();
-        assert_eq!(err.code(), Some("IoError"), "{err:?}");
+        assert_eq!(err.kind(), ErrorKind::IoError, "{err:?}");
         assert_eq!(received, 1);
     }
 
