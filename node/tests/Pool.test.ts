@@ -10,7 +10,6 @@ import {
     ClientPool,
     ClosingError,
     ConfigurationError,
-    ConnectionError,
     GlideClient,
     GlideClientConfiguration,
     ServiceType,
@@ -681,7 +680,10 @@ describe("ClientPool", () => {
                         (line) => line.includes("cmd=blpop "),
                         "BLPOP never blocked",
                     );
+                    const abandoned =
+                        expect(blocked).rejects.toThrow(ClosingError);
                     await pool.release(first);
+                    await abandoned;
 
                     const second = (await pool.acquire()) as GlideClient;
                     const secondId = Number(
@@ -697,15 +699,6 @@ describe("ClientPool", () => {
                     await observer.lpush(key, ["job-1"]);
 
                     expect(await reply).toEqual([key, "job-1"]);
-                    // Release stops the handle's callbacks, so this call never settles.
-                    const abandoned = await Promise.race([
-                        blocked.then(
-                            () => "settled",
-                            () => "settled",
-                        ),
-                        new Promise((r) => setTimeout(() => r("pending"), 100)),
-                    ]);
-                    expect(abandoned).toEqual("pending");
                     await pool.release(second);
                 } finally {
                     await observer.del([key]);
@@ -750,7 +743,7 @@ describe("ClientPool", () => {
 
                     pool.close();
 
-                    await expect(set).rejects.toThrow(ConnectionError);
+                    await expect(set).rejects.toThrow(ClosingError);
                 } finally {
                     await observer.customCommand(["CLIENT", "UNPAUSE"]);
                     await observer.del([key]);
