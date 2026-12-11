@@ -9,5 +9,8 @@
         "prettier-eslint": "17",
         "typescript": "5",
         "typescript-eslint": "8"
+    },
+    "overrides": {
+        "minimatch@<11.0.8": "^11.0.8"
     }
 }
