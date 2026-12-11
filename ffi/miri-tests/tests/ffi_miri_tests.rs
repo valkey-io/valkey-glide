@@ -1,5 +1,8 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+// The deprecated URI entry point stays covered until it is removed (#7157).
+#![allow(deprecated)]
+
 use glide_core::connection_request::{ConnectionRequest, NodeAddress, TlsMode};
 use glide_core::request_type::RequestType;
 use miri_tests::{
