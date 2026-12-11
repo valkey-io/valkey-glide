@@ -35,7 +35,7 @@ from glide_shared.constants import (
     TResult,
 )
 from glide_shared.exceptions import RequestError
-from glide_shared.routes import Route
+from glide_shared.routes import AllNodes, AllPrimaries, Route
 
 from .core import CoreCommands
 
@@ -94,6 +94,7 @@ class ClusterCommands(CoreCommands):
             TClusterResponse[bytes]: If a single node route is requested, returns a bytes string containing the information for
             the required sections. Otherwise, returns a dict of bytes strings, with each key containing the address of
             the queried node and value containing the information regarding the requested sections.
+            See `info_with_partial_results` for each node's reply or error.
         """
         args: List[TEncodable] = (
             [section.value for section in sections] if sections else []
@@ -101,6 +102,41 @@ class ClusterCommands(CoreCommands):
         return cast(
             TClusterResponse[bytes],
             await self._execute_command(RequestType.Info, args, route),
+        )
+
+    async def info_with_partial_results(
+        self,
+        sections: Optional[List[InfoSection]] = None,
+        route: Optional[Union[AllPrimaries, AllNodes]] = None,
+    ) -> Dict[bytes, Union[bytes, RequestError]]:
+        """
+        Get information and statistics from all primaries (the default) or all nodes.
+
+        See [valkey.io](https://valkey.io/commands/info/) for details.
+
+        Args:
+            sections (Optional[List[InfoSection]]): The sections of information to retrieve.
+            route (Optional[Union[AllPrimaries, AllNodes]]): The nodes to query. Any other route raises `RequestError`.
+
+        Returns:
+            Dict[bytes, Union[bytes, RequestError]]: Each node address mapped to its reply, or to its error.
+            Each target node maps to its reply, or to its error if it fails or does not answer before the request
+            timeout. If every connected node fails, you still get the map, with an error in every entry. The call itself
+            fails when the client has no connection to any target node, or when the client is too busy to return the map
+            within the request timeout plus a small margin.
+        """
+        if route is not None and not isinstance(route, (AllPrimaries, AllNodes)):
+            raise RequestError(
+                "info_with_partial_results needs a multi-node route: AllPrimaries or AllNodes"
+            )
+        args: List[TEncodable] = (
+            [section.value for section in sections] if sections else []
+        )
+        return cast(
+            Dict[bytes, Union[bytes, RequestError]],
+            await self._execute_command(
+                RequestType.Info, args, route, allow_partial_results=True
+            ),
         )
 
     async def exec(

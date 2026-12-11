@@ -5,6 +5,7 @@ on:
         paths:
             - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-engine/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/json_matrices/**
             - .github/workflows/go-cd.yml

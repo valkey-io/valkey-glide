@@ -11,11 +11,14 @@ import lombok.Getter;
  * <p>When enabled, values sent to the server will be compressed using the specified backend if they
  * meet the minimum size threshold. Compressed values are automatically decompressed on retrieval.
  *
- * <p><b>Note:</b> This feature is experimental. Compressed data is backwards-compatible with
- * existing uncompressed data, but will not be readable by older clients unaware of the compression
- * format.
+ * <p><b>Note:</b> Compressed data is backwards-compatible with existing uncompressed data, but will
+ * not be readable by older clients unaware of the compression format.
  *
- * <p>Currently, compression is only applied to GET and SET commands.
+ * <p>For supported commands, see compression_behavior() in
+ * https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs
+ *
+ * <p>For incompatible commands, see compression_incompatibility_reason() in
+ * https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs
  *
  * <p>Example usage:
  *

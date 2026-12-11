@@ -1419,11 +1419,18 @@ mod socket_listener {
             false,
         );
 
-        assert_error_response(
+        let response = assert_error_response(
             &mut buffer,
             &mut test_basics.socket,
             CALLBACK_INDEX,
             ResponseType::RequestError,
         );
+        // A timeout is also a `RequestError`, so check the type and message too.
+        let err = response.request_error();
+        assert_eq!(
+            err.type_.enum_value_or_default(),
+            glide_core::response::RequestErrorType::Unspecified
+        );
+        assert!(err.message.contains("without a command name"));
     }
 }

@@ -275,8 +275,7 @@ public abstract class FTHybridCombine {
      * YIELD_SCORE_AS} alias (if any), a positional default {@code @__arm<i>_score}, and (for this
      * SEARCH+VSIM two-arm shape) {@code @__search_score} / {@code @__vector_score} specifically.
      *
-     * <p>This is a valkey-search extension not present in RediSearch's FT.HYBRID (included here
-     * anyway rather than dropped).
+     * <p>This is a valkey-search extension to FT.HYBRID.
      */
     public static class Function extends FTHybridCombine {
         private final GlideString expr;

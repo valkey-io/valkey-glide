@@ -26,7 +26,7 @@ from glide_shared.config import (
     _is_async_callable,
 )
 from glide_shared.connection_request import _create_sync_connection_request
-from glide_shared.constants import OK, TEncodable, TResult
+from glide_shared.constants import TEncodable, TResult
 from glide_shared.exceptions import (
     ClosingError,
     ConfigurationError,
@@ -948,6 +948,8 @@ class RdmaRegion:
 
 
 class BaseClient(CoreCommands):
+    # Set by ClientPool on a borrowed client: close() ends the borrow instead.
+    _pool_release: Optional[Callable[[], None]] = None
 
     def __init__(self, config: BaseClientConfiguration):
         """
@@ -1278,81 +1280,6 @@ class BaseClient(CoreCommands):
         # Arena is freed by free_command_result in _handle_cmd_result's finally block
         return result
 
-    def _handle_command_response(self, msg):
-        """Handle a CommandResponse message based on its response type."""
-        handlers = {
-            0: self._handle_null_response,
-            1: self._handle_int_response,
-            2: self._handle_float_response,
-            3: self._handle_bool_response,
-            4: self._handle_string_response,
-            5: self._handle_array_response,
-            6: self._handle_map_response,
-            7: self._handle_set_response,
-            8: self._handle_ok_response,
-            9: self._handle_error_response,
-        }
-
-        handler = handlers.get(msg.response_type)
-        if handler is None:
-            raise RequestError(f"Unhandled response type = {msg.response_type}")
-
-        return handler(msg)
-
-    def _handle_null_response(self, msg):
-        return None
-
-    def _handle_int_response(self, msg):
-        return msg.int_value
-
-    def _handle_float_response(self, msg):
-        return msg.float_value
-
-    def _handle_bool_response(self, msg):
-        return bool(msg.bool_value)
-
-    def _handle_string_response(self, msg):
-        try:
-            return self._ffi.buffer(msg.string_value, msg.string_value_len)[:]
-        except Exception as e:
-            raise RequestError(f"Error decoding string value: {e}")
-
-    def _handle_array_response(self, msg):
-        array = []
-        for i in range(msg.array_value_len):
-            element = self._try_ffi_cast("struct CommandResponse*", msg.array_value + i)
-            array.append(self._handle_response(element))
-        return array
-
-    def _handle_map_response(self, msg):
-        map_dict = {}
-        for i in range(msg.array_value_len):
-            element = self._try_ffi_cast("struct CommandResponse*", msg.array_value + i)
-            key = self._try_ffi_cast("struct CommandResponse*", element.map_key)
-            value = self._try_ffi_cast("struct CommandResponse*", element.map_value)
-            map_dict[self._handle_response(key)] = self._handle_response(value)
-        return map_dict
-
-    def _handle_set_response(self, msg):
-        result_set = set()
-        sets_array = self._try_ffi_cast(
-            f"struct CommandResponse[{msg.sets_value_len}]", msg.sets_value
-        )
-        for i in range(msg.sets_value_len):
-            element = sets_array[i]
-            result_set.add(self._handle_response(element))
-        return result_set
-
-    def _handle_ok_response(self, msg):
-        return OK
-
-    def _handle_error_response(self, msg):
-        try:
-            error_msg = self._ffi.buffer(msg.string_value, msg.string_value_len)[:]
-            return RequestError(f"{error_msg}")
-        except Exception as e:
-            raise RequestError(f"Error decoding error message: {e}")
-
     def _try_ffi_cast(self, type, source):
         try:
             return self._ffi.cast(type, source)
@@ -1432,6 +1359,7 @@ class BaseClient(CoreCommands):
         route: Optional[Route] = None,
         response_buffer: Optional[memoryview] = None,
         response_buffers: Optional[List[memoryview]] = None,
+        allow_partial_results: bool = False,
     ) -> TResult:
         if self._is_closed:
             raise ClosingError(
@@ -1469,7 +1397,19 @@ class BaseClient(CoreCommands):
             # Route bytes should be kept alive in the scope of the FFI call
             route_ptr, route_len, route_bytes = self._to_c_route_ptr_and_len(route)
 
-            if response_buffers is not None:
+            if allow_partial_results:
+                result = self._lib.command_with_partial_results(
+                    client_adapter_ptr,
+                    0,
+                    request_type,
+                    len(args),
+                    c_args,
+                    c_lengths,
+                    route_ptr,
+                    route_len,
+                    span,
+                )
+            elif response_buffers is not None:
                 # One writable buffer per top-level array element (e.g. mget):
                 # each value is copied straight into its caller-owned buffer.
                 # The from_buffer cdata must stay alive for the call, so keep
@@ -1691,6 +1631,8 @@ class BaseClient(CoreCommands):
                     "args": c_arg_array,
                     "arg_count": len(args),
                     "args_len": c_lengths,
+                    # No per-command route
+                    "route_info": self._ffi.NULL,
                 },
             )
 
@@ -2598,6 +2540,9 @@ class BaseClient(CoreCommands):
             raise RuntimeError(
                 "Cannot close a client from its own credential provider callback"
             )
+        if self._pool_release is not None:
+            self._pool_release()
+            return
         with self._client_lock:
             if not self._is_closed:
                 self._is_closed = True

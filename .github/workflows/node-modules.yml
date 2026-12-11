@@ -18,6 +18,7 @@ on:
             - node/tests/searchCapabilityHelpers.ts
             - .github/workflows/node-modules.yml
             - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -31,6 +32,7 @@ on:
             - node/tests/searchCapabilityHelpers.ts
             - .github/workflows/node-modules.yml
             - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml

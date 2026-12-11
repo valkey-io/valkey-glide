@@ -158,30 +158,30 @@ impl RdmaFabric {
         type Groups = Vec<(String, FabricConfig, std::sync::Weak<FabricInner>)>;
         static GROUPS: Mutex<Groups> = Mutex::new(Vec::new());
 
-        // Dropped after `groups`, so a fabric whose other holders let go meanwhile
-        // closes outside the lock: closing drops the owners of its parked memory,
-        // which run the caller's code and may open a group themselves.
-        let mut upgraded = Vec::new();
+        // Drop any upgraded fabric after releasing `groups`. Its parked memory
+        // owners can run caller code that opens a group.
+        let existing;
         // Held across the open, so two clients starting together open one fabric.
         let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
-        groups.retain(|(_, _, fabric)| {
-            let inner = fabric.upgrade();
-            let keep = inner
-                .as_ref()
-                .is_some_and(|inner| !inner.has_abandoned_region.load(Ordering::Relaxed));
-            upgraded.extend(inner);
-            keep
-        });
-        if let Some((_, open, fabric)) = groups.iter().find(|(name, _, _)| name == group) {
-            if open != config {
-                return Err(RdmaError::Configuration(format!(
-                    "fabric group {group:?} is open with {open}, but a client of it asked for \
-                     {config}"
-                )));
+        // Reap dead entries without keeping unrelated fabrics alive.
+        groups.retain(|(_, _, fabric)| fabric.strong_count() > 0);
+        if let Some(index) = groups.iter().position(|(name, _, _)| name == group) {
+            let (_, open, fabric) = &groups[index];
+            existing = fabric.upgrade();
+            if let Some(inner) = &existing
+                && !inner.has_abandoned_region.load(Ordering::Relaxed)
+            {
+                if open != config {
+                    return Err(RdmaError::Configuration(format!(
+                        "fabric group {group:?} is open with {open}, but a client of it asked for \
+                         {config}"
+                    )));
+                }
+                return Ok(Self {
+                    inner: Arc::clone(inner),
+                });
             }
-            if let Some(inner) = fabric.upgrade() {
-                return Ok(Self { inner });
-            }
+            groups.swap_remove(index);
         }
         let fabric = Self::open(config)?;
         groups.push((
@@ -189,6 +189,11 @@ impl RdmaFabric {
             config.clone(),
             Arc::downgrade(&fabric.inner),
         ));
+        #[cfg(test)]
+        {
+            drop(groups);
+            tests::after_group_unlock();
+        }
         Ok(fabric)
     }
 
@@ -326,14 +331,18 @@ impl RdmaFabric {
     }
 
     /// Host memory registered as device memory through `FI_HMEM_SYSTEM`, so tests
-    /// drive the device path on providers without a GPU, whatever the fabric was
-    /// opened with.
+    /// drive the device path on providers without a GPU, such as tcp.
+    ///
+    /// Unlike [`Self::register_device_raw`], this does not need a fabric opened with
+    /// [`FabricConfig::with_device_memory`]: the memory is host memory, which needs no
+    /// `FI_HMEM`. Only in builds with the `tcp-dev` feature, for tests.
     ///
     /// # Safety
     ///
     /// As for [`Self::register_raw`].
-    #[cfg(test)]
-    pub(crate) unsafe fn register_system_as_device(
+    #[cfg(any(test, feature = "tcp-dev"))]
+    #[doc(hidden)]
+    pub unsafe fn register_system_as_device(
         &self,
         memory: NonNull<[u8]>,
         owner: impl Send + 'static,
@@ -648,8 +657,19 @@ pub(crate) mod tests {
     use crate::config::{FabricConfig, Provider};
     use crate::error::RdmaError;
     use crate::progress::ProgressDriver;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    thread_local! {
+        static AFTER_GROUP_UNLOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn after_group_unlock() {
+        if let Some(callback) = AFTER_GROUP_UNLOCK.take() {
+            callback();
+        }
+    }
 
     impl RdmaFabric {
         /// How many distinct peer addresses the address vector currently holds.
@@ -870,6 +890,23 @@ pub(crate) mod tests {
         drop((first, second));
         // Held weakly, so the group opens afresh, even with another configuration.
         RdmaFabric::open_in_group(a, &FabricConfig::new(Provider::Tcp)).expect("opens");
+    }
+
+    #[test]
+    fn opening_one_group_does_not_keep_another_groups_fabric_alive() {
+        let loopback = FabricConfig::new(Provider::Tcp).with_bind("127.0.0.1");
+        let (group, other) = ("fabric-test-reopen", "fabric-test-reopen-other");
+        let original = RdmaFabric::open_in_group(group, &loopback).expect("opens");
+
+        // Run after `other` releases the registry lock, while any temporary
+        // holders from that lookup would still be alive.
+        AFTER_GROUP_UNLOCK.set(Some(Box::new(move || {
+            drop(original);
+            RdmaFabric::open_in_group(group, &FabricConfig::new(Provider::Tcp))
+                .expect("reopens with a different configuration");
+        })));
+        RdmaFabric::open_in_group(other, &loopback).expect("opens the other group");
+        assert!(AFTER_GROUP_UNLOCK.take().is_none(), "checked the reopen");
     }
 
     /// A failed close keeps the fabric open for good, so the group must not hand it

@@ -2577,7 +2577,7 @@ func (b *BaseBatch[T]) Exists(keys []string) *T {
 //
 // [valkey.io]: https://valkey.io/commands/expire/
 func (b *BaseBatch[T]) Expire(key string, expireTime time.Duration) *T {
-	return b.addCmdAndTypeChecker(C.Expire, []string{key, utils.FloatToString(expireTime.Seconds())}, reflect.Bool, false)
+	return b.addCmdAndTypeChecker(C.Expire, []string{key, utils.DurationToSecondsString(expireTime)}, reflect.Bool, false)
 }
 
 // Sets a timeout on key. After the timeout has expired, the key will automatically be deleted.
@@ -2607,7 +2607,7 @@ func (b *BaseBatch[T]) ExpireWithOptions(key string, expireTime time.Duration, e
 	}
 	return b.addCmdAndTypeChecker(
 		C.Expire,
-		[]string{key, utils.FloatToString(expireTime.Seconds()), expireConditionStr},
+		[]string{key, utils.DurationToSecondsString(expireTime), expireConditionStr},
 		reflect.Bool,
 		false,
 	)

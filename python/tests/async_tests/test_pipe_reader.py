@@ -2,8 +2,13 @@
 
 import asyncio
 import gc
+import json
+import os
 import struct
+import subprocess
+import sys
 import threading
+import warnings
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
@@ -12,6 +17,46 @@ from unittest.mock import Mock
 import anyio
 import pytest
 from glide import glide_client as pipe
+from glide_shared._glide_ffi import _GlideFFI
+from glide_shared.config import GlideClientConfiguration, NodeAddress
+
+
+def test_direct_client_finalizer_can_run_while_cffi_is_locked(monkeypatch):
+    glide_ffi = _GlideFFI()
+    ffi = glide_ffi.ffi
+    core_client = ffi.cast("void *", 1)
+    closed = []
+
+    class ClientLibrary:
+        def __getattr__(self, name):
+            function = getattr(glide_ffi.lib, name)
+            return closed.append if name == "close_client" else function
+
+    async def create_native(self, *_):
+        return core_client
+
+    monkeypatch.setattr(
+        pipe, "_ASYNC_FFI", SimpleNamespace(ffi=ffi, lib=ClientLibrary())
+    )
+    monkeypatch.setattr(pipe.GlideClient, "_create_native", create_native)
+    monkeypatch.setattr(pipe.GlideClient, "_setup_pipe", lambda self: None)
+    config = GlideClientConfiguration(addresses=[NodeAddress("127.0.0.1")])
+    client = asyncio.run(pipe.GlideClient.create(config))
+
+    def collect_while_locked():
+        nonlocal client
+        with ffi._lock, warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            del client
+            gc.collect()
+
+    collector = threading.Thread(target=collect_while_locked, daemon=True)
+    collector.start()
+    collector.join(5)
+    assert (
+        not collector.is_alive()
+    ), "the direct-client finalizer waited on its CFFI lock"
+    assert closed == [core_client]
 
 
 @pytest.fixture
@@ -35,12 +80,30 @@ def pipe_client(monkeypatch):
     return client
 
 
+@pytest.fixture
+def pipe_read(monkeypatch):
+    reader_os = SimpleNamespace(**vars(os))
+    reader_os.read = Mock()
+    monkeypatch.setattr(pipe, "os", reader_os)
+    return reader_os.read
+
+
+def test_pipe_read_mock_leaves_other_reads_alone(pipe_read, tmp_path):
+    assert pipe.os.getpid() == os.getpid()
+    pipe_read.side_effect = [b"frame"]
+    path = tmp_path / "data"
+    path.write_bytes(b"real")
+    with path.open("rb") as stream:
+        assert os.read(stream.fileno(), 4) == b"real"
+    assert pipe.os.read(123, 5) == b"frame"
+
+
 @pytest.mark.parametrize("workers", [False, True])
 @pytest.mark.parametrize("require_lock", [False, True])
 @pytest.mark.parametrize("split_frame", [False, True])
 @pytest.mark.parametrize("failure", ["parse", "arena", "error_string", "error_type"])
 def test_response_failure_preserves_later_frames(
-    monkeypatch, pipe_client, failure, split_frame, require_lock, workers
+    monkeypatch, pipe_client, pipe_read, failure, split_frame, require_lock, workers
 ):
     client = pipe_client
     first, second = client._pending_futures.values()
@@ -66,11 +129,7 @@ def test_response_failure_preserves_later_frames(
         if split_frame
         else [first_frame + second_frame]
     )
-    monkeypatch.setattr(
-        pipe.os,
-        "read",
-        Mock(side_effect=reads),
-    )
+    pipe_read.side_effect = reads
     monkeypatch.setattr(pipe, "_PENDING_FUTURES_REQUIRE_LOCK", require_lock)
     with ThreadPoolExecutor(max_workers=1) as pool:
         monkeypatch.setattr(pipe, "_FREE_THREADED", workers)
@@ -89,7 +148,7 @@ def test_response_failure_preserves_later_frames(
 
 @pytest.mark.parametrize("pointer_mode", [False, True])
 def test_push_failure_preserves_following_response(
-    monkeypatch, pipe_client, pointer_mode
+    monkeypatch, pipe_client, pipe_read, pointer_mode
 ):
     first = pipe_client._pending_futures[1]
     payload = b"payload"
@@ -105,11 +164,7 @@ def test_push_failure_preserves_following_response(
         monkeypatch.setattr(
             pipe, "_handle_inline_pubsub", Mock(side_effect=RuntimeError("push failed"))
         )
-    monkeypatch.setattr(
-        pipe.os,
-        "read",
-        Mock(return_value=frame + pipe._FRAME_STRUCT.pack(7, 1, 200, 201)),
-    )
+    pipe_read.return_value = frame + pipe._FRAME_STRUCT.pack(7, 1, 200, 201)
     assert pipe._on_async_pipe_readable()
     assert first.result(timeout=1) == "OK"
     if pointer_mode:
@@ -118,12 +173,12 @@ def test_push_failure_preserves_following_response(
     pipe.ClientLogger.log.assert_called()
 
 
-def test_incomplete_inline_payload_is_retained(monkeypatch, pipe_client):
+def test_incomplete_inline_payload_is_retained(monkeypatch, pipe_client, pipe_read):
     payload = b"payload"
     frame = pipe._FRAME_STRUCT.pack(7, pipe._PUBSUB_SENTINEL, len(payload), 0) + payload
     handler = Mock()
     monkeypatch.setattr(pipe, "_handle_inline_pubsub", handler)
-    monkeypatch.setattr(pipe.os, "read", Mock(side_effect=[frame[:-3], frame[-3:]]))
+    pipe_read.side_effect = [frame[:-3], frame[-3:]]
     assert pipe._on_async_pipe_readable()
     assert pipe._pipe_remainder == frame[:-3]
     handler.assert_not_called()
@@ -132,7 +187,9 @@ def test_incomplete_inline_payload_is_retained(monkeypatch, pipe_client):
     assert pipe._pipe_remainder == b""
 
 
-def test_worker_submission_failure_handles_frame_inline(monkeypatch, pipe_client):
+def test_worker_submission_failure_handles_frame_inline(
+    monkeypatch, pipe_client, pipe_read
+):
     first = pipe_client._pending_futures[1]
     monkeypatch.setattr(pipe, "_FREE_THREADED", True)
     monkeypatch.setattr(
@@ -140,16 +197,16 @@ def test_worker_submission_failure_handles_frame_inline(monkeypatch, pipe_client
         "_response_thread_pool",
         Mock(submit=Mock(side_effect=RuntimeError("closed pool"))),
     )
-    monkeypatch.setattr(
-        pipe.os, "read", Mock(return_value=pipe._FRAME_STRUCT.pack(7, 1, 100, 101))
-    )
+    pipe_read.return_value = pipe._FRAME_STRUCT.pack(7, 1, 100, 101)
     assert pipe._on_async_pipe_readable()
     assert first.result(timeout=1) == "OK"
     pipe_client._lib.free_response_arena.assert_called_once()
     pipe.ClientLogger.log.assert_called_once()
 
 
-def test_failed_worker_start_does_not_process_frame_twice(monkeypatch, pipe_client):
+def test_failed_worker_start_does_not_process_frame_twice(
+    monkeypatch, pipe_client, pipe_read
+):
     first, second = pipe_client._pending_futures.values()
     start_thread = threading.Thread.start
     attempts = 0
@@ -165,7 +222,7 @@ def test_failed_worker_start_does_not_process_frame_twice(monkeypatch, pipe_clie
     frames = pipe._FRAME_STRUCT.pack(7, 1, 100, 101) + pipe._FRAME_STRUCT.pack(
         7, 2, 200, 201
     )
-    monkeypatch.setattr(pipe.os, "read", Mock(return_value=frames))
+    pipe_read.return_value = frames
     with ThreadPoolExecutor(max_workers=1) as pool:
         monkeypatch.setattr(pipe, "_FREE_THREADED", True)
         monkeypatch.setattr(pipe, "_response_thread_pool", pool)
@@ -178,7 +235,7 @@ def test_failed_worker_start_does_not_process_frame_twice(monkeypatch, pipe_clie
     pipe.ClientLogger.log.assert_called_once()
 
 
-def test_failed_future_dispatch_does_not_block_other_clients(monkeypatch, pipe_client):
+def test_failed_future_dispatch_does_not_block_other_clients(pipe_client, pipe_read):
     closed_client = SimpleNamespace(
         **{**vars(pipe_client), "_pending_futures": {1: Future()}, "_loop": Mock()}
     )
@@ -188,7 +245,7 @@ def test_failed_future_dispatch_does_not_block_other_clients(monkeypatch, pipe_c
     frames = pipe._FRAME_STRUCT.pack(8, 1, 100, 101) + pipe._FRAME_STRUCT.pack(
         7, 2, 200, 201
     )
-    monkeypatch.setattr(pipe.os, "read", Mock(return_value=frames))
+    pipe_read.return_value = frames
     assert pipe._on_async_pipe_readable()
     assert closed_client._pending_futures == {}
     assert second.result(timeout=1) == "OK"
@@ -209,7 +266,7 @@ def test_completed_requests_still_free_native_response(pipe_client, closed):
 @pytest.mark.parametrize("empty_registry", [False, True])
 @pytest.mark.parametrize("split_frame", [False, True])
 def test_orphaned_frames_free_native_memory(
-    monkeypatch, pipe_client, frame_kind, empty_registry, split_frame
+    monkeypatch, pipe_client, pipe_read, frame_kind, empty_registry, split_frame
 ):
     monkeypatch.setattr(
         pipe, "_ASYNC_FFI", SimpleNamespace(ffi=pipe_client._ffi, lib=pipe_client._lib)
@@ -224,8 +281,7 @@ def test_orphaned_frames_free_native_memory(
         response_ptr = 100 if frame_kind == "success" else 0
         arena_or_err = 101 if frame_kind == "success" else (1 << 56) | 101
         frame = pipe._FRAME_STRUCT.pack(8, 1, response_ptr, arena_or_err)
-    reads = [frame[:-3], frame[-3:]] if split_frame else [frame]
-    monkeypatch.setattr(pipe.os, "read", Mock(side_effect=reads))
+    pipe_read.side_effect = [frame[:-3], frame[-3:]] if split_frame else [frame]
 
     assert pipe._on_async_pipe_readable()
     if split_frame:
@@ -250,6 +306,58 @@ def test_orphaned_frames_free_native_memory(
     pipe._c_parse_response.assert_not_called()
 
 
+_FFI_USERS_PROBE = """
+import json
+from unittest.mock import Mock
+
+import cffi
+
+opened = []
+_dlopen = cffi.FFI.dlopen
+
+
+def _recording_dlopen(self, name, *args, **kwargs):
+    opened.append(name)
+    return _dlopen(self, name, *args, **kwargs)
+
+
+cffi.FFI.dlopen = _recording_dlopen
+
+import glide
+from glide.glide_client import BaseClient
+from glide_shared._glide_ffi import LIB_FILE
+
+glide.get_min_compressed_size()
+users = {
+    "client": BaseClient(Mock(rdma=None))._ffi,
+    "script": glide.Script("return 1")._ffi,
+    "cursor": glide.ClusterScanCursor()._ffi,
+    "logger": glide.Logger._ffi,
+    "monitor": glide.MonitorClient()._ffi,
+}
+print(json.dumps({
+    "builds": opened.count(str(LIB_FILE.resolve())),
+    "ffi_ids": {name: id(ffi) for name, ffi in users.items()},
+}))
+"""
+
+
+def test_async_package_builds_one_ffi_instance():
+    # Every _GlideFFI() parses the whole cdef and opens the library once, so a
+    # fresh process counts the instances by counting opens of libglide_ffi.
+    probe = subprocess.run(
+        [sys.executable, "-c", _FFI_USERS_PROBE],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert probe.returncode == 0, probe.stderr
+    result = json.loads(probe.stdout.strip().splitlines()[-1])
+
+    assert result["builds"] == 1
+    assert len(set(result["ffi_ids"].values())) == 1, result["ffi_ids"]
+
+
 def test_client_registry_does_not_keep_clients_alive():
     client = pipe.BaseClient(Mock(rdma=None))
     pipe._client_registry[7] = client
@@ -260,6 +368,50 @@ def test_client_registry_does_not_keep_clients_alive():
 
     assert reference() is None
     assert 7 not in pipe._client_registry
+
+
+def test_fork_reset_keeps_clients_created_in_this_process(monkeypatch):
+    inherited = pipe.BaseClient(Mock(rdma=None))
+    inherited._create_pid = os.getpid() + 1
+    connecting = pipe.BaseClient(Mock(rdma=None))
+    connecting._create_pid = os.getpid()
+    # ClientPool builds adapters without __init__; the class default pid 0 drops them.
+    uninitialised = object.__new__(pipe.BaseClient)
+    registry = weakref.WeakValueDictionary(
+        {1: inherited, 2: connecting, 3: uninitialised}
+    )
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(pipe, "_client_registry", registry)
+    monkeypatch.setattr(pipe, "_async_pipe_read_fd", read_fd)
+    monkeypatch.setattr(pipe, "_async_pipe_write_fd", write_fd)
+    monkeypatch.setattr(pipe, "_async_pipe_init_pid", inherited._create_pid)
+    # The reset rebinds these; setattr restores them after the test.
+    for name in (
+        "_async_pipe_registered",
+        "_async_pipe_loop",
+        "_pipe_remainder",
+        "_trio_pipe_token",
+    ):
+        monkeypatch.setattr(pipe, name, getattr(pipe, name))
+
+    pipe._detect_fork_and_reset()
+
+    assert dict(registry) == {2: connecting}
+
+
+def test_failed_pipe_creation_unregisters_the_client(monkeypatch):
+    client = pipe.BaseClient(Mock(rdma=None))
+    client._pipe_client_id = 7
+    monkeypatch.setattr(pipe.os, "pipe", Mock(side_effect=OSError("no fds")))
+    monkeypatch.setattr(pipe, "_client_registry", {7: client})
+    monkeypatch.setattr(pipe, "_async_pipe_read_fd", -1)
+    monkeypatch.setattr(pipe, "_async_pipe_write_fd", -1)
+    monkeypatch.setattr(pipe, "_async_pipe_init_pid", 0)
+    monkeypatch.setattr(pipe, "_async_pipe_registered", False)
+
+    assert isinstance(client._setup_pipe(), OSError)
+
+    assert pipe._client_registry == {}
 
 
 def test_windows_reader_survives_unexpected_read_failure(monkeypatch, pipe_client):

@@ -158,6 +158,124 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_empty_command_is_rejected_and_later_replies_are_correct(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut empty = redis::Cmd::new();
+            let err = test_basics
+                .client
+                .send_command(&mut empty, None)
+                .await
+                .expect_err("empty command must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+
+            for atomic in [false, true] {
+                let mut pipeline = redis::Pipeline::new();
+                if atomic {
+                    pipeline.atomic();
+                }
+                pipeline.add_command(redis::cmd("PING"));
+                pipeline.add_command(redis::Cmd::new());
+                let result = if atomic {
+                    test_basics
+                        .client
+                        .send_transaction(&pipeline, None, None, true)
+                        .await
+                } else {
+                    test_basics
+                        .client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            true,
+                            None,
+                            redis::PipelineRetryStrategy::default(),
+                        )
+                        .await
+                };
+                let err = result.expect_err("batch with an empty command must fail");
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            }
+
+            let prefix = generate_random_string(6);
+            for i in 0..30 {
+                send_set_and_get(test_basics.client.clone(), format!("{prefix}{i}")).await;
+            }
+        });
+    }
+
+    /// `send_command` borrows the caller's `Cmd` instead of cloning it, and the
+    /// clone was what reset the watchdog fields the timeout diagnostics read. A
+    /// reused `Cmd` must still start every send as Queued with zero retries.
+    /// Both clients mark the caller's `Cmd` as Sent while sending (the cluster
+    /// client on its caller-task fast path, which a single-key command takes on
+    /// a healthy cluster), so for the SET only the retry count shows the reset.
+    /// A cluster command routed to a random node goes through the event loop,
+    /// which sends its own copy, so after the reply the caller's `Cmd` shows
+    /// exactly what `send_command` reset it to.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_reused_cmd_starts_each_send_with_reset_watchdog_fields(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut cmd = redis::cmd("SET");
+            cmd.arg(generate_random_string(6)).arg("value");
+            let mut ping = redis::cmd("PING");
+            for _ in 0..3 {
+                // Leftovers from an earlier send of the same `Cmd`.
+                cmd.watchdog_phase
+                    .store(redis::PHASE_SENT, Ordering::Release);
+                cmd.watchdog_retry_count.store(7, Ordering::Relaxed);
+                let reply = test_basics.client.send_command(&mut cmd, None).await;
+                assert_eq!(reply, Ok(Value::Okay));
+                assert_eq!(cmd.watchdog_retry_count.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    cmd.watchdog_phase.load(Ordering::Acquire),
+                    redis::PHASE_SENT
+                );
+                if use_cluster {
+                    ping.watchdog_phase
+                        .store(redis::PHASE_SENT, Ordering::Release);
+                    ping.watchdog_retry_count.store(7, Ordering::Relaxed);
+                    let random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+                    let reply = test_basics
+                        .client
+                        .send_command(&mut ping, Some(random))
+                        .await;
+                    assert!(reply.is_ok(), "{reply:?}");
+                    assert_eq!(ping.watchdog_retry_count.load(Ordering::Relaxed), 0);
+                    assert_eq!(
+                        ping.watchdog_phase.load(Ordering::Acquire),
+                        redis::PHASE_QUEUED
+                    );
+                }
+            }
+        });
+    }
+
     // TODO #7673: Add a test that a batch with a multi-node route returns an error.
     #[rstest]
     #[serial_test::serial]
@@ -503,8 +621,6 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    // TODO #7698: Add a test that a password updated during a reconnect is used by the next
-    // reconnect attempt, for standalone and cluster.
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_update_connection_password_timeout_is_a_timeout_error() {
@@ -2950,6 +3066,20 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A cluster pipeline sent on a connection that is still reconnecting returns `Ok` with
+    /// the connection errors inside the array, so a retry has to look at each entry. The
+    /// rejected reply is printed, so a retry that times out still shows what came back.
+    fn has_server_error(value: &Value) -> bool {
+        let Value::Array(values) = value else {
+            return false;
+        };
+        let rejected = values.iter().any(|v| matches!(v, Value::ServerError(_)));
+        if rejected {
+            println!("Retrying the pipeline after: {value:?}");
+        }
+        rejected
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -3000,6 +3130,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -3157,6 +3288,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -3308,6 +3440,230 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    fn route_to_key(key: &[u8]) -> SingleNodeRoutingInfo {
+        SingleNodeRoutingInfo::SpecificNode(Route::new(get_slot(key), SlotAddr::Master))
+    }
+
+    fn per_command_route_retry_strategy() -> PipelineRetryStrategy {
+        PipelineRetryStrategy {
+            retry_server_error: false,
+            retry_connection_error: false,
+        }
+    }
+
+    /// A non-atomic cluster batch sends a command added with its own route to that route's
+    /// node, and every other command where its keys send it, replying in order (#7697).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_pipeline_per_command_routes(#[values(true)] use_cluster: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            // "a" (slot 15495) and "b" (slot 3300) are on different primaries in the
+            // three-shard test cluster
+            let route_a = route_to_key(b"a");
+            let route_b = route_to_key(b"b");
+            let mut myid = cmd("CLUSTER");
+            myid.arg("MYID");
+            let id_a = client
+                .send_command(
+                    &mut myid.clone(),
+                    Some(RoutingInfo::SingleNode(route_a.clone())),
+                )
+                .await
+                .expect("CLUSTER MYID to a's node");
+            let id_b = client
+                .send_command(
+                    &mut myid.clone(),
+                    Some(RoutingInfo::SingleNode(route_b.clone())),
+                )
+                .await
+                .expect("CLUSTER MYID to b's node");
+            assert_ne!(id_a, id_b, "a and b should be on different primaries");
+
+            // The address of a's node, for a ByAddress route
+            let mut nodes = cmd("CLUSTER");
+            nodes.arg("NODES");
+            let nodes = client
+                .send_command(&mut nodes, Some(RoutingInfo::SingleNode(route_a.clone())))
+                .await
+                .expect("CLUSTER NODES");
+            let nodes = String::from_redis_value(&nodes).expect("CLUSTER NODES text");
+            let address = nodes
+                .lines()
+                .find(|line| line.contains("myself"))
+                .and_then(|line| line.split(' ').nth(1))
+                .and_then(|address| address.split('@').next())
+                .expect("address of a's node");
+            let (host, port) = address.rsplit_once(':').expect("host:port");
+            let by_address = SingleNodeRoutingInfo::ByAddress {
+                host: host.to_string(),
+                port: port.parse().expect("port"),
+            };
+
+            let key = generate_random_string(10);
+            let mut pipeline = Pipeline::new();
+            pipeline.add_command_with_route(myid.clone(), route_b);
+            pipeline.add_command(cmd("SET").arg(&key).arg("value").clone());
+            pipeline.add_command_with_route(myid.clone(), route_a);
+            pipeline.add_command(cmd("GET").arg(&key).clone());
+            pipeline.add_command_with_route(myid.clone(), by_address);
+            // A fan-out command and a randomly routed one next to the routed commands
+            pipeline.add_command(cmd("DBSIZE"));
+            pipeline.add_command_with_route(myid.clone(), SingleNodeRoutingInfo::Random);
+
+            let result = client
+                .send_pipeline(
+                    &pipeline,
+                    None,
+                    true,
+                    Some(PIPELINE_TEST_TIMEOUT_MS),
+                    per_command_route_retry_strategy(),
+                )
+                .await
+                .expect("pipeline with per-command routes");
+
+            let Value::Array(values) = result else {
+                panic!("Pipeline result: {result:?}");
+            };
+            assert_eq!(
+                values[..5],
+                [
+                    id_b,
+                    Value::Okay,
+                    id_a.clone(),
+                    Value::BulkString(b"value".to_vec().into()),
+                    id_a,
+                ],
+                "Pipeline result: {values:?}"
+            );
+            assert!(
+                matches!(values[5], Value::Int(n) if n >= 1),
+                "DBSIZE: {:?}",
+                values[5]
+            );
+            assert!(
+                matches!(values[6], Value::BulkString(_)),
+                "Random-routed CLUSTER MYID: {:?}",
+                values[6]
+            );
+            assert_eq!(values.len(), 7);
+        });
+    }
+
+    /// A standalone client ignores per-command routes in a non-atomic batch, as it ignores a
+    /// batch-level route, and rejects them in an atomic batch (#7697).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_pipeline_per_command_routes_standalone(#[values(false)] use_cluster: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            let mut pipeline = Pipeline::new();
+            pipeline.add_command_with_route(cmd("PING"), route_to_key(b"a"));
+            pipeline.add_command(cmd("PING"));
+
+            let result = client
+                .send_pipeline(
+                    &pipeline,
+                    None,
+                    true,
+                    Some(PIPELINE_TEST_TIMEOUT_MS),
+                    per_command_route_retry_strategy(),
+                )
+                .await
+                .expect("standalone pipeline with a per-command route");
+            assert_eq!(
+                result,
+                Value::Array(vec![
+                    Value::SimpleString("PONG".to_string()),
+                    Value::SimpleString("PONG".to_string()),
+                ]),
+                "Pipeline result: {result:?}"
+            );
+
+            let mut atomic = pipeline.clone();
+            atomic.atomic();
+            let err = client
+                .send_transaction(&atomic, None, Some(PIPELINE_TEST_TIMEOUT_MS), true)
+                .await
+                .expect_err("atomic standalone batch with a per-command route");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        });
+    }
+
+    /// Per-command routes are rejected in an atomic batch and next to a batch-level route
+    /// (#7697).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_pipeline_per_command_route_errors(#[values(true)] use_cluster: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            let mut myid = cmd("CLUSTER");
+            myid.arg("MYID");
+            let mut pipeline = Pipeline::new();
+            pipeline.add_command_with_route(myid, route_to_key(b"a"));
+
+            let mut atomic = pipeline.clone();
+            atomic.atomic();
+            let err = client
+                .send_transaction(&atomic, None, Some(PIPELINE_TEST_TIMEOUT_MS), true)
+                .await
+                .expect_err("atomic batch with a per-command route");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            assert!(
+                err.to_string()
+                    .contains("per-command routes are not supported in atomic batches"),
+                "{err}"
+            );
+
+            let err = client
+                .send_pipeline(
+                    &pipeline,
+                    Some(RoutingInfo::SingleNode(route_to_key(b"b"))),
+                    true,
+                    Some(PIPELINE_TEST_TIMEOUT_MS),
+                    per_command_route_retry_strategy(),
+                )
+                .await
+                .expect_err("batch-level route with a per-command route");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            assert!(
+                err.to_string()
+                    .contains("a batch can't have both a batch-level route and per-command routes"),
+                "{err}"
+            );
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -3447,6 +3803,45 @@ pub(crate) mod shared_client_tests {
 
             // Confirm 1 connection & client remain
             assert_eq!(Telemetry::total_connections(), 1);
+            assert_eq!(Telemetry::total_clients(), 1);
+        });
+    }
+
+    /// The standalone client is cloned out of the client wrapper on every command.
+    /// The "client dropped" telemetry decrement must fire once per client, not once
+    /// per per-command clone (it used to drive `total_clients` to 0 after the first
+    /// command).
+    #[test]
+    #[serial_test::serial]
+    fn test_client_telemetry_standalone_survives_commands() {
+        Telemetry::reset();
+        block_on_all(async move {
+            let server_config = TestConfiguration {
+                use_tls: false,
+                ..Default::default()
+            };
+            let test_basics = utilities::setup_test_basics_internal(&server_config).await;
+            let server = BackingServer::Standalone(test_basics.server);
+            // The `Client` wrapper is what clones the standalone client per command.
+            let mut client = create_client(&server, server_config).await;
+            assert_eq!(Telemetry::total_clients(), 2);
+            for i in 0..50 {
+                client
+                    .send_command(redis::cmd("SET").arg(format!("k{i}")).arg("v"), None)
+                    .await
+                    .expect("SET");
+                client
+                    .send_command(redis::cmd("GET").arg(format!("k{i}")), None)
+                    .await
+                    .expect("GET");
+            }
+            assert_eq!(
+                Telemetry::total_clients(),
+                2,
+                "per-command clones must not decrement total_clients"
+            );
+            assert_eq!(Telemetry::total_connections(), 2);
+            drop(client);
             assert_eq!(Telemetry::total_clients(), 1);
         });
     }
@@ -5248,7 +5643,7 @@ pub(crate) mod shared_client_tests {
             redis: RedisConnectionInfo::default(),
         })
         .unwrap();
-        let mut setup_conn = retry(|| async {
+        let setup_conn = retry(|| async {
             setup_client
                 .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                 .await
@@ -5444,6 +5839,63 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// Updating the password via `update_connection_password` while a connection
+    /// is dropped must allow the reconnect loop to recover with the new password (#7698).
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_update_connection_password_during_reconnect_loop() {
+        block_on_all(async {
+            let (_server, mut admin_conn, proto_request) =
+                setup_password_local_server("old-password").await;
+            let mut client = Client::new(proto_request.into(), None)
+                .await
+                .expect("Client::new with initial password should succeed");
+
+            set_requirepass(&mut admin_conn, "new-password").await;
+
+            // Drop the client's connection, keeping admin_conn, so the client enters the reconnect loop
+            admin_conn
+                .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
+                .await
+                .expect("CLIENT KILL should succeed");
+
+            // Wait until the server has rejected a reconnect attempt with the old password
+            retry_until_timeout(
+                || async {
+                    let log: Vec<Value> = redis::from_owned_redis_value(
+                        admin_conn
+                            .send_packed_command(redis::cmd("ACL").arg("LOG"))
+                            .await
+                            .expect("ACL LOG should succeed"),
+                    )
+                    .expect("ACL LOG should return an array");
+                    (!log.is_empty()).then_some(())
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("update_connection_password should succeed");
+
+            retry_until_timeout(
+                || async {
+                    client
+                        .clone()
+                        .send_command(&mut redis::cmd("PING"), None)
+                        .await
+                        .ok()
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
     /// A raw `AUTH <user> <password>` sent through the Client changes what a
     /// reconnect authenticates with, so it must change what a new scope
     /// authenticates with, for the username as well as the password.
@@ -5455,7 +5907,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5519,7 +5971,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5592,7 +6044,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5979,7 +6431,7 @@ pub(crate) mod shared_client_tests {
                 redis: RedisConnectionInfo::default(),
             })
             .unwrap();
-            let mut admin_conn = retry(|| async {
+            let admin_conn = retry(|| async {
                 admin_client
                     .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                     .await
@@ -6356,7 +6808,7 @@ pub(crate) mod shared_client_tests {
                 redis: RedisConnectionInfo::default(),
             })
             .unwrap();
-            let mut admin_conn = retry(|| async {
+            let admin_conn = retry(|| async {
                 admin_client
                     .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                     .await
@@ -6443,7 +6895,7 @@ pub(crate) mod shared_client_tests {
                     redis: RedisConnectionInfo::default(),
                 })
                 .unwrap();
-                let mut conn = retry(|| async {
+                let conn = retry(|| async {
                     admin
                         .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                         .await
@@ -7144,6 +7596,37 @@ pub(crate) mod shared_client_tests {
                 pool_arc.lock().drain_discarded_ids(),
                 vec![client_id],
                 "a batch WATCH that may be on a replica must be discarded"
+            );
+
+            // Same for a WATCH with its own route in a batch without a batch-level route.
+            // A-B: re-idled when `send_pipeline` didn't pass the command's route to the
+            // WATCH tracking, which then classified the WATCH from its key as a primary.
+            let client = Client::new(connection_request.clone().into(), None)
+                .await
+                .expect("cluster client creation");
+            let client_id = add_and_acquire(&pool_arc, client);
+            let mut routed_watch_batch = redis::pipe();
+            routed_watch_batch.add_command_with_route(
+                redis::cmd("WATCH").arg("by-address").to_owned(),
+                SingleNodeRoutingInfo::ByAddress {
+                    host: host.clone(),
+                    port,
+                },
+            );
+            let _ = borrowed(&pool_arc, client_id)
+                .send_pipeline(
+                    &routed_watch_batch,
+                    None,
+                    false,
+                    None,
+                    redis::PipelineRetryStrategy::default(),
+                )
+                .await;
+            release_client_async(pool_arc.clone(), client_id).await;
+            assert_eq!(
+                pool_arc.lock().drain_discarded_ids(),
+                vec![client_id],
+                "a batch WATCH routed by its own route that may be on a replica must be discarded"
             );
 
             // A `Random`-routed batch goes to any node, replicas included (only a

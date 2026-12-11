@@ -7,7 +7,6 @@ import {
     FtSearchWithScoresReturnType,
     GlideClusterClient,
     GlideFt,
-    TextField,
     VectorField,
 } from "../build-ts";
 
@@ -427,7 +426,7 @@ describe("GlideFt query option argv serialization", () => {
             ]);
         });
 
-        it("emits the VSIM arm's KNN block only when k/efRuntime/shardKRatio are set", async () => {
+        it("emits the VSIM arm's KNN block only when k/efRuntime are set", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
                 client,
@@ -452,7 +451,7 @@ describe("GlideFt query option argv serialization", () => {
             expect(args.slice(i, i + 4)).toEqual(["KNN", "2", "K", "5"]);
         });
 
-        it("emits K, EF_RUNTIME, SHARD_K_RATIO inside a 6-token KNN block", async () => {
+        it("emits K and EF_RUNTIME inside a 4-token KNN block", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
                 client,
@@ -463,20 +462,17 @@ describe("GlideFt query option argv serialization", () => {
                     vector: "$v",
                     k: 5,
                     efRuntime: 100,
-                    shardKRatio: 0.5,
                 },
             );
             const args = customCommand.mock.calls[0][0] as string[];
             const i = args.indexOf("KNN");
-            expect(args.slice(i, i + 8)).toEqual([
+            expect(args.slice(i, i + 6)).toEqual([
                 "KNN",
-                "6",
+                "4",
                 "K",
                 "5",
                 "EF_RUNTIME",
                 "100",
-                "SHARD_K_RATIO",
-                "0.5",
             ]);
         });
 
@@ -502,7 +498,7 @@ describe("GlideFt query option argv serialization", () => {
             ]);
         });
 
-        it("emits a bare FILTER (uncounted extension) when no policy/batchSize is set", async () => {
+        it("emits a bare FILTER (uncounted extension) when no policy is set", async () => {
             const { client, customCommand } = mockClient();
             await GlideFt.hybrid(
                 client,
@@ -542,35 +538,6 @@ describe("GlideFt query option argv serialization", () => {
             ]);
         });
 
-        it("emits BATCH_SIZE after POLICY BATCHES in the counted FILTER form", async () => {
-            const { client, customCommand } = mockClient();
-            await GlideFt.hybrid(
-                client,
-                "idx",
-                { query: "hello" },
-                {
-                    field: "vec",
-                    vector: "$v",
-                    filter: {
-                        expression: "@title:hello",
-                        policy: "BATCHES",
-                        batchSize: 10,
-                    },
-                },
-            );
-            const args = customCommand.mock.calls[0][0] as string[];
-            const i = args.indexOf("FILTER");
-            expect(args.slice(i, i + 7)).toEqual([
-                "FILTER",
-                "5",
-                "@title:hello",
-                "POLICY",
-                "BATCHES",
-                "BATCH_SIZE",
-                "10",
-            ]);
-        });
-
         it("throws if efRuntime is set together with filter.policy ADHOC", async () => {
             const { client } = mockClient();
             await expect(
@@ -603,42 +570,6 @@ describe("GlideFt query option argv serialization", () => {
             );
             const args = customCommand.mock.calls[0][0] as string[];
             expect(args).toContain("EF_RUNTIME");
-        });
-
-        it("throws if batchSize is set without policy BATCHES", async () => {
-            const { client } = mockClient();
-            await expect(
-                GlideFt.hybrid(
-                    client,
-                    "idx",
-                    { query: "hello" },
-                    {
-                        field: "vec",
-                        vector: "$v",
-                        filter: { expression: "@title:hello", batchSize: 10 },
-                    },
-                ),
-            ).rejects.toThrow(/batchSize/);
-        });
-
-        it("throws if batchSize is set with policy ADHOC (not BATCHES)", async () => {
-            const { client } = mockClient();
-            await expect(
-                GlideFt.hybrid(
-                    client,
-                    "idx",
-                    { query: "hello" },
-                    {
-                        field: "vec",
-                        vector: "$v",
-                        filter: {
-                            expression: "@title:hello",
-                            policy: "ADHOC",
-                            batchSize: 10,
-                        },
-                    },
-                ),
-            ).rejects.toThrow(/batchSize/);
         });
 
         it("throws if combine RRF constant is negative", async () => {
@@ -1012,33 +943,6 @@ describe("GlideFt query option argv serialization", () => {
     });
 
     describe("FT.CREATE", () => {
-        it("emits SORTABLE then UNF directly after it", async () => {
-            const { client, customCommand } = mockClient();
-            const field: TextField = {
-                type: "TEXT",
-                name: "title",
-                sortable: true,
-                unf: true,
-            };
-            await GlideFt.create(client, "idx", [field]);
-            const args = customCommand.mock.calls[0][0] as string[];
-            const i = args.indexOf("SORTABLE");
-            expect(i).toBeGreaterThanOrEqual(0);
-            expect(args[i + 1]).toBe("UNF");
-        });
-
-        it("throws if unf is set without sortable", async () => {
-            const { client } = mockClient();
-            const field: TextField = {
-                type: "TEXT",
-                name: "title",
-                unf: true,
-            };
-            await expect(
-                GlideFt.create(client, "idx", [field]),
-            ).rejects.toThrow(/unf requires sortable/);
-        });
-
         it.each(["FLOAT16", "BFLOAT16"] as const)(
             "accepts %s vector type",
             async (vectorType) => {
@@ -1060,13 +964,12 @@ describe("GlideFt query option argv serialization", () => {
             },
         );
 
-        it("emits FILTER, SCORE_FIELD and NOHL", async () => {
+        it("emits FILTER and SCORE_FIELD", async () => {
             const { client, customCommand } = mockClient();
             const options: FtCreateOptions = {
                 dataType: "HASH",
                 filter: "@price > 0",
                 scoreField: "boost",
-                noHighlight: true,
             };
             await GlideFt.create(client, "idx", [], options);
             const args = customCommand.mock.calls[0][0] as string[];
@@ -1076,7 +979,6 @@ describe("GlideFt query option argv serialization", () => {
                     "@price > 0",
                     "SCORE_FIELD",
                     "boost",
-                    "NOHL",
                 ]),
             );
         });

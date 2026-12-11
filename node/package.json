@@ -32,7 +32,7 @@
     "license": "Apache-2.0",
     "dependencies": {
         "long": "5",
-        "protobufjs": "^7.6.3"
+        "protobufjs": "^7.6.6"
     },
     "keywords": [
         "valkey",
@@ -120,7 +120,8 @@
         "replace": {
             "minimatch": "3.1.5"
         },
-        "markdown-it@<14.2.0": "^14.2.0",
+        "glob": "^14.0.6",
+        "markdown-it@<14.3.3": "^14.3.3",
         "@babel/core@<7.29.6": "^7.29.6",
         "js-yaml@<4.2.0": "^4.2.0"
     },
