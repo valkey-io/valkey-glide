@@ -14300,7 +14300,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param key the key of the sorted set
      * @param params the search parameters
      * @return a list of members within the specified area
-     * @throws JedisDataException if the parameters set a COUNT of zero or less
+     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
+     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
      * @see <a href="https://valkey.io/commands/geosearch/">valkey.io</a> for details.
      */
     public List<GeoRadiusResponse> geosearch(String key, AbstractGeoSearchParam<?> params) {
@@ -14350,7 +14351,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param key the key of the sorted set
      * @param params the search parameters
      * @return a list of members within the specified area
-     * @throws JedisDataException if the parameters set a COUNT of zero or less
+     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
+     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
      * @see <a href="https://valkey.io/commands/geosearch/">valkey.io</a> for details.
      */
     public List<GeoRadiusResponse> geosearch(final byte[] key, AbstractGeoSearchParam<?> params) {
@@ -14653,7 +14655,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less
+     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
+     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStore(String dest, String src, AbstractGeoSearchParam<?> params) {
@@ -14671,7 +14674,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less
+     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
+     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStore(
@@ -14690,7 +14694,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less
+     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
+     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStoreStoreDist(String dest, String src, AbstractGeoSearchParam<?> params) {
@@ -14708,7 +14713,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less
+     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
+     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStoreStoreDist(
@@ -14719,7 +14725,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
     /**
      * Runs GEOSEARCHSTORE for the given search parameters. GEOSEARCHSTORE rejects WITHCOORD, WITHDIST
-     * and WITHHASH, so only the origin, the shape, the sort order, the count and STOREDIST are sent.
+     * and WITHHASH, so only the origin, the shape, the sort order, the count, ANY and STOREDIST are
+     * sent.
      *
      * @param dest the destination key to store the result
      * @param src the source key of the sorted set
@@ -14742,6 +14749,10 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         return glideClient.geosearchstore(dest, src, origin, shape, storeOptions, resultOptions).get();
     }
 
+    /**
+     * Binary counterpart of {@link #runGeosearchStore(String, String, AbstractGeoSearchParam,
+     * boolean)}.
+     */
     private long runGeosearchStoreBinary(
             final byte[] dest, final byte[] src, AbstractGeoSearchParam<?> params, boolean storeDist)
             throws InterruptedException, ExecutionException {
