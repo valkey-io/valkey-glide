@@ -28,6 +28,8 @@ mod error;
 #[cfg(feature = "libfabric")]
 mod fabric;
 #[cfg(feature = "libfabric")]
+mod info;
+#[cfg(feature = "libfabric")]
 mod libfabric_dl;
 #[cfg(feature = "libfabric")]
 mod memory;

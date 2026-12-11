@@ -11,20 +11,20 @@ use tokio::sync::watch;
 use glide_libfabric_sys::bindgen::{
     FI_CONTEXT2, FI_HMEM, FI_MR_ALLOCATED, FI_MR_HMEM, FI_MR_LOCAL, FI_MR_PROV_KEY,
     FI_MR_VIRT_ADDR, FI_MSG, FI_READ, FI_RECV, FI_REMOTE_READ, FI_REMOTE_WRITE, FI_RMA, FI_SOURCE,
-    FI_TRANSMIT, FI_WRITE, fi_addr_t, fi_allocinfo, fi_av_attr, fi_av_insert, fi_av_open,
-    fi_av_remove, fi_av_type_FI_AV_MAP, fi_close, fi_cq_attr, fi_cq_format_FI_CQ_FORMAT_CONTEXT,
-    fi_cq_open, fi_domain, fi_domain_attr, fi_dupinfo, fi_enable, fi_endpoint, fi_ep_bind,
-    fi_ep_type_FI_EP_RDM, fi_fabric, fi_freeinfo, fi_getinfo, fi_getname,
-    fi_hmem_iface_FI_HMEM_CUDA, fi_info, fi_mr_attr, fi_mr_key, fi_mr_reg, fi_mr_regattr,
-    fi_strerror, fi_threading, fi_threading_FI_THREAD_COMPLETION, fi_threading_FI_THREAD_DOMAIN,
-    fi_threading_FI_THREAD_ENDPOINT, fi_threading_FI_THREAD_FID, fi_threading_FI_THREAD_SAFE,
-    fi_threading_FI_THREAD_UNSPEC, fi_wait_obj_FI_WAIT_UNSPEC, fid_av, fid_cq, fid_domain, fid_ep,
-    fid_fabric, fid_mr,
+    FI_TRANSMIT, FI_WRITE, fi_addr_t, fi_av_attr, fi_av_insert, fi_av_open, fi_av_remove,
+    fi_av_type_FI_AV_MAP, fi_close, fi_cq_attr, fi_cq_format_FI_CQ_FORMAT_CONTEXT, fi_cq_open,
+    fi_domain, fi_enable, fi_endpoint, fi_ep_bind, fi_ep_type_FI_EP_RDM, fi_fabric, fi_getinfo,
+    fi_getname, fi_hmem_iface_FI_HMEM_CUDA, fi_info, fi_mr_attr, fi_mr_key, fi_mr_reg,
+    fi_mr_regattr, fi_strerror, fi_threading, fi_threading_FI_THREAD_COMPLETION,
+    fi_threading_FI_THREAD_DOMAIN, fi_threading_FI_THREAD_ENDPOINT, fi_threading_FI_THREAD_FID,
+    fi_threading_FI_THREAD_SAFE, fi_threading_FI_THREAD_UNSPEC, fi_wait_obj_FI_WAIT_UNSPEC, fid_av,
+    fid_cq, fid_domain, fid_ep, fid_fabric, fid_mr,
 };
 
 use crate::config::{FabricConfig, Provider};
 use crate::error::RdmaError;
 use crate::fabric::RdmaFabric;
+use crate::info::InfoList;
 use crate::libfabric_dl::header_api_version;
 use crate::memory::DeviceRuntime;
 #[cfg(test)]
@@ -59,9 +59,18 @@ fn validate(config: &FabricConfig) -> Result<(), RdmaError> {
     Ok(())
 }
 
+fn hint_name_allocation_failed(error: &RdmaError) -> bool {
+    matches!(
+        error,
+        RdmaError::Fabric {
+            operation: "strdup",
+            ..
+        }
+    )
+}
+
 /// Build the configured provider's hints and run `fi_getinfo`.
-/// The caller selects an entry and frees the list with `fi_freeinfo`.
-pub(crate) fn query_info(config: &FabricConfig) -> Result<*mut fi_info, RdmaError> {
+pub(crate) fn query_info(config: &FabricConfig) -> Result<InfoList, RdmaError> {
     // A provider driven by a poller thread needs a domain that tolerates
     // concurrent use; see the SAFETY note on `LibfabricEndpoint`. efa-direct is
     // left unconstrained: it is never polled, so it never needs this.
@@ -70,20 +79,15 @@ pub(crate) fn query_info(config: &FabricConfig) -> Result<*mut fi_info, RdmaErro
         .needs_manual_progress()
         .then_some(fi_threading_FI_THREAD_SAFE);
     let error = match query_info_requiring(config, required) {
-        Ok(info) => return Ok(info),
-        Err(error) => error,
+        Err(error) if config.device_memory() && !hint_name_allocation_failed(&error) => error,
+        result => return result,
     };
 
     // As with threading, libfabric leaves out a provider that cannot offer FI_HMEM,
     // so ask again without device memory and, if that finds it, say that is why.
-    if !config.device_memory() {
+    if query_info_requiring(&config.without_device_memory(), required).is_err() {
         return Err(error);
     }
-    let Ok(offered) = query_info_requiring(&config.without_device_memory(), required) else {
-        return Err(error);
-    };
-    // SAFETY: an owned list from fi_getinfo, freed here unread.
-    unsafe { fi_freeinfo(offered) };
     Err(RdmaError::Configuration(format!(
         "the {} provider does not offer FI_HMEM on this host, so it cannot register \
          device memory. It needs a libfabric built with the device's runtime, such as \
@@ -97,10 +101,10 @@ pub(crate) fn query_info(config: &FabricConfig) -> Result<*mut fi_info, RdmaErro
 pub(crate) fn query_info_requiring(
     config: &FabricConfig,
     required: Option<fi_threading>,
-) -> Result<*mut fi_info, RdmaError> {
+) -> Result<InfoList, RdmaError> {
     let error = match query_info_with(config, required) {
-        Ok(info) => return Ok(info),
-        Err(error) => error,
+        Err(error) if !hint_name_allocation_failed(&error) => error,
+        result => return result,
     };
 
     // libfabric honours a threading request by leaving out every provider that
@@ -113,10 +117,10 @@ pub(crate) fn query_info_requiring(
     let Ok(offered) = query_info_with(config, None) else {
         return Err(error);
     };
-    // SAFETY: an owned list from fi_getinfo, read once and freed here.
-    let model = unsafe { domain_attr(offered) }
+    let model = offered
+        .head()
+        .domain_attr()
         .map_or(fi_threading_FI_THREAD_UNSPEC, |attr| attr.threading);
-    unsafe { fi_freeinfo(offered) };
     Err(RdmaError::Configuration(format!(
         "the {} provider offers the {} threading model, but this client polls it for \
          progress and that needs {}",
@@ -124,22 +128,6 @@ pub(crate) fn query_info_requiring(
         threading_name(model),
         threading_name(required),
     )))
-}
-
-/// The domain attributes of one `fi_info` entry or `None` if the entry or its
-/// attributes are null.
-///
-/// libfabric fills in `domain_attr` on every entry it returns. This checks anyway,
-/// so that a provider that breaks that rule gets skipped instead of crashing the
-/// client.
-///
-/// # Safety
-/// `info` must be null or point to an `fi_info` that stays allocated for as long as
-/// the returned reference is used.
-unsafe fn domain_attr<'a>(info: *const fi_info) -> Option<&'a fi_domain_attr> {
-    // SAFETY: the caller guarantees `info` is null or live, and libfabric keeps a
-    // non-null `domain_attr` allocated for as long as its `fi_info`.
-    unsafe { info.as_ref()?.domain_attr.as_ref() }
 }
 
 /// libfabric's name for a threading model, for a message a reader can act on.
@@ -167,7 +155,7 @@ fn threading_name(model: fi_threading) -> &'static str {
 fn query_info_with(
     config: &FabricConfig,
     threading: Option<fi_threading>,
-) -> Result<*mut fi_info, RdmaError> {
+) -> Result<InfoList, RdmaError> {
     validate(config)?;
 
     let provider = CString::new(config.provider().as_str())
@@ -187,30 +175,11 @@ fn query_info_with(
     };
 
     let mut info: *mut fi_info = ptr::null_mut();
-    // SAFETY: `hints` is allocated by libfabric and freed below on every path. The
-    // CString pointers written into it are detached before that free, so libfabric
-    // never frees Rust-owned memory.
-    unsafe {
-        let hints = fi_allocinfo();
-        if hints.is_null() {
-            return Err(RdmaError::Fabric {
-                operation: "fi_allocinfo",
-                message: "returned null".into(),
-                errno: None,
-            });
-        }
-        // libfabric allocates all three, but a null one would be written through below.
-        if (*hints).ep_attr.is_null()
-            || (*hints).domain_attr.is_null()
-            || (*hints).fabric_attr.is_null()
-        {
-            fi_freeinfo(hints);
-            return Err(RdmaError::Fabric {
-                operation: "fi_allocinfo",
-                message: "returned an entry without its attributes".into(),
-                errno: None,
-            });
-        }
+    let mut hints_list = InfoList::hints()?;
+    // SAFETY: the hints and their attributes are exclusively owned by hints_list.
+    // fi_freeinfo releases any names copied into the hints with strdup.
+    let code = unsafe {
+        let hints = hints_list.head_mut();
         let mut caps =
             u64::from(FI_MSG | FI_RMA | FI_READ | FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE);
         // Leaving mr_mode 0 makes efa hand back a variant whose RMA still needs
@@ -223,97 +192,50 @@ fn query_info_with(
             caps |= FI_HMEM;
             mr_mode |= FI_MR_HMEM;
         }
-        (*hints).caps = caps;
-        (*(*hints).ep_attr).type_ = fi_ep_type_FI_EP_RDM;
-        (*(*hints).domain_attr).mr_mode = mr_mode as i32;
+        hints.caps = caps;
+        (*hints.ep_attr).type_ = fi_ep_type_FI_EP_RDM;
+        (*hints.domain_attr).mr_mode = mr_mode as i32;
         // addr_format stays unspecified so each provider picks its native format;
         // addresses are exchanged opaquely.
-        (*(*hints).fabric_attr).prov_name = provider.as_ptr().cast_mut();
+        let fabric = &mut *hints.fabric_attr;
+        fabric.prov_name = libc::strdup(provider.as_ptr());
         if let Some(name) = &fabric_name {
-            (*(*hints).fabric_attr).name = name.as_ptr().cast_mut();
+            fabric.name = libc::strdup(name.as_ptr());
+        }
+        if fabric.prov_name.is_null() || (fabric_name.is_some() && fabric.name.is_null()) {
+            return Err(RdmaError::Fabric {
+                operation: "strdup",
+                message: "could not allocate a fabric hint name".into(),
+                errno: None,
+            });
         }
         if config.provider().requires_context2() {
-            (*hints).mode |= FI_CONTEXT2;
+            hints.mode |= FI_CONTEXT2;
         }
         if let Some(threading) = threading {
-            (*(*hints).domain_attr).threading = threading;
+            (*hints.domain_attr).threading = threading;
         }
 
         let (node_pointer, flags) = match &node {
             Some(node) => (node.as_ptr(), FI_SOURCE),
             None => (ptr::null(), 0),
         };
-        let code = fi_getinfo(
+        fi_getinfo(
             header_api_version(),
             node_pointer,
             ptr::null(),
             flags,
             hints,
             &mut info,
-        );
-        // Detach these so fi_freeinfo does not free the Rust-owned CStrings.
-        (*(*hints).fabric_attr).prov_name = ptr::null_mut();
-        (*(*hints).fabric_attr).name = ptr::null_mut();
-        fi_freeinfo(hints);
-        check(code, "fi_getinfo")?;
-    }
-    if info.is_null() {
-        return Err(RdmaError::Fabric {
-            operation: "fi_getinfo",
-            message: "no provider matched".into(),
-            errno: None,
-        });
-    }
-    Ok(info)
-}
-
-/// The distinct fabric domain names in `list` in the order libfabric returned them.
-///
-/// Borrows the list rather than querying so a caller already holding one can name what
-/// the host has without a second `fi_getinfo`.
-pub(crate) fn domain_names(list: *mut fi_info) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    // SAFETY: a valid fi_info list from fi_getinfo, only read.
-    for name in unsafe { entries(list) }.filter_map(|info| unsafe { domain_name(info) }) {
-        if !names.iter().any(|existing| existing == name) {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
-/// The first entry in `list` whose fabric domain is named `want`, or null.
-fn select_domain(list: *mut fi_info, want: &str) -> *mut fi_info {
-    // SAFETY: a valid fi_info list from fi_getinfo, only read.
-    unsafe { entries(list) }
-        .find(|info| unsafe { domain_name(info) } == Some(want))
-        .map_or(ptr::null_mut(), |info| ptr::from_ref(info).cast_mut())
-}
-
-/// Each entry of an `fi_info` list, in order.
-///
-/// # Safety
-/// `list` must be null or the head of an `fi_info` list that stays allocated for as
-/// long as the entries are used.
-unsafe fn entries<'a>(list: *const fi_info) -> impl Iterator<Item = &'a fi_info> {
-    // SAFETY: the caller guarantees every entry reached through `next` is live.
-    std::iter::successors(unsafe { list.as_ref() }, |info| unsafe {
-        info.next.as_ref()
+        )
+    };
+    check(code, "fi_getinfo")?;
+    // SAFETY: on success fi_getinfo hands back an owned list, or null.
+    unsafe { InfoList::from_raw(info) }.ok_or_else(|| RdmaError::Fabric {
+        operation: "fi_getinfo",
+        message: "no provider matched".into(),
+        errno: None,
     })
-}
-
-/// The fabric domain name of one entry, or `None` if it has no readable name.
-///
-/// # Safety
-/// As for [`domain_attr`].
-unsafe fn domain_name(info: &fi_info) -> Option<&str> {
-    // SAFETY: the caller guarantees `info` is live.
-    let name = unsafe { domain_attr(info) }?.name;
-    if name.is_null() {
-        return None;
-    }
-    // SAFETY: libfabric names are NUL-terminated and live as long as their entry.
-    unsafe { CStr::from_ptr(name) }.to_str().ok()
 }
 
 /// The object a successful `fi_*_open` call wrote out, or an error if it wrote null.
@@ -577,7 +499,8 @@ pub(crate) struct LibfabricEndpoint {
     address_vector: *mut fid_av,
     domain: *mut fid_domain,
     fabric: *mut fid_fabric,
-    info: *mut fi_info,
+    /// Dropped after `Drop::drop` closes the handles opened from this entry.
+    info: InfoList,
     /// `FI_MR_VIRT_ADDR`, as efa does: an RMA initiator targets virtual addresses
     /// rather than offsets into the region.
     uses_virtual_addressing: bool,
@@ -596,76 +519,55 @@ impl LibfabricEndpoint {
     /// Bring up a local endpoint: select a domain, then fabric -> domain -> address
     /// vector -> completion queue -> endpoint -> bind -> enable.
     pub(crate) fn open(config: &FabricConfig) -> Result<Self, RdmaError> {
+        let list = query_info(config)?;
+        let head = list.head();
+        let chosen = match config.interface() {
+            None => head,
+            Some(name) => head.select_domain(name).ok_or_else(|| {
+                RdmaError::Configuration(format!(
+                    "no fabric domain named {name:?}; this host has {:?}",
+                    head.domain_names()
+                ))
+            })?,
+        };
+        let info = chosen.duplicate()?;
+        drop(list);
+
+        let mr_mode = info
+            .head()
+            .domain_attr()
+            .ok_or_else(|| RdmaError::Fabric {
+                operation: "fi_dupinfo",
+                message: "returned an entry without domain attributes".into(),
+                errno: None,
+            })?
+            .mr_mode as u32;
         let mut endpoint = LibfabricEndpoint {
             endpoint: ptr::null_mut(),
             completion_queue: ptr::null_mut(),
             address_vector: ptr::null_mut(),
             domain: ptr::null_mut(),
             fabric: ptr::null_mut(),
-            info: ptr::null_mut(),
-            uses_virtual_addressing: false,
-            remote_keys: RKeySource::ProviderSelected,
-        };
-
-        let list = query_info(config)?;
-        // SAFETY: `list` is a valid fi_info list, freed on every path below. Each
-        // `check`ed call either fills its out-parameter or leaves it null, and Drop
-        // closes whatever was opened.
-        unsafe {
-            let wanted = config.interface();
-            let chosen = match wanted {
-                Some(name) => select_domain(list, name),
-                None => list,
-            };
-            if chosen.is_null() {
-                let discovered = domain_names(list);
-                fi_freeinfo(list);
-                return Err(RdmaError::Configuration(format!(
-                    "no fabric domain named {:?}; this host has {:?}",
-                    wanted.unwrap_or_default(),
-                    discovered
-                )));
-            }
-            // Copy the chosen domain out standalone, so nothing downstream selects again.
-            endpoint.info = fi_dupinfo(chosen);
-            fi_freeinfo(list);
-            if endpoint.info.is_null() {
-                return Err(RdmaError::Fabric {
-                    operation: "fi_dupinfo",
-                    message: "returned null".into(),
-                    errno: None,
-                });
-            }
-
-            let mr_mode = domain_attr(endpoint.info)
-                .ok_or_else(|| RdmaError::Fabric {
-                    operation: "fi_dupinfo",
-                    message: "returned an entry without domain attributes".into(),
-                    errno: None,
-                })?
-                .mr_mode as u32;
-            endpoint.uses_virtual_addressing = mr_mode & FI_MR_VIRT_ADDR != 0;
-            endpoint.remote_keys = if mr_mode & FI_MR_PROV_KEY != 0 {
+            info,
+            uses_virtual_addressing: mr_mode & FI_MR_VIRT_ADDR != 0,
+            remote_keys: if mr_mode & FI_MR_PROV_KEY != 0 {
                 RKeySource::ProviderSelected
             } else {
                 RKeySource::ApplicationSelected { next_remote_key: 1 }
-            };
+            },
+        };
 
+        // SAFETY: `info` stays allocated for as long as `endpoint`. Each `check`ed
+        // call either fills its out-parameter or leaves it null, and Drop closes
+        // whatever was opened.
+        unsafe {
+            let info = endpoint.info.head_mut();
             check(
-                fi_fabric(
-                    (*endpoint.info).fabric_attr,
-                    &mut endpoint.fabric,
-                    ptr::null_mut(),
-                ),
+                fi_fabric(info.fabric_attr, &mut endpoint.fabric, ptr::null_mut()),
                 "fi_fabric",
             )?;
             check(
-                fi_domain(
-                    endpoint.fabric,
-                    endpoint.info,
-                    &mut endpoint.domain,
-                    ptr::null_mut(),
-                ),
+                fi_domain(endpoint.fabric, info, &mut endpoint.domain, ptr::null_mut()),
                 "fi_domain",
             )?;
 
@@ -700,7 +602,7 @@ impl LibfabricEndpoint {
             check(
                 fi_endpoint(
                     endpoint.domain,
-                    endpoint.info,
+                    info,
                     &mut endpoint.endpoint,
                     ptr::null_mut(),
                 ),
@@ -739,8 +641,7 @@ impl LibfabricEndpoint {
     /// Whether the provider opened this endpoint with `FI_HMEM`.
     #[cfg(test)]
     pub(crate) fn offers_device_memory(&self) -> bool {
-        // SAFETY: `info` is the entry this endpoint was opened from, freed only on drop.
-        unsafe { (*self.info).caps & FI_HMEM != 0 }
+        self.info.head().as_raw().caps & FI_HMEM != 0
     }
 
     /// The endpoint's local fabric address, to advertise to the server.
@@ -947,24 +848,18 @@ impl Drop for LibfabricEndpoint {
             if !self.fabric.is_null() {
                 fi_close(&mut (*self.fabric).fid);
             }
-            if !self.info.is_null() {
-                fi_freeinfo(self.info);
-            }
         }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{
-        LibfabricEndpoint, check, domain_attr, domain_names, query_info, query_info_requiring,
-        select_domain,
-    };
+    use super::{LibfabricEndpoint, check, query_info, query_info_requiring};
     use crate::config::{FabricConfig, Provider};
     use crate::error::RdmaError;
     use glide_libfabric_sys::bindgen::{
-        fi_cq_entry, fi_cq_read, fi_domain_attr, fi_freeinfo, fi_info, fi_mr_desc, fi_read,
-        fi_threading_FI_THREAD_FID, fi_threading_FI_THREAD_SAFE, fid_mr,
+        fi_cq_entry, fi_cq_read, fi_mr_desc, fi_read, fi_threading_FI_THREAD_FID,
+        fi_threading_FI_THREAD_SAFE, fid_mr,
     };
     use std::ptr;
     use std::ptr::NonNull;
@@ -1064,31 +959,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_null_entry_has_no_domain_attributes() {
-        // SAFETY: null is allowed.
-        assert!(unsafe { domain_attr(ptr::null()) }.is_none());
-    }
-
-    #[test]
-    fn an_entry_without_domain_attributes_is_skipped() {
-        // SAFETY: all-zero is a valid `fi_domain_attr` and `fi_info`: null pointers and
-        // zero counts.
-        let mut attributes: fi_domain_attr = unsafe { std::mem::zeroed() };
-        attributes.name = c"eth0".as_ptr().cast_mut();
-        let mut named: fi_info = unsafe { std::mem::zeroed() };
-        named.domain_attr = &raw mut attributes;
-        let mut missing: fi_info = unsafe { std::mem::zeroed() };
-        missing.next = &raw mut named;
-        let list = &raw mut missing;
-
-        // SAFETY: `missing` is live, and its `domain_attr` is null.
-        assert!(unsafe { domain_attr(&raw const missing) }.is_none());
-        assert_eq!(domain_names(list), ["eth0"]);
-        assert_eq!(select_domain(list, "eth0"), &raw mut named);
-        assert!(select_domain(list, "eth1").is_null());
-    }
-
-    #[test]
     fn a_failure_carries_its_errno_and_libfabric_message() {
         // Any negative code will do here; this one is -ENODATA on Linux.
         // What is under test is how check() reports a code, not the code.
@@ -1119,11 +989,7 @@ pub(crate) mod tests {
     #[test]
     fn bind_is_accepted_on_tcp() {
         let config = FabricConfig::new(Provider::Tcp).with_bind("127.0.0.1");
-        match query_info(&config) {
-            // SAFETY: query_info hands back an owned list on success.
-            Ok(list) => unsafe { fi_freeinfo(list) },
-            Err(error) => panic!("tcp with a bind address should query cleanly: {error:?}"),
-        }
+        query_info(&config).expect("tcp with a bind address should query cleanly");
     }
 
     #[test]
@@ -1137,11 +1003,11 @@ pub(crate) mod tests {
             "this test is about providers that are polled"
         );
         let list = query_info(&config).expect("tcp should be available");
-        // SAFETY: an owned fi_info list from query_info, read once and freed here.
-        let threading = unsafe { domain_attr(list) }
+        let threading = list
+            .head()
+            .domain_attr()
             .expect("libfabric fills in domain_attr")
             .threading;
-        unsafe { fi_freeinfo(list) };
         assert_eq!(
             threading, fi_threading_FI_THREAD_SAFE,
             "a polled provider offered a domain that needs the caller to serialise"
@@ -1157,9 +1023,7 @@ pub(crate) mod tests {
         // not being installed, so the error has to name the real reason.
         let config = FabricConfig::new(Provider::Tcp);
         match query_info_requiring(&config, Some(fi_threading_FI_THREAD_FID)) {
-            Ok(list) => {
-                // SAFETY: an owned list from fi_getinfo.
-                unsafe { fi_freeinfo(list) };
+            Ok(_) => {
                 panic!("expected FI_THREAD_FID to be unsupported; this host offers it");
             }
             Err(RdmaError::Configuration(message)) => {
