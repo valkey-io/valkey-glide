@@ -186,6 +186,12 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
 
+            - name: Install protoc for test harness
+              if: inputs.name == 'wrapper-reuse'
+              uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
             - name: Install engine
               if: inputs.name == 'wrapper-reuse'
               uses: ./.github/actions/install-engine
@@ -375,6 +381,12 @@ jobs:
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
+
+            - name: Install protoc for test harness
+              if: inputs.name == 'wrapper-reuse'
+              uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Install engine
               if: inputs.name == 'wrapper-reuse'
