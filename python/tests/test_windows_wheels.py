@@ -172,13 +172,24 @@ def test_windows_matrix(tmp_path, event):
     script = tmp_path / "matrix.ps1"
     script.write_text(textwrap.dedent(matrix_job.split("run: |\n", 1)[1]))
     output = tmp_path / "output"
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
-        env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    # pwsh occasionally aborts at startup (killed by a signal, negative return
+    # code) before running any script code. Retry only that case so real script
+    # failures still fail the test immediately.
+    for _ in range(3):
+        output.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+            env={
+                **os.environ,
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_OUTPUT": str(output),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode >= 0:
+            break
     assert result.returncode == 0, result.stderr
     name, value = output.read_text().strip().split("=", 1)
     assert name == "WINDOWS_MATRIX"
