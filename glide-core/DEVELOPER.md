@@ -73,6 +73,27 @@ GLIDE_TEST_UNIX_SOCKET=1 cargo test --features "proto,socket-layer,standalone_he
 Unset it or use any other value to keep the default TCP transport.
 Tests that start a TCP server of their own still use TCP. CI runs this in the nightly full matrix.
 
+### Custom-resolver seed refresh tests
+
+`tests/test_seed_refresh.rs` exercises the outer core constructor and periodic
+seed discovery with two independent, healthy clusters, each with three
+primaries and one replica per primary. A switchable resolver
+changes a synthetic seed's target A → B → A; fixed-target observers verify writes
+across all three primary-slot partitions. The matrix covers RESP2/RESP3, verified
+TLS (the synthetic seed is deliberately absent from the certificate SANs), and a
+case that disables seed refresh and checks recovery after the old cluster stops.
+The steady-state check uses `INFO STATS` to verify that a seed hostname that
+differs from the advertised address does not open new connections on refresh.
+
+```bash
+cargo test --locked --features proto --test test_seed_refresh -- --test-threads=1
+```
+
+The harness starts and stops its own servers and generates its own test CA. It
+needs no external DNS or hosts-file changes. It tests callback translation, not
+authoritative DNS propagation. Cutover polling allows for the existing topology
+refresh throttle; its timeout is a test bound, not a public cutover guarantee.
+
 ### RDMA Tests
 
 RDMA is opt-in at build time through the `rdma` feature. `libfabric` 2.4 or newer is

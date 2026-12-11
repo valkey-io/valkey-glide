@@ -2281,45 +2281,17 @@ where
         Ok(Disposable::new(connection))
     }
 
-    /// Go through each of the initial nodes and attempt to retrieve all IP entries from them.
-    /// If there's a DNS endpoint that directs to several IP addresses, add all addresses to the initial nodes list.
-    /// Returns a vector of tuples, each containing a node's address (including the hostname) and its corresponding SocketAddr if retrieved.
-    pub(crate) async fn try_to_expand_initial_nodes(
+    /// Prepare configured seeds before looking up their socket addresses.
+    async fn try_to_expand_initial_nodes(
         initial_nodes: &[ConnectionInfo],
+        resolver: Option<&dyn crate::AddressResolver>,
     ) -> Vec<(String, Option<SocketAddr>)> {
-        stream::iter(initial_nodes)
-            .fold(
-                Vec::with_capacity(initial_nodes.len()),
-                |mut acc, info| async {
-                    let (host, port) = match &info.addr {
-                        crate::ConnectionAddr::Tcp(host, port) => (host, port),
-                        crate::ConnectionAddr::TcpTls {
-                            host,
-                            port,
-                            insecure: _,
-                            tls_params: _,
-                        } => (host, port),
-                        crate::ConnectionAddr::Unix(_) => {
-                            // We don't support multiple addresses for a Unix address. Store the initial node address and continue
-                            acc.push((info.addr.to_string(), None));
-                            return acc;
-                        }
-                    };
-                    match get_socket_addrs(host, *port).await {
-                        Ok(socket_addrs) => {
-                            for addr in socket_addrs {
-                                acc.push((info.addr.to_string(), Some(addr)));
-                            }
-                        }
-                        Err(_) => {
-                            // Couldn't find socket addresses, store the initial node address and continue
-                            acc.push((info.addr.to_string(), None));
-                        }
-                    };
-                    acc
-                },
-            )
-            .await
+        expand_initial_nodes_with_lookup(initial_nodes, resolver, |host, port| async move {
+            get_socket_addrs(&host, port)
+                .await
+                .map(|addresses| addresses.collect())
+        })
+        .await
     }
 
     async fn create_initial_connections(
@@ -2327,9 +2299,18 @@ where
         params: &ClusterParams,
         glide_connection_options: GlideConnectionOptions,
     ) -> RedisResult<ConnectionMap<C>> {
-        let expanded = Self::try_to_expand_initial_nodes(initial_nodes).await;
-        let initial_nodes =
-            prepare_initial_connection_addresses(expanded, params.address_resolver.as_deref());
+        let mut initial_nodes = if let Some(resolver) = params.address_resolver.as_deref() {
+            // One routing key per prepared host. Let the transport race that
+            // host's DNS answers instead of waiting for every socket to connect.
+            prepare_initial_seeds(initial_nodes, Some(resolver))
+                .into_iter()
+                .map(|address| (address, None))
+                .collect()
+        } else {
+            Self::try_to_expand_initial_nodes(initial_nodes, None).await
+        };
+        let mut seen = HashSet::new();
+        initial_nodes.retain(|candidate| seen.insert(candidate.clone()));
         let connections =
             stream::iter(initial_nodes.iter().cloned())
                 .map(|(node_addr, socket_addr)| {
@@ -2339,13 +2320,7 @@ where
 
                     async move {
                         let resolver_configured = params.address_resolver.is_some();
-                        let ready_address =
-                            ClusterAddress::ReadyToDial(node_addr.clone()).prepare(None);
-                        let dial_socket_addr = if ready_address.as_str() == node_addr {
-                            socket_addr
-                        } else {
-                            None
-                        };
+                        let ready_address = ReadyToDialAddress::new(node_addr);
                         let node_address = if resolver_configured {
                             ready_address.as_str().to_owned()
                         } else {
@@ -2356,7 +2331,7 @@ where
                         let result = connect_and_check_prepared::<C>(
                             &ready_address,
                             params,
-                            dial_socket_addr,
+                            socket_addr,
                             RefreshConnectionType::AllConnections,
                             None,
                             glide_connection_options,
@@ -4922,29 +4897,51 @@ where
     }
 }
 
-fn prepare_initial_connection_addresses(
-    initial_nodes: Vec<(String, Option<SocketAddr>)>,
-    resolver: Option<&dyn crate::types::AddressResolver>,
-) -> Vec<(String, Option<SocketAddr>)> {
-    let mut prepared = HashMap::new();
+fn prepare_initial_seeds(
+    initial_nodes: &[ConnectionInfo],
+    resolver: Option<&dyn crate::AddressResolver>,
+) -> Vec<String> {
+    let addresses = initial_nodes.iter().map(|node| node.addr.to_string());
+    let Some(resolver) = resolver else {
+        return addresses.collect();
+    };
     let mut seen = HashSet::new();
-    let mut result = Vec::with_capacity(initial_nodes.len());
-    for (raw, socket) in initial_nodes {
-        let ready = prepared
-            .entry(raw.clone())
-            .or_insert_with(|| ClusterAddress::Raw(raw.clone()).prepare(resolver))
-            .clone();
-        let changed = ready.as_str() != raw;
-        let candidate = if changed {
-            (ready.as_str().to_owned(), None)
-        } else {
-            (ready.as_str().to_owned(), socket)
+    addresses
+        .filter(|address| seen.insert(address.clone()))
+        .map(|address| {
+            ClusterAddress::Raw(address)
+                .prepare(Some(resolver))
+                .as_str()
+                .to_owned()
+        })
+        .collect()
+}
+
+async fn expand_initial_nodes_with_lookup<F, Fut>(
+    initial_nodes: &[ConnectionInfo],
+    resolver: Option<&dyn crate::AddressResolver>,
+    lookup: F,
+) -> Vec<(String, Option<SocketAddr>)>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: Future<Output = RedisResult<Vec<SocketAddr>>>,
+{
+    let mut expanded = Vec::new();
+    for address in prepare_initial_seeds(initial_nodes, resolver) {
+        let Some((host, port)) = parse_cluster_address(&address) else {
+            expanded.push((address, None));
+            continue;
         };
-        if seen.insert(candidate.clone()) {
-            result.push(candidate);
+        match lookup(host.to_owned(), port).await {
+            Ok(sockets) => expanded.extend(
+                sockets
+                    .into_iter()
+                    .map(|socket| (address.clone(), Some(socket))),
+            ),
+            Err(_) => expanded.push((address, None)),
         }
     }
-    result
+    expanded
 }
 
 enum PollFlushAction {
@@ -5270,22 +5267,30 @@ where
         )));
     }
 
-    // Resolve initial nodes and select random addresses for topology query.
-    let selected_pairs = {
-        let resolved =
-            ClusterConnInner::<C>::try_to_expand_initial_nodes(&inner.initial_nodes).await;
-        let mut rng = rand::rng();
-        resolved
-            .into_iter()
-            .choose_multiple(&mut rng, num_of_nodes_to_query)
-    };
+    let resolver = inner.get_cluster_param(|params| params.address_resolver.clone());
+    let resolved = ClusterConnInner::<C>::try_to_expand_initial_nodes(
+        &inner.initial_nodes,
+        resolver.as_deref(),
+    )
+    .await;
+    let selected_pairs = resolved
+        .iter()
+        .choose_multiple(&mut rand::rng(), num_of_nodes_to_query);
 
-    // Find existing connections for selected addresses
     let mut connections = Vec::with_capacity(selected_pairs.len());
     let mut addresses_needing_refresh = HashSet::new();
-
-    for (original_addr, socket_addr) in selected_pairs {
-        match lookup_management_connection(inner, &original_addr, socket_addr) {
+    for (seed_addr, socket_addr) in selected_pairs {
+        // Before redialing a resolved hostname, try its other DNS answers: the
+        // sampled address might not be the one used by an existing connection.
+        let other_sockets = resolved.iter().filter_map(|(address, candidate)| {
+            if resolver.is_some() && address == seed_addr && candidate != socket_addr {
+                *candidate
+            } else {
+                None
+            }
+        });
+        let sockets = socket_addr.iter().copied().chain(other_sockets);
+        match lookup_management_connection(inner, seed_addr, sockets) {
             ConnectionLookupResult::Found(conn) => connections.push(conn),
             ConnectionLookupResult::NeedsConnectionRefresh(addr) => {
                 addresses_needing_refresh.insert(addr);
@@ -5296,20 +5301,6 @@ where
     // Only refresh and retry if we have no connections at all
     if connections.is_empty() && !addresses_needing_refresh.is_empty() {
         let connection_timeout = inner.get_cluster_param(|p| p.connection_timeout);
-        let resolver = inner.get_cluster_param(|p| p.address_resolver.clone());
-        let prepared_addresses: HashSet<ClusterAddress> = addresses_needing_refresh
-            .iter()
-            .map(|addr| {
-                ClusterAddress::ReadyToDial(
-                    addr.clone()
-                        .prepare(resolver.as_deref())
-                        .as_str()
-                        .to_owned(),
-                )
-            })
-            .collect();
-        addresses_needing_refresh = prepared_addresses;
-
         // Wait for connection refresh to complete (with timeout)
         let _ = tokio::time::timeout(
             connection_timeout,
@@ -5339,6 +5330,13 @@ where
         addresses_needing_refresh = still_need_refresh;
     }
 
+    if resolver.is_some() {
+        // Several seed aliases or DNS answers can reuse the same connection.
+        // Count that node's topology reply only once.
+        let mut queried_addresses = HashSet::new();
+        connections.retain(|(address, _)| queried_addresses.insert(address.clone()));
+    }
+
     Ok(InitialNodeConnectionsResult {
         connections,
         addresses_needing_refresh,
@@ -5357,99 +5355,65 @@ enum ConnectionLookupResult<C> {
 /// Finds a management connection for a node or indicates it needs refresh.
 /// Returns the management connection if available, otherwise falls back to user connection.
 ///
-/// **Warning** ⚠️: This function may have O(n) time complexity. Where `n` is the number of nodes in the slot map.
-///
-/// # Arguments
-///
-/// * `original_addr` - The address as provided by the user, either as a hostname (DNS)
-///   or as a direct IP address (e.g., `"cluster.example.com:6379"` or `"127.0.0.1:6379"`).
-/// * `socket_addr` - The resolved socket address if DNS resolution succeeded, or `None`
-///   if resolution failed.
-///
-/// # Lookup Logic
-/// Resolves the node's canonical address from the slot map. The canonical address is how
-/// the node is stored in the `slot_map`, which is our source of truth (e.g., `"my-cluster-001-001.xyz:6379"`).
-/// The caller may provide `original_addr` as an IP, but the slot map may store the same node with its DNS name.
-///
-/// The address resolution follows these steps:
-///
-/// 1. **Direct match**: If `original_addr` exists in the slot map, it is treated as
-///    the canonical address (O(1)).
-/// 2. **IP-based match**: Otherwise, if `socket_addr` is available, attempt to find
-///    a canonical address in the slot map that matches its IP (O(n)); the seed
-///    socket port is intentionally ignored because topology resolution may rewrite it.
-/// 3. **Default address selection**: If no canonical address is found in the slot map,
-///    select an address to use for a potential new connection:
-///    - With an address resolver, preserve `original_addr` so hostname-sensitive
-///      resolution sees the configured seed and deduplicates socket candidates
-///    - Without a resolver, prefer `socket_addr` if available
-///    - Otherwise, use `original_addr` as-is
-///
-/// # Connection Lookup
-/// After resolving the canonical address, the function attempts to retrieve a connection
-/// for that address, preferring the management connection but falling back to the
-/// user connection if the management connection is unavailable.
-/// If not found, it indicates that a new connection needs to be established.
-///
-/// # Returns
-/// * `Found` - Connection was found
-/// * `NeedsConnectionRefresh` - Connection is missing and needs to be refreshed
+/// Prefer an exact address match. For resolved seeds, the IP fallback must also
+/// match the port: a resolver can move a seed to another port on the same IP.
+/// Without a custom resolver, retain the legacy IP-only fallback (O(n)).
+/// If a resolved seed needs a dial, retain its prepared hostname for TLS and
+/// mark it ready so the resolver is not applied again.
 fn lookup_management_connection<C>(
     inner: &Core<C>,
-    original_addr: &str,
-    socket_addr: Option<SocketAddr>,
+    seed_addr: &str,
+    socket_addrs: impl IntoIterator<Item = SocketAddr>,
 ) -> ConnectionLookupResult<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
-    let original_addr_key = Arc::new(original_addr.to_string());
-
-    let (canonical_addr, conn_opt) = {
-        let conn_lock = inner.conn_lock.read();
-
-        // Resolve canonical address using the lookup chain:
-        let canonical_addr = if conn_lock
-            .slot_map
-            .nodes_map()
-            .contains_key(&original_addr_key)
-            || conn_lock.connection_for_address(original_addr).is_some()
-        {
-            // Step 1: Direct match
-            Some(original_addr.to_string())
-        } else {
-            socket_addr
-                // Step 2: IP-based match
-                .and_then(|addr| {
-                    conn_lock
-                        .slot_map
-                        .node_address_for_ip(addr.ip())
-                        .map(|a| (*a).clone())
-                })
-        };
-
-        // Look up management connection, fall back to user connection if not available
-        let conn_opt = canonical_addr
-            .as_deref()
-            .and_then(|addr| conn_lock.management_connection_for_address(addr));
-        (canonical_addr, conn_opt)
-    };
-
-    match conn_opt {
-        Some(conn) => ConnectionLookupResult::Found(conn),
-        None => ConnectionLookupResult::NeedsConnectionRefresh(match canonical_addr {
-            Some(addr) => ClusterAddress::ReadyToDial(addr),
-            None => {
-                let resolver_configured = inner.get_cluster_param(|p| p.address_resolver.is_some());
-                ClusterAddress::Raw(if resolver_configured {
-                    original_addr.to_owned()
-                } else {
-                    socket_addr
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_else(|| original_addr.to_owned())
-                })
-            }
-        }),
+    let resolver_configured = inner.get_cluster_param(|p| p.address_resolver.is_some());
+    let conn_lock = inner.conn_lock.read();
+    if let Some(conn) = conn_lock.management_connection_for_address(seed_addr) {
+        return ConnectionLookupResult::Found(conn);
     }
+    if resolver_configured {
+        for socket in socket_addrs {
+            let Some(address) = conn_lock
+                .slot_map
+                .node_address_for_ip_and_port(socket.ip(), socket.port())
+            else {
+                continue;
+            };
+            if let Some(conn) = conn_lock.management_connection_for_address(&address) {
+                return ConnectionLookupResult::Found(conn);
+            }
+        }
+        return ConnectionLookupResult::NeedsConnectionRefresh(ClusterAddress::ReadyToDial(
+            seed_addr.to_owned(),
+        ));
+    }
+
+    let socket = socket_addrs.into_iter().next();
+    let canonical = if conn_lock
+        .slot_map
+        .nodes_map()
+        .contains_key(&Arc::new(seed_addr.to_owned()))
+        || conn_lock.connection_for_address(seed_addr).is_some()
+    {
+        Some(seed_addr.to_owned())
+    } else {
+        socket
+            .and_then(|addr| conn_lock.slot_map.node_address_for_ip(addr.ip()))
+            .map(|address| (*address).clone())
+    };
+    if let Some(address) = canonical {
+        if let Some(conn) = conn_lock.management_connection_for_address(&address) {
+            return ConnectionLookupResult::Found(conn);
+        }
+        return ConnectionLookupResult::NeedsConnectionRefresh(ClusterAddress::ReadyToDial(
+            address,
+        ));
+    }
+    ConnectionLookupResult::NeedsConnectionRefresh(ClusterAddress::Raw(
+        socket.map_or_else(|| seed_addr.to_owned(), |addr| addr.to_string()),
+    ))
 }
 /// Result of querying random cluster nodes for topology calculation.
 struct TopologyQueryResult {
@@ -5477,8 +5441,12 @@ async fn calculate_topology_from_random_nodes<C>(
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
-    let refresh_topology_from_initial_nodes =
-        inner.get_cluster_param(|p| p.refresh_topology_from_initial_nodes);
+    let (refresh_topology_from_initial_nodes, address_resolver) = inner.get_cluster_param(|p| {
+        (
+            p.refresh_topology_from_initial_nodes,
+            p.address_resolver.clone(),
+        )
+    });
 
     // During initial connection, use existing connections to avoid double DNS lookup
     let use_initial_nodes_lookup = refresh_topology_from_initial_nodes
@@ -5489,6 +5457,7 @@ where
         use_initial_nodes_lookup, num_of_nodes_to_query, trigger, curr_retry));
 
     // Get connections either from seed nodes or random existing connections.
+    let mut num_of_queried_nodes = num_of_nodes_to_query;
     let (requested_nodes, mut failed_addresses) = if use_initial_nodes_lookup {
         match get_random_connections_from_initial_nodes(inner, num_of_nodes_to_query).await {
             Ok(InitialNodeConnectionsResult {
@@ -5508,6 +5477,11 @@ where
                         (connections, addresses_needing_refresh)
                     }
                 } else {
+                    if address_resolver.is_some() {
+                        // Resolved seeds may yield fewer distinct connections than
+                        // requested. Count all issued queries, even if they fail.
+                        num_of_queried_nodes = connections.len();
+                    }
                     (connections, addresses_needing_refresh)
                 }
             }
@@ -5605,13 +5579,12 @@ where
     let tls_mode = inner.get_cluster_param(|params| params.tls);
 
     let read_from_replicas = inner.get_cluster_param(|params| params.read_from_replicas.clone());
-    let address_resolver = inner.get_cluster_param(|params| params.address_resolver.clone());
     TopologyQueryResult {
         topology_result: calculate_topology(
             topology_values,
             curr_retry,
             tls_mode,
-            num_of_nodes_to_query,
+            num_of_queried_nodes,
             read_from_replicas,
             address_resolver.as_ref().map(Arc::as_ref),
         ),
@@ -6837,24 +6810,40 @@ pub(super) mod refresh_task_resolution_tests {
         }
     }
 
-    #[test]
-    fn initial_seed_with_multiple_socket_candidates_is_prepared_once() {
-        let resolver = CountingSeedResolver(AtomicUsize::new(0));
-        let candidates = prepare_initial_connection_addresses(
+    #[tokio::test]
+    async fn custom_seed_is_prepared_before_dns_lookup() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = CountingHostnameResolver(calls.clone());
+        let seed = "redis://seed.example:6379".into_connection_info().unwrap();
+        let addresses = expand_initial_nodes_with_lookup(
+            &[seed.clone(), seed],
+            Some(&resolver),
+            |host, port| {
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!((host.as_str(), port), ("reachable.example", 6382));
+                async {
+                    Ok(vec![
+                        "127.0.0.1:6382".parse().unwrap(),
+                        "127.0.0.2:6382".parse().unwrap(),
+                    ])
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            addresses,
             vec![
                 (
-                    "127.0.0.1:6379".to_owned(),
-                    Some("127.0.0.1:6379".parse().unwrap()),
+                    "reachable.example:6382".to_owned(),
+                    Some("127.0.0.1:6382".parse().unwrap())
                 ),
                 (
-                    "127.0.0.1:6379".to_owned(),
-                    Some("127.0.0.2:6379".parse().unwrap()),
+                    "reachable.example:6382".to_owned(),
+                    Some("127.0.0.2:6382".parse().unwrap())
                 ),
-            ],
-            Some(&resolver),
+            ]
         );
-        assert_eq!(candidates, vec![("127.0.0.1:6382".to_owned(), None)]);
-        assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     // RecordingConnection uses process-wide gates because Connect has no test
     // context. Serialize the tests which exercise those gates and remove
@@ -6957,6 +6946,13 @@ pub(super) mod refresh_task_resolution_tests {
     #[derive(Clone, Debug)]
     pub(crate) struct RecordingConnection {
         port: u16,
+        slot_query_probe: Option<SlotQueryProbe>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SlotQueryProbe {
+        count: Arc<AtomicUsize>,
+        fail: bool,
     }
 
     #[tokio::test]
@@ -7042,8 +7038,26 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     impl ConnectionLike for RecordingConnection {
-        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
-            Box::pin(async { Ok(Value::Okay) })
+        fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            Box::pin(async move {
+                if let Some(probe) = self.slot_query_probe.as_ref().filter(|_| {
+                    cmd.arg_idx(0) == Some(b"CLUSTER") && cmd.arg_idx(1) == Some(b"SLOTS")
+                }) {
+                    probe.count.fetch_add(1, Ordering::SeqCst);
+                    if probe.fail {
+                        return Err((ErrorKind::ResponseError, "Seed did not return slots").into());
+                    }
+                    return Ok(Value::Array(vec![Value::Array(vec![
+                        Value::Int(0),
+                        Value::Int(16383),
+                        Value::Array(vec![
+                            Value::BulkString(b"127.0.0.1".to_vec().into()),
+                            Value::Int(i64::from(self.port)),
+                        ]),
+                    ])]));
+                }
+                Ok(Value::Okay)
+            })
         }
 
         fn req_packed_commands<'a>(
@@ -7092,7 +7106,13 @@ pub(super) mod refresh_task_resolution_tests {
                         .forget();
                 }
 
-                Ok((Self { port }, None))
+                Ok((
+                    Self {
+                        port,
+                        slot_query_probe: None,
+                    },
+                    None,
+                ))
             })
         }
     }
@@ -7239,27 +7259,18 @@ pub(super) mod refresh_task_resolution_tests {
         })
     }
 
-    fn core_with_counting_hostname_resolver(
-    ) -> (Arc<InnerCore<RecordingConnection>>, Arc<AtomicUsize>) {
-        let core = core_with_seed_resolver();
-        let calls = Arc::new(AtomicUsize::new(0));
-        core.cluster_params.write().address_resolver =
-            Some(Arc::new(CountingHostnameResolver(calls.clone())));
-        (core, calls)
-    }
-
     #[test]
     fn resolver_recovery_deduplicates_multi_socket_hostname_fallback() {
-        let (core, resolver_calls) = core_with_counting_hostname_resolver();
+        let core = core_with_seed_resolver();
         let first = lookup_management_connection(
             &core,
-            "seed.example:6379",
-            Some("192.0.2.10:6379".parse().unwrap()),
+            "reachable.example:6382",
+            Some("192.0.2.10:6382".parse().unwrap()),
         );
         let second = lookup_management_connection(
             &core,
-            "seed.example:6379",
-            Some("192.0.2.11:6379".parse().unwrap()),
+            "reachable.example:6382",
+            Some("192.0.2.11:6382".parse().unwrap()),
         );
         let values = [first, second]
             .into_iter()
@@ -7270,22 +7281,8 @@ pub(super) mod refresh_task_resolution_tests {
             .collect::<HashSet<_>>();
         assert_eq!(
             values,
-            HashSet::from([ClusterAddress::Raw("seed.example:6379".into())])
+            HashSet::from([ClusterAddress::ReadyToDial("reachable.example:6382".into())])
         );
-        let resolver = core
-            .get_cluster_param(|p| p.address_resolver.clone())
-            .unwrap();
-        let prepared = values
-            .iter()
-            .cloned()
-            .map(|address| address.prepare(Some(resolver.as_ref())))
-            .collect::<HashSet<_>>();
-        assert_eq!(prepared.len(), 1);
-        assert_eq!(
-            prepared.into_iter().next().unwrap().as_str(),
-            "reachable.example:6382"
-        );
-        assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
 
         let no_resolver = core_with_seed_resolver();
         no_resolver.cluster_params.write().address_resolver = None;
@@ -7314,9 +7311,19 @@ pub(super) mod refresh_task_resolution_tests {
         );
     }
 
-    fn recording_node(port: u16) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+    fn recording_node(
+        port: u16,
+        slot_query_probe: Option<SlotQueryProbe>,
+    ) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
         let connection = ConnectionDetails {
-            conn: async move { RecordingConnection { port } }.boxed().shared(),
+            conn: async move {
+                RecordingConnection {
+                    port,
+                    slot_query_probe,
+                }
+            }
+            .boxed()
+            .shared(),
             ip: None,
             az: None,
         };
@@ -7331,7 +7338,7 @@ pub(super) mod refresh_task_resolution_tests {
             ReadFromReplicaStrategy::AlwaysFromPrimary,
         );
         let connections = ConnectionsMap(DashMap::new());
-        connections.0.insert(canonical, recording_node(6382));
+        connections.0.insert(canonical, recording_node(6382, None));
         for (address, port) in [
             ("dummy-1:7001", 7001),
             ("dummy-2:7002", 7002),
@@ -7339,7 +7346,7 @@ pub(super) mod refresh_task_resolution_tests {
         ] {
             connections
                 .0
-                .insert(address.to_owned(), recording_node(port));
+                .insert(address.to_owned(), recording_node(port, None));
         }
         let mut params = ClusterParams::default_for_test(None);
         params.refresh_topology_from_initial_nodes = true;
@@ -7367,6 +7374,120 @@ pub(super) mod refresh_task_resolution_tests {
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    #[test]
+    fn resolved_seed_reuses_only_a_matching_ip_and_port_from_any_dns_answer() {
+        let core = core_with_mixed_initial_recovery();
+        core.conn_lock.write().slot_map = SlotMap::new(
+            vec![
+                Slot::new(0, 8191, "[::1]:6382".into(), vec![]),
+                Slot::new(8192, 16383, "127.0.0.1:6382".into(), vec![]),
+            ],
+            HashMap::from([
+                ("[::1]:6382".into(), "::1".parse().unwrap()),
+                ("127.0.0.1:6382".into(), "127.0.0.1".parse().unwrap()),
+            ]),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        // The first DNS answer is in the slot map, but has no live connection.
+        let result = lookup_management_connection(
+            &core,
+            "alias.example:6382",
+            [
+                "[::1]:6382".parse().unwrap(),
+                "127.0.0.1:6382".parse().unwrap(),
+            ],
+        );
+        assert!(
+            matches!(result, ConnectionLookupResult::Found((address, _)) if address == "127.0.0.1:6382")
+        );
+
+        let result = lookup_management_connection(
+            &core,
+            "alias.example:6382",
+            Some("[::1]:6382".parse().unwrap()),
+        );
+        assert!(matches!(
+            result,
+            ConnectionLookupResult::NeedsConnectionRefresh(ClusterAddress::ReadyToDial(address))
+                if address == "alias.example:6382"
+        ));
+
+        let result = lookup_management_connection(
+            &core,
+            "alias.example:6383",
+            Some("127.0.0.1:6383".parse().unwrap()),
+        );
+        assert!(matches!(
+            result,
+            ConnectionLookupResult::NeedsConnectionRefresh(ClusterAddress::ReadyToDial(address))
+                if address == "alias.example:6383"
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolved_seed_aliases_query_a_shared_connection_once() {
+        let mut core = core_with_mixed_initial_recovery();
+        Arc::get_mut(&mut core).unwrap().initial_nodes =
+            ["redis://127.0.0.1:6379", "redis://127.0.0.1:6382"]
+                .into_iter()
+                .map(|seed| seed.into_connection_info().unwrap())
+                .collect();
+
+        let slot_queries = Arc::new(AtomicUsize::new(0));
+        core.conn_lock.read().replace_or_add_connection_for_address(
+            "127.0.0.1:6382".to_owned(),
+            recording_node(
+                6382,
+                Some(SlotQueryProbe {
+                    count: slot_queries.clone(),
+                    fail: false,
+                }),
+            ),
+        );
+
+        let result =
+            calculate_topology_from_random_nodes(&core, 6, 0, SlotRefreshTrigger::RuntimeRefresh)
+                .await;
+        result
+            .topology_result
+            .expect("one distinct query is sufficient");
+        assert!(result.failed_connections.unwrap().is_empty());
+        assert_eq!(slot_queries.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolved_seed_agreement_counts_failed_queries() {
+        let mut core = core_with_mixed_initial_recovery();
+        let slot_queries = Arc::new(AtomicUsize::new(0));
+        let mut seeds = Vec::new();
+        for port in 7001..=7006 {
+            let address = format!("127.0.0.1:{port}");
+            seeds.push(format!("redis://{address}").into_connection_info().unwrap());
+            core.conn_lock.read().replace_or_add_connection_for_address(
+                address,
+                recording_node(
+                    port,
+                    Some(SlotQueryProbe {
+                        count: slot_queries.clone(),
+                        fail: port != 7001,
+                    }),
+                ),
+            );
+        }
+        Arc::get_mut(&mut core).unwrap().initial_nodes = seeds;
+
+        let result =
+            calculate_topology_from_random_nodes(&core, 6, 0, SlotRefreshTrigger::RuntimeRefresh)
+                .await;
+        let Err(error) = result.topology_result else {
+            panic!("one reply out of six queries must not reach 20% agreement");
+        };
+        assert!(error
+            .to_string()
+            .contains("The accuracy of the topology view is too low"));
+        assert_eq!(slot_queries.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]
@@ -7897,7 +8018,7 @@ pub(super) mod refresh_task_resolution_tests {
     ) {
         core.conn_lock
             .read()
-            .replace_or_add_connection_for_address(address, recording_node(port));
+            .replace_or_add_connection_for_address(address, recording_node(port, None));
         core.conn_lock
             .write()
             .refresh_conn_state
