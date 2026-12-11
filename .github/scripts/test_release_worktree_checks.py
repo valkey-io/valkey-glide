@@ -220,6 +220,20 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         self.write("go/benchmarks/results/go-results.json")
         self.validate("go-benchmark", expected=1)
 
+    def test_collector_lists_untracked_files_from_a_subdirectory(self):
+        self.write("go/untracked.txt")
+        self.write("node/untracked.txt")
+        result = subprocess.run(
+            ["bash", str(self.repo / ".github/scripts/changed-paths.sh")],
+            cwd=self.repo / "go",
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            result.stdout.split("\0")[:-1], ["go/untracked.txt", "node/untracked.txt"]
+        )
+
     def test_go_release_staged_rename_into_allowed_path_fails(self):
         self.write("go/client.go", "original\n")
         self.commit("go source")

@@ -11,5 +11,5 @@ git rev-parse --is-inside-work-tree > /dev/null
 {
     git diff --cached --name-only --no-renames -z HEAD --
     git diff --name-only --no-renames -z --
-    git ls-files --others --exclude-standard -z
+    git ls-files --others --exclude-standard --full-name -z -- :/
 } | sort -zu
