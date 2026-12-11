@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valkey-io/valkey-glide/go/v2"
 )
 
 // TestSubscriptionSyncTimestampMetricOnSuccess tests that sync timestamp is updated on successful subscription
@@ -23,30 +22,17 @@ func (suite *GlideTestSuite) TestSubscriptionSyncTimestampMetricOnSuccess() {
 			receiver := suite.CreatePubSubReceiver(clientType, channels, 1, false, ConfigMethod, t)
 			defer receiver.Close()
 
-			// Get initial statistics
-			var initialStats map[string]uint64
-			if clientType == StandaloneClient {
-				initialStats = receiver.(*glide.Client).GetStatistics()
-			} else {
-				initialStats = receiver.(*glide.ClusterClient).GetStatistics()
+			getSyncTimestamp := func() int64 {
+				return int64(receiver.(StatisticsProvider).GetStatistics()["subscription_last_sync_timestamp"])
 			}
-			initialTimestamp := int64(initialStats["subscription_last_sync_timestamp"])
+
+			initialTimestamp := getSyncTimestamp()
 
 			t.Logf("Initial sync timestamp: %d", initialTimestamp)
 
 			// Verify timestamp is set (non-zero)
 			assert.Greater(t, initialTimestamp, int64(0),
 				"Sync timestamp should be set after successful subscription")
-
-			getSyncTimestamp := func() int64 {
-				var stats map[string]uint64
-				if clientType == StandaloneClient {
-					stats = receiver.(*glide.Client).GetStatistics()
-				} else {
-					stats = receiver.(*glide.ClusterClient).GetStatistics()
-				}
-				return int64(stats["subscription_last_sync_timestamp"])
-			}
 
 			// The sync timestamp is refreshed by the background reconciliation loop using the
 			// server clock, while "now" is read from the local clock. Poll until the reported
