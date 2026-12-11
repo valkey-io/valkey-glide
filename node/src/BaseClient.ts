@@ -291,6 +291,7 @@ import {
     createZUnion,
     createZUnionStore,
     dropOtelSpan,
+    freeLeakedValue,
     getStatistics,
     compressionConfigToProtobuf,
     toClientCreationError,
@@ -2501,21 +2502,6 @@ export class BaseClient {
                         pattern: null,
                     };
                 }
-            } else if (
-                messageKind === "PSubscribe" ||
-                messageKind === "Subscribe" ||
-                messageKind === "SSubscribe" ||
-                messageKind === "Unsubscribe" ||
-                messageKind === "SUnsubscribe" ||
-                messageKind === "PUnsubscribe"
-            ) {
-                // pass
-            } else {
-                Logger.log(
-                    "error",
-                    "unknown notification",
-                    `Unknown notification: '${messageKind}'`,
-                );
             }
         }
 
@@ -10494,6 +10480,12 @@ export class BaseClient {
         this.pubsubFutures.forEach(([, reject]) => {
             reject(new ClosingError(errorMessage || ""));
         });
+
+        // Free the native values of pushes that were never read.
+        for (const { respPointer } of this.pendingPushNotification.splice(0)) {
+            const { high, low } = respPointer as { high: number; low: number };
+            freeLeakedValue(high, low);
+        }
 
         // Drop the cached connection request so its credentials do not outlive
         // the client.
