@@ -178,9 +178,30 @@ impl RedisCluster {
             script_args.push("-r");
             script_args.push(&replicas_num);
         }
-        let (stdout, stderr) =
-            Self::execute_cluster_script(script_args, use_tls, None, tls_paths.as_ref());
-        let (cluster_folder, servers) = Self::parse_start_script_output(&stdout, &stderr);
+        // Starting a cluster can fail transiently on a loaded machine. A panic here would poison the
+        // shared `Lazy` clusters and fail every test that uses them, so retry before giving up.
+        const MAX_START_ATTEMPTS: usize = 3;
+        let mut attempt = 1;
+        let (cluster_folder, servers) = loop {
+            let (stdout, stderr) = Self::execute_cluster_script(
+                script_args.clone(),
+                use_tls,
+                None,
+                tls_paths.as_ref(),
+            );
+            match Self::try_parse_start_script_output(&stdout) {
+                Some(parsed) => break parsed,
+                None if attempt < MAX_START_ATTEMPTS => {
+                    eprintln!(
+                        "Cluster start attempt {attempt} failed, retrying.\nstdout: {stdout}\nstderr: {stderr}"
+                    );
+                    attempt += 1;
+                }
+                None => panic!(
+                    "Failed to start cluster after {MAX_START_ATTEMPTS} attempts.\nstdout: {stdout}\nstderr: {stderr}"
+                ),
+            }
+        };
         let mut password: Option<String> = None;
         if let Some(info) = conn_info {
             password.clone_from(&info.password);
@@ -201,6 +222,10 @@ impl RedisCluster {
     }
 
     fn parse_start_script_output(output: &str, _errors: &str) -> (String, Vec<ValkeyServerInfo>) {
+        Self::try_parse_start_script_output(output).unwrap()
+    }
+
+    fn try_parse_start_script_output(output: &str) -> Option<(String, Vec<ValkeyServerInfo>)> {
         let prefixes = vec!["CLUSTER_FOLDER", "SERVERS_JSON"];
         let mut values = std::collections::HashMap::<String, String>::new();
         let lines: Vec<&str> = output.split('\n').map(|line| line.trim()).collect();
@@ -216,10 +241,10 @@ impl RedisCluster {
             }
         }
 
-        let cluster_folder = values.get("CLUSTER_FOLDER").unwrap();
-        let cluster_nodes_json = values.get("SERVERS_JSON").unwrap();
-        let servers: Vec<ValkeyServerInfo> = serde_json::from_str(cluster_nodes_json).unwrap();
-        (cluster_folder.clone(), servers)
+        let cluster_folder = values.get("CLUSTER_FOLDER")?;
+        let cluster_nodes_json = values.get("SERVERS_JSON")?;
+        let servers: Vec<ValkeyServerInfo> = serde_json::from_str(cluster_nodes_json).ok()?;
+        Some((cluster_folder.clone(), servers))
     }
 
     fn execute_cluster_script(
