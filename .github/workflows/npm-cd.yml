@@ -286,7 +286,7 @@ jobs:
                   echo "Built native module for ${{ matrix.TARGET }}:"
                   ls -la ../${{ matrix.TARGET }}/
 
-                  # The version is baked into native.js by now; the checkout keeps the committed one.
+                  # napi has already baked the version into native.js.
                   git checkout -- package.json
 
             - name: Ensure native build leaves the worktree clean

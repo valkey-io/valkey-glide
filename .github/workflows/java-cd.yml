@@ -735,8 +735,8 @@ jobs:
                   ./gradlew --build-cache :benchmarks:run --args="--minimal --clients glide --port ${{ env.PORT }} --concurrentTasks \"1 10 100\""
 
             - name: Ensure Java deployment test leaves the worktree clean
-              # A failure here would make drop-deployment-if-validation-fails drop a deployment
-              # the test just passed; a dirty tree is a workflow defect, so it only warns.
+              # A failure here would make drop-deployment-if-validation-fails drop the staged
+              # deployment the test just passed; a dirty tree is a workflow defect, so it only warns.
               continue-on-error: true
               uses: ./.github/actions/ensure-clean-tree
               with:
