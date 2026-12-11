@@ -1,17 +1,20 @@
 # Changelog
 
-## Pending 2.7
+Release notes are published on [GitHub Releases](https://github.com/valkey-io/valkey-glide/releases), drafted from PR titles. This file is no longer updated and is kept for history.
+
+## 2.7
 
 ### Features
 
+* FFI, Go, Java, Node, Python: expose the `search_coordinator` connection option to spread `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` across cluster shards ([#7907](https://github.com/valkey-io/valkey-glide/pull/7907))
 * Core: opt-in per-node results for multi-node commands ([#7751](https://github.com/valkey-io/valkey-glide/pull/7751))
-* Java: infoWithPartialResults for the cluster client ([#7754](https://github.com/valkey-io/valkey-glide/pull/7754))
 * Core: per-node partial results in the redis-rs cluster fan-out ([#7819](https://github.com/valkey-io/valkey-glide/pull/7819))
-* Node: allowPartialResults option for cluster info() ([#7753](https://github.com/valkey-io/valkey-glide/pull/7753))
+* Rust: info_with_partial_results for the cluster client ([#7752](https://github.com/valkey-io/valkey-glide/pull/7752))
 * Node: valkey-search 1.3 stable surface ([#7378](https://github.com/valkey-io/valkey-glide/pull/7378))
 * Rust: Add `NX`/`XX` key existence check to `HSETEX` via `HashFieldExpirationOptions::set_key_existence_check` ([#7874](https://github.com/valkey-io/valkey-glide/pull/7874))
 * Java: Add valkey-search 1.3 support, including scoring, cursors, and `FT.HYBRID` ([#7379](https://github.com/valkey-io/valkey-glide/pull/7379))
 * Java: Add `NX`/`XX` key condition to `HSETEX` in the Jedis compatibility layer ([#7923](https://github.com/valkey-io/valkey-glide/pull/7923))
+* Java: Add `DELEX` command to the Jedis compatibility layer ([#7940](https://github.com/valkey-io/valkey-glide/pull/7940))
 * Rust: Add `HGETDEL` and `DELIFEQ` commands ([#6145](https://github.com/valkey-io/valkey-glide/issues/6145), [#6146](https://github.com/valkey-io/valkey-glide/issues/6146))
 * Python: Add CPython 3.15 wheels for the async and sync clients ([#7321](https://github.com/valkey-io/valkey-glide/issues/7321))
 * Python: The sync client can register CUDA device memory, such as a CUDA `torch.Tensor` or CuPy array, for RDMA when `RdmaConfiguration.device_memory` is set ([#7812](https://github.com/valkey-io/valkey-glide/pull/7812))
@@ -23,11 +26,15 @@
 * Core: With a replica `ReadFrom`, a standalone batch `SELECT` or `RESET` ran on the primary only, so replica reads kept returning the previous database. The client now selects the database on each replica in the background, and reads skip a replica until it has ([#7486](https://github.com/valkey-io/valkey-glide/issues/7486))
 * Core/FFI: Add opt-in RDMA transfers to and from CUDA device memory, with no copy through host memory, enabled by `RdmaConfig.device_memory` ([#7609](https://github.com/valkey-io/valkey-glide/pull/7609))
 * Core: add a `search_coordinator` option to route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
-* Core, Go: InfoWithPartialResults for the cluster client ([#7756](https://github.com/valkey-io/valkey-glide/pull/7756))
-* Python: allow_partial_results option for cluster info() ([#7757](https://github.com/valkey-io/valkey-glide/pull/7757))
+* Java: build batch commands once from the JNI arrays instead of copying each argument through jni-rs ([#7866](https://github.com/valkey-io/valkey-glide/pull/7866))
+* Node, Python, Java, Go: return per-node info results from a dedicated infoWithPartialResults, as NodeResult entries in Java (Reply or Failure, with match) and Go ([#7948](https://github.com/valkey-io/valkey-glide/pull/7948))
+* Core/FFI: a command in a non-atomic cluster batch can have its own single-node route, through `Pipeline::add_command_with_route` in the core and `CmdInfo.route_info` in the FFI ([#7697](https://github.com/valkey-io/valkey-glide/issues/7697))
 
 ### Fixes
 
+* Go: return OK from FunctionKill and fix the flaky function kill tests ([#7949](https://github.com/valkey-io/valkey-glide/pull/7949))
+* Python: Reduce memory overhead of Trio futures ([#2742](https://github.com/valkey-io/valkey-glide/issues/2742))
+* Go: initialize pubsub handlers before client registration ([#7822](https://github.com/valkey-io/valkey-glide/pull/7822))
 * Core: reject empty commands, including inside batches, so they no longer shift later replies to the wrong request ([#7666](https://github.com/valkey-io/valkey-glide/issues/7666))
 * Core: handle groups named consumers in XINFO STREAM FULL ([#7781](https://github.com/valkey-io/valkey-glide/pull/7781))
 * Core: respect command option boundaries in reply conversion ([#7748](https://github.com/valkey-io/valkey-glide/pull/7748))
@@ -67,17 +74,21 @@
 * Python: correct the `FtHybridOptions.params` documentation: parameters apply to the VSIM arm's vector and to FILTER and APPLY expressions, not to the SEARCH arm ([#7867](https://github.com/valkey-io/valkey-glide/pull/7867))
 * Core: With `maxDecompressedSize` set and `raiseOnError` false, batches return a size-limit error for each oversized reply and preserve the other replies ([#7601](https://github.com/valkey-io/valkey-glide/issues/7601))
 * Core: keep ParseError kind in per-node partial results ([#7897](https://github.com/valkey-io/valkey-glide/pull/7897))
+* Python: offload `GlideClient.create()` off the event-loop thread ([#7814](https://github.com/valkey-io/valkey-glide/pull/7814))
 
 ### Breaking Changes
 
+* Python: remove the valkey-search options the server ignores: `no_highlight` (`NOHL`) on `FtCreateOptions`, `unf` on `TextField`, `TagField` and `NumericField`, `shard_k_ratio` on `FtHybridVsimArm` and `batch_size` on `FtHybridVsimFilter` ([#7942](https://github.com/valkey-io/valkey-glide/pull/7942))
 * FFI: `create_client_from_uri` takes `client_id` and `credential_provider` arguments, so URI-based bindings can supply a custom IAM credential provider ([#7847](https://github.com/valkey-io/valkey-glide/pull/7847))
 * Rust: Remove `telemetry::shutdown` ([#7708](https://github.com/valkey-io/valkey-glide/pull/7708)).
 * Core, Go, Java, Node, Python, Rust: return the server's NOSCRIPT text in every client ([#7528](https://github.com/valkey-io/valkey-glide/pull/7528))
 * Python, Go: a whitespace-only client AZ is now rejected for AZ-affinity read strategies, like an empty one ([#7788](https://github.com/valkey-io/valkey-glide/pull/7788))
+* FFI: `CmdInfo` gains a trailing `route_info` pointer; bindings that build `CmdInfo` must add it and set it to null for an unrouted command, since one that doesn't still compiles ([#7697](https://github.com/valkey-io/valkey-glide/issues/7697))
 
 ### Changes
 
 * Core: Fewer allocations per reply and per command. Replies of up to 4 KiB (other than RESP3 pushes) are split off the connection's read buffer instead of copied, unless that buffer has grown past 64 KiB, and a single command's packed buffer is queued for sending without an owner allocation. A retained small reply value now keeps its read buffer (typically 8 KiB, at most about 85 KiB) alive until it is dropped; `Value::detach_buffers` copies it out, and the new `bytes_into_vec` converts it to a `Vec<u8>` without keeping the read buffer ([#7531](https://github.com/valkey-io/valkey-glide/pull/7531))
+* Core: cluster single-node fast path from the caller's task, off while server-assisted client-side caching is on ([#7532](https://github.com/valkey-io/valkey-glide/pull/7532))
 
 ## 2.6.1
 
@@ -189,7 +200,7 @@
 
 * Core/FFI, Python: Raise `ConfigurationError` when the core's configuration validation rejects client creation: the Unix domain socket checks, the reconnect strategy, and the library name and version, all new in 2.6. Errors that 2.5.x already reported, such as an invalid compression level, keep `ClosingError` (`RuntimeError` for `MonitorClient`). The FFI `ConnectionResponse` gains a trailing `connection_error_type` field ([#7535](https://github.com/valkey-io/valkey-glide/pull/7535))
 * Python: Add valkey-search 1.3 support — `FtAggregateReducer.to_list`, `.first_value`, and `.random_sample` factory methods for the `TOLIST`, `FIRST_VALUE`, and `RANDOM_SAMPLE` FT.AGGREGATE reducers; an `in_keys` option on `FtSearchOptions` for FT.SEARCH's `INKEYS`; and test coverage for Vector Range queries (`VECTOR_RANGE`/`YIELD_DISTANCE_AS`) in FT.SEARCH and FT.AGGREGATE and for the bare `*` wildcard query. ([valkey-search#932](https://github.com/valkey-io/valkey-search/pull/932), [#946](https://github.com/valkey-io/valkey-search/pull/946), [#949](https://github.com/valkey-io/valkey-search/pull/949), [#967](https://github.com/valkey-io/valkey-search/pull/967), [#985](https://github.com/valkey-io/valkey-search/pull/985), [#960](https://github.com/valkey-io/valkey-search/pull/960))
-* Python: Add valkey-search 1.3 support — RediSearch-parity typed APIs for FT.CREATE (`FLOAT16`/`BFLOAT16` vectors, `FILTER`, `SORTABLE UNF`, `SCORE_FIELD`, `NOHL`), FT.SEARCH/FT.AGGREGATE scoring (`WITHSCORES`/`SCORER`/`ADDSCORES`), FT.AGGREGATE's `LOAD ... AS` renaming and `WITHCURSOR` paging (`ft.cursor_read`/`ft.cursor_del`), and a new `ft.hybrid` API fusing a text/tag/numeric SEARCH arm with a VSIM vector-similarity arm via `FtHybridCombine.RRF`/`.Linear`/`.Function`. See [#7335](https://github.com/valkey-io/valkey-glide/pull/7335) for the full feature list, including the `search.emulate-release` >= 1.3.0 server-side requirement for a few of these. ([valkey-search#1.3.0-rc1](https://github.com/valkey-io/valkey-search))
+* Python: Add valkey-search 1.3 support — typed APIs for FT.CREATE (`FLOAT16`/`BFLOAT16` vectors, `FILTER`, `SCORE_FIELD`), FT.SEARCH/FT.AGGREGATE scoring (`WITHSCORES`/`SCORER`/`ADDSCORES`), FT.AGGREGATE's `LOAD ... AS` renaming and `WITHCURSOR` paging (`ft.cursor_read`/`ft.cursor_del`), and a new `ft.hybrid` API fusing a text/tag/numeric SEARCH arm with a VSIM vector-similarity arm via `FtHybridCombine.RRF`/`.Linear`/`.Function`. See [#7335](https://github.com/valkey-io/valkey-glide/pull/7335) for the full feature list, including the `search.emulate-release` >= 1.3.0 server-side requirement for a few of these. ([valkey-search#1.3.0-rc1](https://github.com/valkey-io/valkey-search))
 * Core/FFI, Python: Add Unix domain socket support for standalone clients with `NodeAddress(unix_socket_path=...)`, and accept `valkey+unix://` URIs in `create_client_from_uri` ([#4878](https://github.com/valkey-io/valkey-glide/issues/4878))
 * Java: Deprecate the Valkey API keywords on `BaseClient` and the command interfaces ([#7401](https://github.com/valkey-io/valkey-glide/issues/7401))
 * Go, Java, Node, Python: Add `cluster_info` `INFO` section (Valkey 9.1) ([#7199](https://github.com/valkey-io/valkey-glide/issues/7199))

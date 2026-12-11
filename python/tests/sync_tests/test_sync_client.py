@@ -9001,7 +9001,9 @@ class TestCommands:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_function_list(self, glide_sync_client: TGlideClient):
-        original_functions_count = len(glide_sync_client.function_list())
+        # Other tests can leave libraries on only some primaries, and an unrouted
+        # FUNCTION LIST reads one random node, so start from no libraries.
+        assert glide_sync_client.function_flush() == OK
 
         lib_name = f"mylib1C{get_random_string(5)}"
         func_name = f"myfunc1c{get_random_string(5)}"
@@ -9037,8 +9039,8 @@ class TestCommands:
 
         no_args_response = glide_sync_client.function_list()
         wildcard_pattern_response = glide_sync_client.function_list("*".encode(), False)
-        assert len(no_args_response) == original_functions_count + 1
-        assert len(wildcard_pattern_response) == original_functions_count + 1
+        assert len(no_args_response) == 1
+        assert len(wildcard_pattern_response) == 1
         check_function_list_response(
             no_args_response,
             lib_name,
@@ -11189,18 +11191,30 @@ class TestClusterRoutes:
         assert b"# Server" in info
 
     @pytest.mark.parametrize("cluster_mode", [True])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_info_allow_partial_results_returns_the_reply_of_a_single_node_route(
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_info_with_partial_results_rejects_a_single_node_route(
         self, glide_sync_client: GlideClusterClient
     ):
-        info = glide_sync_client.info(
-            [InfoSection.SERVER], RandomNode(), allow_partial_results=True
-        )
-        assert b"# Server" in cast(bytes, info)
+        with pytest.raises(RequestError, match="multi-node route"):
+            glide_sync_client.info_with_partial_results(
+                [InfoSection.SERVER], RandomNode()
+            )
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_info_with_partial_results_queries_all_nodes(
+        self, glide_sync_client: GlideClusterClient
+    ):
+        nodes = cast(Dict[bytes, bytes], glide_sync_client.info(route=AllNodes()))
+        result = glide_sync_client.info_with_partial_results(route=AllNodes())
+        assert sorted(result.keys()) == sorted(nodes.keys())
+        for reply in result.values():
+            assert isinstance(reply, bytes)
+            assert b"# Server" in reply
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_info_allow_partial_results_keeps_replies_when_a_primary_is_slow(
+    def test_sync_info_with_partial_results_keeps_replies_when_a_primary_is_slow(
         self, request, cluster_mode: bool, protocol: ProtocolVersion
     ):
         client = cast(
@@ -11230,16 +11244,17 @@ class TestClusterRoutes:
             # Long enough for both calls below to see the node as slow.
             pauser.custom_command(["CLIENT", "PAUSE", "4500", "ALL"], route)
             try:
-                # Without the option, one slow primary fails the whole call.
+                # With info(), one slow primary fails the whole call.
                 with pytest.raises(GlideTimeoutError):
                     client.info()
 
-                result = client.info(allow_partial_results=True)
-                assert isinstance(result, dict)
+                result = client.info_with_partial_results()
                 assert sorted(result.keys()) == primaries
                 assert isinstance(result[primaries[0]], GlideTimeoutError)
                 for address in primaries[1:]:
-                    assert b"# Server" in cast(bytes, result[address])
+                    reply = result[address]
+                    assert isinstance(reply, bytes)
+                    assert b"# Server" in reply
             finally:
                 # CLIENT UNPAUSE would wait for the pause too; wait for it to end.
                 sync_wait_for(primary_answers, "paused primary did not recover")
@@ -11249,7 +11264,7 @@ class TestClusterRoutes:
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_info_allow_partial_results_keeps_the_error_reply_of_a_denied_primary(
+    def test_sync_info_with_partial_results_keeps_the_error_reply_of_a_denied_primary(
         self, request, cluster_mode: bool, protocol: ProtocolVersion
     ):
         admin = cast(
@@ -11276,18 +11291,19 @@ class TestClusterRoutes:
                 ["ACL", "SETUSER", username, "-info"], ByAddressRoute(host, int(port))
             )
 
-            # Without the option, the denied primary fails the whole call.
+            # With info(), the denied primary fails the whole call.
             with pytest.raises(RequestError) as plain:
                 denied.info()
 
-            result = denied.info(allow_partial_results=True)
-            assert isinstance(result, dict)
+            result = denied.info_with_partial_results()
             assert sorted(result.keys()) == primaries
             error = result[primaries[0]]
             assert type(error) is RequestError
             assert str(error) == str(plain.value)
             for address in primaries[1:]:
-                assert b"# Server" in cast(bytes, result[address])
+                reply = result[address]
+                assert isinstance(reply, bytes)
+                assert b"# Server" in reply
         finally:
             if denied is not None:
                 denied.close()
@@ -11298,7 +11314,7 @@ class TestClusterRoutes:
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_info_allow_partial_results_returns_a_connection_error_for_a_primary_it_cannot_reach(
+    def test_sync_info_with_partial_results_returns_a_connection_error_for_a_primary_it_cannot_reach(
         self, request, cluster_mode: bool, protocol: ProtocolVersion
     ):
         admin = cast(
@@ -11331,8 +11347,7 @@ class TestClusterRoutes:
             admin.custom_command(["ACL", "SETUSER", username, "off"], route)
             admin.custom_command(["CLIENT", "KILL", "USER", username], route)
 
-            result = cut_off.info(allow_partial_results=True)
-            assert isinstance(result, dict)
+            result = cut_off.info_with_partial_results()
             assert isinstance(result[primaries[0]], GlideConnectionError)
         finally:
             if cut_off is not None:
@@ -13617,7 +13632,12 @@ class TestSyncScripts:
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize("inflight_requests_limit", [5, 100, 250])
     def test_sync_inflight_request_limit(
-        self, cluster_mode, protocol, inflight_requests_limit, request
+        self,
+        cluster_mode,
+        protocol,
+        inflight_requests_limit,
+        request,
+        glide_sync_client: TGlideClient,
     ):
         key1 = f"{{nonexistinglist}}1-{get_random_string(10)}"
         test_client = create_sync_client(
@@ -13629,30 +13649,39 @@ class TestSyncScripts:
 
         # Event to signal when a thread receives the inflight limit error
         max_reached = threading.Event()
+        errors: List[RequestError] = []
 
         def _blpop():
             try:
-                test_client.blpop([key1], 3)
+                # Block with no timeout so each request holds its slot until the push
+                # below, however long the other threads take to start.
+                test_client.blpop([key1], 0)
             except RequestError as e:
+                errors.append(e)
                 error_msg = str(e).lower()
                 if "maximum inflight requests" in error_msg:
                     max_reached.set()
-                # Ignore timeout errors - these are expected for blocked threads
 
         threads = []
-        for _ in range(inflight_requests_limit + 1):
-            thread = threading.Thread(target=_blpop, daemon=True)
-            thread.start()
-            threads.append(thread)
+        try:
+            for _ in range(inflight_requests_limit + 1):
+                thread = threading.Thread(target=_blpop, daemon=True)
+                thread.start()
+                threads.append(thread)
 
-        # Wait for the max inflight error to occur
-        assert max_reached.wait(timeout=10), "Expected inflight request limit error"
-
-        # Wait for threads to complete (they'll timeout after 3 seconds)
-        for thread in threads:
-            thread.join(timeout=4)
-
-        test_client.close()
+            # Wait for the max inflight error to occur
+            assert max_reached.wait(
+                timeout=10
+            ), f"Expected inflight request limit error, got {errors}"
+        finally:
+            # Push one element per request so every blocked thread returns, including
+            # when the limit was never hit and all of them are blocked.
+            glide_sync_client.lpush(key1, ["v"] * (inflight_requests_limit + 1))
+            for thread in threads:
+                thread.join(timeout=10)
+            test_client.close()
+        # Only request N + 1 fails: the other N each held a slot until the push.
+        assert len(errors) == 1, errors
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

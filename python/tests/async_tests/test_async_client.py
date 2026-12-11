@@ -8854,7 +8854,9 @@ class TestCommands:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_function_list(self, glide_client: TGlideClient):
-        original_functions_count = len(await glide_client.function_list())
+        # Other tests can leave libraries on only some primaries, and an unrouted
+        # FUNCTION LIST reads one random node, so start from no libraries.
+        assert await glide_client.function_flush() == OK
 
         lib_name = f"mylib1C{get_random_string(5)}"
         func_name = f"myfunc1c{get_random_string(5)}"
@@ -8892,8 +8894,8 @@ class TestCommands:
         wildcard_pattern_response = await glide_client.function_list(
             "*".encode(), False
         )
-        assert len(no_args_response) == original_functions_count + 1
-        assert len(wildcard_pattern_response) == original_functions_count + 1
+        assert len(no_args_response) == 1
+        assert len(wildcard_pattern_response) == 1
         check_function_list_response(
             no_args_response,
             lib_name,
@@ -11129,18 +11131,30 @@ class TestClusterRoutes:
         assert b"# Server" in info
 
     @pytest.mark.parametrize("cluster_mode", [True])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_info_allow_partial_results_returns_the_reply_of_a_single_node_route(
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_rejects_a_single_node_route(
         self, glide_client: GlideClusterClient
     ):
-        info = await glide_client.info(
-            [InfoSection.SERVER], RandomNode(), allow_partial_results=True
-        )
-        assert b"# Server" in cast(bytes, info)
+        with pytest.raises(RequestError, match="multi-node route"):
+            await glide_client.info_with_partial_results(
+                [InfoSection.SERVER], RandomNode()
+            )
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_queries_all_nodes(
+        self, glide_client: GlideClusterClient
+    ):
+        nodes = cast(Dict[bytes, bytes], await glide_client.info(route=AllNodes()))
+        result = await glide_client.info_with_partial_results(route=AllNodes())
+        assert sorted(result.keys()) == sorted(nodes.keys())
+        for reply in result.values():
+            assert isinstance(reply, bytes)
+            assert b"# Server" in reply
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_info_allow_partial_results_keeps_replies_when_a_primary_is_slow(
+    async def test_info_with_partial_results_keeps_replies_when_a_primary_is_slow(
         self, request, cluster_mode: bool, protocol: ProtocolVersion
     ):
         client = cast(
@@ -11170,16 +11184,17 @@ class TestClusterRoutes:
             # Long enough for both calls below to see the node as slow.
             await pauser.custom_command(["CLIENT", "PAUSE", "4500", "ALL"], route)
             try:
-                # Without the option, one slow primary fails the whole call.
+                # With info(), one slow primary fails the whole call.
                 with pytest.raises(GlideTimeoutError):
                     await client.info()
 
-                result = await client.info(allow_partial_results=True)
-                assert isinstance(result, dict)
+                result = await client.info_with_partial_results()
                 assert sorted(result.keys()) == primaries
                 assert isinstance(result[primaries[0]], GlideTimeoutError)
                 for address in primaries[1:]:
-                    assert b"# Server" in cast(bytes, result[address])
+                    reply = result[address]
+                    assert isinstance(reply, bytes)
+                    assert b"# Server" in reply
             finally:
                 # CLIENT UNPAUSE would wait for the pause too; wait for it to end.
                 await wait_for(primary_answers, "paused primary did not recover")
@@ -11189,7 +11204,7 @@ class TestClusterRoutes:
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_info_allow_partial_results_keeps_the_error_reply_of_a_denied_primary(
+    async def test_info_with_partial_results_keeps_the_error_reply_of_a_denied_primary(
         self, request, cluster_mode: bool, protocol: ProtocolVersion
     ):
         admin = cast(
@@ -11216,18 +11231,19 @@ class TestClusterRoutes:
                 ["ACL", "SETUSER", username, "-info"], ByAddressRoute(host, int(port))
             )
 
-            # Without the option, the denied primary fails the whole call.
+            # With info(), the denied primary fails the whole call.
             with pytest.raises(RequestError) as plain:
                 await denied.info()
 
-            result = await denied.info(allow_partial_results=True)
-            assert isinstance(result, dict)
+            result = await denied.info_with_partial_results()
             assert sorted(result.keys()) == primaries
             error = result[primaries[0]]
             assert type(error) is RequestError
             assert str(error) == str(plain.value)
             for address in primaries[1:]:
-                assert b"# Server" in cast(bytes, result[address])
+                reply = result[address]
+                assert isinstance(reply, bytes)
+                assert b"# Server" in reply
         finally:
             if denied is not None:
                 await denied.close()
@@ -11238,7 +11254,7 @@ class TestClusterRoutes:
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_info_allow_partial_results_returns_a_connection_error_for_a_primary_it_cannot_reach(
+    async def test_info_with_partial_results_returns_a_connection_error_for_a_primary_it_cannot_reach(
         self, request, cluster_mode: bool, protocol: ProtocolVersion
     ):
         admin = cast(
@@ -11271,8 +11287,7 @@ class TestClusterRoutes:
             await admin.custom_command(["ACL", "SETUSER", username, "off"], route)
             await admin.custom_command(["CLIENT", "KILL", "USER", username], route)
 
-            result = await cut_off.info(allow_partial_results=True)
-            assert isinstance(result, dict)
+            result = await cut_off.info_with_partial_results()
             assert isinstance(result[primaries[0]], GlideConnectionError)
         finally:
             if cut_off is not None:

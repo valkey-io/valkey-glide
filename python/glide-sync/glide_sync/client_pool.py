@@ -30,11 +30,11 @@ import weakref
 from dataclasses import dataclass
 from typing import Optional
 
-from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.config import BaseClientConfiguration
 from glide_shared.connection_request import _create_sync_connection_request
 from glide_shared.exceptions import ClosingError
 
+from ._ffi_instance import _SYNC_FFI
 from .glide_client import BaseClient, GlideClient
 
 
@@ -157,9 +157,8 @@ class ClientPool:
                 "Use a client outside a pool for RDMA transfers."
             )
 
-        ffi_instance = _GlideFFI()
-        self._ffi = ffi_instance.ffi
-        self._lib = ffi_instance.lib
+        self._ffi = _SYNC_FFI.ffi
+        self._lib = _SYNC_FFI.lib
         self._client_config = client_config
         self._pool_config = pool_config or PoolConfig()
         self._closed = False

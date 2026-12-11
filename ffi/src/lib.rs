@@ -3185,13 +3185,9 @@ fn create_client_internal(
         ClientType::AsyncClient { .. } => {
             // Async clients need a background worker thread to drive the reactor
             // since the calling thread is owned by the foreign language's event loop.
-            // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads
-            // (default 1). More workers can help concurrent large-response workloads.
-            let worker_threads = std::env::var("GLIDE_TOKIO_WORKER_THREADS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
+            // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads.
+            // More workers can help concurrent large-response workloads.
+            let worker_threads = glide_core::worker_pool::tokio_worker_threads();
             worker_runtime("Valkey-GLIDE thread", Some(worker_threads)).map_err(|err| {
                 let redis_error: redis::RedisError = err.into();
                 errors::error_message(&redis_error)
@@ -3507,6 +3503,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
+///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)
@@ -4093,6 +4090,27 @@ mod tests_create_client_from_uri_internal {
     }
 
     #[test]
+    fn search_coordinator_option_defaults_off_and_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        assert!(!request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": true}"#).unwrap();
+        assert!(request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": false}"#).unwrap();
+        assert!(!request.search_coordinator);
+    }
+
+    #[test]
+    fn search_coordinator_option_rejects_non_boolean() {
+        let mut request = connection_request::ConnectionRequest::new();
+        let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
+            .expect_err("expected type error");
+        assert!(
+            err.contains("search_coordinator must be a boolean"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn username_only_uri_keeps_username() {
         let req = parse_uri("redis://iam-user@127.0.0.1:6379");
         let auth = req.authentication_info.as_ref().expect("auth info missing");
@@ -4325,6 +4343,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "lib_name"
             | "tcp_nodelay"
             | "lazy_connect"
+            | "search_coordinator"
             | "read_only"
             | "node_discovery_mode"
             | "pubsub_reconciliation_interval_ms"
@@ -4583,6 +4602,14 @@ fn apply_json_options(
             .as_bool()
             .ok_or_else(|| "lazy_connect must be a boolean".to_string())?;
         request.lazy_connect = enabled;
+    }
+
+    // Handle search_coordinator
+    if let Some(coordinator) = obj.get("search_coordinator") {
+        let enabled = coordinator
+            .as_bool()
+            .ok_or_else(|| "search_coordinator must be a boolean".to_string())?;
+        request.search_coordinator = enabled;
     }
 
     // Handle read_only
@@ -5722,7 +5749,8 @@ impl RouteInput {
                 route_bytes,
                 route_bytes_len,
             } => unsafe { Self::resolve_protobuf_bytes(route_bytes, route_bytes_len, cmd) },
-            RouteInput::RouteInfo(route_info) => unsafe { Ok(create_route(route_info, Some(cmd))) },
+            RouteInput::RouteInfo(route_info) => unsafe { create_route(route_info, Some(cmd)) }
+                .map_err(|err| RedisError::from((ErrorKind::ClientError, "Invalid route", err))),
         }
     }
 
@@ -6877,6 +6905,9 @@ impl From<&SlotType> for SlotAddr {
 /// * `route_type`, `slot_id` and `slot_type`, if route is a Slot ID route;
 /// * `route_type`, `slot_key` and `slot_type`, if route is a Slot key route;
 /// * `route_type`, `hostname` and `port`, if route is a Address route;
+///
+/// A `slot_key` or `hostname` that is not valid UTF-8 fails the command or batch that uses the
+/// route with an error.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RouteInfo {
@@ -6897,6 +6928,23 @@ pub struct CmdInfo {
     pub args: *const *const u8,
     pub arg_count: usize,
     pub args_len: *const usize,
+    /// Optional route for this command alone; `null` for none. Borrowed: it must stay valid until
+    /// [`batch`] returns.
+    ///
+    /// * A non-atomic batch on a cluster client sends the command to the route's node. A
+    ///   `Random` route may reuse a node another command in the batch already goes to.
+    /// * A non-atomic batch on a standalone client ignores it, as it ignores a batch-level route.
+    /// * The batch fails if the route is multi-node, if the batch is atomic, if the batch also has
+    ///   a batch-level route, or if the route's `slot_key` or `hostname` is not valid UTF-8 (use a
+    ///   `SlotId` route for a binary key).
+    /// * The whole batch also fails, whatever `raise_on_error` is, if the route selects no
+    ///   connection, for example an address that isn't in the topology.
+    /// * A `MOVED` or `ASK` reply to the command is followed like any other redirect, so the
+    ///   command can end up on another node than the route selected.
+    ///
+    /// A caller that builds `CmdInfo` field by field must set this field: a caller written for the
+    /// layout without it still compiles, and leaves it uninitialised.
+    pub route_info: *const RouteInfo,
 }
 
 #[repr(C)]
@@ -6988,7 +7036,19 @@ pub unsafe extern "C" fn batch(
         set_db_batch_attributes(span, pipeline.commands(), &client_adapter.core.client);
     }
 
-    let (routing, timeout, pipeline_retry_strategy) = unsafe { get_pipeline_options(options_ptr) };
+    let (routing, timeout, pipeline_retry_strategy) =
+        match unsafe { get_pipeline_options(options_ptr) } {
+            Ok(options) => options,
+            Err(err) => {
+                return unsafe {
+                    client_adapter.handle_custom_error(
+                        err,
+                        RequestErrorType::Unspecified,
+                        callback_index,
+                    )
+                };
+            }
+        };
 
     // Increment the blocking counter BEFORE spawning — on the synchronous caller's thread — so the
     // abandon monitor cannot observe a window where the task is in-flight but the counter
@@ -7046,20 +7106,26 @@ pub unsafe extern "C" fn batch(
     })
 }
 
-/// Convert raw C string to a rust string.
+/// Convert a route's raw C string to a rust string; `field` names it in the error.
 ///
 /// # Safety
 ///
 /// * `ptr` must be able to be safely casted to a valid [`CStr`] via [`CStr::from_ptr`]. See the safety documentation of [`std::ffi::CStr::from_ptr`].
-unsafe fn ptr_to_str(ptr: *const c_char) -> String {
+unsafe fn ptr_to_str(ptr: *const c_char, field: &str) -> Result<String, String> {
     if !ptr.is_null() {
-        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().into()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map(Into::into)
+            .map_err(|_| format!("the route's {field} is not valid UTF-8"))
     } else {
-        "".into()
+        Ok("".into())
     }
 }
 
 /// Convert route configuration to a corresponding object.
+///
+/// Returns an error if the route's `slot_key` (for a `SlotKey` route) or `hostname` (for a
+/// `ByAddress` route) is not valid UTF-8.
 ///
 /// # Safety
 /// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`RouteInfo`] struct.
@@ -7068,40 +7134,44 @@ unsafe fn ptr_to_str(ptr: *const c_char) -> String {
 pub(crate) unsafe fn create_route(
     route_ptr: *const RouteInfo,
     cmd: Option<&Cmd>,
-) -> Option<RoutingInfo> {
+) -> Result<Option<RoutingInfo>, String> {
     if route_ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     let route = unsafe { *route_ptr };
-    match route.route_type {
-        RouteType::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
-        RouteType::AllNodes => Some(RoutingInfo::MultiNode((
+    Ok(Some(match route.route_type {
+        RouteType::Random => RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        RouteType::AllNodes => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllNodes,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::AllPrimaries => Some(RoutingInfo::MultiNode((
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
+        )),
+        RouteType::AllPrimaries => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllMasters,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::SlotId => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
+        )),
+        RouteType::SlotId => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
                 // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
                 // slots.
                 route.slot_id as u16,
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::SlotKey => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(unsafe { ptr_to_str(route.slot_key) }.as_bytes()),
+            )))
+        }
+        RouteType::SlotKey => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(
+                    unsafe { ptr_to_str(route.slot_key, "slot_key") }?.as_bytes(),
+                ),
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::ByAddress => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-            host: unsafe { ptr_to_str(route.hostname) },
+            )))
+        }
+        RouteType::ByAddress => RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: unsafe { ptr_to_str(route.hostname, "hostname") }?,
             port: route.port as u16,
-        })),
-    }
+        }),
+    }))
 }
 
 /// Applies compression to command arguments if compression is enabled.
@@ -7189,6 +7259,8 @@ pub(crate) unsafe fn create_cmd(
 ///   They must be able to be safely casted to a valid to a slice of the corresponding type via [`from_raw_parts`]. See the safety documentation of [`from_raw_parts`].
 /// * Every pointer stored in `cmds` must not be `null` and must point to a valid [`CmdInfo`] structure.
 /// * All data in referred [`CmdInfo`] structure(s) should be valid. See the safety documentation of [`create_cmd`].
+/// * `route_info` in each [`CmdInfo`] could be `null`, but if it is not `null`, it must be a valid pointer to a
+///   [`RouteInfo`] struct. See the safety documentation of [`create_route`].
 pub(crate) unsafe fn create_pipeline(
     ptr: *const BatchInfo,
     compression_manager: Option<&std::sync::Arc<glide_core::compression::CompressionManager>>,
@@ -7197,9 +7269,22 @@ pub(crate) unsafe fn create_pipeline(
     let cmd_pointers = unsafe { from_raw_parts(info.cmds, info.cmd_count) };
     let mut pipeline = Pipeline::with_capacity(info.cmd_count);
     for (i, cmd_ptr) in cmd_pointers.iter().enumerate() {
-        match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
-            Ok(cmd) => pipeline.add_command(cmd),
+        let cmd = match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
+            Ok(cmd) => cmd,
             Err(err) => return Err(format!("Coudln't create {i:?}'th command: {err:?}")),
+        };
+        let route_info = unsafe { (**cmd_ptr).route_info };
+        // No command: it only serves a multi-node route's response policy, and those are rejected
+        let route = unsafe { create_route(route_info, None) }
+            .map_err(|err| format!("Invalid route for the {i:?}'th command: {err}"))?;
+        match route {
+            None => pipeline.add_command(cmd),
+            Some(RoutingInfo::SingleNode(route)) => pipeline.add_command_with_route(cmd, route),
+            Some(RoutingInfo::MultiNode(_)) => {
+                return Err(format!(
+                    "Invalid route for the {i:?}'th command: per-command routes must be single-node routes"
+                ));
+            }
         };
     }
     if info.is_atomic {
@@ -7209,7 +7294,174 @@ pub(crate) unsafe fn create_pipeline(
     Ok(pipeline)
 }
 
+#[cfg(all(test, not(miri)))]
+mod tests_create_pipeline_routes {
+    use super::*;
+    use redis::cluster_routing::{Route, SlotAddr};
+
+    /// Builds a `CLUSTER MYID` command with `route` and converts a one-command batch.
+    fn pipeline_with_route(route: Option<&RouteInfo>) -> Result<Pipeline, String> {
+        let args: [&[u8]; 2] = [b"CLUSTER", b"MYID"];
+        let arg_ptrs: Vec<*const u8> = args.iter().map(|a| a.as_ptr()).collect();
+        let arg_lens: Vec<usize> = args.iter().map(|a| a.len()).collect();
+        let cmd = CmdInfo {
+            request_type: RequestType::CustomCommand,
+            args: arg_ptrs.as_ptr(),
+            arg_count: args.len(),
+            args_len: arg_lens.as_ptr(),
+            route_info: route.map_or(std::ptr::null(), |r| r as *const RouteInfo),
+        };
+        let cmds = [&cmd as *const CmdInfo];
+        let batch = BatchInfo {
+            cmd_count: cmds.len(),
+            cmds: cmds.as_ptr(),
+            is_atomic: false,
+        };
+        unsafe { create_pipeline(&batch, None) }
+    }
+
+    fn route_info(route_type: RouteType) -> RouteInfo {
+        RouteInfo {
+            route_type,
+            slot_id: 0,
+            slot_key: std::ptr::null(),
+            slot_type: SlotType::Primary,
+            hostname: std::ptr::null(),
+            port: 0,
+        }
+    }
+
+    #[test]
+    fn null_route_adds_an_unrouted_command() {
+        let pipeline = pipeline_with_route(None).expect("pipeline");
+        assert!(!pipeline.has_command_routes());
+    }
+
+    #[test]
+    fn slot_key_route_is_kept_for_its_command() {
+        let key = CString::new("a").unwrap();
+        let route = RouteInfo {
+            slot_key: key.as_ptr(),
+            ..route_info(RouteType::SlotKey)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(b"a"),
+                SlotAddr::Master
+            )))
+        );
+    }
+
+    #[test]
+    fn slot_id_random_and_address_routes_are_kept() {
+        let route = RouteInfo {
+            slot_id: 42,
+            slot_type: SlotType::Replica,
+            ..route_info(RouteType::SlotId)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
+                42,
+                SlotAddr::ReplicaRequired
+            )))
+        );
+
+        let pipeline = pipeline_with_route(Some(&route_info(RouteType::Random))).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::Random)
+        );
+
+        let host = CString::new("localhost").unwrap();
+        let route = RouteInfo {
+            hostname: host.as_ptr(),
+            port: 6379,
+            ..route_info(RouteType::ByAddress)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::ByAddress {
+                host: "localhost".to_string(),
+                port: 6379
+            })
+        );
+    }
+
+    #[test]
+    fn non_utf8_route_strings_are_rejected_without_panicking() {
+        let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+        for route in [
+            RouteInfo {
+                slot_key: bad.as_ptr(),
+                ..route_info(RouteType::SlotKey)
+            },
+            RouteInfo {
+                hostname: bad.as_ptr(),
+                port: 6379,
+                ..route_info(RouteType::ByAddress)
+            },
+        ] {
+            let err = pipeline_with_route(Some(&route)).expect_err("non-UTF-8 route string");
+            assert!(err.contains("is not valid UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_utf8_batch_and_command_routes_are_rejected_without_panicking() {
+        let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+        for route in [
+            RouteInfo {
+                slot_key: bad.as_ptr(),
+                ..route_info(RouteType::SlotKey)
+            },
+            RouteInfo {
+                hostname: bad.as_ptr(),
+                port: 6379,
+                ..route_info(RouteType::ByAddress)
+            },
+        ] {
+            let options = BatchOptionsInfo {
+                retry_server_error: false,
+                retry_connection_error: false,
+                has_timeout: false,
+                timeout: 0,
+                route_info: &route,
+            };
+            let Err(err) = (unsafe { get_pipeline_options(&options) }) else {
+                panic!("non-UTF-8 batch route string was accepted");
+            };
+            assert!(err.contains("is not valid UTF-8"), "{err}");
+
+            let mut cmd = redis::cmd("CLUSTER");
+            cmd.arg("MYID");
+            let err = unsafe { RouteInput::RouteInfo(&route).resolve(&cmd) }
+                .expect_err("non-UTF-8 command route string");
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(err.to_string().contains("is not valid UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn multi_node_routes_are_rejected() {
+        for route_type in [RouteType::AllNodes, RouteType::AllPrimaries] {
+            let err = pipeline_with_route(Some(&route_info(route_type)))
+                .expect_err("multi-node per-command route");
+            assert!(
+                err.contains("per-command routes must be single-node routes"),
+                "{err}"
+            );
+        }
+    }
+}
+
 /// Convert [`BatchOptionsInfo`] to a tuple of corresponding values.
+///
+/// Returns an error if the route is invalid. See [`create_route`].
 ///
 /// # Safety
 /// * `ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`BatchOptionsInfo`] struct.
@@ -7217,9 +7469,9 @@ pub(crate) unsafe fn create_pipeline(
 ///   See description of [`RouteInfo`] and the safety documentation of [`create_route`].
 pub(crate) unsafe fn get_pipeline_options(
     ptr: *const BatchOptionsInfo,
-) -> (Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy) {
+) -> Result<(Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy), String> {
     if ptr.is_null() {
-        return (None, None, PipelineRetryStrategy::new(false, false));
+        return Ok((None, None, PipelineRetryStrategy::new(false, false)));
     }
     let info = unsafe { *ptr };
     let timeout = if info.has_timeout {
@@ -7227,13 +7479,14 @@ pub(crate) unsafe fn get_pipeline_options(
     } else {
         None
     };
-    let route = unsafe { create_route(info.route_info, None) };
+    let route = unsafe { create_route(info.route_info, None) }
+        .map_err(|err| format!("Invalid batch route: {err}"))?;
 
-    (
+    Ok((
         route,
         timeout,
         PipelineRetryStrategy::new(info.retry_server_error, info.retry_connection_error),
-    )
+    ))
 }
 
 /// Helper function to extract and validate command name from RequestType.
@@ -8277,18 +8530,19 @@ pub extern "C" fn get_statistics() -> Statistics {
     }
 }
 
-/// Returns the minimum size in bytes for compression.
+/// Returns the smallest value accepted for the compression `min_compression_size` setting.
 ///
-/// This constant represents the minimum size a value must be to be eligible for compression.
-/// It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is always larger
-/// than just the compression header itself.
+/// This constant is the lower bound for the configurable minimum compression size; the default
+/// threshold is 64 bytes. It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is
+/// always larger than just the compression header itself.
 ///
 /// This function allows language bindings to validate compression configuration without
 /// hardcoding the constant, ensuring consistency with the Rust core implementation.
 ///
 /// # Returns
 ///
-/// The minimum compression size in bytes (currently 6 bytes: 5-byte header + 1 byte data).
+/// The smallest accepted `min_compression_size` in bytes (currently 6 bytes: 5-byte header + 1 byte
+/// data).
 #[unsafe(no_mangle)]
 pub extern "C" fn get_min_compressed_size() -> c_ulong {
     glide_core::compression::MIN_COMPRESSED_SIZE as c_ulong

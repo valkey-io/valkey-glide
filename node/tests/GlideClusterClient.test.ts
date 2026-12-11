@@ -485,7 +485,7 @@ describe("GlideClusterClient", () => {
     );
 
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
-        `info with allowPartialResults keeps replies when a primary is slow_%p`,
+        `infoWithPartialResults keeps replies when a primary is slow_%p`,
         async (protocol) => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(cluster.getAddresses(), protocol, {
@@ -512,14 +512,10 @@ describe("GlideClusterClient", () => {
                     route,
                 });
 
-                // Without the option, one slow primary fails the whole call.
+                // With info(), one slow primary fails the whole call.
                 await expect(client.info()).rejects.toThrow(TimeoutError);
 
-                const result = await client.info({
-                    allowPartialResults: true,
-                });
-                expect(typeof result).toEqual("object");
-                const replies = result as Record<string, string | RequestError>;
+                const replies = await client.infoWithPartialResults();
                 expect(Object.keys(replies).sort()).toEqual(primaries);
 
                 for (const address of primaries.slice(1)) {
@@ -549,7 +545,7 @@ describe("GlideClusterClient", () => {
     );
 
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
-        `info with allowPartialResults keeps the error reply of a denied primary_%p`,
+        `infoWithPartialResults keeps the error reply of a denied primary_%p`,
         async (protocol) => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(cluster.getAddresses(), protocol),
@@ -592,15 +588,13 @@ describe("GlideClusterClient", () => {
                     },
                 );
 
-                // Without the option, the denied primary fails the whole call.
+                // With info(), the denied primary fails the whole call.
                 const plain = await denied
                     .info()
                     .catch((error: unknown) => error);
                 expect(plain).toBeInstanceOf(RequestError);
 
-                const replies = (await denied.info({
-                    allowPartialResults: true,
-                })) as Record<string, string | RequestError>;
+                const replies = await denied.infoWithPartialResults();
                 expect(Object.keys(replies).sort()).toEqual(primaries);
                 expect(replies[primaries[0]]).toBeInstanceOf(RequestError);
                 expect(replies[primaries[0]]).not.toBeInstanceOf(TimeoutError);
@@ -624,7 +618,7 @@ describe("GlideClusterClient", () => {
     );
 
     it(
-        "info with allowPartialResults returns a ConnectionError for a primary it cannot reach",
+        "infoWithPartialResults returns a ConnectionError for a primary it cannot reach",
         async () => {
             const protocol = ProtocolVersion.RESP3;
             client = await GlideClusterClient.createClient(
@@ -681,9 +675,7 @@ describe("GlideClusterClient", () => {
                     { route },
                 );
 
-                const replies = (await cutOff.info({
-                    allowPartialResults: true,
-                })) as Record<string, string | RequestError>;
+                const replies = await cutOff.infoWithPartialResults();
                 expect(replies[primaries[0]]).toBeInstanceOf(ConnectionError);
             } finally {
                 cutOff?.close();
@@ -696,7 +688,7 @@ describe("GlideClusterClient", () => {
     );
 
     it(
-        "info with allowPartialResults returns a string for a single-node route",
+        "infoWithPartialResults rejects a single-node route",
         async () => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
@@ -704,17 +696,18 @@ describe("GlideClusterClient", () => {
                     ProtocolVersion.RESP3,
                 ),
             );
-            const result = await client.info({
-                route: "randomNode",
-                allowPartialResults: true,
+            // Plain JavaScript has no type check on the route.
+            const rejected = client.infoWithPartialResults({
+                route: "randomNode" as unknown as "allNodes",
             });
-            expect(result).toEqual(expect.stringContaining("# Server"));
+            await expect(rejected).rejects.toBeInstanceOf(RequestError);
+            await expect(rejected).rejects.toThrow("multi-node route");
         },
         TIMEOUT,
     );
 
     it(
-        "info with a non-boolean allowPartialResults resolves",
+        "infoWithPartialResults queries all nodes",
         async () => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
@@ -722,36 +715,13 @@ describe("GlideClusterClient", () => {
                     ProtocolVersion.RESP3,
                 ),
             );
-            const primaries = Object.keys(await client.info()).sort();
-
-            // Plain JavaScript can pass any value here.
-            const replies = await client.info({
-                allowPartialResults: 1 as unknown as boolean,
+            const nodes = await client.info({ route: "allNodes" });
+            const replies = await client.infoWithPartialResults({
+                route: "allNodes",
             });
-            expect(Object.keys(replies).sort()).toEqual(primaries);
-        },
-        TIMEOUT,
-    );
-
-    it(
-        "allowPartialResults has no effect outside info",
-        async () => {
-            client = await GlideClusterClient.createClient(
-                getClientConfigurationOption(
-                    cluster.getAddresses(),
-                    ProtocolVersion.RESP3,
-                ),
+            expect(Object.keys(replies).sort()).toEqual(
+                Object.keys(nodes).sort(),
             );
-            // A variable passes the type check, and plain JavaScript has none.
-            const options = {
-                route: "allPrimaries" as const,
-                allowPartialResults: true,
-            };
-
-            // ECHO without its argument fails on every primary.
-            await expect(
-                client.customCommand(["ECHO"], options),
-            ).rejects.toThrow(RequestError);
         },
         TIMEOUT,
     );
