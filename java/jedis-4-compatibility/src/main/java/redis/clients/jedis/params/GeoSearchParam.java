@@ -23,4 +23,16 @@ public final class GeoSearchParam extends AbstractGeoSearchParam<GeoSearchParam>
         param.fromCoordinate = new GeoCoordinate(longitude, latitude);
         return param;
     }
+
+    // Jedis 4 ignores a count of zero or less, so the search stays unlimited.
+    @Override
+    public GeoSearchParam count(int count) {
+        return count > 0 ? super.count(count) : this;
+    }
+
+    // Jedis 4 ignores a count of zero or less, and the any flag with it.
+    @Override
+    public GeoSearchParam count(int count, boolean any) {
+        return count > 0 ? super.count(count, any) : this;
+    }
 }
