@@ -25,7 +25,10 @@ mod dma_tests {
     use std::collections::HashMap;
 
     /// Unwrap a transfer that must succeed, and the buffer it hands back.
-    fn succeeded<T>(outcome: RdmaOutcome<T>, what: impl std::fmt::Display) -> (RdmaBuffer, T) {
+    fn succeeded<T, M: glide_rdma::MemoryKind>(
+        outcome: RdmaOutcome<T, M>,
+        what: impl std::fmt::Display,
+    ) -> (RdmaBuffer<M>, T) {
         let (buffer, value) = match outcome {
             RdmaOutcome::Settled {
                 buffer,
@@ -1299,6 +1302,68 @@ mod dma_tests {
         assert!(error.to_string().contains("checksum mismatch"), "{error}");
         assert!(!buffer.is_revoked());
         succeeded(client.rdma_get(b"key", buffer, 0, 4096).await, "retry");
+    }
+
+    /// GLIDE cannot read device memory, so a device get hands back the server's
+    /// checksum without checking it, even one a host get would reject. The
+    /// region is host memory registered as device memory, so this runs on tcp.
+    #[tokio::test]
+    async fn a_device_read_hands_back_the_servers_checksum_unchecked() {
+        let (_peer, mock) = server_answering_reads(&["*2\r\n:8\r\n:1\r\n"]);
+        let mut client = rdma_client_against(&mock).await;
+        let (memory, owner, released) = foreign_memory();
+        let buffer = unsafe { client.register_rdma_system_as_device_raw(memory, owner) }
+            .expect("registers as a device region");
+
+        let (buffer, receipt) = succeeded(
+            client.rdma_get_device(b"key", buffer, 0, 4096).await,
+            "a device get does not check the bytes",
+        );
+        let receipt = receipt.expect("the reply carried a receipt");
+        assert_eq!(receipt.bytes_written, 8);
+        assert_eq!(receipt.checksum, 1, "the server's checksum, as it sent it");
+
+        let fabric = buffer.fabric().clone();
+        drop(buffer);
+        fabric.wait_for_closes();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+        unsafe { free_foreign_memory(memory) };
+    }
+
+    /// A set of device memory hands its buffer back once the server replies.
+    /// What the command carries is checked in glide-rdma, since the mock does
+    /// not record it.
+    #[tokio::test]
+    async fn a_device_write_hands_back_its_buffer() {
+        let (_peer, hello) = hello_reply();
+        let scripts = HashMap::from([
+            ("BLOB.RDMA_HELLO".to_string(), vec![hello]),
+            ("BLOB.RDMA_SET".to_string(), vec!["+OK\r\n".to_string()]),
+        ]);
+        let mock = ServerMock::new_with_command_scripts(primary_responses(), scripts);
+        let mut client = rdma_client_against(&mock).await;
+        let (memory, owner, released) = foreign_memory();
+        let buffer = unsafe { client.register_rdma_system_as_device_raw(memory, owner) }
+            .expect("registers as a device region");
+
+        let (buffer, ()) = succeeded(
+            client
+                .rdma_set_device(
+                    b"key",
+                    buffer,
+                    0,
+                    4096,
+                    glide_rdma::DeviceSetChecksum::Known(0x1234),
+                )
+                .await,
+            "a device set",
+        );
+
+        let fabric = buffer.fabric().clone();
+        drop(buffer);
+        fabric.wait_for_closes();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+        unsafe { free_foreign_memory(memory) };
     }
 
     /// The caller gave up on the reply, for example with a timeout. The server may
