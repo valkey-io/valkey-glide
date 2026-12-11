@@ -69,4 +69,16 @@ public class GlideClusterClientConfiguration extends BaseClientConfiguration {
      * false}).
      */
     @Builder.Default private final boolean searchCoordinator = false;
+
+    /**
+     * Keeps one connection per node instead of two.
+     *
+     * <p>By default each node also gets a management connection that carries only topology queries.
+     * When {@code true}, the topology queries share the node's connection with commands: they wait
+     * behind in-flight commands and are bounded by the connection timeout, so a blocking command on
+     * that connection delays one topology check instead of stopping them.
+     *
+     * <p>If not set, each node gets a management connection (equivalent to {@code false}).
+     */
+    @Builder.Default private final boolean disableManagementConnections = false;
 }
