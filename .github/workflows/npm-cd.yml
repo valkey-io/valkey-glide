@@ -564,52 +564,71 @@ jobs:
                       echo "::error::Neither Valkey nor Redis server found"; exit 1
                   fi
 
-            - name: Run utils/node Tests
+            # Keep this step name in sync with WAIT_STEP in deprecate-on-failure.
+            - name: Wait until the published version installs
               if: ${{ matrix.build_type != 'windows' }}
               working-directory: utils/release-candidate-testing/node
+              timeout-minutes: 25
               run: |
                   # Install the exact version this workflow just published, NOT the dist-tag
                   # (latest/next). The dist-tag pointer itself propagates across npm edges with lag,
                   # so installing by tag can resolve the previous release and pass without ever
                   # exercising the newly published package.
                   #
-                  # The platform-specific optional dependency (e.g. @valkey/valkey-glide-linux-x64-gnu)
-                  # can also lag behind the base package on the npm registry for a short window right
-                  # after publish. When that happens npm silently skips the optional dependency and the
-                  # test fails with "Cannot find module". Retry the install until the native module
-                  # resolves, and assert the installed version matches the published version.
+                  # A version becomes installable well after `npm publish` returns. npm processes the
+                  # upload asynchronously (up to ~7 min for one platform package in 2.7.0-rc2), and its
+                  # CDN then serves packuments with max-age=300, which --prefer-online does not bypass.
+                  # Until then npm either fails with ETARGET or silently skips the platform-specific
+                  # optional dependency (e.g. @valkey/valkey-glide-linux-arm64-musl), which later fails
+                  # the require with "Cannot find native binding". 2.7.0-rc2's aarch64-musl job still saw a
+                  # stale packument 7 min after publish, so retry for up to 20 min.
                   RELEASE_VERSION="${{ needs.get-build-parameters.outputs.release_version }}"
-                  # 20 x 15s = ~5 min: npm propagation has taken longer than the old ~60s window (2.6.0-rc2, rc3).
-                  MAX_ATTEMPTS=20
+                  WAIT_SECONDS=1200
                   DELAY=15
-                  for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+                  deadline=$(( $(date +%s) + WAIT_SECONDS ))
+                  attempt=0
+                  while :; do
+                      attempt=$((attempt + 1))
                       rm -rf node_modules package-lock.json
-                      # The install itself is what waits on registry propagation: when the exact
-                      # version is not visible on an npm edge yet, `npm install` exits non-zero
-                      # (ETARGET/404). Guard it with `if` so that (under the default `set -e` shell)
-                      # a transient miss is retried instead of aborting the step on the first attempt.
-                      # --prefer-online: otherwise npm answers retries from its local cache (packument
-                      # max-age=300) and keeps missing a version published after the first attempt (2.6.0-rc4).
+                      # Guard the install with `if` so that (under the default `set -e` shell) an
+                      # ETARGET/404 miss is retried instead of aborting the step.
+                      # --prefer-online: otherwise npm answers retries from its local cache and keeps
+                      # missing a version published after the first attempt (2.6.0-rc4).
+                      INSTALLED_VERSION=""
                       if npm install "@valkey/valkey-glide@${RELEASE_VERSION}" --save --prefer-online; then
                           # Read the version from the installed package.json on disk. The package's
                           # "exports" map only exposes ".", so require("@valkey/valkey-glide/package.json")
                           # would throw ERR_PACKAGE_PATH_NOT_EXPORTED; read the file directly instead.
                           INSTALLED_VERSION=$(jq -r .version node_modules/@valkey/valkey-glide/package.json 2>/dev/null || true)
-                          if [ "${INSTALLED_VERSION}" = "${RELEASE_VERSION}" ] && node -e "require('@valkey/valkey-glide')"; then
-                              echo "Version ${RELEASE_VERSION} installed and native module resolved on attempt ${attempt}."
+                          # Wait only for npm to serve the packages: done once the base package and a
+                          # platform package (@valkey/valkey-glide-<os>-<arch>[-<libc>]) are both installed
+                          # at this version. Loading the native module is left to the test step, so a
+                          # broken binary fails there and is not mistaken for propagation lag.
+                          PLATFORM_OK=false
+                          for pkg in node_modules/@valkey/valkey-glide-*/package.json; do
+                              if [ -f "$pkg" ] && [ "$(jq -r .version "$pkg")" = "${RELEASE_VERSION}" ]; then PLATFORM_OK=true; fi
+                          done
+                          if [ "${INSTALLED_VERSION}" = "${RELEASE_VERSION}" ] && [ "${PLATFORM_OK}" = true ]; then
+                              echo "Version ${RELEASE_VERSION} and its platform package installed on attempt ${attempt}."
                               break
                           fi
-                      else
-                          INSTALLED_VERSION=""
                       fi
-                      if [ "${attempt}" -eq "${MAX_ATTEMPTS}" ]; then
-                          echo "::error::@valkey/valkey-glide@${RELEASE_VERSION} not fully installable after ${MAX_ATTEMPTS} attempts (installed version: '${INSTALLED_VERSION:-none}')."
+                      # Show which @valkey packages npm actually installed, so a skipped platform
+                      # package is visible in the log.
+                      installed=$(find node_modules/@valkey -mindepth 1 -maxdepth 1 -exec basename {} \; 2>/dev/null | tr '\n' ' ' || true)
+                      if [ "$(date +%s)" -ge "${deadline}" ]; then
+                          echo "::error::npm propagation timeout: @valkey/valkey-glide@${RELEASE_VERSION} was not installable within $((WAIT_SECONDS / 60)) min (installed version: '${INSTALLED_VERSION:-none}', @valkey packages: ${installed:-none})."
                           exit 1
                       fi
-                      echo "Attempt ${attempt}/${MAX_ATTEMPTS}: version '${INSTALLED_VERSION:-none}' / native module not resolvable yet (likely npm registry propagation). Retrying in ${DELAY}s..."
+                      echo "Attempt ${attempt}: version '${INSTALLED_VERSION:-none}', @valkey packages: ${installed:-none}. Not installable yet (npm propagation). Retrying in ${DELAY}s..."
                       sleep "${DELAY}"
                   done
-                  # Smoke test NAPI version check
+
+            - name: Run utils/node Tests
+              if: ${{ matrix.build_type != 'windows' }}
+              working-directory: utils/release-candidate-testing/node
+              run: |
+                  # Load the native module (a broken or mismatched binary fails here), with the NAPI version check
                   NAPI_RS_ENFORCE_VERSION_CHECK=1 node -e "require('@valkey/valkey-glide')"
                   npm run build:utils
                   npm test
@@ -631,8 +650,38 @@ jobs:
         needs: [test-published-release, get-build-parameters]
         if: failure() && needs.get-build-parameters.outputs.should_publish == 'true'
         runs-on: ubuntu-24.04
+        permissions:
+            actions: read # list this run's jobs to classify the failure
+            contents: read
+            id-token: write
         steps:
+            # A post-publish test that only timed out waiting for npm to serve the new version says
+            # nothing about the packages, so it must not deprecate them. Deprecate only when some
+            # other job or step failed.
+            - name: Classify the failure
+              id: classify
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  # Must match the wait step's name in test-published-release.
+                  WAIT_STEP: Wait until the published version installs
+              run: |
+                  failed=$(gh api --paginate \
+                      "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100" \
+                      --jq '.jobs[] | select(.conclusion == "failure") | {name, steps: [.steps[] | select(.conclusion == "failure") | .name]}' \
+                      | jq -s .)
+                  echo "Failed jobs and steps:"; echo "$failed" | jq .
+                  total=$(echo "$failed" | jq length)
+                  other=$(echo "$failed" | jq --arg wait "$WAIT_STEP" '[.[] | select(.steps != [$wait])] | length')
+                  if [ "$total" -gt 0 ] && [ "$other" -eq 0 ]; then
+                      echo "::warning::Every failure is an npm propagation timeout. Not deprecating. Rerun the failed jobs; if they time out again, the release may be uninstallable and should be checked and deprecated by hand."
+                      echo "propagation_only=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "propagation_only=false" >> "$GITHUB_OUTPUT"
+                  fi
+
             - name: Setup Node.js
+              # !cancelled(): if the classify step itself fails (e.g. a GitHub API error), still deprecate.
+              if: ${{ !cancelled() && steps.classify.outputs.propagation_only != 'true' }}
               uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
                   node-version: latest
@@ -640,6 +689,8 @@ jobs:
                   scope: "@valkey"
 
             - name: Deprecate Published Packages
+              # !cancelled(): if the classify step itself fails (e.g. a GitHub API error), still deprecate.
+              if: ${{ !cancelled() && steps.classify.outputs.propagation_only != 'true' }}
               run: |
                   echo "Deprecating packages due to failure…"
                   VERSION="${{ needs.get-build-parameters.outputs.release_version }}"
