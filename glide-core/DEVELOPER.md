@@ -153,7 +153,7 @@ Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
 
 | Cause | Meaning | Typical Action |
 |-------|---------|----------------|
-| `ServerUnresponsive` | Command was sent but the server didn't respond | Check server health, network, slow queries |
+| `ServerUnresponsive` | Command was sent but the server didn't respond. For a multi-slot command it also covers a part that is waiting to retry, since only the command as a whole is tracked | Check server health, network, slow queries; for a multi-slot command, also look for a failing node or slot migration |
 | `ClientBackpressure` | Command never left the client (phase=Queued, no retries) | Tokio runtime is starved or connection pool is exhausted |
 | `WaitingToRetry` | An attempt failed and the command timed out before its retry was sent (phase=Queued, `retries` > 0), for example while sleeping before a cluster retry | Look for the failure the client is retrying (node down, failover, topology change) |
 | `SystemOverload` | >100 commands pending across many nodes | Local resource exhaustion (CPU, memory, FDs) |
