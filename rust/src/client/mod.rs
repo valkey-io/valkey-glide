@@ -12,7 +12,7 @@ use crate::executor::CommandExecutor;
 use crate::pipeline::dispatch_pipeline;
 use crate::pipeline_options::PipelineOptions;
 use crate::routes::{MultiNodeRoute, Route};
-use crate::value::FromValkeyValue;
+use crate::value::{FromValkeyValue, to_glide_error};
 use crate::{ValkeyFuture, ValkeyResult, ValkeyValue};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -163,13 +163,13 @@ async fn run_pipeline(
     routing: Option<RoutingInfo>,
     raise_on_error: bool,
     options: &PipelineOptions,
-) -> ValkeyResult<Vec<ValkeyValue>> {
+) -> ValkeyResult<Option<Vec<ValkeyValue>>> {
     let reply = dispatch_pipeline(core, pipeline, routing, raise_on_error, options).await?;
     match reply {
-        ValkeyValue::Array(items) => Ok(items),
-        // TODO #7672: Return `None` for a transaction aborted by `WATCH`, not an empty `Vec`.
-        ValkeyValue::Nil => Ok(Vec::new()),
-        other => unreachable!("unexpected pipeline reply from Valkey: {other:?}"),
+        ValkeyValue::Array(items) => Ok(Some(items)),
+        // The pipeline was aborted because a watched key had been modified.
+        ValkeyValue::Nil => Ok(None),
+        other => Err(to_glide_error(other, "Unexpected pipeline reply.")),
     }
 }
 
@@ -262,8 +262,6 @@ impl GlideClient {
         try_recv_pubsub_message(&self.pubsub_rx).await
     }
 
-    // TODO #7672: Return `ValkeyResult<Option<Vec<ValkeyValue>>>`
-    // with `None` for a transaction aborted by `WATCH`.
     /// Execute a [`crate::pipeline::Pipeline`] with GLIDE execution options
     /// (per-call timeout, pipeline retry policy) and return the raw per-command
     /// replies. Build with [`crate::pipe()`]; `.atomic()` pipelines run as a
@@ -276,7 +274,7 @@ impl GlideClient {
         pipeline: &crate::pipeline::Pipeline,
         raise_on_error: bool,
         options: &PipelineOptions,
-    ) -> ValkeyResult<Vec<ValkeyValue>> {
+    ) -> ValkeyResult<Option<Vec<ValkeyValue>>> {
         run_pipeline(&self.inner, pipeline, None, raise_on_error, options).await
     }
 
@@ -420,8 +418,6 @@ impl GlideClusterClient {
             .collect()
     }
 
-    // TODO #7672: Return `ValkeyResult<Option<Vec<ValkeyValue>>>`
-    // with `None` for a transaction aborted by `WATCH`.
     /// Execute a [`crate::Pipeline`] with GLIDE execution options,
     /// optionally routed. See [`crate::GlideClient::exec`].
     pub async fn exec(
@@ -431,7 +427,7 @@ impl GlideClusterClient {
         // TODO #7673: Accept only single-node routes.
         route: Option<Route>,
         options: &PipelineOptions,
-    ) -> ValkeyResult<Vec<ValkeyValue>> {
+    ) -> ValkeyResult<Option<Vec<ValkeyValue>>> {
         let routing = route.map(|r| r.to_routing_info(None));
         run_pipeline(&self.inner, pipeline, routing, raise_on_error, options).await
     }
