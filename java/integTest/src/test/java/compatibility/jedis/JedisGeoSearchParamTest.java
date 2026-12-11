@@ -192,11 +192,14 @@ public class JedisGeoSearchParamTest {
         assertEquals(2, results.size(), "COUNT 2 should cap the reply at two members");
     }
 
-    @Test
-    void geosearch_params_count_any_returns_the_first_matches_found() {
-        // COUNT 2 alone returns the two nearest, Catania and Palermo. With ANY the server stops at
-        // the first two matches it finds, which for this data set are Palermo and edge1.
-        List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().count(2, true));
+    // COUNT 2 alone returns the two nearest, Catania and Palermo, or with DESC the two farthest,
+    // edge1 and edge2. With ANY the server stops at the first two matches it finds, which for this
+    // data set are Palermo and edge1 either way. GLIDE builds the options differently with a sort.
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void geosearch_params_count_any_returns_the_first_matches_found(boolean desc) {
+        GeoSearchParam params = desc ? fromCatania().desc() : fromCatania();
+        List<GeoRadiusResponse> results = jedis.geosearch(key, params.count(2, true));
 
         assertEquals(new HashSet<>(Arrays.asList("Palermo", "edge1")), new HashSet<>(members(results)));
     }
