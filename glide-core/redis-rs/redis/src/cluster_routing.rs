@@ -2730,6 +2730,7 @@ mod tests_routing {
             assert_routes_to_primary_of_key_with(&c, "myindex", false);
         }
     }
+    // TODO #8014: Remove FT.PROFILE.
     #[test]
     fn test_ft_profile_routes_by_index_slot_with_search_coordinator() {
         let mut c = cmd("FT.PROFILE");
