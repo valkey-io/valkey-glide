@@ -1767,6 +1767,125 @@ mod tests {
         (connection, command_rx, response_tx, driver)
     }
 
+    /// A connection that decodes the bytes written to the returned stream end
+    /// with `ValueCodec`, wired like `new_with_response_timeout`'s (keep them
+    /// alike), without the connection setup.
+    async fn connection_over_bytes() -> (
+        MultiplexedConnection,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let (read_half, write_half) = tokio::io::split(client_end);
+        let codec = SplitSinkStream {
+            read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
+                .and_then(|msg| async move { msg }),
+            write: VectoredSink::new(write_half),
+        };
+        let (pipeline, driver) = Pipeline::new(codec, None, None);
+        let driver = tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_response_timeout(Duration::from_secs(5))
+            .build()
+            .await
+            .unwrap();
+        (connection, server_end, driver)
+    }
+
+    /// Sends `GET key` on a clone of `connection`, fenced or not, and returns
+    /// once `server` has read it (and the fence's `PING`), so requests reach
+    /// the server in the order sent.
+    async fn send_get(
+        connection: &MultiplexedConnection,
+        server: &mut tokio::io::DuplexStream,
+        key: &str,
+        fenced: bool,
+    ) -> tokio::task::JoinHandle<RedisResult<Value>> {
+        use tokio::io::AsyncReadExt;
+        let mut command = crate::cmd("GET");
+        command.arg(key).set_fenced(fenced);
+        // The packed command includes a fenced command's `PING`.
+        let mut sent = vec![0; command.get_packed_command().len()];
+        let connection = connection.clone();
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
+        server.read_exact(&mut sent).await.unwrap();
+        request
+    }
+
+    /// `depth` nested `agg` aggregates around `:0`, each holding one element.
+    fn nested_reply(agg: u8, depth: usize) -> Vec<u8> {
+        let mut reply = Vec::new();
+        for _ in 0..depth {
+            reply.push(agg);
+            reply.extend_from_slice(b"1\r\n");
+        }
+        reply.extend_from_slice(b":0\r\n");
+        if agg == b'%' {
+            reply.extend_from_slice(&b":0\r\n".repeat(depth));
+        }
+        reply
+    }
+
+    /// A reply nested past the parser's depth limit fails only its own
+    /// request: the request after it gets its own reply, and the connection
+    /// stays open. A reply exactly at the limit decodes.
+    #[tokio::test]
+    async fn test_too_deep_reply_fails_only_its_own_request() {
+        use tokio::io::AsyncWriteExt;
+        let limit = crate::parser::MAX_RECURSE_DEPTH;
+        for agg in *b"*%~" {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let deep = send_get(&connection, &mut server, "deep", false).await;
+            let next = send_get(&connection, &mut server, "next", false).await;
+            let at_limit = send_get(&connection, &mut server, "at_limit", false).await;
+
+            let mut replies = nested_reply(agg, limit + 1);
+            replies.extend_from_slice(b"+OK\r\n");
+            replies.extend_from_slice(&nested_reply(agg, limit));
+            server.write_all(&replies).await.unwrap();
+
+            let err = deep.await.unwrap().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{:?}: {err:?}",
+                agg as char
+            );
+            assert_eq!(next.await.unwrap(), Ok(Value::Okay), "{:?}", agg as char);
+            assert!(at_limit.await.unwrap().is_ok(), "{:?}", agg as char);
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into()))
+            );
+            assert!(!driver.is_finished(), "the connection must stay open");
+        }
+    }
+
+    /// A fenced command whose reply is too deep gets the error, after the
+    /// fence's `PONG`, and the connection stays in sync.
+    #[tokio::test]
+    async fn test_too_deep_reply_to_a_fenced_command_keeps_the_connection_in_sync() {
+        use tokio::io::AsyncWriteExt;
+        let (connection, mut server, driver) = connection_over_bytes().await;
+        let fenced = send_get(&connection, &mut server, "deep", true).await;
+        let mut replies = nested_reply(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        replies.extend_from_slice(b"+PONG\r\n");
+        server.write_all(&replies).await.unwrap();
+        let err = fenced.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError, "{err:?}");
+
+        let after = send_get(&connection, &mut server, "after", false).await;
+        server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+        assert_eq!(
+            after.await.unwrap(),
+            Ok(Value::BulkString(b"after".to_vec().into()))
+        );
+        assert!(!driver.is_finished(), "the connection must stay open");
+    }
+
     fn asking_get(key: &str, fenced: bool) -> Cmd {
         let mut command = crate::cmd("GET");
         command.arg(key).set_fenced(fenced).set_asking(true);

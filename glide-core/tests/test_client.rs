@@ -216,6 +216,149 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// `EVAL` of a script that runs `INCR KEYS[1]` and then returns a table
+    /// nested `depth` levels deep. The key routes it in a cluster, so the
+    /// other commands on the same key share its connection.
+    fn incr_and_return_nested(key: &str, depth: usize) -> redis::Cmd {
+        let mut command = cmd("EVAL");
+        command
+            .arg(
+                "redis.call('INCR', KEYS[1]) \
+                 local t = 0 for i = 1, tonumber(ARGV[1]) do t = {t} end return t",
+            )
+            .arg(1)
+            .arg(key)
+            .arg(depth);
+        command
+    }
+
+    /// Reads a counter that `incr_and_return_nested` increments.
+    async fn counter(client: &mut glide_core::client::Client, key: &str) -> i64 {
+        let mut get = cmd("GET");
+        get.arg(key);
+        match client.send_command(&mut get, None).await.unwrap() {
+            Value::BulkString(b) => std::str::from_utf8(&b).unwrap().parse().unwrap(),
+            other => panic!("expected a counter, got {other:?}"),
+        }
+    }
+
+    /// A reply nested deeper than the parser's limit (100 levels) fails only
+    /// its own request, with an error that is not retried: the script ran
+    /// once. A request sent on the same connection at the same time gets its
+    /// own reply, and the client keeps working. Before, the parse error closed
+    /// the connection and failed every request in flight on it.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_fails_only_its_own_request(#[values(false, true)] use_cluster: bool) {
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = format!("{{{}}}", generate_random_string(6));
+            let mut client = test_basics.client.clone();
+
+            for round in 1..=10 {
+                let mut deep_client = test_basics.client.clone();
+                let mut get_client = test_basics.client.clone();
+                let mut deep = incr_and_return_nested(&key, 101);
+                let mut get = cmd("GET");
+                get.arg(&key);
+                let (deep, get) = futures::join!(
+                    deep_client.send_command(&mut deep, None),
+                    get_client.send_command(&mut get, None)
+                );
+                let err = deep.expect_err("a reply 101 levels deep must fail");
+                assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+                assert!(get.is_ok(), "{get:?}");
+                assert_eq!(counter(&mut client, &key).await, round, "sent once");
+            }
+
+            let mut within = incr_and_return_nested(&key, 100);
+            let mut value = client.send_command(&mut within, None).await.unwrap();
+            for _ in 0..100 {
+                let Value::Array(mut items) = value else {
+                    panic!("expected an array, got {value:?}");
+                };
+                value = items.pop().unwrap();
+            }
+            assert_eq!(value, Value::Int(0));
+        });
+    }
+
+    /// In a batch, a too-deep reply fails the whole batch, though the batch's
+    /// other commands ran, even with `raise_on_error` off; in a cluster, every
+    /// command of the batch sent to that node gets the error. A batch with
+    /// `retry_connection_error` isn't sent again. A transaction's `EXEC` reply adds one level, so a script
+    /// reply 100 deep fails inside one, after the transaction committed.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_fails_its_whole_batch(#[values(false, true)] use_cluster: bool) {
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = format!("{{{}}}", generate_random_string(6));
+            let mut client = test_basics.client.clone();
+
+            let mut pipeline = redis::Pipeline::new();
+            pipeline.add_command(incr_and_return_nested(&key, 101));
+            pipeline.add_command(incr_and_return_nested(&key, 1));
+            let retry_connection_errors = redis::PipelineRetryStrategy {
+                retry_server_error: false,
+                retry_connection_error: true,
+            };
+            let result = client
+                .send_pipeline(&pipeline, None, false, None, retry_connection_errors)
+                .await;
+            let errors: Vec<redis::RedisError> = if use_cluster {
+                let Ok(Value::Array(replies)) = result else {
+                    panic!("expected an error per command, got {result:?}");
+                };
+                replies
+                    .into_iter()
+                    .map(|reply| match reply {
+                        Value::ServerError(err) => err.into(),
+                        other => panic!("expected an error, got {other:?}"),
+                    })
+                    .collect()
+            } else {
+                vec![result.expect_err("a batch holding a too-deep reply fails")]
+            };
+            for err in &errors {
+                assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            }
+            assert_eq!(counter(&mut client, &key).await, 2, "both ran, once");
+
+            let mut transaction = redis::Pipeline::new();
+            transaction.atomic();
+            transaction.add_command(incr_and_return_nested(&key, 100));
+            let err = client
+                .send_transaction(&transaction, None, None, false)
+                .await
+                .expect_err("EXEC adds a level");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            assert_eq!(counter(&mut client, &key).await, 3, "the transaction ran");
+
+            let mut ping = cmd("PING");
+            assert_eq!(
+                client.send_command(&mut ping, None).await.unwrap(),
+                Value::SimpleString("PONG".to_string())
+            );
+        });
+    }
+
     /// `send_command` borrows the caller's `Cmd` instead of cloning it, and the
     /// clone was what reset the watchdog fields the timeout diagnostics read. A
     /// reused `Cmd` must still start every send as Queued with zero retries.
