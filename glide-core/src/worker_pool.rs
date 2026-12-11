@@ -7,13 +7,14 @@
 //!
 //! - the Java client runtime, one per process (default 1);
 //! - the FFI async client runtime (Go, Python async), one per client (default 1);
-//! - the FFI sync client's background runtime (Python sync), one per client (default 1);
+//! - the FFI sync client's background runtime (Python sync, PHP, Ruby), one per client (default 1);
 //! - the FFI pool runtime, one per process (default 2);
 //! - the FFI monitor runtime, one per monitor client (default: Tokio's own default);
 //! - the Node pool runtime, one per process (default 2);
-//! - the Node client pool and the socket listener's pool (used only by Python's PyO3
-//!   `start_socket_listener_external`), one per process, as the fallback after
-//!   `GLIDE_SOCKET_LISTENER_WORKERS` (see [`socket_listener_pool_size`]);
+//! - the Node client pool, one per process, and the socket listener's pool, one per listener
+//!   (used only by Python's PyO3 `start_socket_listener_external`), as the fallback after
+//!   `GLIDE_SOCKET_LISTENER_WORKERS` (default: the CPU count capped at 8; see
+//!   [`socket_listener_pool_size`]);
 //! - the Rust crate's sync runtime, one per process (default: Tokio's own default).
 //!
 //! An explicit value is clamped to `1..=64`. When the variable is unset or unparsable, every
