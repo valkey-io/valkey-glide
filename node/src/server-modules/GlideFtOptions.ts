@@ -347,9 +347,9 @@ export interface FtAggregateReducer {
 }
 
 /**
- * Typed factories for the reducer functions valkey-search 1.3.0 added, built on top of the
- * generic {@link FtAggregateReducer} shape. Equivalent to Python's
- * `FtAggregateReducer.to_list`/`first_value`/`random_sample` classmethods.
+ * Typed factories for the reducer functions valkey-search added, built on top of the
+ * generic {@link FtAggregateReducer} shape. `toList`, `firstValue` and `randomSample` match
+ * Python's `FtAggregateReducer.to_list`/`first_value`/`random_sample` classmethods.
  */
 export const FtAggregateReducer = {
     /**
@@ -420,6 +420,47 @@ export const FtAggregateReducer = {
         return {
             function: "RANDOM_SAMPLE",
             args: [field, size.toString()],
+            name,
+        };
+    },
+
+    /**
+     * Creates a COUNT_DISTINCTISH reducer, which returns an approximate count of the distinct
+     * values of `field` across the records in a group.
+     *
+     * @param field - The property whose distinct values are counted.
+     * @param name - User defined property name for the reducer. If not provided, the server
+     *     generates a default name.
+     */
+    countDistinctish(
+        field: GlideString,
+        name?: GlideString,
+    ): FtAggregateReducer {
+        return { function: "COUNT_DISTINCTISH", args: [field], name };
+    },
+
+    /**
+     * Creates a QUANTILE reducer, which returns the value of `field` at the given quantile
+     * across the records in a group.
+     *
+     * @param field - The numeric property to compute the quantile of.
+     * @param quantile - The quantile to compute, between `0` and `1` inclusive.
+     * @param name - User defined property name for the reducer. If not provided, the server
+     *     generates a default name.
+     * @throws Error if `quantile` is not a number between `0` and `1`.
+     */
+    quantile(
+        field: GlideString,
+        quantile: number,
+        name?: GlideString,
+    ): FtAggregateReducer {
+        if (!(quantile >= 0 && quantile <= 1)) {
+            throw new Error("quantile: quantile must be between 0 and 1.");
+        }
+
+        return {
+            function: "QUANTILE",
+            args: [field, quantile.toString()],
             name,
         };
     },
