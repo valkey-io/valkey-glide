@@ -17,6 +17,7 @@ import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.configuration.GlideCredentialProvider;
 import glide.api.models.configuration.IamAuthConfig;
 import glide.api.models.configuration.NodeAddress;
+import glide.api.models.configuration.NodeDiscoveryMode;
 import glide.api.models.configuration.ReadFrom;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.configuration.ServiceType;
@@ -31,6 +32,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -40,6 +44,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 public class ConnectionManagerTest {
 
     private static final String AZ = "us-east-1a";
+    private static final String SOCKET_PATH = "/run/valkey/valkey.sock";
 
     /**
      * The AZ-scoped strategies, which all use {@code clientAZ}. {@link
@@ -670,5 +675,154 @@ public class ConnectionManagerTest {
         IllegalArgumentException error =
                 assertThrows(IllegalArgumentException.class, () -> ClientPool.create(poolConfig));
         assertTrue(error.getMessage().contains("custom address resolver"), error.getMessage());
+    }
+
+    private static NodeAddress socketAddress() {
+        return NodeAddress.builder().unixSocketPath(SOCKET_PATH).build();
+    }
+
+    static Stream<Arguments> addressStrings() {
+        return Stream.of(
+                Arguments.of(socketAddress(), "unix:" + SOCKET_PATH),
+                Arguments.of(
+                        NodeAddress.builder().host("10.0.0.1").port(6380).build(),
+                        "NodeAddress(host=10.0.0.1, port=6380)"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("addressStrings")
+    void nodeAddress_toStringShowsTheEndpoint(NodeAddress address, String expected) {
+        assertEquals(expected, address.toString());
+    }
+
+    @Test
+    void buildConnectionRequest_sendsOnlyTheUnixSocketPath() {
+        GlideClientConfiguration config =
+                GlideClientConfiguration.builder().address(socketAddress()).build();
+
+        ConnectionRequestOuterClass.NodeAddress address =
+                ConnectionManager.buildConnectionRequest(config).getAddresses(0);
+
+        assertTrue(address.hasUnixSocketPath());
+        assertEquals(SOCKET_PATH, address.getUnixSocketPath());
+        assertEquals("", address.getHost());
+        assertEquals(0, address.getPort());
+    }
+
+    @Test
+    void buildConnectionRequest_tcpAddressHasNoUnixSocketPath() {
+        GlideClientConfiguration config =
+                GlideClientConfiguration.builder()
+                        .address(NodeAddress.builder().host("10.0.0.1").port(6380).build())
+                        .build();
+
+        ConnectionRequestOuterClass.NodeAddress address =
+                ConnectionManager.buildConnectionRequest(config).getAddresses(0);
+
+        assertFalse(address.hasUnixSocketPath());
+        assertEquals("10.0.0.1", address.getHost());
+        assertEquals(6380, address.getPort());
+    }
+
+    static Stream<Arguments> unixSocketMisconfigurations() {
+        return Stream.of(
+                Arguments.of(
+                        "TLS, checked before a later relative path",
+                        GlideClientConfiguration.builder()
+                                .address(socketAddress())
+                                .address(NodeAddress.builder().unixSocketPath("valkey.sock").build())
+                                .useTLS(true)
+                                .build(),
+                        "TLS is not supported over Unix domain sockets"),
+                Arguments.of(
+                        "mixed with TCP, checked before DISCOVER_ALL",
+                        GlideClientConfiguration.builder()
+                                .address(socketAddress())
+                                .address(NodeAddress.builder().build())
+                                .nodeDiscoveryMode(NodeDiscoveryMode.DISCOVER_ALL)
+                                .build(),
+                        "Unix domain socket addresses cannot be combined with TCP addresses"),
+                Arguments.of(
+                        "empty later path, with STATIC discovery",
+                        GlideClientConfiguration.builder()
+                                .address(socketAddress())
+                                .address(NodeAddress.builder().unixSocketPath("").build())
+                                .nodeDiscoveryMode(NodeDiscoveryMode.STATIC)
+                                .build(),
+                        "Unix domain socket path \"\" must be absolute"),
+                Arguments.of(
+                        "relative path, checked before TLS",
+                        GlideClientConfiguration.builder()
+                                .address(NodeAddress.builder().unixSocketPath("run/valkey/valkey.sock").build())
+                                .useTLS(true)
+                                .build(),
+                        "Unix domain socket path \"run/valkey/valkey.sock\" must be absolute"),
+                Arguments.of(
+                        "DISCOVER_ALL, checked before a relative path",
+                        GlideClientConfiguration.builder()
+                                .address(NodeAddress.builder().unixSocketPath("valkey.sock").build())
+                                .nodeDiscoveryMode(NodeDiscoveryMode.DISCOVER_ALL)
+                                .build(),
+                        "DiscoverAll node discovery is not supported with Unix domain socket addresses"),
+                Arguments.of(
+                        "cluster mode, checked before mixed with TCP",
+                        GlideClusterClientConfiguration.builder()
+                                .address(NodeAddress.builder().build())
+                                .address(socketAddress())
+                                .build(),
+                        "Unix domain socket addresses are not supported in cluster mode"));
+    }
+
+    /** Each Unix domain socket misconfiguration is rejected with the core's exact message. */
+    @ParameterizedTest(name = "{0}")
+    @DisabledOnOs(OS.WINDOWS)
+    @MethodSource("unixSocketMisconfigurations")
+    void validateUnixSocketAddresses_rejectsMisconfiguration(
+            String label, BaseClientConfiguration config, String message) {
+        ConfigurationError error =
+                assertThrows(
+                        ConfigurationError.class, () -> ConnectionManager.validateUnixSocketAddresses(config));
+        assertEquals(message, error.getMessage());
+    }
+
+    /** The check lets a null address through, so building the request fails as before. */
+    @Test
+    void validateUnixSocketAddresses_leavesNullAddressToRequestBuilding() {
+        assertDoesNotThrow(
+                () ->
+                        ConnectionManager.validateUnixSocketAddresses(
+                                GlideClientConfiguration.builder().address(socketAddress()).address(null).build()));
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void validateUnixSocketAddresses_rejectsEveryAddressOnWindows() {
+        ConfigurationError error =
+                assertThrows(
+                        ConfigurationError.class,
+                        () ->
+                                ConnectionManager.validateUnixSocketAddresses(
+                                        GlideClientConfiguration.builder().address(socketAddress()).build()));
+        assertEquals("Unix domain sockets are not supported on this platform", error.getMessage());
+    }
+
+    @Test
+    void createClient_throwsSynchronouslyForUnixSocketMisconfiguration() {
+        assertThrows(
+                ConfigurationError.class,
+                () ->
+                        GlideClient.createClient(
+                                GlideClientConfiguration.builder().address(socketAddress()).useTLS(true).build()));
+    }
+
+    @Test
+    void clientPoolCreate_throwsSynchronouslyForUnixSocketMisconfiguration() {
+        ClientPoolConfig poolConfig =
+                ClientPoolConfig.builder()
+                        .clientConfig(
+                                GlideClientConfiguration.builder().address(socketAddress()).useTLS(true).build())
+                        .build();
+
+        assertThrows(ConfigurationError.class, () -> ClientPool.create(poolConfig));
     }
 }
