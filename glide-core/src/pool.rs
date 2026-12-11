@@ -1572,12 +1572,17 @@ impl ScopePool {
     /// the pool. Dropping `conn` releases the pipeline; the driver has exited or
     /// is about to. Recorded for [`Self::drain_dropped_closed`] rather than
     /// logged here, since every caller holds the pool lock.
+    ///
+    /// Wakes waiters because the caller may not use the freed slot itself: an
+    /// acquire can go on to reuse another idle connection, and a resync can find
+    /// nothing left to re-`SELECT`.
     fn drop_closed_idle(&mut self, conn: ScopedConnection) {
         saturating_dec(&self.total_count);
         self.dropped_closed.push(DroppedScope {
             target: conn.target,
             idle_for: Instant::now().duration_since(conn.last_idle_at),
         });
+        self.wakeup.notify_waiters();
     }
 
     /// Take the closed idle connections dropped since the last drain, for the
@@ -1621,11 +1626,9 @@ impl ScopePool {
         }
         let mut mismatched: Vec<ScopedConnection> = Vec::new();
         let mut taken: Option<ScopedConnection> = None;
-        let mut evicted = false;
         while let Some(conn) = self.idle.pop_back() {
             if conn.connection.is_closed() {
                 self.drop_closed_idle(conn);
-                evicted = true;
                 continue;
             }
             if conn.target == target && conn.state.selected_db != runtime_db {
@@ -1636,11 +1639,6 @@ impl ScopePool {
         }
         for conn in mismatched.into_iter().rev() {
             self.idle.push_back(conn);
-        }
-        // The acquirer that asked for this resync is waiting on `wakeup`; a freed
-        // slot with nothing to resync is its cue to retry.
-        if evicted {
-            self.wakeup.notify_waiters();
         }
         taken
     }
@@ -2301,6 +2299,38 @@ mod release_disposition_tests {
         );
         assert_eq!(dropped[0].target, ScopeTarget::Standalone);
         assert!(pool.drain_dropped_closed().is_empty());
+    }
+
+    /// An acquirer that reuses another idle connection leaves the freed slot
+    /// unused, so only a waiter can take it.
+    #[tokio::test]
+    async fn acquire_evicting_a_closed_idle_connection_wakes_waiters() {
+        let mut pool = ScopePool::new(ScopePoolConfig::default(), Vec::new(), 7_680);
+        let registry = DashMap::new();
+        let (mut open, _open_peer) = fake_scoped_connection(ConnectionState::default()).await;
+        open.borrowed_at = None;
+        let (mut closed, closed_peer) = fake_scoped_connection(ConnectionState::default()).await;
+        closed.borrowed_at = None;
+        hang_up(&closed, closed_peer).await;
+        pool.idle.push_back(open);
+        pool.idle.push_back(closed);
+        pool.total_count.store(2, Ordering::Release);
+
+        let wakeup = pool.wakeup.clone();
+        let mut notified = std::pin::pin!(wakeup.notified());
+        notified.as_mut().enable();
+
+        let acquired = pool.try_acquire(&registry, ScopeTarget::Standalone, 0, None);
+
+        assert!(
+            matches!(acquired, ScopeAcquire::Reused(_)),
+            "the open idle connection must be reused: {acquired:?}"
+        );
+        assert_eq!(pool.total_count.load(Ordering::Acquire), 1);
+        assert!(
+            futures::FutureExt::now_or_never(notified).is_some(),
+            "a waiter must be woken for the freed slot"
+        );
     }
 
     #[tokio::test]
