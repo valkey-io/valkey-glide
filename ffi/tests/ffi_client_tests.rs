@@ -1296,6 +1296,7 @@ fn a_device_region_refuses_compute_and_stays_usable() {
     use glide_core::connection_request::{RdmaConfig, TcpProvider};
     use redis::{FromRedisValue, Parser};
     use std::io::Write;
+    use std::net::TcpListener;
 
     let peer = glide_rdma::RdmaFabric::open(
         &glide_rdma::FabricConfig::new(glide_rdma::Provider::Tcp).with_bind("127.0.0.1"),
