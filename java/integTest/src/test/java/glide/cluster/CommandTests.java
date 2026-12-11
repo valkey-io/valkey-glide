@@ -2385,6 +2385,22 @@ public class CommandTests {
                 .customCommand(new String[] {"WAIT", String.valueOf(replicaCount), "5000"}, primaryRoute)
                 .get();
 
+        // WAIT returns at once if the primary sees no connected replica, so also poll the replica.
+        waitFor(
+                () -> {
+                    try {
+                        clusterClient.fcall(funcName, replicaRoute).get();
+                        return false;
+                    } catch (ExecutionException e) {
+                        return e.getCause() instanceof RequestException
+                                && e.getCause().getMessage() != null
+                                && e.getCause().getMessage().toLowerCase().contains("readonly");
+                    } catch (Exception e) {
+                        return false;
+                    }
+                },
+                "FCALL of a write function on a replica never returned a READONLY error");
+
         // fcall on a replica should fail with a readonly error, because the function
         // is not flagged as read-only
         ExecutionException fcallReplicaException =
@@ -2424,6 +2440,18 @@ public class CommandTests {
                 .customCommand(new String[] {"WAIT", String.valueOf(replicaCount), "5000"}, primaryRoute)
                 .get();
 
+        // As above, poll the replica until it has the read-only function.
+        waitFor(
+                () -> {
+                    try {
+                        return Long.valueOf(42L)
+                                .equals(clusterClient.fcall(funcNameRO, replicaRoute).get().getSingleValue());
+                    } catch (Exception e) {
+                        return false;
+                    }
+                },
+                "FCALL of a read-only function on a replica never succeeded");
+
         // fcall should succeed now
         assertEquals(42L, clusterClient.fcall(funcNameRO, replicaRoute).get().getSingleValue());
 
@@ -2460,6 +2488,22 @@ public class CommandTests {
         clusterClient
                 .customCommand(new String[] {"WAIT", String.valueOf(replicaCount), "5000"}, primaryRoute)
                 .get();
+
+        // WAIT returns at once if the primary sees no connected replica, so also poll the replica.
+        waitFor(
+                () -> {
+                    try {
+                        clusterClient.fcall(funcName, replicaRoute).get();
+                        return false;
+                    } catch (ExecutionException e) {
+                        return e.getCause() instanceof RequestException
+                                && e.getCause().getMessage() != null
+                                && e.getCause().getMessage().toLowerCase().contains("readonly");
+                    } catch (Exception e) {
+                        return false;
+                    }
+                },
+                "FCALL of a write function on a replica never returned a READONLY error");
 
         // fcall on a replica should fail with a readonly error, because the function
         // is not flagged as read-only
@@ -2499,6 +2543,18 @@ public class CommandTests {
         clusterClient
                 .customCommand(new String[] {"WAIT", String.valueOf(replicaCount), "5000"}, primaryRoute)
                 .get();
+
+        // As above, poll the replica until it has the read-only function.
+        waitFor(
+                () -> {
+                    try {
+                        return Long.valueOf(42L)
+                                .equals(clusterClient.fcall(gs(funcNameRO), replicaRoute).get().getSingleValue());
+                    } catch (Exception e) {
+                        return false;
+                    }
+                },
+                "FCALL of a read-only function on a replica never succeeded");
 
         // fcall should succeed now
         assertEquals(42L, clusterClient.fcall(gs(funcNameRO), replicaRoute).get().getSingleValue());
@@ -2803,6 +2859,22 @@ public class CommandTests {
         }
     }
 
+    /**
+     * FUNCTION LOAD and FLUSH go to primaries only, while FUNCTION STATS also reads replicas, so poll
+     * until every node reports the expected counts.
+     */
+    @SneakyThrows
+    private static void waitForFunctionStats(
+            GlideClusterClient client, long libCount, long functionCount) {
+        Map<String, Object> expected =
+                createMap("LUA", createMap("libraries_count", libCount, "functions_count", functionCount));
+        waitFor(
+                () ->
+                        client.functionStats().get().getMultiValue().values().stream()
+                                .allMatch(node -> expected.equals(node.get("engines"))),
+                "Not all nodes reported " + libCount + " libraries and " + functionCount + " functions");
+    }
+
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
     @SneakyThrows
@@ -2817,6 +2889,7 @@ public class CommandTests {
         String code =
                 generateLuaLibCode(libName, Collections.singletonMap(funcName, "return args[1]"), false);
         assertEquals(libName, clusterClient.functionLoad(code, true).get());
+        waitForFunctionStats(clusterClient, 1, 1);
 
         ClusterValue<Map<String, Map<String, Object>>> response = clusterClient.functionStats().get();
         for (Map<String, Map<String, Object>> nodeResponse : response.getMultiValue().values()) {
@@ -2829,6 +2902,7 @@ public class CommandTests {
                         createMap(funcName + "_2", "return 'OK'", funcName + "_3", "return 42"),
                         false);
         assertEquals(libName + "_2", clusterClient.functionLoad(code, true).get());
+        waitForFunctionStats(clusterClient, 2, 3);
 
         response = clusterClient.functionStats().get();
         for (Map<String, Map<String, Object>> nodeResponse : response.getMultiValue().values()) {
@@ -2836,6 +2910,7 @@ public class CommandTests {
         }
 
         assertEquals(OK, clusterClient.functionFlush(SYNC).get());
+        waitForFunctionStats(clusterClient, 0, 0);
 
         response = clusterClient.functionStats().get();
         for (Map<String, Map<String, Object>> nodeResponse : response.getMultiValue().values()) {
@@ -2858,6 +2933,7 @@ public class CommandTests {
                 generateLuaLibCodeBinary(
                         libName, Collections.singletonMap(funcName, gs("return args[1]")), false);
         assertEquals(libName, clusterClient.functionLoad(code, true).get());
+        waitForFunctionStats(clusterClient, 1, 1);
 
         ClusterValue<Map<GlideString, Map<GlideString, Object>>> response =
                 clusterClient.functionStatsBinary().get();
@@ -2876,6 +2952,7 @@ public class CommandTests {
                                 gs("return 42")),
                         false);
         assertEquals(gs(libName.toString() + "_2"), clusterClient.functionLoad(code, true).get());
+        waitForFunctionStats(clusterClient, 2, 3);
 
         response = clusterClient.functionStatsBinary().get();
         for (Map<GlideString, Map<GlideString, Object>> nodeResponse :
@@ -2884,6 +2961,7 @@ public class CommandTests {
         }
 
         assertEquals(OK, clusterClient.functionFlush(SYNC).get());
+        waitForFunctionStats(clusterClient, 0, 0);
 
         response = clusterClient.functionStatsBinary().get();
         for (Map<GlideString, Map<GlideString, Object>> nodeResponse :
