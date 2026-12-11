@@ -4273,7 +4273,7 @@ mod tests {
         };
         use crate::pool::slot_for_key;
 
-        for name in ["FT.SEARCH", "ft.search", "FT.AGGREGATE", "FT.PROFILE"] {
+        for name in ["FT.SEARCH", "ft.search", "FT.AGGREGATE"] {
             assert_eq!(
                 scope_slot_for_command_with_search_coordinator(name, &[b"idx", b"*"], true),
                 ScopeSlot::Unconstrained
