@@ -13577,7 +13577,7 @@ the following restrictions:
 
 ----
 
-Package: form_urlencoded:1.2.2
+Package: form_urlencoded:1.2.3
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -28816,7 +28816,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: pin-project-lite:0.2.17
+Package: pin-project-lite:0.2.19
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -38922,7 +38922,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde:1.0.229
+Package: serde:1.0.230
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39151,7 +39151,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde_core:1.0.229
+Package: serde_core:1.0.230
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39380,7 +39380,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde_derive:1.0.229
+Package: serde_derive:1.0.230
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39609,7 +39609,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde_json:1.0.151
+Package: serde_json:1.0.157
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -46344,7 +46344,7 @@ THIS SOFTWARE.
 
 ----
 
-Package: url:2.5.8
+Package: url:2.5.9
 
 The following copyrights and licenses were found in the source code of this package:
 
