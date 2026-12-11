@@ -409,8 +409,8 @@ where
                     if let Some(disconnect_notifier) = self.as_mut().project().disconnect_notifier {
                         disconnect_notifier.notify_disconnect();
                     }
-                    // Stored here as well as on driver exit: returning `Err` drops the
-                    // in-flight senders, and a woken caller must not read `false`.
+                    // Before `Err` is returned: it drops the in-flight senders, and a
+                    // woken caller must not read `false`.
                     self.is_stream_closed.store(true, Ordering::Relaxed);
                     return Poll::Ready(Err(()));
                 }
@@ -1792,7 +1792,7 @@ mod tests {
     }
 
     /// A write failure ends the driver without the read stream ever ending, so
-    /// `is_closed` must come from the driver's exit, not only from a read EOF.
+    /// `is_closed` cannot depend on a read EOF.
     #[tokio::test]
     async fn write_failure_marks_the_connection_closed() {
         let (connection, command_rx, _response_tx, driver) =
@@ -1813,8 +1813,8 @@ mod tests {
         assert!(connection.is_closed());
     }
 
-    /// A driver dropped before it completes (an aborted task, a runtime shutting
-    /// down) runs no completion code, so `is_closed` must not depend on any.
+    /// An aborted driver task leaves `is_closed` true, although none of the
+    /// driver's own error paths ran.
     #[tokio::test]
     async fn aborted_driver_marks_the_connection_closed() {
         let (connection, _command_rx, _response_tx, driver) =

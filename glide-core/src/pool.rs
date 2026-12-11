@@ -1268,9 +1268,9 @@ impl ScopedConnection {
     /// connection ends the scope for good. `ClientClosed` says so in both things
     /// a binding reads off the error: [`crate::errors::error_type`] reports
     /// `Closing`, and [`crate::errors::error_message`] adds no reconnect notice.
-    /// Every other error is returned unchanged, including a disconnect on a
-    /// connection that is still open (a failed re-authentication), which its
-    /// caller identifies by its own kind.
+    /// Every other error is returned unchanged. That includes a disconnect on a
+    /// connection that is still open: a failed re-authentication is one, and it
+    /// must stay distinguishable from a dropped connection.
     pub(crate) fn command_error(&self, error: redis::RedisError) -> redis::RedisError {
         let dropped = self.connection.is_closed()
             && crate::errors::error_type(&error) == crate::errors::RequestErrorType::Disconnect;
