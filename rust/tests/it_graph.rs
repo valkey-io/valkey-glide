@@ -117,7 +117,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, GlideError::Request(m) if m.contains("column `p`") && m.contains("node")),
+        matches!(&err, GlideError::Request(m) if m.contains("row 1, column 1") && m.contains("node")),
         "{err:?}"
     );
 

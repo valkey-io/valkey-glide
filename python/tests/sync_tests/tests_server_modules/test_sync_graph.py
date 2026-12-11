@@ -74,7 +74,7 @@ class TestSyncGraph:
             glide_graph.query(glide_sync_client, graph, "RETURN 1/0")
         with pytest.raises(RequestError, match="read-only"):
             glide_graph.ro_query(glide_sync_client, graph, "CREATE ()")
-        with pytest.raises(RequestError, match="column `n`.*node"):
+        with pytest.raises(RequestError, match="row 1, column 1.*node"):
             glide_graph.query(glide_sync_client, graph, "CREATE (n:N) RETURN n")
         result = glide_graph.ro_query(glide_sync_client, graph, "RETURN 1 AS one")
         assert result.rows == [[1]]

@@ -3,6 +3,7 @@
 so it can't drift from core's tagged form or from the other bindings."""
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,10 @@ def to_python(typed: Any) -> Any:
         return None
     if kind == "bulk":
         return value.encode()
-    if kind in ("int", "double", "bool", "simple"):
+    if kind == "double":
+        # A non-finite double is "inf", "-inf" or "nan", which float() reads.
+        return float(value)
+    if kind in ("int", "bool", "simple"):
         return value
     if kind == "array":
         return [to_python(v) for v in value]
@@ -38,7 +42,12 @@ def to_python(typed: Any) -> Any:
 
 
 def same(actual: Any, expected: Any) -> bool:
-    """Equal values of the same types: 1 and 1.0 and True differ here."""
+    """Equal values of the same types: 1 and 1.0 and True differ here. An
+    expected non-finite double is {"double": "inf"} (or "-inf", "nan")."""
+    if isinstance(expected, dict) and set(expected) == {"double"}:
+        expected = float(expected["double"])
+        if math.isnan(expected):
+            return isinstance(actual, float) and math.isnan(actual)
     if type(actual) is not type(expected):
         return False
     if isinstance(actual, list):
@@ -60,9 +69,10 @@ def test_graph_fixture_decodes_to_its_expected_value(case):
     assert result.columns == expected["columns"]
     assert same(result.rows, expected["rows"]), result.rows
     assert same(list(result), expected["rows"])
-    assert result.as_dicts() == [
-        dict(zip(expected["columns"], row)) for row in expected["rows"]
-    ]
+    assert same(
+        result.as_dicts(),
+        [dict(zip(expected["columns"], row)) for row in expected["rows"]],
+    )
     assert len(result) == len(expected["rows"])
     stats = expected.get("statistics")
     if stats:
@@ -101,13 +111,14 @@ def test_graph_iteration_converts_each_row_when_reached():
     rows = iter(result)
     assert next(rows) == [1]
     with pytest.raises(
-        RequestError, match="graph column `v`: unknown graph value tag 99"
+        RequestError, match="graph row 2, column 1: unknown graph value tag 99"
     ):
         next(rows)
 
 
-def test_graph_malformed_cells_raise_request_error_naming_the_column():
+def test_graph_malformed_cells_raise_request_error_naming_the_position():
     for bad in ([2, 5], [6, 5], [10, [1]], [2, b"\xff"]):
         result = _decode_query_reply([1, [b"c"], [[bad]], {b"lines": []}])
-        with pytest.raises(RequestError, match="graph column `c`"):
+        with pytest.raises(RequestError, match="graph row 1, column 1") as raised:
             list(result)
+        assert "`c`" not in str(raised.value)

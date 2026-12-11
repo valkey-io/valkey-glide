@@ -100,7 +100,9 @@ class GraphResult:
     `float`, `list` and `dict`.
 
     A query that returns a value this client version can't decode, such as a
-    node, fails with a `RequestError` naming the column.
+    node, fails with a `RequestError` naming the row and column by position
+    (from 1); it never quotes values or column names, which can hold user
+    data.
     """
 
     __slots__ = ("columns", "statistics", "_raw_rows", "_rows")
@@ -116,24 +118,28 @@ class GraphResult:
         self._raw_rows = raw_rows
         self._rows: Optional[List[List[Any]]] = None
 
-    def _row(self, raw_row: List[Any]) -> List[Any]:
+    def _row(self, raw_row: List[Any], row: int) -> List[Any]:
         if len(raw_row) != len(self.columns):
             raise RequestError(
-                f"a graph row has {len(raw_row)} cells for {len(self.columns)} columns"
+                f"graph row {row}: {len(raw_row)} cells for {len(self.columns)} columns"
             )
-        return [_value(cell, column) for cell, column in zip(raw_row, self.columns)]
+        return [
+            _value(cell, row, column) for column, cell in enumerate(raw_row, start=1)
+        ]
 
     @property
     def rows(self) -> List[List[Any]]:
         """Every row, as a list of values in column order."""
         if self._rows is None:
-            self._rows = [self._row(raw) for raw in self._raw_rows]
+            self._rows = [
+                self._row(raw, row) for row, raw in enumerate(self._raw_rows, start=1)
+            ]
         return self._rows
 
     def __iter__(self) -> Iterator[List[Any]]:
         if self._rows is not None:
             return iter(self._rows)
-        return (self._row(raw) for raw in self._raw_rows)
+        return (self._row(raw, row) for row, raw in enumerate(self._raw_rows, start=1))
 
     def __len__(self) -> int:
         """The number of rows. A write that returns no rows is falsy even when
@@ -156,15 +162,15 @@ def _text(value: Any) -> str:
     raise RequestError(f"expected a graph string, got {type(value).__name__}")
 
 
-def _value(cell: Any, column: str) -> Any:
+def _value(cell: Any, row: int, column: int) -> Any:
     try:
         return _decode(cell)
     except RequestError as e:
-        raise RequestError(f"graph column `{column}`: {e}") from None
+        raise RequestError(f"graph row {row}, column {column}: {e}") from None
     except (TypeError, ValueError, AttributeError, KeyError) as e:
-        # A shape core never sends; still a RequestError naming the column.
+        # A shape core never sends; still a RequestError naming the position.
         raise RequestError(
-            f"graph column `{column}`: malformed cell ({type(e).__name__})"
+            f"graph row {row}, column {column}: malformed cell ({type(e).__name__})"
         ) from None
 
 

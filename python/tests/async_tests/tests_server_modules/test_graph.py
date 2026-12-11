@@ -75,7 +75,7 @@ class TestGraph:
             await glide_graph.query(glide_client, graph, "RETURN 1/0")
         with pytest.raises(RequestError, match="read-only"):
             await glide_graph.ro_query(glide_client, graph, "CREATE ()")
-        with pytest.raises(RequestError, match="column `n`.*node"):
+        with pytest.raises(RequestError, match="row 1, column 1.*node"):
             await glide_graph.query(glide_client, graph, "CREATE (n:N) RETURN n")
         result = await glide_graph.ro_query(glide_client, graph, "RETURN 1 AS one")
         assert result.rows == [[1]]
