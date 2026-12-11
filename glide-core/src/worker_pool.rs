@@ -11,7 +11,8 @@
 //! - the FFI pool runtime, one per process (default 2);
 //! - the FFI monitor runtime, one per monitor client (default: Tokio's own default);
 //! - the Node pool runtime, one per process (default 2);
-//! - the Node client pool and the socket listener's pool, one per process, as the fallback after
+//! - the Node client pool and the socket listener's pool (used only by Python's PyO3
+//!   `start_socket_listener_external`), one per process, as the fallback after
 //!   `GLIDE_SOCKET_LISTENER_WORKERS` (see [`socket_listener_pool_size`]);
 //! - the Rust crate's sync runtime, one per process (default: Tokio's own default).
 //!
@@ -152,6 +153,10 @@ mod tests {
     fn pool_size_falls_back_to_the_tokio_worker_threads_override() {
         assert_eq!(socket_listener_pool_size_from(None, Some(3), 288), 3);
         assert_eq!(socket_listener_pool_size_from(Some("2"), Some(3), 288), 2);
+        assert_eq!(
+            socket_listener_pool_size_from(Some("many"), Some(3), 288),
+            3
+        );
     }
 
     #[test]
