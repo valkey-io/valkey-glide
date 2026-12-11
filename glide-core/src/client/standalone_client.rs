@@ -11,7 +11,8 @@ use glide_logger::log_warn;
 use glide_telemetry::Telemetry;
 use redis::aio::ConnectionLike;
 use redis::cluster_routing::{
-    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_readonly_cmd,
+    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_cursor_cmd,
+    is_readonly_cmd,
 };
 use redis::{AddressResolver, PushInfo, RedisError, RedisResult, RetryStrategy, Value};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -1188,8 +1189,11 @@ impl StandaloneClient {
             }
             return self.send_request_to_all_nodes(cmd, response_policy).await;
         }
-        self.send_request_to_single_node(cmd, is_readonly_cmd(cmd_bytes))
-            .await
+        self.send_request_to_single_node(
+            cmd,
+            is_readonly_cmd(cmd_bytes) && !is_cursor_cmd(cmd_bytes),
+        )
+        .await
     }
 
     /// Sends a batch to one node. A non-atomic batch of only read-only commands
@@ -1699,7 +1703,7 @@ fn requires_primary_pipeline_routing(command: &redis::Cmd, command_name: &[u8]) 
         )
         // Cursor commands: the next call must reach the same node, and a
         // round-robin strategy may pick another replica.
-        || matches!(command_name, b"SCAN" | b"HSCAN" | b"SSCAN" | b"ZSCAN")
+        || is_cursor_cmd(command_name)
         // `FT.AGGREGATE ... WITHCURSOR`, which cluster routing sends to a primary.
         || (matches!(command_name, b"FT.AGGREGATE" | b"FT.SEARCH")
             && matches!(
