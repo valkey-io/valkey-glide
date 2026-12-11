@@ -4954,11 +4954,12 @@ mod tests {
     #[test]
     fn lazy_standalone_error_kind_keeps_a_config_error_among_failed_connections() {
         use crate::client::standalone_client::StandaloneClientConnectionError;
-        let refused = (redis::ErrorKind::IoError, "refused").into();
+        let refused = || (redis::ErrorKind::IoError, "refused").into();
         let bad_key = (redis::ErrorKind::InvalidClientConfig, "bad key").into();
         let error = StandaloneClientConnectionError::FailedConnection(vec![
-            (Some("a:1".into()), refused),
+            (Some("a:1".into()), refused()),
             (Some("b:1".into()), bad_key),
+            (Some("c:1".into()), refused()),
         ]);
         assert_eq!(
             super::Client::lazy_standalone_error_kind(&error),
