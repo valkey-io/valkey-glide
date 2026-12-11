@@ -22,6 +22,7 @@ public class FTCreateFieldSerializationTest {
         assertArrayEquals(new String[] {"TEXT", "WITHSUFFIXTRIE"}, new TextField(false, true).toArgs());
     }
 
+    // TODO #8139: Remove with NOSUFFIXTRIE.
     @Test
     @SuppressWarnings("deprecation")
     public void testTextField_deprecatedConstructorStillEmitsNoSuffixTrie() {
@@ -33,6 +34,7 @@ public class FTCreateFieldSerializationTest {
                 () -> new TextField(false, null, true, true, false).toArgs());
     }
 
+    // TODO #8014: Remove with WEIGHT and SORTABLE.
     @Test
     @SuppressWarnings("deprecation")
     public void testDeprecatedFieldConstructorsStillEmitWeightAndSortable() {
