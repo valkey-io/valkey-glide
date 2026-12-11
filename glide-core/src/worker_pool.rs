@@ -89,8 +89,8 @@ pub fn tokio_worker_threads() -> usize {
     tokio_worker_threads_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
 }
 
-/// The explicit `GLIDE_TOKIO_WORKER_THREADS`, clamped to `1..=`[`MAX_TOKIO_WORKER_THREADS`], or
-/// `None` when it is unset or unparsable. A runtime whose default is not one worker keeps that
+/// The explicit `GLIDE_TOKIO_WORKER_THREADS`, clamped to `1..=64`, or `None` when it is unset or
+/// unparsable. A runtime whose default is not one worker keeps that
 /// default on `None`.
 pub fn tokio_worker_threads_override() -> Option<usize> {
     tokio_worker_threads_override_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
