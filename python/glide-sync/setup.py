@@ -81,7 +81,8 @@ VENDORED_DEPENDENCIES = {
     ),
 }
 
-# Rust source for the _fast_response PyO3 extension (only Cargo.toml + src/)
+# Rust source for the _fast_response PyO3 extension (Cargo.toml, Cargo.lock, build.rs
+# and src/)
 GLIDE_SHARED_RS_SOURCE = ROOT.parent / "glide-shared"
 # One level deeper than the other vendored crates so its `../../glide-core` path
 # dependency resolves to the vendored glide-core, as it does in the source tree.

@@ -301,8 +301,8 @@ unsafe fn py_dict_of(entries: Vec<(Value, Value)>) -> *mut ffi::PyObject {
 /// A `redis::Value` straight to Python objects, in the shapes `convert` produces from the
 /// arena: bytes for every string kind, an interned "OK", `RequestError` instances for server
 /// errors, a `{b"kind", b"values"}` dict for pushes. The arena path never encoded attributes
-/// or big numbers; here they match the async client, a `{"value", "attributes"}` dict and a
-/// Python int.
+/// or big numbers; here they take the shapes `resp_value_to_py` in python/glide-async gives
+/// them, a `{"value", "attributes"}` dict and a Python int.
 unsafe fn convert_value(value: Value) -> *mut ffi::PyObject {
     unsafe {
         match value {
