@@ -9,6 +9,7 @@ on:
             - .github/actions/install-shared-dependencies/action.yml
             - .github/workflows/python-windows.yml
             - .github/actions/ensure-clean-tree/action.yml
+            - .github/scripts/changed-paths.sh
             - .github/scripts/validate-python-windows-changes.sh
             - ffi/**
             - glide-core/**

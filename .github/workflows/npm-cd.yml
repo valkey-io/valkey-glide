@@ -6,6 +6,7 @@ on:
     pull_request:
         paths:
             - .github/actions/ensure-clean-tree/action.yml
+            - .github/scripts/changed-paths.sh
             - .github/json_matrices/**
             - .github/workflows/npm-cd.yml
             - .github/actions/install-protoc/action.yml

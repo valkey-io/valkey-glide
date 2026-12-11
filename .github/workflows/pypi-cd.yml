@@ -12,6 +12,7 @@ on:
             - .github/actions/build-python-wrapper/action.yml
             - .github/actions/create-test-matrices/action.yml
             - .github/workflows/pypi-cd.yml
+            - .github/scripts/changed-paths.sh
             - .github/actions/start-self-hosted-runner/action.yml
     push:
         tags:

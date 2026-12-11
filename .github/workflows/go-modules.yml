@@ -20,6 +20,7 @@ on:
             - .github/workflows/go-modules.yml
             - .github/scripts/validate-go-rc-changes.sh
             - .github/actions/ensure-clean-tree/action.yml
+            - .github/scripts/changed-paths.sh
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
@@ -36,6 +37,7 @@ on:
             - .github/workflows/go-modules.yml
             - .github/scripts/validate-go-rc-changes.sh
             - .github/actions/ensure-clean-tree/action.yml
+            - .github/scripts/changed-paths.sh
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml

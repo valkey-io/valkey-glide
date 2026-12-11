@@ -4,6 +4,7 @@ on:
     pull_request:
         paths:
             - .github/actions/ensure-clean-tree/action.yml
+            - .github/scripts/changed-paths.sh
             - .github/actions/install-engine/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
