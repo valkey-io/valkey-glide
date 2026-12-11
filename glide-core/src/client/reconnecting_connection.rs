@@ -835,7 +835,7 @@ mod reconnect_ownership_tests {
 
         drop(connection);
 
-        // 100 polls at 5 ms each: the same span as the old 5 x ATTEMPT_TIMEOUT.
+        // 100 polls at 5 ms each, about 5 x ATTEMPT_TIMEOUT.
         let redials = count_accepts_for(&listener, 100).await;
         assert_eq!(
             redials, 0,
