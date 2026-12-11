@@ -1845,6 +1845,89 @@ mod standalone_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_insecure_tls_connects_with_a_ca_that_holds_no_certificate() {
+        block_on_all(async move {
+            let server = RedisServer::new_with_tls(true, None);
+            let server_addr = server.get_client_addr();
+            wait_for_server_to_become_ready(&server_addr).await;
+
+            // `use_tls` selects insecure TLS, which ignores the CA.
+            let mut connection_request = create_connection_request(
+                &[server_addr],
+                &TestConfiguration {
+                    use_tls: true,
+                    shared_server: false,
+                    ..Default::default()
+                },
+            );
+            connection_request.root_certs = vec![b"not a certificate".to_vec().into()];
+
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .expect("insecure TLS should ignore the CA");
+
+            assert_connected(&mut client).await;
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_insecure_tls_presents_the_client_identity() {
+        block_on_all(async move {
+            let tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            let tls_paths = build_tls_file_paths(&tempdir);
+            let client_cert = tls_paths.read_redis_cert_as_bytes();
+            let client_key = tls_paths.read_redis_key_as_bytes();
+            // The server requires a client certificate.
+            let server = RedisServer::new_with_addr_tls_modules_and_spawner(
+                redis::ConnectionAddr::TcpTls {
+                    host: IP_ADDRESS_V4.to_string(),
+                    port: get_available_port(),
+                    insecure: true,
+                    tls_params: None,
+                },
+                Some(tls_paths),
+                &[],
+                true,
+                |cmd| cmd.spawn().expect("Failed to spawn server"),
+            );
+            let server_addr = server.get_client_addr();
+            // The TLS readiness helper has no client certificate, so wait for the port.
+            let redis::ConnectionAddr::TcpTls { host, port, .. } = &server_addr else {
+                panic!("expected a TLS address, got {server_addr:?}");
+            };
+            wait_until(
+                || std::net::TcpStream::connect((host.as_str(), *port)).is_ok(),
+                "the server to start listening",
+            )
+            .await;
+
+            // `use_tls` selects insecure TLS.
+            let mut connection_request = create_connection_request(
+                &[server_addr],
+                &TestConfiguration {
+                    use_tls: true,
+                    shared_server: false,
+                    ..Default::default()
+                },
+            );
+            connection_request.client_cert = client_cert.into();
+            connection_request.client_key = client_key.into();
+
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .expect("insecure TLS should present the client certificate");
+
+            assert_connected(&mut client).await;
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_tls_connection_with_client_tls_auth() {
         block_on_all(async move {
             // Create a dedicated TLS server with custom certificates
