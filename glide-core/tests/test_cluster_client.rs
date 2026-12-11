@@ -225,7 +225,7 @@ mod cluster_client_tests {
                     ..Default::default()
                 },
                 2,
-                1,
+                3,
             )
             .await;
             let client = &mut test_basics.client;
