@@ -1,0 +1,101 @@
+name: Prepare Python test wrapper
+description: Build the default debug clients or install wheels saved by this PR run
+inputs:
+    os:
+        required: true
+        description: Runner OS
+    target:
+        required: true
+        description: Rust target triple
+    python:
+        required: true
+        description: Matrix Python version, including the free-threaded suffix
+    engine-version:
+        required: true
+        description: Engine to install for the tests
+    github-token:
+        required: true
+        description: Token used by dependency setup
+    publish-wheels:
+        required: false
+        default: "false"
+        description: Save the built clients for retries of this workflow run
+outputs:
+    reused-wheels:
+        description: Whether the default debug clients were installed from this run's artifact
+        value: ${{ steps.install.outcome == 'success' }}
+runs:
+    using: composite
+    steps:
+        - name: Download debug clients saved by this run
+          if: github.event_name == 'pull_request' && github.run_attempt != '1'
+          id: download
+          continue-on-error: true
+          uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+          with:
+              name: python-debug-default-${{ github.sha }}-${{ inputs.target }}-${{ inputs.python }}
+              path: ${{ runner.temp }}/python-wrapper-wheels
+
+        - name: Install debug clients and test dependencies
+          if: steps.download.outcome == 'success'
+          id: install
+          continue-on-error: true
+          shell: bash
+          run: |
+              # Expose the venv to dev.py only after all clients can load. A failed
+              # install leaves the normal source build a clean checkout to work with.
+              test ! -e python/.env && test ! -L python/.env || exit 1
+              venv=$(mktemp -d "$RUNNER_TEMP/python-wrapper-env.XXXXXX")
+              python3 -m venv "$venv"
+              "$venv/bin/python" -m pip install -r python/dev_requirements.txt -r benchmarks/python/requirements.txt "$RUNNER_TEMP"/python-wrapper-wheels/*.whl
+              "$venv/bin/python" -c 'import glide, glide_sync, glide_shared._fast_response'
+              ln -s "$venv" python/.env
+
+        # GitHub-hosted Linux has rustc. dev.py test also checks for protoc.
+        - uses: ./.github/actions/install-protoc
+          if: steps.install.outcome == 'success' && runner.environment == 'github-hosted' && runner.os == 'Linux'
+          with:
+              github-token: ${{ inputs.github-token }}
+
+        - uses: ./.github/actions/install-engine
+          if: steps.install.outcome == 'success' && runner.environment == 'github-hosted' && runner.os == 'Linux'
+          with:
+              target: ${{ inputs.target }}
+              engine-version: ${{ inputs.engine-version }}
+
+        - name: Set up dependencies on other runners
+          if: steps.install.outcome == 'success' && (runner.environment != 'github-hosted' || runner.os != 'Linux')
+          uses: ./.github/actions/install-shared-dependencies
+          with:
+              os: ${{ inputs.os }}
+              target: ${{ inputs.target }}
+              engine-version: ${{ inputs.engine-version }}
+              github-token: ${{ inputs.github-token }}
+
+        - name: Build Python wrapper
+          if: steps.install.outcome != 'success'
+          uses: ./.github/actions/build-python-wrapper
+          with:
+              cache-cargo-target: "true"
+              os: ${{ inputs.os }}
+              target: ${{ inputs.target }}
+              engine-version: ${{ inputs.engine-version }}
+              github-token: ${{ inputs.github-token }}
+
+        - name: Package debug clients for retries
+          if: github.event_name == 'pull_request' && inputs.publish-wheels == 'true' && steps.install.outcome != 'success'
+          id: package
+          continue-on-error: true
+          shell: bash
+          run: python/.env/bin/python "$GITHUB_ACTION_PATH/pack.py" "$RUNNER_TEMP/built-wrapper-wheels"
+
+        - name: Upload debug clients for retries
+          if: steps.package.outcome == 'success'
+          continue-on-error: true
+          uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          with:
+              name: python-debug-default-${{ github.sha }}-${{ inputs.target }}-${{ inputs.python }}
+              path: ${{ runner.temp }}/built-wrapper-wheels/*.whl
+              if-no-files-found: error
+              compression-level: 0
+              retention-days: 1
