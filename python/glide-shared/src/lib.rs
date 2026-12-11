@@ -405,9 +405,10 @@ fn parse_response(py: Python<'_>, ptr: usize) -> (PyObject, usize) {
     (obj, arena_ptr)
 }
 
-/// Fingerprint of the `Value` this build was made for: its layout, the resolved versions of
-/// the crates whose private layout it embeds, and the compiler that laid it out. It must
-/// equal the ffi library's `value_abi_token` before `parse_value` may be used on its values.
+/// Fingerprint of the `Value` this build was made for: its definition and layout, the
+/// resolved versions of the crates whose private layout it embeds, and the compiler that laid
+/// it out. It must equal the ffi library's `value_abi_token` before `parse_value` may be used
+/// on its values.
 #[pyfunction]
 fn value_abi_token() -> u64 {
     redis::value_abi::value_abi_token(
