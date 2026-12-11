@@ -2771,7 +2771,8 @@ impl Client {
     }
 
     /// [`Self::invoke_script`] with its `EVALSHA` already built by [`eval_cmd`], for a caller that
-    /// has to build it before handing the call to another task.
+    /// has to build it before handing the call to another task. `eval` must be built for this same
+    /// `hash`, which reloads the script after a `NOSCRIPT` reply.
     pub async fn invoke_script_cmd(
         &mut self,
         hash: &str,
