@@ -1574,7 +1574,40 @@ mod cluster_async {
 
     #[tokio::test]
     #[serial_test::parallel(otel)]
+    async fn test_all_nodes_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AllNodes,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(otel)]
+    async fn test_az_affinity_replicas_and_primary_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(
+                "us-east-1a".to_string(),
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(otel)]
     async fn test_az_affinity_all_nodes_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityAllNodes(
+                "us-east-1a".to_string(),
+            ),
+        )
+        .await;
+    }
+
+    /// Cluster scan asks the slot map for a replica of each shard; strategies whose optional
+    /// reads include the primary must still keep the scan on replicas.
+    async fn test_cluster_scan_stays_on_replicas_helper(
+        strategy: redis::cluster_slotmap::ReadFromReplicaStrategy,
+    ) {
         // Skip test if version is less than Valkey 8.0
         if engine_version_less_than("8.0").await {
             return;
@@ -1587,7 +1620,6 @@ mod cluster_async {
         let cluster =
             TestClusterContext::new((replica_num * primaries_num) + primaries_num, replica_num);
         // Node AZs are deliberately left unset: the slot-map path used by cluster scan is AZ-blind.
-        let client_az = "us-east-1a".to_string();
 
         let mut connection = cluster.async_connection(None).await;
         let cluster_addresses: Vec<_> = cluster
@@ -1619,11 +1651,7 @@ mod cluster_async {
             .unwrap();
 
         let mut client = ClusterClient::builder(cluster_addresses.clone())
-            .read_from(
-                redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityAllNodes(
-                    client_az.clone(),
-                ),
-            )
+            .read_from(strategy)
             .build()
             .unwrap()
             .get_async_connection(None, None, None, None)
@@ -6904,6 +6932,244 @@ mod cluster_async {
             Ok(Value::Array(vec![Value::Int(16), Value::Int(0)]))
         );
         assert_eq!(requests.load(atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Sends `command` through a two-primary mock cluster whose first request
+    /// fails with `first_error`, and returns the result and the number of
+    /// requests the mock received.
+    fn query_graph_after_one_error(
+        name: &'static str,
+        command: redis::Cmd,
+        first_error: fn() -> RedisResult<Value>,
+    ) -> (RedisResult<Value>, usize) {
+        let requests = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let requests = requests.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    match requests.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(first_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        let result = runtime.block_on(command.query_async::<_, Value>(&mut connection));
+        (result, requests.load(atomic::Ordering::SeqCst))
+    }
+
+    /// An I/O error that does not say whether the command was sent.
+    fn ambiguous_io_error() -> RedisResult<Value> {
+        Err(RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "io-error",
+        )))
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_write_is_not_retried_after_an_io_error() {
+        for (name, command) in [
+            (
+                "test_async_cluster_graph_query_is_not_retried_after_an_io_error",
+                cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
+            ),
+            (
+                "test_async_cluster_graph_constraint_is_not_retried_after_an_io_error",
+                cmd("graph.constraint")
+                    .arg("CREATE")
+                    .arg("foo")
+                    .arg("UNIQUE")
+                    .clone(),
+            ),
+            (
+                // PROFILE runs its query, so profiling a CREATE writes.
+                "test_async_cluster_graph_profile_is_not_retried_after_an_io_error",
+                cmd("GRAPH.PROFILE").arg("foo").arg("CREATE ()").clone(),
+            ),
+        ] {
+            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            // A second attempt could apply the write twice, so the error goes back
+            // to the caller instead.
+            assert!(result.unwrap_err().is_io_error(), "{name}");
+            assert_eq!(received, 1, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_udf_load_is_not_retried_after_an_io_error() {
+        // Sent to both nodes: one fails, and neither is sent again.
+        for (name, command) in [
+            (
+                "test_async_cluster_graph_udf_load_is_not_retried_after_an_io_error",
+                cmd("GRAPH.UDF").arg("LOAD").arg("lib").arg("code").clone(),
+            ),
+            (
+                "test_async_cluster_graph_config_set_is_not_retried_after_an_io_error",
+                cmd("GRAPH.CONFIG")
+                    .arg("SET")
+                    .arg("RESULTSET_SIZE")
+                    .arg(100)
+                    .clone(),
+            ),
+        ] {
+            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            assert!(result.unwrap_err().is_io_error(), "{name}");
+            assert_eq!(received, 2, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_read_is_retried_after_an_io_error() {
+        for (name, command) in [
+            (
+                "test_async_cluster_graph_ro_query_is_retried_after_an_io_error",
+                cmd("GRAPH.RO_QUERY").arg("foo").arg("RETURN 1").clone(),
+            ),
+            (
+                "test_async_cluster_graph_explain_is_retried_after_an_io_error",
+                cmd("GRAPH.EXPLAIN").arg("foo").arg("RETURN 1").clone(),
+            ),
+            (
+                "test_async_cluster_graph_udf_list_is_retried_after_an_io_error",
+                cmd("GRAPH.UDF").arg("LIST").clone(),
+            ),
+            (
+                // FalkorDB flags it `readonly`, so it is not on the list of graph writes.
+                "test_async_cluster_graph_info_is_retried_after_an_io_error",
+                cmd("GRAPH.INFO").arg("foo").clone(),
+            ),
+        ] {
+            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            assert_eq!(result, Ok(Value::Okay), "{name}");
+            assert_eq!(received, 2, "{name}");
+        }
+    }
+
+    /// Sends a non-atomic batch of `GET foo` and `command` through a two-primary
+    /// mock cluster. The first command the mock receives fails the whole batch
+    /// with an ambiguous I/O error. Returns the result and the number of batch
+    /// commands the mock received (startup commands not counted).
+    fn query_batch_after_one_io_error(
+        name: &'static str,
+        command: redis::Cmd,
+    ) -> (RedisResult<Vec<Value>>, usize) {
+        let requests = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let requests = requests.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    match requests.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(ambiguous_io_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        let mut batch = redis::pipe();
+        batch.get("foo").add_command(command);
+        let result = runtime.block_on(batch.query_async::<_, Vec<Value>>(&mut connection));
+        (result, requests.load(atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_with_graph_write_is_not_retried_after_an_io_error() {
+        let name = "test_async_cluster_batch_with_graph_write_is_not_retried_after_an_io_error";
+        let (result, received) = query_batch_after_one_io_error(
+            name,
+            cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
+        );
+        // The server may have applied the write before the error, so the batch
+        // is not sent again and the error goes back to the caller. A non-atomic
+        // batch gives each command the node's error, so it fails with code `IoError`.
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), Some("IoError"), "{err:?}");
+        assert_eq!(received, 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_with_graph_read_is_retried_after_an_io_error() {
+        let name = "test_async_cluster_batch_with_graph_read_is_retried_after_an_io_error";
+        let (result, received) = query_batch_after_one_io_error(
+            name,
+            cmd("GRAPH.RO_QUERY").arg("foo").arg("RETURN 1").clone(),
+        );
+        assert_eq!(result, Ok(vec![Value::Okay, Value::Okay]));
+        // The failed attempt, then both commands again.
+        assert_eq!(received, 3);
+    }
+
+    /// A batch split across nodes is resent per node: the node that got only
+    /// `GET` is sent it again, and the node that got the graph write is not.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_resends_only_the_node_without_a_graph_write() {
+        let name = "test_async_cluster_batch_resends_only_the_node_without_a_graph_write";
+        let gets = Arc::new(atomic::AtomicUsize::new(0));
+        let graph_writes = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let gets = gets.clone();
+                let graph_writes = graph_writes.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    if contains_slice(cmd, b"GRAPH.QUERY") {
+                        graph_writes.fetch_add(1, atomic::Ordering::SeqCst);
+                        return Err(Ok(Value::Okay));
+                    }
+                    match gets.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(ambiguous_io_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        // `bar` (slot 5061) is on the first node, `foo` (slot 12182) on the second.
+        let mut batch = redis::pipe();
+        batch
+            .get("bar")
+            .add_command(cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone());
+        let result = runtime.block_on(batch.query_async::<_, Vec<Value>>(&mut connection));
+        assert_eq!(result, Ok(vec![Value::Okay, Value::Okay]));
+        assert_eq!(gets.load(atomic::Ordering::SeqCst), 2);
+        assert_eq!(graph_writes.load(atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_write_is_retried_after_tryagain() {
+        // The server refused it before running it.
+        let (result, received) = query_graph_after_one_error(
+            "test_async_cluster_graph_write_is_retried_after_tryagain",
+            cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
+            || parse_redis_value(b"-TRYAGAIN mock\r\n"),
+        );
+        assert_eq!(result, Ok(Value::Okay));
+        assert_eq!(received, 2);
     }
 
     /// A transfer whose connection could not send it, such as one whose RDMA

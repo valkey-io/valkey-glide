@@ -30,7 +30,7 @@ log = { version = "0.4.30", features = ["release_max_level_warn"] }
 # local_dynamic_tls: the JVM loads this library late (System.load, that is dlopen), where mimalloc's default
 # initial-exec TLS model is unsafe: glibc serves it only from a small spare static TLS block, and musl refuses it.
 mimalloc = { version = "0.1", optional = true, features = ["local_dynamic_tls"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 protobuf = "3.7"
 scopeguard = "1.2"
 serde = "1.0.225"
