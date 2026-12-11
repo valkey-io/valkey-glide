@@ -1162,6 +1162,56 @@ pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeak
     .unwrap_or(0)
 }
 
+/// Creates a span under the given parent context, or a standalone span if parsing it fails.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeakedOtelSpanWithTraceContextNative<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    name: JString<'local>,
+    trace_id: JString<'local>,
+    span_id: JString<'local>,
+    trace_flags: jint,
+    trace_state: JString<'local>,
+) -> jlong {
+    run_ffi(|| {
+        let result = (|| -> Result<jlong, FFIError> {
+            let name: String = env.get_string(&name)?.into();
+            let trace_id: String = env.get_string(&trace_id)?.into();
+            let span_id: String = env.get_string(&span_id)?.into();
+            let trace_state: Option<String> = match env.get_string(&trace_state) {
+                Ok(state) => Some(state.into()),
+                Err(JniError::NullPtr(_)) => None,
+                Err(err) => return Err(err.into()),
+            };
+            let span = u8::try_from(trace_flags)
+                .ok()
+                .and_then(|flags| {
+                    glide_core::GlideSpan::new_with_remote_context(
+                        &name,
+                        &trace_id,
+                        &span_id,
+                        flags,
+                        trace_state.as_deref(),
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| {
+                    glide_logger::log_warn_rate_limited!(
+                        "OpenTelemetry",
+                        5,
+                        "Invalid parent span context; falling back to a standalone span"
+                    );
+                    glide_core::GlideOpenTelemetry::new_span(&name)
+                });
+            Ok(Arc::into_raw(Arc::new(span)) as jlong)
+        })();
+        handle_errors(&mut env, result)
+    })
+    .unwrap_or(0)
+}
+
 /// Drops an OpenTelemetry span given its pointer
 /// # Safety
 /// * `span_ptr` must not be `null`.

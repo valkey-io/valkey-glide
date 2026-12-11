@@ -7,7 +7,6 @@ use protobuf::Message;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_ulong, c_void};
-use std::net::TcpListener;
 use std::process::{Child, Command};
 use std::sync::{
     Arc, RwLock,
@@ -96,11 +95,34 @@ impl Server {
     }
 
     fn get_available_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0") // Bind to port 0 (OS assigns a free port)
-            .ok()
-            .and_then(|listener| listener.local_addr().ok())
-            .map(|addr| addr.port())
-            .expect("Can't find available port")
+        use std::hash::{BuildHasher, Hasher};
+        // Each port is handed out once per process, from below Linux's ephemeral range
+        // (32768-60999), so outgoing connections can't take it. The check connects instead of
+        // binding: a test spawning a server at the same time inherits any socket this process
+        // has open until its exec, and the server on this port then fails to bind. The server
+        // binds IPv4 and IPv6 by default, so the check covers both loopback addresses. A listener
+        // with a full accept queue never answers, so a check that times out counts as taken.
+        static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let in_use = |addr: std::net::SocketAddr| {
+            let probe = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+            probe.map_or_else(|e| e.kind() == std::io::ErrorKind::TimedOut, |_| true)
+        };
+        for _ in 0..100 {
+            let random = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let port = 10000 + (random % 22768) as u16;
+            // The lock is released before the checks, so a slow check delays only this test.
+            let unclaimed = HANDED_OUT.lock().unwrap().insert(port);
+            if unclaimed
+                && !in_use((std::net::Ipv4Addr::LOCALHOST, port).into())
+                && !in_use((std::net::Ipv6Addr::LOCALHOST, port).into())
+            {
+                return port;
+            }
+        }
+        panic!("Failed to find an available port after 100 attempts");
     }
 
     fn start_server(port: u16) -> Child {
@@ -111,7 +133,7 @@ impl Server {
                 .spawn()
         };
 
-        let child = match run_server("valkey-server") {
+        let mut child = match run_server("valkey-server") {
             Ok(child) => child,
             Err(e) => {
                 eprintln!("Failed to start valkey-server: {e}. Trying redis-server...");
@@ -120,9 +142,36 @@ impl Server {
             }
         };
 
-        // Give the server some time to start
-        std::thread::sleep(Duration::from_secs(1));
+        // The server is ready once it answers PING. Nothing owns `child` yet, so a server
+        // that is still running is killed before the timeout panic.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !Self::answers_ping(port) {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("server exited before it could answer PING on port {port}: {status}");
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().ok();
+                child.wait().ok();
+                panic!("server did not answer PING on port {port} within 10 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         child
+    }
+
+    fn answers_ping(port: u16) -> bool {
+        use std::io::{Read, Write};
+        let addr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+        else {
+            return false;
+        };
+        let mut reply = [0u8; 1];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .is_ok()
+            && stream.write_all(b"PING\r\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
     }
 }
 
@@ -1235,6 +1284,184 @@ fn a_device_region_needs_a_client_with_device_memory() {
         assert!(error.contains("device memory"), "{error}");
         free_rdma_registration(registration);
         close_client(client);
+    }
+}
+
+/// The C API's device path, with host memory registered as device memory so it
+/// runs on tcp. `Compute` returns a checksum error and keeps the region open.
+/// The same region then handles a successful SET and GET against a mock server.
+#[cfg(feature = "rdma-tcp-dev")]
+#[test]
+fn a_device_region_refuses_compute_and_stays_usable() {
+    use glide_core::connection_request::{RdmaConfig, TcpProvider};
+    use redis::{FromRedisValue, Parser};
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let peer = glide_rdma::RdmaFabric::open(
+        &glide_rdma::FabricConfig::new(glide_rdma::Provider::Tcp).with_bind("127.0.0.1"),
+    )
+    .expect("opens a TCP fabric");
+    let address = glide_rdma::encode_hex(peer.local_address());
+    let handshake = format!("*1\r\n${}\r\n{address}\r\n", address.len());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds a local port");
+    let port = listener.local_addr().unwrap().port();
+    let (rdma_commands_tx, rdma_commands_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accepts the client");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut parser = Parser::new();
+        while let Ok(command) = parser.parse_value(&mut socket) {
+            let args = Vec::<Vec<u8>>::from_redis_value(&command).expect("command arguments");
+            let name = args.first().expect("command name").to_ascii_uppercase();
+            if name.starts_with(b"BLOB.RDMA_") {
+                rdma_commands_tx.send(name.clone()).unwrap();
+            }
+            let reply = match name.as_slice() {
+                b"HELLO" => "%2\r\n$5\r\nproto\r\n:3\r\n$4\r\nrole\r\n$6\r\nmaster\r\n",
+                b"PING" => "+PONG\r\n",
+                b"CLIENT" => "+OK\r\n",
+                b"INFO" => "$13\r\nrole:master\r\n\r\n",
+                b"BLOB.RDMA_HELLO" => &handshake,
+                b"BLOB.RDMA_SET" => {
+                    assert!(
+                        args[1..].starts_with(&[
+                            b"key".to_vec(),
+                            b"64".to_vec(),
+                            b"CRC".to_vec(),
+                            b"7".to_vec(),
+                        ]),
+                        "the wire command carries the caller's checksum: {command:?}"
+                    );
+                    "+OK\r\n"
+                }
+                b"BLOB.RDMA_GET" => "*2\r\n:8\r\n:1\r\n",
+                _ => "-ERR unexpected command\r\n",
+            };
+            socket
+                .write_all(reply.as_bytes())
+                .expect("writes the mock reply");
+        }
+    });
+    let mut request = ConnectionRequest::new();
+    request.tls_mode = TlsMode::NoTls.into();
+    let mut address = NodeAddress::new();
+    address.host = "127.0.0.1".into();
+    address.port = port.into();
+    request.addresses.push(address);
+    let mut config = RdmaConfig::new();
+    config.set_tcp(TcpProvider::new());
+    request.rdma_config = protobuf::MessageField::some(config);
+    let request = request.write_to_bytes().expect("Failed to serialize");
+
+    unsafe {
+        let read_error =
+            |message: *const c_char| (!message.is_null()).then(|| parse_error_msg(message));
+        let response = create_client(
+            request.as_ptr(),
+            request.len(),
+            Box::into_raw(Box::new(ClientType::SyncClient)),
+            None,
+            None,
+            0,
+        );
+        let client = (*response).conn_ptr;
+        let connection_error = read_error((*response).connection_error_message);
+        free_connection_response(response.cast_mut());
+        assert!(connection_error.is_none(), "{connection_error:?}");
+
+        // Keep the allocation alive until the fabric releases it, even when
+        // a transfer fails and leaves the memory parked or leaked.
+        let memory = Box::into_raw(Box::new([0u8; 4096]));
+        let zero_length_registration =
+            register_rdma_system_as_device_for_tests(client, memory.cast(), 0);
+        let zero_length_error = read_error((*zero_length_registration).error_message);
+        assert!((*zero_length_registration).region.is_null());
+        free_rdma_registration(zero_length_registration);
+
+        let registration = register_rdma_system_as_device_for_tests(client, memory.cast(), 4096);
+        let region = (*registration).region;
+        let registration_error = read_error((*registration).error_message);
+        free_rdma_registration(registration);
+        if region.is_null() {
+            drop(Box::from_raw(memory));
+            close_client(client);
+            panic!("device registration failed: {registration_error:?}");
+        }
+
+        let take_result = |result: *mut RdmaResult| {
+            let error = read_error((*result).error_message);
+            let closed = (*result).region_closed;
+            let receipt = ((*result).found && (*result).has_checksum)
+                .then_some(((*result).bytes_written, (*result).checksum));
+            free_rdma_result(result);
+            (error, closed, receipt)
+        };
+        let key = b"key";
+        let set = |mode| {
+            take_result(rdma_set(
+                client,
+                key.as_ptr(),
+                key.len(),
+                region,
+                0,
+                64,
+                mode,
+                7,
+            ))
+        };
+
+        let compute = set(RdmaSetChecksumMode::Compute);
+        let requests_after_compute: Vec<_> = rdma_commands_rx.try_iter().collect();
+        let known = set(RdmaSetChecksumMode::Known);
+        let get = take_result(rdma_get(client, key.as_ptr(), key.len(), region, 0, 64));
+
+        let hold = free_rdma_region(region);
+        let released_immediately = hold.is_null();
+        close_client(client);
+        if rdma_memory_released(hold) {
+            drop(Box::from_raw(memory));
+        }
+        free_rdma_memory_hold(hold);
+        server.join().expect("mock server finishes");
+
+        assert_eq!(
+            zero_length_error.as_deref(),
+            Some("cannot register 0 bytes")
+        );
+        assert!(registration_error.is_none(), "{registration_error:?}");
+        let (error, closed, _) = compute;
+        let error = error.expect("Compute is refused for device memory");
+        assert!(error.contains("cannot compute a checksum"), "{error}");
+        assert!(!closed, "the checksum error leaves the region open");
+        assert!(
+            requests_after_compute.is_empty(),
+            "Compute sends no RDMA command"
+        );
+        assert_eq!(
+            known,
+            (None, false, None),
+            "SET succeeds on the same region"
+        );
+        assert_eq!(
+            get,
+            (None, false, Some((8, 1))),
+            "GET returns the mock receipt"
+        );
+        assert_eq!(
+            rdma_commands_rx.try_iter().collect::<Vec<_>>(),
+            [
+                b"BLOB.RDMA_HELLO".to_vec(),
+                b"BLOB.RDMA_SET".to_vec(),
+                b"BLOB.RDMA_GET".to_vec(),
+            ]
+        );
+        assert!(
+            released_immediately,
+            "an idle region releases memory at once"
+        );
     }
 }
 
