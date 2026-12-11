@@ -14657,7 +14657,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStore(String dest, String src, AbstractGeoSearchParam<?> params) {
-        return geosearchStore(dest, src, params, false);
+        return executeCommandWithGlide(
+                "GEOSEARCHSTORE", () -> runGeosearchStore(dest, src, params, false));
     }
 
     /**
@@ -14675,7 +14676,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      */
     public long geosearchStore(
             final byte[] dest, final byte[] src, AbstractGeoSearchParam<?> params) {
-        return geosearchStore(dest, src, params, false);
+        return executeCommandWithGlide(
+                "GEOSEARCHSTORE", () -> runGeosearchStoreBinary(dest, src, params, false));
     }
 
     /**
@@ -14692,7 +14694,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStoreStoreDist(String dest, String src, AbstractGeoSearchParam<?> params) {
-        return geosearchStore(dest, src, params, true);
+        return executeCommandWithGlide(
+                "GEOSEARCHSTORE", () -> runGeosearchStore(dest, src, params, true));
     }
 
     /**
@@ -14710,7 +14713,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      */
     public long geosearchStoreStoreDist(
             final byte[] dest, final byte[] src, AbstractGeoSearchParam<?> params) {
-        return geosearchStore(dest, src, params, true);
+        return executeCommandWithGlide(
+                "GEOSEARCHSTORE", () -> runGeosearchStoreBinary(dest, src, params, true));
     }
 
     /**
@@ -14723,19 +14727,6 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param storeDist whether to store the distance from the center instead of the geohash
      * @return the number of elements in the resulting sorted set
      */
-    private long geosearchStore(
-            String dest, String src, AbstractGeoSearchParam<?> params, boolean storeDist) {
-        return executeCommandWithGlide(
-                "GEOSEARCHSTORE", () -> runGeosearchStore(dest, src, params, storeDist));
-    }
-
-    /** Binary counterpart of the String form of this helper. */
-    private long geosearchStore(
-            final byte[] dest, final byte[] src, AbstractGeoSearchParam<?> params, boolean storeDist) {
-        return executeCommandWithGlide(
-                "GEOSEARCHSTORE", () -> runGeosearchStoreBinary(dest, src, params, storeDist));
-    }
-
     private long runGeosearchStore(
             String dest, String src, AbstractGeoSearchParam<?> params, boolean storeDist)
             throws InterruptedException, ExecutionException {
