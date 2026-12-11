@@ -1316,7 +1316,7 @@ mod cluster_client_tests {
             let err = result.expect_err("cluster_scan should fail while every primary is blocked");
             assert!(err.is_timeout(), "expected a timeout error, got: {err}");
             assert!(
-                elapsed < Duration::from_millis(REQUEST_TIMEOUT_MS as u64) * 4,
+                elapsed < std::time::Duration::from_millis(REQUEST_TIMEOUT_MS as u64) * 4,
                 "cluster_scan took {elapsed:?}, which is not bounded by the \
                  {REQUEST_TIMEOUT_MS}ms request timeout",
             );
@@ -1552,6 +1552,106 @@ mod cluster_client_tests {
                     count_named_connections(addr, &names).await
                 );
             }
+        });
+    }
+
+    async fn command_calls_by_role(client: &mut Client, command: &str) -> (usize, usize) {
+        let mut info = redis::cmd("INFO");
+        info.arg("COMMANDSTATS").arg("REPLICATION");
+        let response = client
+            .send_command(
+                &mut info,
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    None,
+                ))),
+            )
+            .await
+            .unwrap();
+        let nodes: HashMap<String, String> = redis::from_owned_redis_value(response).unwrap();
+        let prefix = format!("cmdstat_{}:calls=", command.to_ascii_lowercase());
+        let (mut primary, mut replica) = (0, 0);
+        for (node, details) in nodes {
+            let calls = details
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .map_or(0, |stats| {
+                    stats
+                        .split(',')
+                        .next()
+                        .unwrap()
+                        .parse::<usize>()
+                        .expect("invalid command call count")
+                });
+            match count_primary_or_replica(&details) {
+                (1, 0) => primary += calls,
+                (0, 1) => replica += calls,
+                _ => panic!("Unknown node role in INFO response from {node}"),
+            }
+        }
+        (primary, replica)
+    }
+
+    #[rstest]
+    #[case::httl("HTTL")]
+    #[case::hpttl("HPTTL")]
+    #[case::hexpiretime("HEXPIRETIME")]
+    #[case::hpexpiretime("HPEXPIRETIME")]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_hash_ttl_commands_routed_to_replica(#[case] cmd_name: &str) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                read_from: Some(ReadFrom::PreferReplica),
+                ..Default::default()
+            })
+            .await;
+
+            if !version_greater_or_equal(&mut test_basics.client, "9.0.0").await {
+                println!("Skipping: {cmd_name} requires Valkey 9.0+");
+                return;
+            }
+
+            let key = format!("hash_ttl_test_key_{}", generate_random_string(5));
+            let mut hset = redis::cmd("HSET");
+            hset.arg(&key).arg("f1").arg("v1");
+            test_basics
+                .client
+                .send_command(&mut hset, None)
+                .await
+                .unwrap();
+
+            let mut hexpire = redis::cmd("HEXPIRE");
+            hexpire.arg(&key).arg(3600).arg("FIELDS").arg(1).arg("f1");
+            test_basics
+                .client
+                .send_command(&mut hexpire, None)
+                .await
+                .unwrap();
+
+            let (prim_before, repl_before) =
+                command_calls_by_role(&mut test_basics.client, cmd_name).await;
+
+            let mut test_cmd = redis::cmd(cmd_name);
+            test_cmd.arg(&key).arg("FIELDS").arg(1).arg("f1");
+            test_basics
+                .client
+                .send_command(&mut test_cmd, None)
+                .await
+                .unwrap();
+
+            let (prim_after, repl_after) =
+                command_calls_by_role(&mut test_basics.client, cmd_name).await;
+
+            assert_eq!(
+                prim_after, prim_before,
+                "{cmd_name} should not be served by primary"
+            );
+            assert!(
+                repl_after > repl_before,
+                "{cmd_name} must be served by replica"
+            );
         });
     }
 }
