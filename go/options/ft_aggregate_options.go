@@ -264,17 +264,16 @@ type FtAggregateOptions struct {
 	InOrder bool
 	// Slop sets the slop value for proximity matching.
 	Slop *int
+	// TODO #8014: Remove Dialect.
+
 	// Dialect sets the query dialect version.
+	//
+	// Deprecated: Dialect is deprecated.
 	Dialect *int
 	// AddScores exposes the relevance score as a pipeline field named "__score" (valkey-search
 	// 1.3.0). "__score" can then be referenced like any other pipeline field in a LoadFields
 	// entry, an FtAggregateApply expression, or an FtAggregateSortProperty.
 	AddScores bool
-	// Scorer is the scoring function used to compute "__score" and rank results (valkey-search
-	// 1.3.0). "BM25STD" is the only value currently registered and selectable; any other value
-	// is rejected by the server. Has no visible effect unless combined with AddScores (or
-	// inspected indirectly via a SORTBY on "__score").
-	Scorer string
 	// WithCursor requests a paged reply instead of the whole result set at once. See
 	// [FtWithCursor]. The reply shape becomes a two-element array of [rows, cursorId], where rows
 	// is this same aggregate response shape and cursorId is passed to a subsequent
@@ -317,9 +316,6 @@ func (o *FtAggregateOptions) ToArgs() ([]string, error) {
 	}
 	if o.AddScores {
 		args = append(args, "ADDSCORES")
-	}
-	if o.Scorer != "" {
-		args = append(args, "SCORER", o.Scorer)
 	}
 	if o.WithCursor != nil {
 		args = append(args, o.WithCursor.toArgs()...)
