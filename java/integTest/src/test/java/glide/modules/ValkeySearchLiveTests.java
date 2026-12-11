@@ -844,7 +844,7 @@ public class ValkeySearchLiveTests {
 
         String prefix = "{" + UUID.randomUUID() + "}:";
         String indexName = prefix + "parity_idx";
-        FieldInfo titleField = new FieldInfo("title", new TextField(false, false, false));
+        FieldInfo titleField = new FieldInfo("title", new TextField(false, false));
         FieldInfo boostField = new FieldInfo("boost", new NumericField());
         FieldInfo ageField = new FieldInfo("age", new NumericField());
 
@@ -1246,7 +1246,7 @@ public class ValkeySearchLiveTests {
                                 client,
                                 index,
                                 new FieldInfo[] {
-                                    new FieldInfo("title", new TextField(true, false, false)),
+                                    new FieldInfo("title", new TextField(true, false)),
                                     new FieldInfo("price", new NumericField())
                                 },
                                 FTCreateOptions.builder()

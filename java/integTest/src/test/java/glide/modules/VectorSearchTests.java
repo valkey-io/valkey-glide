@@ -1431,11 +1431,7 @@ public class VectorSearchTests {
                                 index,
                                 new FieldInfo[] {
                                     new FieldInfo(
-                                            "title",
-                                            new TextField(
-                                                    /* noStem= */ false,
-                                                    /* withSuffixTrie= */ true,
-                                                    /* noSuffixTrie= */ false)),
+                                            "title", new TextField(/* noStem= */ false, /* withSuffixTrie= */ true)),
                                 },
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)
@@ -1461,8 +1457,10 @@ public class VectorSearchTests {
                                             "title",
                                             new TextField(
                                                     /* noStem= */ false,
+                                                    /* weight= */ null,
                                                     /* withSuffixTrie= */ false,
-                                                    /* noSuffixTrie= */ true)),
+                                                    /* noSuffixTrie= */ true,
+                                                    /* sortable= */ false)),
                                 },
                                 FTCreateOptions.builder()
                                         .dataType(DataType.HASH)

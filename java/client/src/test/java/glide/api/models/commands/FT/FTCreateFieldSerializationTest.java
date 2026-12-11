@@ -16,14 +16,21 @@ import org.junit.jupiter.api.Test;
 public class FTCreateFieldSerializationTest {
 
     @Test
-    public void testTextField_threeBooleanConstructorEmitsNoWeightOrSortable() {
-        assertArrayEquals(new String[] {"TEXT"}, new TextField(false, false, false).toArgs());
-        assertArrayEquals(new String[] {"TEXT", "NOSTEM"}, new TextField(true, false, false).toArgs());
+    public void testTextField_twoBooleanConstructorEmitsNoWeightOrSortable() {
+        assertArrayEquals(new String[] {"TEXT"}, new TextField(false, false).toArgs());
+        assertArrayEquals(new String[] {"TEXT", "NOSTEM"}, new TextField(true, false).toArgs());
+        assertArrayEquals(new String[] {"TEXT", "WITHSUFFIXTRIE"}, new TextField(false, true).toArgs());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testTextField_deprecatedConstructorStillEmitsNoSuffixTrie() {
         assertArrayEquals(
-                new String[] {"TEXT", "WITHSUFFIXTRIE"}, new TextField(false, true, false).toArgs());
-        assertArrayEquals(
-                new String[] {"TEXT", "NOSUFFIXTRIE"}, new TextField(false, false, true).toArgs());
-        assertThrows(IllegalArgumentException.class, () -> new TextField(false, true, true).toArgs());
+                new String[] {"TEXT", "NOSUFFIXTRIE"},
+                new TextField(false, null, false, true, false).toArgs());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new TextField(false, null, true, true, false).toArgs());
     }
 
     @Test

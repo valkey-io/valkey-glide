@@ -79,12 +79,11 @@ public class FT {
      * ).get();
      *
      * // Create a text search index with the supported 1.2 options:
-     * // TextField: noStem=true, withSuffixTrie=true, noSuffixTrie=false
-     * // Note: noStopWords and stopWords are mutually exclusive; withSuffixTrie and noSuffixTrie
-     * // are mutually exclusive.
+     * // TextField: noStem=true, withSuffixTrie=true
+     * // Note: noStopWords and stopWords are mutually exclusive.
      * FT.create(client, "text_idx",
      *     new FieldInfo[] {
-     *         new FieldInfo("title", new TextField(true, true, false)),
+     *         new FieldInfo("title", new TextField(true, true)),
      *         new FieldInfo("price", new NumericField()),
      *         new FieldInfo("category", new TagField(',', false)),
      *     },
@@ -739,6 +738,8 @@ public class FT {
      *     cursorId} is {@code 0} once the cursor is exhausted, or the id to pass to the next {@link
      *     #cursorRead} call otherwise.
      */
+    // TODO #7860: Remove the standalone PREFER_REPLICA note once cursor reads are pinned.
+    // TODO #7859: Remove the readOnly(true) note once glide-core lists FT.CURSOR as read-only.
     public static CompletableFuture<Object[]> cursorRead(
             @NonNull BaseClient client, @NonNull GlideString indexName, long cursorId, Integer count) {
         ArrayList<GlideString> argsList = new ArrayList<>();
@@ -836,6 +837,7 @@ public class FT {
      *     .get();
      * }</pre>
      */
+    // TODO #7859: Remove the readOnly(true) note once glide-core lists FT.HYBRID as read-only.
     public static CompletableFuture<Object[]> hybrid(
             @NonNull BaseClient client,
             @NonNull String indexName,
@@ -879,6 +881,7 @@ public class FT {
      *     applied.
      * @throws IllegalArgumentException If {@code options} has {@code withCursor} set.
      */
+    // TODO #7859: Remove the readOnly(true) note once glide-core lists FT.HYBRID as read-only.
     public static CompletableFuture<Object[]> hybrid(
             @NonNull BaseClient client,
             @NonNull GlideString indexName,
@@ -942,6 +945,7 @@ public class FT {
      * long cursorId = (long) page[1];
      * }</pre>
      */
+    // TODO #7859: Remove the readOnly(true) note once glide-core lists FT.HYBRID as read-only.
     public static CompletableFuture<Object[]> hybridWithCursor(
             @NonNull BaseClient client,
             @NonNull String indexName,
@@ -986,6 +990,7 @@ public class FT {
      *     LIMIT 10} cap that still applies when reading the cursor to exhaustion.
      * @throws IllegalArgumentException If {@code options} does not have {@code withCursor} set.
      */
+    // TODO #7859: Remove the readOnly(true) note once glide-core lists FT.HYBRID as read-only.
     public static CompletableFuture<Object[]> hybridWithCursor(
             @NonNull BaseClient client,
             @NonNull GlideString indexName,

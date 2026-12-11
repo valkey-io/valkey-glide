@@ -249,6 +249,7 @@ public class FTCreateOptions {
         // TODO #8014: Remove WEIGHT.
         private final Double weight;
         private final boolean withSuffixTrie;
+        // TODO #8139: Remove NOSUFFIXTRIE.
         private final boolean noSuffixTrie;
         // TODO #8014: Remove SORTABLE.
         private final boolean sortable;
@@ -263,6 +264,7 @@ public class FTCreateOptions {
         }
 
         // TODO #8014: Remove WEIGHT and SORTABLE.
+        // TODO #8139: Remove NOSUFFIXTRIE.
         /**
          * Create a {@code TEXT} field.
          *
@@ -274,8 +276,7 @@ public class FTCreateOptions {
          * @param noSuffixTrie If set, disables the suffix trie for the field. Mutually exclusive with
          *     {@code withSuffixTrie}.
          * @param sortable If set, the field value can be used for sorting.
-         * @deprecated WEIGHT and SORTABLE are deprecated. Use {@link #TextField(boolean, boolean,
-         *     boolean)}.
+         * @deprecated WEIGHT and SORTABLE are deprecated. Use {@link #TextField(boolean, boolean)}.
          */
         @Deprecated
         public TextField(
@@ -296,15 +297,13 @@ public class FTCreateOptions {
          *
          * @param noStem If set, disables stemming when indexing the field.
          * @param withSuffixTrie If set, keeps a suffix trie for the field to optimize contains and
-         *     suffix queries. Mutually exclusive with {@code noSuffixTrie}.
-         * @param noSuffixTrie If set, disables the suffix trie for the field. Mutually exclusive with
-         *     {@code withSuffixTrie}.
+         *     suffix queries.
          */
-        public TextField(boolean noStem, boolean withSuffixTrie, boolean noSuffixTrie) {
+        public TextField(boolean noStem, boolean withSuffixTrie) {
             this.noStem = noStem;
             this.weight = null;
             this.withSuffixTrie = withSuffixTrie;
-            this.noSuffixTrie = noSuffixTrie;
+            this.noSuffixTrie = false;
             this.sortable = false;
         }
 
