@@ -3,6 +3,11 @@ use pyo3::prelude::*;
 use redis::Value;
 use std::os::raw::c_char;
 
+/// glide-core's error text and `RequestErrorType`, the ones the arena gives a nested error.
+/// The module needs only `redis`, so it is compiled in here rather than linking glide-core.
+#[path = "../../../glide-core/src/errors.rs"]
+mod errors;
+
 type PyObject = Py<PyAny>;
 
 /// CommandResponse layout — must match ffi/src/lib.rs `CommandResponse` exactly.
@@ -362,8 +367,16 @@ unsafe fn convert_value(value: Value) -> *mut ffi::PyObject {
                 ),
             ]),
             Value::ServerError(error) => {
-                let message = redis::RedisError::from(error).to_string();
-                py_request_error(0, message.as_bytes())
+                let error = redis::RedisError::from(error);
+                // As in the arena (`ResponseArena::build_into` in ffi/src/lib.rs), only a node
+                // that did not answer in time or that the client has no connection to is
+                // marked; every other nested error is a `RequestError`.
+                let error_type = match errors::error_type(&error) {
+                    kind @ (errors::RequestErrorType::Timeout
+                    | errors::RequestErrorType::Disconnect) => kind as i64,
+                    _ => 0,
+                };
+                py_request_error(error_type, errors::error_message(&error).as_bytes())
             }
         }
     }
