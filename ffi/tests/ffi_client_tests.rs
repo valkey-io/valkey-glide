@@ -630,6 +630,7 @@ fn test_invoke_script_copies_its_inputs() {
             FAILURE.lock().unwrap()
         );
 
+        assert!(drop_script((*stored).ptr, (*stored).len).is_null());
         free_script_hash_buffer(stored);
         free_connection_response(response as *mut ConnectionResponse);
         close_client(client);
