@@ -3990,7 +3990,7 @@ where
                     let connection = Self::get_connection(
                         route.unwrap_or(InternalSingleNodeRouting::Random),
                         core,
-                        None,
+                        Self::cursor_cmd_in(&pipeline),
                     );
                     Self::try_pipeline_request(pipeline, offset, count, async move {
                         let (address, mut conn) = connection.await?;
@@ -4198,6 +4198,15 @@ where
         }
 
         final_responses
+    }
+
+    /// The first cursor command of `pipeline`. A pipeline reaches `get_connection` without a
+    /// command, so this lets it keep a cursor command off the random-node fallback.
+    pub(crate) fn cursor_cmd_in(pipeline: &crate::Pipeline) -> Option<Arc<Cmd>> {
+        pipeline
+            .cmd_iter()
+            .find(|cmd| Routable::command(cmd.as_ref()).is_some_and(|name| is_cursor_cmd(&name)))
+            .cloned()
     }
 
     pub(crate) async fn get_connection(
@@ -8162,6 +8171,52 @@ pub(super) mod refresh_task_resolution_tests {
         let (found_address, connection) = lookup.await.expect("connection found after refresh");
         assert_eq!(found_address, address);
         assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn specific_node_routing_cursor_command_waits_for_in_progress_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let address = "resolved-node:6381";
+        let core = core_with_single_node_slot_map(address);
+        let route = Route::new(0, SlotAddr::Master);
+        let mut hscan = crate::cmd::cmd("HSCAN");
+        hscan.arg("key").arg("0");
+        let hscan = Arc::new(hscan);
+        let lookup = |core: &Arc<InnerCore<RecordingConnection>>| {
+            Box::pin(ClusterConnInner::get_connection(
+                InternalSingleNodeRouting::SpecificNode(route),
+                core.clone(),
+                Some(hscan.clone()),
+            ))
+        };
+
+        // Without a refresh in progress, the scan fails instead of going to a random node.
+        let Some(Err(err)) = lookup(&core).now_or_never() else {
+            panic!("expected no connection for the route");
+        };
+        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute);
+
+        // With a refresh in progress, the scan waits for it.
+        insert_in_progress_refresh(&core, address, false);
+        let mut pending = lookup(&core);
+        assert!((&mut pending).now_or_never().is_none());
+        complete_refresh(&core, address, 6381);
+        let (found_address, connection) = pending.await.expect("connection found after refresh");
+        assert_eq!(found_address, address);
+        assert_eq!(connection.port, 6381);
+    }
+
+    #[test]
+    fn cursor_cmd_in_finds_the_first_cursor_command() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.get("key");
+        assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_none());
+        pipeline.cmd("hscan").arg("key").arg("0").cmd("SSCAN");
+        let found = ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).unwrap();
+        assert_eq!(Routable::command(found.as_ref()).unwrap(), b"HSCAN");
     }
 
     #[tokio::test]
