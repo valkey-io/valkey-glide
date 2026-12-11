@@ -387,7 +387,7 @@ pub async fn execute_scope_command(
         conn.state.blocking_in_flight = already_poisoned || poisoned;
     }
 
-    result
+    result.map_err(|error| conn.command_error(error))
 }
 
 /// Whether a failed blocking command may have left a server-side waiter armed or the
@@ -3524,7 +3524,7 @@ mod tests {
             .expect("release must stop the in-flight command")
             .expect("command task");
         let err = result.expect_err("a released command fails");
-        assert!(err.is_connection_dropped(), "{err}");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
     }
 
     /// Release closes the socket under a blocking command

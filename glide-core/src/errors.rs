@@ -53,21 +53,6 @@ pub fn error_message(error: &RedisError) -> String {
     }
 }
 
-/// The message bindings report for `error` from a scoped connection: [`error_text`],
-/// with disconnect errors wrapped in a notice to release the scope. A scope's
-/// connection is never reconnected, so the reconnect notice in [`error_message`]
-/// would be false here.
-pub fn scope_error_message(error: &RedisError) -> String {
-    let error_message = error_text(error);
-    if matches!(error_type(error), RequestErrorType::Disconnect) {
-        format!(
-            "Scope connection closed `{error_message}`. Release the scope and acquire a new one"
-        )
-    } else {
-        error_message
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,27 +129,5 @@ mod tests {
             error_message(&error),
             format!("Received connection error `{error}`. Will attempt to reconnect")
         );
-    }
-
-    #[test]
-    fn scope_disconnect_errors_say_to_release_the_scope() {
-        let error =
-            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
-        assert_eq!(
-            scope_error_message(&error),
-            format!("Scope connection closed `{error}`. Release the scope and acquire a new one")
-        );
-        assert!(!scope_error_message(&error).contains("reconnect"));
-    }
-
-    #[test]
-    fn scope_messages_for_other_errors_match_the_client_text() {
-        for error in [
-            server_reply(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
-            server_reply(b"-NOSCRIPT No matching script. Please use EVAL.\r\n"),
-            redis::RedisError::from((redis::ErrorKind::CrossSlot, "CROSSSLOT")),
-        ] {
-            assert_eq!(scope_error_message(&error), error_message(&error));
-        }
     }
 }

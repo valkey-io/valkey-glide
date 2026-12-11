@@ -601,7 +601,7 @@ func (suite *GlideTestSuite) TestScopeKilledConnectionIsReportedAndNotReused() {
 	_, err = scope.Ping(ctx)
 	require.Error(t, err)
 	assert.Regexp(t,
-		"^scope command error: Scope connection closed `.*`\\. Release the scope and acquire a new one$",
+		"^scope command error: Scope connection closed - ClientClosed: `.*`\\. Release the scope and acquire a new one$",
 		err.Error())
 	scope.Close()
 

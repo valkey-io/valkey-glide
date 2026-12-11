@@ -840,7 +840,7 @@ pub unsafe extern "C" fn glide_scope_execute_async(
                     _ => match valkey_value_to_arena_response(value, &[]) {
                         Ok((ptr, _arena)) => ptr as *const CommandResponse,
                         Err(err) => {
-                            let msg = errors::scope_error_message(&err);
+                            let msg = errors::error_message(&err);
                             let c_msg = CString::new(msg).unwrap_or_default();
                             unsafe {
                                 failure_callback(
@@ -859,7 +859,7 @@ pub unsafe extern "C" fn glide_scope_execute_async(
             }
             Err(err) => {
                 let error_type = errors::error_type(&err);
-                let msg = errors::scope_error_message(&err);
+                let msg = errors::error_message(&err);
                 let c_msg = CString::new(msg).unwrap_or_default();
                 unsafe {
                     failure_callback(request_id, c_msg.as_ptr(), error_type);
@@ -1254,7 +1254,7 @@ pub unsafe extern "C" fn glide_scope_execute(
         },
         Err(err) => {
             let error_type = errors::error_type(&err);
-            let msg = errors::scope_error_message(&err);
+            let msg = errors::error_message(&err);
             let c_msg = CString::new(msg).unwrap_or_default();
             let error = Box::into_raw(Box::new(CommandError {
                 command_error_type: error_type,

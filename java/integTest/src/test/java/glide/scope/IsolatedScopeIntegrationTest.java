@@ -272,7 +272,7 @@ public class IsolatedScopeIntegrationTest {
             String message = exception.getCause().getMessage();
             assertTrue(
                     message.matches(
-                            "Scope connection closed `.*`\\. Release the scope and acquire a new one"),
+                            "Scope connection closed - ClientClosed: `.*`\\. Release the scope and acquire a new one"),
                     message);
             scope.close();
 

@@ -227,7 +227,7 @@ describe("IsolatedScope", () => {
                 ).toBe("1");
 
                 await expect(scope.ping()).rejects.toThrow(
-                    /^Scope connection closed `.*`\. Release the scope and acquire a new one$/,
+                    /^Scope connection closed - ClientClosed: `.*`\. Release the scope and acquire a new one$/,
                 );
             } finally {
                 scope.release();

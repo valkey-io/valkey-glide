@@ -1261,6 +1261,31 @@ impl ScopedConnection {
             ReleaseDisposition::Cleanup
         }
     }
+
+    /// The error a failed command on this connection reports.
+    ///
+    /// A scoped connection is never reconnected, so a disconnect on a closed
+    /// connection ends the scope for good. `ClientClosed` says so in both things
+    /// a binding reads off the error: [`crate::errors::error_type`] reports
+    /// `Closing`, and [`crate::errors::error_message`] adds no reconnect notice.
+    /// Every other error is returned unchanged, including a disconnect on a
+    /// connection that is still open (a failed re-authentication), which its
+    /// caller identifies by its own kind.
+    pub(crate) fn command_error(&self, error: redis::RedisError) -> redis::RedisError {
+        let dropped = self.connection.is_closed()
+            && crate::errors::error_type(&error) == crate::errors::RequestErrorType::Disconnect;
+        if !dropped {
+            return error;
+        }
+        redis::RedisError::from((
+            redis::ErrorKind::ClientClosed,
+            "Scope connection closed",
+            format!(
+                "`{}`. Release the scope and acquire a new one",
+                crate::errors::error_text(&error)
+            ),
+        ))
+    }
 }
 
 /// Per-client scope pool.
@@ -2374,6 +2399,61 @@ mod release_disposition_tests {
     }
 
     #[tokio::test]
+    async fn disconnect_on_a_closed_connection_reports_closing_and_says_to_release() {
+        use crate::errors::{RequestErrorType, error_message, error_type};
+
+        let (conn, peer) = fake_scoped_connection(ConnectionState::default()).await;
+        hang_up(&conn, peer).await;
+        let reset =
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let reset_text = reset.to_string();
+        assert_eq!(error_type(&reset), RequestErrorType::Disconnect);
+
+        let reported = conn.command_error(reset);
+
+        assert_eq!(error_type(&reported), RequestErrorType::Closing);
+        assert_eq!(
+            error_message(&reported),
+            format!(
+                "Scope connection closed - ClientClosed: `{reset_text}`. \
+                 Release the scope and acquire a new one"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_on_an_open_connection_keeps_its_kind() {
+        use crate::errors::{RequestErrorType, error_type};
+
+        let (conn, _peer) = fake_scoped_connection(ConnectionState::default()).await;
+        let failed_reauth = redis::RedisError::from((
+            redis::ErrorKind::AuthenticationFailed,
+            "re-authentication failed",
+        ));
+        assert_eq!(error_type(&failed_reauth), RequestErrorType::Disconnect);
+
+        let reported = conn.command_error(failed_reauth);
+
+        assert_eq!(reported.kind(), redis::ErrorKind::AuthenticationFailed);
+    }
+
+    #[tokio::test]
+    async fn other_errors_on_a_closed_connection_are_unchanged() {
+        let (conn, peer) = fake_scoped_connection(ConnectionState::default()).await;
+        hang_up(&conn, peer).await;
+        let timeout = redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        let wrong_type = redis::RedisError::from((redis::ErrorKind::TypeError, "WRONGTYPE"));
+
+        for error in [timeout, wrong_type] {
+            let kind = error.kind();
+            let text = error.to_string();
+            let reported = conn.command_error(error);
+            assert_eq!(reported.kind(), kind);
+            assert_eq!(reported.to_string(), text);
+        }
+    }
+
+    #[tokio::test]
     async fn dirty_connection_runs_cleanup() {
         let state = ConnectionState {
             watch_active: true,
@@ -3255,9 +3335,14 @@ pub(crate) mod scope_pool_tests {
         assert_eq!(killed, 1, "exactly the scope's connection is killed");
 
         // The issue's repro: one failing non-blocking command, then release.
-        crate::scope::execute_scope_command(scope_id, "PING", &[], None)
+        let ping_error = crate::scope::execute_scope_command(scope_id, "PING", &[], None)
             .await
             .expect_err("PING on a killed connection must fail");
+        assert_eq!(
+            crate::errors::error_type(&ping_error),
+            crate::errors::RequestErrorType::Closing,
+            "a scope whose connection dropped will not serve again: {ping_error}"
+        );
         assert!(
             registry
                 .get(&scope_id)

@@ -222,8 +222,8 @@ class TestIsolatedScopeClosedConnection:
 
         with pytest.raises(
             RuntimeError,
-            match=r"^Scope command error: Scope connection closed `.*`\. "
-            r"Release the scope and acquire a new one$",
+            match=r"^Scope command error: Scope connection closed - ClientClosed: "
+            r"`.*`\. Release the scope and acquire a new one$",
         ):
             scope.ping()
         scope.close()
