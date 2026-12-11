@@ -2766,9 +2766,21 @@ impl Client {
         args: &Vec<&[u8]>,
         routing: Option<RoutingInfo>,
     ) -> redis::RedisResult<Value> {
+        self.invoke_script_cmd(hash, eval_cmd(hash, keys, args), routing)
+            .await
+    }
+
+    /// [`Self::invoke_script`] with its `EVALSHA` already built by [`eval_cmd`], for a caller that
+    /// has to build it before handing the call to another task. `eval` must be built for this same
+    /// `hash`, which reloads the script after a `NOSCRIPT` reply.
+    pub async fn invoke_script_cmd(
+        &mut self,
+        hash: &str,
+        mut eval: Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> redis::RedisResult<Value> {
         let _ = self.get_or_initialize_client().await?;
 
-        let mut eval = eval_cmd(hash, keys, args);
         let result = self.send_command(&mut eval, routing.clone()).await;
         let Err(err) = result else {
             return result;
@@ -3104,7 +3116,8 @@ fn load_cmd(code: &[u8]) -> Cmd {
     cmd
 }
 
-fn eval_cmd(hash: &str, keys: &Vec<&[u8]>, args: &Vec<&[u8]>) -> Cmd {
+/// The `EVALSHA` that [`Client::invoke_script`] sends.
+pub fn eval_cmd(hash: &str, keys: &Vec<&[u8]>, args: &Vec<&[u8]>) -> Cmd {
     let mut cmd = redis::cmd("EVALSHA");
     cmd.arg(hash).arg(keys.len());
     for key in keys {

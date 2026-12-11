@@ -6725,6 +6725,7 @@ pub unsafe extern "C-unwind" fn get_cache_metrics(
 /// * `client_adapter_ptr` must be able to be safely casted to a valid [`Arc<ClientAdapter>`] via [`Arc::from_raw`].
 /// * `request_id` must be valid until either `success_callback` or `failure_callback` is finished.
 /// * `hash` must be a valid null-terminated C string.
+/// * The hash, key and arg bytes are copied, so the caller may free them once this function returns.
 /// * `keys` is an optional bytes pointers array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `keys_len` is an optional bytes length array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `keys_count` must be 0 if `keys` and `keys_len` are null.
@@ -6812,6 +6813,11 @@ pub unsafe extern "C-unwind" fn invoke_script(
     };
 
     let mut client = client_adapter.core.client.clone();
+    // Built here, as `execute_command` builds its command: the task below can run after this
+    // function returns, when the caller may already have freed the hash, keys and args (Go on a
+    // cancelled context, Python async on a cancelled task).
+    let hash = hash_str.to_owned();
+    let eval = glide_core::client::eval_cmd(hash_str, &keys_vec, &args_vec);
 
     // Refresh pool activity for batch/script dispatch (same as execute_command)
     #[cfg(feature = "pool-support")]
@@ -6851,9 +6857,7 @@ pub unsafe extern "C-unwind" fn invoke_script(
         let _unmark_guard = unmark_guard;
 
         let routing_info = get_route(route, None)?;
-        let result = client
-            .invoke_script(hash_str, &keys_vec, &args_vec, routing_info)
-            .await;
+        let result = client.invoke_script_cmd(&hash, eval, routing_info).await;
 
         // Refresh activity timestamp so the abandon monitor does not
         // reclaim this client immediately after a long blocking script.
