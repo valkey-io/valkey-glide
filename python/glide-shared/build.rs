@@ -22,7 +22,7 @@ fn main() {
     let lock = std::fs::read_to_string(&lockfile).unwrap_or_default();
     let versions = LAYOUT_CRATES
         .iter()
-        .map(|name| format!("{name}={}", version_of(&lock, name).unwrap_or("unknown")))
+        .map(|name| format!("{name}={}", versions_of(&lock, name)))
         .collect::<Vec<_>>()
         .join(";");
     println!("cargo:rustc-env=VALUE_ABI_DEPS={versions}");
@@ -38,18 +38,28 @@ fn main() {
     println!("cargo:rustc-env=VALUE_ABI_RUSTC={rustc_version}");
 }
 
-/// The resolved version of `name` in a `Cargo.lock`.
-fn version_of<'a>(lock: &'a str, name: &str) -> Option<&'a str> {
+/// Every resolved version of `name` in a `Cargo.lock`, joined with `,`, or `unknown` when
+/// there is none. A lockfile can hold two majors of one crate, and only one of them is the one
+/// `Value` embeds.
+fn versions_of(lock: &str, name: &str) -> String {
     let wanted = format!("name = \"{name}\"");
+    let mut versions = Vec::new();
     let mut lines = lock.lines();
     while let Some(line) = lines.next() {
         if line.trim() != wanted {
             continue;
         }
-        let version = lines.next()?.trim();
-        return version
-            .strip_prefix("version = \"")
-            .and_then(|version| version.strip_suffix('"'));
+        if let Some(version) = lines
+            .next()
+            .and_then(|line| line.trim().strip_prefix("version = \""))
+            .and_then(|version| version.strip_suffix('"'))
+        {
+            versions.push(version);
+        }
     }
-    None
+    if versions.is_empty() {
+        "unknown".to_string()
+    } else {
+        versions.join(",")
+    }
 }
