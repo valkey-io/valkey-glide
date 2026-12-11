@@ -3,12 +3,21 @@ package redis.clients.jedis;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import glide.api.models.configuration.BaseClientConfiguration;
+import java.lang.reflect.Method;
+import java.net.URI;
 import java.security.cert.X509Certificate;
+import java.util.Collections;
+import java.util.function.Function;
+import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
+import org.junit.jupiter.api.Named;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Unit tests for Jedis configuration mapping, SSL/TLS support, and resource lifecycle management.
@@ -169,6 +178,44 @@ public class ConfigurationTest {
 
         assertEquals("secret123", authConfig.getPassword());
         assertEquals("testuser", authConfig.getUser());
+    }
+
+    static Stream<Named<Function<JedisClientConfig, BaseClientConfiguration>>> mappers() {
+        return Stream.of(
+                Named.of(
+                        "standalone",
+                        config -> ConfigurationMapper.mapToGlideConfig("localhost", 6379, config)),
+                Named.of(
+                        "cluster",
+                        config ->
+                                ClusterConfigurationMapper.mapToGlideClusterConfig(
+                                        Collections.singleton(new HostAndPort("localhost", 6379)), config)));
+    }
+
+    /** As in Jedis, SslOptions alone asks for TLS. */
+    @ParameterizedTest
+    @MethodSource("mappers")
+    public void testSslOptionsWithoutSslFlagEnablesTls(
+            Function<JedisClientConfig, BaseClientConfiguration> mapper) {
+        JedisClientConfig config =
+                DefaultJedisClientConfig.builder().sslOptions(SslOptions.builder().build()).build();
+
+        assertTrue(mapper.apply(config).isUseTLS());
+    }
+
+    /** UnifiedJedis(URI, JedisClientConfig) must keep the config's SslOptions. */
+    @Test
+    public void testBuildConfigFromUriKeepsSslOptions() throws Exception {
+        SslOptions sslOptions = SslOptions.builder().build();
+        JedisClientConfig base = DefaultJedisClientConfig.builder().sslOptions(sslOptions).build();
+        Method method =
+                UnifiedJedis.class.getDeclaredMethod(
+                        "buildConfigFromURI", URI.class, JedisClientConfig.class);
+        method.setAccessible(true);
+        JedisClientConfig config =
+                (JedisClientConfig) method.invoke(null, URI.create("redis://localhost:6379"), base);
+
+        assertSame(sslOptions, config.getSslOptions());
     }
 
     /**
