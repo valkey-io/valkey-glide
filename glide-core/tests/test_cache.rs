@@ -1913,6 +1913,88 @@ pub(crate) mod test_cache {
         });
     }
 
+    /// Test that a server rejecting `CLIENT TRACKING` fails client creation at once with
+    /// the server's reply, instead of retrying until `connection_timeout` runs out.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_server_assisted_tracking_rejected_fails_fast() {
+        block_on_all(async move {
+            let server = RedisServer::new(standalone_server_type(false));
+            let addr = server.get_client_addr();
+
+            // A user that may run everything except CLIENT commands.
+            let admin = redis::Client::open(redis::ConnectionInfo {
+                addr: addr.clone(),
+                redis: redis::RedisConnectionInfo::default(),
+            })
+            .unwrap();
+            let admin = retry(|| async {
+                admin
+                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                    .await
+                    .ok()
+            })
+            .await;
+            let mut acl = redis::cmd("ACL");
+            acl.arg("SETUSER")
+                .arg("notrack")
+                .arg("on")
+                .arg(">pw")
+                .arg("~*")
+                .arg("&*")
+                .arg("+@all")
+                .arg("-client");
+            admin.send_packed_command(&acl).await.unwrap();
+
+            let configuration = |server_assisted: bool| TestConfiguration {
+                shared_server: false,
+                connection_info: Some(redis::RedisConnectionInfo {
+                    username: Some("notrack".to_string()),
+                    password: Some("pw".to_string()),
+                    ..Default::default()
+                }),
+                client_side_cache: Some(ClientSideCache {
+                    cache_id: format!("tracking_rejected_{server_assisted}").into(),
+                    max_cache_kb: 64,
+                    entry_ttl_ms: 1000,
+                    server_assisted,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let connect = |server_assisted: bool| {
+                let mut request = create_connection_request(
+                    std::slice::from_ref(&addr),
+                    &configuration(server_assisted),
+                );
+                request.connection_timeout = 5_000;
+                glide_core::client::Client::new(request.into(), None)
+            };
+
+            // Control: the same user connects when the cache needs no tracking.
+            assert!(connect(false).await.is_ok());
+
+            let start = std::time::Instant::now();
+            let err = match connect(true).await {
+                Ok(_) => panic!("CLIENT TRACKING was rejected, client creation must fail"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(
+                message.contains("Failed to enable server-assisted client tracking"),
+                "{message}"
+            );
+            assert!(message.contains("NOPERM"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        });
+    }
+
     /// Test that a server-assisted cache drops its entries when a tracking connection
     /// closes. Invalidations the server sends while the client is disconnected never
     /// arrive, so an entry cached before the drop could otherwise be served stale after

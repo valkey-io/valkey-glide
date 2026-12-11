@@ -4,7 +4,7 @@ use crate::connection::{get_resp3_hello_command_error, RedisConnectionInfo};
 use crate::pipeline::PipelineRetryStrategy;
 use crate::types::{
     ErrorKind, FromRedisValue, InfoDict, ProtocolVersion, RedisError, RedisFuture, RedisResult,
-    Value,
+    RetryMethod, Value,
 };
 use ::tokio::io::{AsyncRead, AsyncWrite};
 use async_trait::async_trait;
@@ -240,13 +240,7 @@ where
             .await
         {
             Ok(Value::Okay) => {}
-            Err(e) => {
-                return Err(RedisError::from((
-                    ErrorKind::ClientError,
-                    "Failed to enable server-assisted client tracking",
-                    e.to_string(),
-                )));
-            }
+            Err(e) => return Err(tracking_error(e)),
             _ => {
                 return Err(RedisError::from((
                     ErrorKind::ClientError,
@@ -271,6 +265,32 @@ where
     Ok(())
 }
 
+/// Wraps a failed `CLIENT TRACKING ON BCAST`.
+///
+/// A server that refuses the command, such as an ACL user without `+client`
+/// (`NOPERM`) or a server without tracking (`ERR`), refuses it on every retry,
+/// so it gets [`ErrorKind::InvalidClientConfig`] and client creation fails at
+/// once. Any other failure, such as a dropped connection or `LOADING`, keeps
+/// [`ErrorKind::ClientError`] and is retried. The detail keeps the server's
+/// error code and message.
+fn tracking_error(e: RedisError) -> RedisError {
+    let kind = if e.is_server_reply() && e.retry_method() == RetryMethod::NoRetry {
+        ErrorKind::InvalidClientConfig
+    } else {
+        ErrorKind::ClientError
+    };
+    let detail = match (e.code(), e.detail()) {
+        (Some(code), Some(detail)) => format!("{code} {detail}"),
+        (Some(code), None) => code.to_string(),
+        _ => e.to_string(),
+    };
+    RedisError::from((
+        kind,
+        "Failed to enable server-assisted client tracking",
+        detail,
+    ))
+}
+
 mod connection;
 pub use connection::*;
 mod multiplexed_connection;
@@ -283,3 +303,78 @@ pub use connection_manager::*;
 mod runtime;
 use crate::commands::resp3_hello;
 pub(super) use runtime::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ServerError, ServerErrorKind};
+
+    fn server_error(kind: ServerErrorKind, detail: &str) -> RedisError {
+        ServerError::KnownError {
+            kind,
+            detail: Some(detail.to_string()),
+        }
+        .into()
+    }
+
+    #[test]
+    fn tracking_error_noperm_is_permanent_and_keeps_reply() {
+        let err = tracking_error(server_error(
+            ServerErrorKind::PermissionDenied,
+            "User notrack has no permissions to run the 'client|tracking' command",
+        ));
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(
+            err.detail(),
+            Some("NOPERM User notrack has no permissions to run the 'client|tracking' command")
+        );
+        assert!(err
+            .to_string()
+            .contains("Failed to enable server-assisted client tracking"));
+    }
+
+    #[test]
+    fn tracking_error_err_reply_is_permanent() {
+        let err = tracking_error(server_error(
+            ServerErrorKind::ResponseError,
+            "unknown subcommand 'TRACKING'",
+        ));
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(err.detail(), Some("ERR unknown subcommand 'TRACKING'"));
+    }
+
+    #[test]
+    fn tracking_error_extension_reply_is_permanent() {
+        let err = tracking_error(
+            ServerError::ExtensionError {
+                code: "UNSUPPORTED".to_string(),
+                detail: Some("tracking is disabled".to_string()),
+            }
+            .into(),
+        );
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(err.detail(), Some("UNSUPPORTED tracking is disabled"));
+    }
+
+    #[test]
+    fn tracking_error_loading_is_transient() {
+        let err = tracking_error(server_error(
+            ServerErrorKind::BusyLoadingError,
+            "Valkey is loading the dataset in memory",
+        ));
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert_eq!(
+            err.detail(),
+            Some("LOADING Valkey is loading the dataset in memory")
+        );
+    }
+
+    #[test]
+    fn tracking_error_io_error_is_transient() {
+        let err = tracking_error(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection closed").into(),
+        );
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(err.detail().unwrap().contains("connection closed"));
+    }
+}
