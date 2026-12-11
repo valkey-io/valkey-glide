@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	glide "github.com/valkey-io/valkey-glide/go/v2"
 	"github.com/valkey-io/valkey-glide/go/v2/config"
 	"github.com/valkey-io/valkey-glide/go/v2/constants"
@@ -93,6 +94,24 @@ func (suite *GlideTestSuite) TestBatchRaiseOnError() {
 		suite.Equal(int64(1), res[2])
 		suite.ErrorContains(glide.IsError(res[1]), "wrong kind of value")
 		suite.ErrorContains(glide.IsError(res[3]), "no such key")
+	})
+}
+
+func (suite *GlideTestSuite) TestBatchExpire_TTLOfOneMillionSecondsOrMore() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
+		key := "{BatchExpireLongTTL}" + uuid.NewString()
+		batch := pipeline.NewClusterBatch(isAtomic).
+			Set(key, "value").
+			Expire(key, 1_000_000*time.Second).
+			ExpireWithOptions(key, 2_000_000*time.Second, constants.NewExpiryGreaterThanCurrent).
+			TTL(key)
+
+		res, err := runBatchOnClient(client, batch, true, nil)
+
+		require.NoError(t, err)
+		suite.Equal([]any{"OK", true, true}, res[:3])
+		suite.InDelta(2_000_000, res[3], 1)
 	})
 }
 

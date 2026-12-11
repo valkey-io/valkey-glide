@@ -433,34 +433,25 @@ impl aio::ConnectionLike for MockConnection {
         let handler = self.handler.clone();
         let port = self.port;
 
-        Box::pin(future::ready({
-            // Answers each command from `offset` through the handler. `MULTI`, `EXEC` and
-            // `ASKING` are not modelled: for an atomic pipeline `offset` is `len + 1`, so this
-            // answers nothing and returns an empty result.
-            let mut results = Vec::new();
-
-            // Iterate through commands in the pipeline
-            for cmd in pipeline.cmd_iter().skip(offset).take(count) {
-                let packed_cmd = cmd.get_packed_command();
-                match (handler)(&packed_cmd, port) {
-                    Ok(()) => {
-                        // Handler didn't specify a response, use default
-                        results.push(Value::Nil);
-                    }
-                    Err(result) => {
-                        match result {
-                            Ok(value) => results.push(value),
-                            Err(err) => {
-                                // Convert error to ServerError value
-                                results.push(Value::ServerError(err.into()));
-                            }
-                        }
-                    }
-                }
-            }
-
-            Ok(results)
-        }))
+        // Answers each command from `offset` through the handler. `MULTI`, `EXEC` and
+        // `ASKING` are not modelled: for an atomic pipeline `offset` is `len + 1`, so this
+        // answers nothing and returns an empty result.
+        let result = pipeline
+            .cmd_iter()
+            .skip(offset)
+            .take(count)
+            .map(|cmd| match (handler)(&cmd.get_packed_command(), port) {
+                // Handler didn't specify a response, use default
+                Ok(()) => Ok(Value::Nil),
+                Err(Ok(value)) => Ok(value),
+                // An I/O error fails the whole pipeline, as on a real connection:
+                // the caller can't tell which commands the server got.
+                Err(Err(err)) if err.is_io_error() => Err(err),
+                // Any other error is that command's reply.
+                Err(Err(err)) => Ok(Value::ServerError(err.into())),
+            })
+            .collect::<RedisResult<Vec<Value>>>();
+        Box::pin(future::ready(result))
     }
 
     fn get_db(&self) -> i64 {

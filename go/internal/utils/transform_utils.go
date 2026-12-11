@@ -26,6 +26,16 @@ func FloatToString(value float64) string {
 	return strconv.FormatFloat(value, 'g', -1 /*precision*/, 64 /*bit*/)
 }
 
+// DurationToSecondsString formats d as seconds. Whole seconds become an integer ("2592000"): EXPIRE accepts only integers,
+// and FloatToString switches to exponent form ("2.592e+06") from 1e6 up. Other durations keep the FloatToString form.
+// The check uses integer arithmetic because d.Seconds() is a float64, which loses a 1 ns fraction from 2^24 s up.
+func DurationToSecondsString(d time.Duration) string {
+	if d%time.Second == 0 {
+		return IntToString(int64(d / time.Second))
+	}
+	return FloatToString(d.Seconds())
+}
+
 // ConvertMapToKeyValueStringArray converts a map of string keys and values to a slice of the initial key followed by the
 // key-value pairs.
 func ConvertMapToKeyValueStringArray(key string, args map[string]string) []string {
