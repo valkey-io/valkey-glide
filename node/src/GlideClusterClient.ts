@@ -1025,12 +1025,25 @@ export class GlideClusterClient extends BaseClient {
      * @param args - A list including the command name and arguments for the custom command.
      * @param options - (Optional) See {@link RouteOption} and {@link DecoderOption}
      * @returns The executed custom command return value.
+     * - When `route` is `"allNodes"` or `"allPrimaries"`, a per-node reply is returned as a `Record` where each
+     *   key is a node address and its value is that node's reply. Maps nested in a node's reply are returned as `Record`s too,
+     *   except for maps in an array which also has other values, or in nested arrays. Those are returned as a {@link GlideRecord}.
+     * - Commands whose replies are aggregated across nodes (for example `PING`, `DBSIZE` or `KEYS`) return the aggregated
+     *   value, even with a multi-node `route`. If the aggregated value is a non-empty map, it is returned as a `Record`.
+     *   An empty map is returned as `[]`, because it cannot be told apart from an empty array.
+     * - When `route` is not provided, map replies are returned as a {@link GlideRecord}, including per-node replies of commands
+     *   which are sent to multiple nodes by default. Set `route` to `"allNodes"` or `"allPrimaries"` to get a `Record`.
+     * - The keys of a returned `Record`, including nested ones, are always strings. With {@link Decoder.Bytes} only the values are
+     *   returned as `Buffer`s, and keys which are not valid UTF-8 are not preserved. For commands which return maps with binary keys,
+     *   use the typed command if it preserves them, such as {@link pubsubNumSub}. Otherwise, use a single-node `route`, which returns
+     *   a {@link GlideRecord} with `Buffer` keys. If replies from several nodes are needed, call each node separately with a
+     *   `routeByAddress` route.
      *
      * @example
      * ```typescript
      * // Example usage of customCommand method to retrieve pub/sub clients with routing to all primary nodes
      * const result = await client.customCommand(["CLIENT", "LIST", "TYPE", "PUBSUB"], {route: "allPrimaries", decoder: Decoder.String});
-     * console.log(result); // Output: Returns a list of all pub/sub clients
+     * console.log(result); // Output: { "127.0.0.1:7000": "id=...", "127.0.0.1:7001": "id=..." } - the pub/sub clients of each primary node
      * ```
      */
     public async customCommand(
@@ -1038,7 +1051,18 @@ export class GlideClusterClient extends BaseClient {
         options?: RouteOption & DecoderOption,
     ): Promise<ClusterResponse<GlideReturnType>> {
         const command = createCustomCommand(args);
-        return super.createWritePromise(command, options);
+        return super
+            .createWritePromise<ClusterGlideRecord<GlideReturnType>>(
+                command,
+                options,
+            )
+            .then((res) =>
+                // Core aggregates the replies of some commands even with a multi-node route,
+                // so the route alone doesn't tell whether there is a map to convert.
+                isGlideRecord(res)
+                    ? convertClusterGlideRecord(res, true, options?.route)
+                    : (res as GlideReturnType),
+            );
     }
 
     /**
