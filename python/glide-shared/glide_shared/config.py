@@ -1839,8 +1839,8 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
-        search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH`,
-            `FT.AGGREGATE` and `FT.PROFILE`. Cluster mode only.
+        search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH` and
+            `FT.AGGREGATE`. Cluster mode only.
 
             When set to `True`, these commands (without `WITHCURSOR` or `LOCALONLY`) are routed to a random slot,
             which spreads queries across the shards of the cluster. Only the slot changes; `read_from` still picks

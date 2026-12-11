@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import warnings
 from enum import Enum
 from typing import List, Mapping, Optional
 
@@ -149,6 +150,7 @@ class FtSearchOptions:
             nocontent (Optional[bool]): If set, the query returns only the document IDs and not the content.
                 The document entries in the result will have empty attribute maps.
             dialect (Optional[int]): The query dialect version to use. The only supported dialect is ``2``.
+                Deprecated: ``dialect`` is deprecated.
             verbatim (Optional[bool]): If set, stemming is not applied to text terms in the query.
             inorder (Optional[bool]): If set, proximity matching of text terms must be in order.
             slop (Optional[int]): Specifies a slop value for proximity matching of text terms.
@@ -178,6 +180,7 @@ class FtSearchOptions:
                 the only value currently registered and selectable; any other value is rejected by the
                 server. Has no visible effect unless combined with ``with_scores=True`` (or inspected
                 indirectly via ``sortby``). Available since Valkey 9.1.0 and Valkey Search 1.3.0.
+                Deprecated: ``scorer`` is deprecated.
 
         Note:
             Vector Range queries (``@field:[VECTOR_RANGE <radius> $blob]``) are written directly into the
@@ -192,6 +195,20 @@ class FtSearchOptions:
             # Finds all vectors within radius 5 of the query vector, sorted by distance, which is returned
             # under the "dist" property via YIELD_DISTANCE_AS.
         """
+        # TODO #8014: Remove FtSearchOptions dialect.
+        if dialect is not None:
+            warnings.warn(
+                "FtSearchOptions dialect is deprecated.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        # TODO #8014: Remove FtSearchOptions scorer.
+        if scorer is not None:
+            warnings.warn(
+                "FtSearchOptions scorer is deprecated.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.return_fields = return_fields
         self.timeout = timeout
         self.params = params

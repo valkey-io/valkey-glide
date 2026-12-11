@@ -26,6 +26,7 @@
 * Core: add a `search_coordinator` option to route cluster `FT.SEARCH` and `FT.AGGREGATE` to a random shard ([#7877](https://github.com/valkey-io/valkey-glide/pull/7877))
 * Java: build batch commands once from the JNI arrays instead of copying each argument through jni-rs ([#7866](https://github.com/valkey-io/valkey-glide/pull/7866))
 * Node, Python, Java, Go: return per-node info results from a dedicated infoWithPartialResults, as NodeResult entries in Java (Reply or Failure, with match) and Go ([#7948](https://github.com/valkey-io/valkey-glide/pull/7948))
+* Python: deprecate the search options valkey-search does not support (`dialect`, `scorer`, hybrid `local_only`, `FtHybridVsimArm` vectors that are not a `$` parameter reference, `withoffsets`, `weight`, `sortable`, `FtProfileOptions`) and the `FT.PROFILE`, `FT.EXPLAIN`, `FT.EXPLAINCLI` and `FT.ALIAS*` commands ([#8015](https://github.com/valkey-io/valkey-glide/issues/8015))
 
 ### Fixes
 

@@ -361,13 +361,14 @@ class TestFt:
 
         # FT.PROFILE may not be available on all server versions (e.g. valkey-search).
         try:
-            ft_profile_result = await ft.profile(
-                glide_client,
-                json_index,
-                FtProfileOptions.from_query_options(
-                    query="@a:[-inf +inf]", query_options=ft_search_options
-                ),
-            )
+            with pytest.warns(DeprecationWarning):
+                ft_profile_result = await ft.profile(
+                    glide_client,
+                    json_index,
+                    FtProfileOptions.from_query_options(
+                        query="@a:[-inf +inf]", query_options=ft_search_options
+                    ),
+                )
             assert len(ft_profile_result) > 0
 
             # Check if we get the expected result from FT.PROFILE for string inputs.
@@ -412,13 +413,15 @@ class TestFt:
 
         # FT.PROFILE may not be available on all server versions (e.g. valkey-search).
         try:
-            ft_profile_result = await ft.profile(
-                glide_client,
-                json_index.encode("utf-8"),
-                FtProfileOptions.from_query_options(
-                    query=b"@a:[-inf +inf]", query_options=ft_search_options_bytes_input
-                ),
-            )
+            with pytest.warns(DeprecationWarning):
+                ft_profile_result = await ft.profile(
+                    glide_client,
+                    json_index.encode("utf-8"),
+                    FtProfileOptions.from_query_options(
+                        query=b"@a:[-inf +inf]",
+                        query_options=ft_search_options_bytes_input,
+                    ),
+                )
             assert len(ft_profile_result) > 0
 
             # Check if we get the expected result from FT.PROFILE for byte type inputs.
@@ -566,6 +569,7 @@ class TestFt:
         }
         assert search_result_map == expected_result_map
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.skip(reason="FT.ALIASADD is currently unsupported")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -591,6 +595,7 @@ class TestFt:
         )
         assert await ft.dropindex(glide_client, index_name_string) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.skip(reason="FT.ALIASDEL is currently unsupported")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -613,6 +618,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index_name) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.skip(reason="FT.ALIASUPDATE is currently unsupported")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -775,6 +781,7 @@ class TestFt:
             options=FtCreateOptions(DataType.JSON, prefixes=prefixes),
         )
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.skip(reason="FT.EXPLAIN is currently unsupported")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -810,6 +817,7 @@ class TestFt:
         with pytest.raises(RequestError):
             await ft.explain(glide_client, str(uuid.uuid4()), query="*")
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.skip(reason="FT.EXPLAINCLI is currently unsupported")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -1226,6 +1234,7 @@ class TestFt:
             },
         )
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.skip(reason="FT.ALIASLIST is currently unsupported")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -1290,6 +1299,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_ft_search_dialect(self, glide_client: GlideClusterClient):
@@ -1344,6 +1354,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_ft_search_dialect_invalid(self, glide_client: GlideClusterClient):
@@ -1372,6 +1383,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_ft_create_1_2_index_options(self, glide_client: GlideClusterClient):
@@ -1592,6 +1604,7 @@ class TestFt:
         )
         assert await ft.dropindex(glide_client, index_punct) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_ft_create_1_2_field_options(self, glide_client: GlideClusterClient):
@@ -1853,8 +1866,8 @@ class TestFt:
                 glide_client,
                 index,
                 schema=[
-                    TextField("title", sortable=True),
-                    NumericField("price", sortable=True),
+                    TextField("title"),
+                    NumericField("price"),
                 ],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
@@ -2033,6 +2046,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_ft_aggregate_1_2_query_flags(self, glide_client: GlideClusterClient):
@@ -2176,7 +2190,7 @@ class TestFt:
                 glide_client,
                 index,
                 schema=[
-                    TextField("name", sortable=True),
+                    TextField("name"),
                 ],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
@@ -2647,7 +2661,7 @@ class TestFt:
             await ft.create(
                 glide_client,
                 index,
-                schema=[NumericField("n", sortable=True)],
+                schema=[NumericField("n")],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
             == OK
@@ -2736,7 +2750,7 @@ class TestFt:
             await ft.create(
                 glide_client,
                 index,
-                schema=[NumericField("n", sortable=True)],
+                schema=[NumericField("n")],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
             == OK
@@ -2917,6 +2931,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -2979,8 +2994,8 @@ class TestFt:
                 glide_client,
                 index,
                 schema=[
-                    TextField("title", sortable=True),
-                    NumericField("price", sortable=True),
+                    TextField("title"),
+                    NumericField("price"),
                 ],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
@@ -3255,7 +3270,7 @@ class TestFt:
             await ft.create(
                 glide_client,
                 index,
-                schema=[NumericField("n", sortable=True)],
+                schema=[NumericField("n")],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
             == OK
@@ -3415,7 +3430,7 @@ class TestFt:
             await ft.create(
                 glide_client,
                 index,
-                schema=[NumericField("n", sortable=True)],
+                schema=[NumericField("n")],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
             == OK
@@ -3468,7 +3483,7 @@ class TestFt:
             await ft.create(
                 glide_client,
                 index,
-                schema=[NumericField("n", sortable=True)],
+                schema=[NumericField("n")],
                 options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
             )
             == OK
@@ -3555,7 +3570,10 @@ class TestFt:
                     glide_client,
                     index,
                     FtHybridSearchArm("hello"),
-                    FtHybridVsimArm(field, struct.pack("2f", 1.0, 1.0), k=5),
+                    FtHybridVsimArm(field, "$vec", k=5),
+                    options=FtHybridOptions(
+                        params={"vec": struct.pack("2f", 1.0, 1.0)}
+                    ),
                 ),
             )
             keys = {row[b"__key"] for row in result}
@@ -3581,7 +3599,8 @@ class TestFt:
                 glide_client,
                 index,
                 FtHybridSearchArm("hello"),
-                FtHybridVsimArm("vec", struct.pack("2f", 1.0, 1.0), k=5),
+                FtHybridVsimArm("vec", "$vec", k=5),
+                options=FtHybridOptions(params={"vec": struct.pack("2f", 1.0, 1.0)}),
             ),
         )
         assert len(result) == 2
@@ -3610,8 +3629,11 @@ class TestFt:
                 glide_client,
                 index,
                 FtHybridSearchArm("goodbye", yield_score_as="ss"),
-                FtHybridVsimArm("vec", struct.pack("2f", 1.0, 1.0), k=5),
-                options=FtHybridOptions(clauses=[FtAggregateFilter("@ss > 0")]),
+                FtHybridVsimArm("vec", "$vec", k=5),
+                options=FtHybridOptions(
+                    params={"vec": struct.pack("2f", 1.0, 1.0)},
+                    clauses=[FtAggregateFilter("@ss > 0")],
+                ),
             ),
         )
         assert len(result) == 1
@@ -3658,11 +3680,14 @@ class TestFt:
                 ),
                 FtHybridVsimArm(
                     "vec",
-                    struct.pack("2f", *HYBRID_QUERY_VECTOR),
+                    "$vec",
                     k=5,
                     yield_score_as=HYBRID_VSIM_ALIAS,
                 ),
-                options=FtHybridOptions(combine=combine),
+                options=FtHybridOptions(
+                    params={"vec": struct.pack("2f", *HYBRID_QUERY_VECTOR)},
+                    combine=combine,
+                ),
             ),
         )
         assert len(result) == 2
@@ -3684,6 +3709,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -3754,10 +3780,11 @@ class TestFt:
                 FtHybridSearchArm("nonexistentterm12345"),
                 FtHybridVsimArm(
                     "vec",
-                    struct.pack("2f", 1.0, 1.0),
+                    "$vec",
                     k=5,
                     filter=FtHybridVsimFilter("@title:hello", policy=policy),
                 ),
+                options=FtHybridOptions(params={"vec": struct.pack("2f", 1.0, 1.0)}),
             ),
         )
         assert len(result) == 1
@@ -3784,12 +3811,13 @@ class TestFt:
                 ),
                 FtHybridVsimArm(
                     "vec",
-                    struct.pack("2f", *HYBRID_QUERY_VECTOR),
+                    "$vec",
                     k=5,
                     yield_score_as=HYBRID_VSIM_ALIAS,
                 ),
                 options=FtHybridOptions(
-                    combine=FtHybridCombine.RRF(yield_score_as="fused")
+                    params={"vec": struct.pack("2f", *HYBRID_QUERY_VECTOR)},
+                    combine=FtHybridCombine.RRF(yield_score_as="fused"),
                 ),
             ),
         )
@@ -3836,8 +3864,11 @@ class TestFt:
                     prefer_replica_client,
                     index,
                     FtHybridSearchArm("*"),
-                    FtHybridVsimArm("vec", struct.pack("2f", 1.0, 1.0), k=5),
-                    options=FtHybridOptions(with_cursor=FtWithCursor(count=1)),
+                    FtHybridVsimArm("vec", "$vec", k=5),
+                    options=FtHybridOptions(
+                        params={"vec": struct.pack("2f", 1.0, 1.0)},
+                        with_cursor=FtWithCursor(count=1),
+                    ),
                 ),
             )
             cursor_id = page[1]
@@ -3867,6 +3898,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -3890,6 +3922,7 @@ class TestFt:
 
         assert await ft.dropindex(glide_client, index) == OK
 
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
     @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -3964,7 +3997,8 @@ class TestFt:
                 glide_client,
                 index,
                 FtHybridSearchArm("nonexistentterm12345"),
-                FtHybridVsimArm("vec", struct.pack("2f", 1.0, 1.0)),
+                FtHybridVsimArm("vec", "$vec"),
+                options=FtHybridOptions(params={"vec": struct.pack("2f", 1.0, 1.0)}),
             ),
         )
         assert len(result) == 10

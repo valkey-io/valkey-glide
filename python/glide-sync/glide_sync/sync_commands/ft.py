@@ -9,6 +9,7 @@ slot, the same rule every other cluster command follows; there is no FT-specific
 special case.
 """
 
+import sys
 from typing import List, Mapping, Optional, cast
 from uuid import uuid4
 
@@ -28,6 +29,7 @@ from glide_shared.commands.server_modules.ft_options.ft_hybrid_options import (
     FtHybridOptions,
     FtHybridSearchArm,
     FtHybridVsimArm,
+    _is_param_reference,
 )
 from glide_shared.commands.server_modules.ft_options.ft_profile_options import (
     FtProfileOptions,
@@ -48,6 +50,11 @@ from glide_shared.constants import (
 )
 
 from ..glide_client import TGlideClient
+
+if sys.version_info >= (3, 13):
+    from warnings import deprecated
+else:
+    from typing_extensions import deprecated
 
 
 def create(
@@ -167,7 +174,7 @@ def search(
         ...     glide_client,
         ...     "idx",
         ...     "*",
-        ...     options=FtSeachOptions(
+        ...     options=FtSearchOptions(
         ...         return_fields=[
         ...             ReturnField(field_identifier="first"),
         ...             ReturnField(field_identifier="second")
@@ -184,14 +191,13 @@ def search(
     return cast(FtSearchResponse, client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliasadd.
+@deprecated("ft.aliasadd is deprecated.")
 def aliasadd(client: TGlideClient, alias: TEncodable, index_name: TEncodable) -> TOK:
     """
     Adds an alias for an index. The new alias name can be used anywhere that an index name is required.
 
-    Note:
-        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
-        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
-        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
+    Deprecated: `aliasadd` is deprecated.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -210,14 +216,13 @@ def aliasadd(client: TGlideClient, alias: TEncodable, index_name: TEncodable) ->
     return cast(TOK, client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliasdel.
+@deprecated("ft.aliasdel is deprecated.")
 def aliasdel(client: TGlideClient, alias: TEncodable) -> TOK:
     """
     Deletes an existing alias for an index.
 
-    Note:
-        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
-        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
-        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
+    Deprecated: `aliasdel` is deprecated.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -235,14 +240,13 @@ def aliasdel(client: TGlideClient, alias: TEncodable) -> TOK:
     return cast(TOK, client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliasupdate.
+@deprecated("ft.aliasupdate is deprecated.")
 def aliasupdate(client: TGlideClient, alias: TEncodable, index_name: TEncodable) -> TOK:
     """
     Updates an existing alias to point to a different physical index. This command only affects future references to the alias.
 
-    Note:
-        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
-        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
-        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
+    Deprecated: `aliasupdate` is deprecated.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -353,16 +357,15 @@ def info(
     return cast(FtInfoResponse, client.custom_command(args))
 
 
+# TODO #8014: Remove ft.explain.
+@deprecated("ft.explain is deprecated.")
 def explain(
     client: TGlideClient, index_name: TEncodable, query: TEncodable
 ) -> TEncodable:
     """
     Parse a query and return information about how that query was parsed.
 
-    Note:
-        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
-        because the command is not registered. This function is kept in the public API for parity with
-        RediSearch clients, but any call raises a `RequestError`.
+    Deprecated: `explain` is deprecated.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -381,16 +384,15 @@ def explain(
     return cast(TEncodable, client.custom_command(args))
 
 
+# TODO #8014: Remove ft.explaincli.
+@deprecated("ft.explaincli is deprecated.")
 def explaincli(
     client: TGlideClient, index_name: TEncodable, query: TEncodable
 ) -> List[TEncodable]:
     """
     Same as the FT.EXPLAIN command except that the results are displayed in a different format. More useful with cli.
 
-    Note:
-        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
-        because the command is not registered. This function is kept in the public API for parity with
-        RediSearch clients, but any call raises a `RequestError`.
+    Deprecated: `explaincli` is deprecated.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -553,16 +555,15 @@ def cursor_del(client: TGlideClient, index_name: TEncodable, cursor_id: int) -> 
     return cast(TOK, client.custom_command(args))
 
 
+# TODO #8014: Remove ft.profile.
+@deprecated("ft.profile is deprecated.")
 def profile(
     client: TGlideClient, index_name: TEncodable, options: FtProfileOptions
 ) -> FtProfileResponse:
     """
     Runs a search or aggregation query and collects performance profiling information.
 
-    Note:
-        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
-        because the command is not registered. This function is kept in the public API for parity with
-        RediSearch clients, but any call raises a `RequestError`.
+    Deprecated: `profile` is deprecated.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -574,7 +575,7 @@ def profile(
             stores profiling information.
 
     Examples:
-        >>> ftSearchOptions = FtSeachOptions(
+        >>> ftSearchOptions = FtSearchOptions(
         ...     return_fields=[
         ...         ReturnField(field_identifier="a", alias="a_new"),
         ...         ReturnField(field_identifier="b", alias="b_new")
@@ -583,7 +584,7 @@ def profile(
         >>> ft.profile(
         ...     glide_client,
         ...     "myIndex",
-        ...     FtProfileOptions.from_query_options(query="*", queryOptions=ftSearchOptions)
+        ...     FtProfileOptions.from_query_options(query="*", query_options=ftSearchOptions)
         ... )
             [
                 [
@@ -612,14 +613,13 @@ def profile(
     return cast(FtProfileResponse, client.custom_command(args))
 
 
+# TODO #8014: Remove ft.aliaslist.
+@deprecated("ft.aliaslist is deprecated.")
 def aliaslist(client: TGlideClient) -> Mapping[TEncodable, TEncodable]:
     """
     List the index aliases.
 
-    Note:
-        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
-        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
-        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
+    Deprecated: `aliaslist` is deprecated.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -652,7 +652,7 @@ def hybrid(
         vsim_arm (FtHybridVsimArm): The vector similarity search arm. See `FtHybridVsimArm`.
         options (Optional[FtHybridOptions]): The optional arguments for the FT.HYBRID command,
             covering COMBINE, LOAD, FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR,
-            LOCALONLY, TIMEOUT, PARAMS and DIALECT. See `FtHybridOptions`.
+            TIMEOUT and PARAMS. See `FtHybridOptions`.
 
     Returns:
         FtAggregateResponse: An array containing a mapping of field name and associated value for
@@ -681,7 +681,8 @@ def hybrid(
         ...     glide_client,
         ...     "idx",
         ...     FtHybridSearchArm("hello world"),
-        ...     FtHybridVsimArm("vec", query_vector_bytes, k=10),
+        ...     FtHybridVsimArm("vec", "$query_vec", k=10),
+        ...     options=FtHybridOptions(params={"query_vec": query_vector_bytes}),
         ... )
             [{b'__key': b'd1', b'__score': b'0.014925'}, {b'__key': b'd2', b'__score': b'0.009523'}]
 
@@ -690,11 +691,12 @@ def hybrid(
         ...     glide_client,
         ...     "idx",
         ...     FtHybridSearchArm("hello world", yield_score_as="ss"),
-        ...     FtHybridVsimArm("vec", query_vector_bytes, k=10, yield_score_as="vs"),
+        ...     FtHybridVsimArm("vec", "$query_vec", k=10, yield_score_as="vs"),
         ...     options=FtHybridOptions(
         ...         combine=FtHybridCombine.RRF(constant=60),
         ...         load_fields=["title"],
         ...         with_cursor=FtWithCursor(count=10),
+        ...         params={"query_vec": query_vector_bytes},
         ...     ),
         ... )
             [[{b'title': b'hello world'}], 14058138254]
@@ -704,7 +706,8 @@ def hybrid(
     args: List[TEncodable] = [CommandNames.FT_HYBRID, index_name]
     args.extend(search_arm.to_args())
     generated_vsim_param: Optional[Mapping[TEncodable, TEncodable]] = None
-    if vsim_arm.is_param_reference():
+    # TODO #8014: Remove the raw-bytes branch and the uuid4 and _is_param_reference imports.
+    if _is_param_reference(vsim_arm.vector):
         args.extend(vsim_arm.to_args())
     else:
         generated_name = f"${uuid4().hex}"

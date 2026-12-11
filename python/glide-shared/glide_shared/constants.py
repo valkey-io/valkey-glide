@@ -144,6 +144,8 @@ FtSearchResponse = List[
 
 FtAggregateResponse = List[Mapping[TEncodable, Any]]
 
+# TODO #8014: Remove FtProfileResponse.
 FtProfileResponse = List[
     Union[FtSearchResponse, FtAggregateResponse, Mapping[str, int]]
 ]
+"""Reply type of `FT.PROFILE`, which is deprecated."""

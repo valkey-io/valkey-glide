@@ -1,4 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
+import sys
+import warnings
 from enum import Enum
 from typing import List, Optional, Union, cast
 
@@ -13,10 +15,19 @@ from glide_shared.commands.server_modules.ft_options.ft_search_options import (
 )
 from glide_shared.constants import TEncodable
 
+if sys.version_info >= (3, 13):
+    from warnings import deprecated
+else:
+    from typing_extensions import deprecated
 
+
+# TODO #8014: Remove QueryType.
+@deprecated("QueryType is deprecated.")
 class QueryType(Enum):
     """
     This class represents the query type being profiled.
+
+    Deprecated: `QueryType` is deprecated.
     """
 
     AGGREGATE = "AGGREGATE"
@@ -29,9 +40,16 @@ class QueryType(Enum):
     """
 
 
+_FT_PROFILE_OPTIONS_DEPRECATION = "FtProfileOptions is deprecated."
+
+
+# TODO #8014: Remove FtProfileOptions.
+@deprecated(_FT_PROFILE_OPTIONS_DEPRECATION)
 class FtProfileOptions:
     """
     This class represents the arguments/options for the FT.PROFILE command.
+
+    Deprecated: `FtProfileOptions` is deprecated.
     """
 
     def __init__(
@@ -77,7 +95,9 @@ class FtProfileOptions:
         query_type: QueryType = QueryType.SEARCH
         if isinstance(query_options, FtAggregateOptions):
             query_type = QueryType.AGGREGATE
-        return cls(query, query_type, query_options, limited)
+        return cls._construct_with_caller_warning(
+            query, query_type, query_options, limited
+        )
 
     @classmethod
     def from_query_type(
@@ -92,7 +112,21 @@ class FtProfileOptions:
             query_type (QueryType): The type of query to be profiled.
             limited (Optional[bool]): To provide some brief version of the output, otherwise a full verbose output is provided.
         """
-        return cls(query, query_type, None, limited)
+        return cls._construct_with_caller_warning(query, query_type, None, limited)
+
+    @classmethod
+    def _construct_with_caller_warning(
+        cls,
+        query: TEncodable,
+        query_type: QueryType,
+        query_options: Optional[Union[FtSearchOptions, FtAggregateOptions]],
+        limited: Optional[bool],
+    ):
+        warnings.warn(_FT_PROFILE_OPTIONS_DEPRECATION, DeprecationWarning, stacklevel=3)
+        # cls(...) would warn a second time from here, since @deprecated wraps __new__.
+        instance = object.__new__(cls)
+        cls.__init__(instance, query, query_type, query_options, limited)
+        return instance
 
     def to_args(self) -> List[TEncodable]:
         """

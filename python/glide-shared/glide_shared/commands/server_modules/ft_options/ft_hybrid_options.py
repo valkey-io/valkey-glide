@@ -1,4 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
+import sys
+import warnings
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import ClassVar, List, Mapping, Optional, Type, Union
@@ -15,6 +17,11 @@ from glide_shared.commands.server_modules.ft_options.ft_constants import (
     FtHybridKeywords,
 )
 from glide_shared.constants import TEncodable
+
+if sys.version_info >= (3, 13):
+    from warnings import deprecated
+else:
+    from typing_extensions import deprecated
 
 
 class HybridFilterPolicy(Enum):
@@ -109,6 +116,7 @@ class FtHybridSearchArm:
             scorer (Optional[TEncodable]): The scoring function used to rank this arm's results.
                 ``"BM25STD"`` is the only value currently registered and selectable; any other
                 value is rejected by the server.
+                Deprecated: ``scorer`` is deprecated.
             yield_score_as (Optional[TEncodable]): Exposes this arm's score under the given
                 column name, reachable from `FtAggregateApply`, `FtAggregateSortProperty`,
                 `FtAggregateGroupBy`/`FtAggregateReducer` expressions, and `FtHybridCombine`'s
@@ -117,6 +125,13 @@ class FtHybridSearchArm:
                 "Index field `<alias>` does not exist". The score is already present in the default
                 reply without a LOAD clause.
         """
+        # TODO #8014: Remove FtHybridSearchArm scorer.
+        if scorer is not None:
+            warnings.warn(
+                "FtHybridSearchArm scorer is deprecated.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.query = query
         self.scorer = scorer
         self.yield_score_as = yield_score_as
@@ -136,21 +151,27 @@ class FtHybridSearchArm:
         return args
 
 
+# TODO #8014: Remove _is_param_reference with the raw-bytes vector form.
+def _is_param_reference(vector: TEncodable) -> bool:
+    """
+    True if `vector` is a ``$name`` parameter reference. Only a `str` starting with ``$`` counts;
+    bytes are always vector data.
+    """
+    return isinstance(vector, str) and vector.startswith("$")
+
+
 class FtHybridVsimArm:
     """
     The VSIM arm of an FT.HYBRID query: a vector similarity search against a vector field, run
     alongside the SEARCH arm and fused with it.
 
-    The query vector can be given two ways:
+    Pass the query vector as a ``$name`` string and put the vector bytes under that name in
+    `FtHybridOptions.params`, as with `FtSearchOptions.params` and `FtAggregateOptions.params`.
+    FT.HYBRID's VSIM clause has no inline vector literal, so the server requires a ``$``-prefixed
+    parameter reference.
 
-    - As raw bytes (or any other `TEncodable`): the client generates an internal ``$``-prefixed
-      PARAMS entry under the hood and references it on the wire. FT.HYBRID's VSIM clause has no
-      inline vector literal: the parameter token must start with ``$``, or the server rejects it
-      ("VSIM: vector parameter must start with '$'"). An auto-generated PARAMS entry is therefore
-      the only way to offer a "just pass the bytes" call shape.
-    - As an explicit ``$name`` string: the caller manages their own entry in
-      `FtHybridOptions.params`, exactly like `FtSearchOptions.params`/`FtAggregateOptions.params`
-      already work for every other PARAMS-driven query.
+    Deprecated: passing raw vector bytes, for which the client generates an internal PARAMS entry,
+    is deprecated.
 
     Since: Valkey 9.1.0 and Valkey Search 1.3.0.
     """
@@ -170,11 +191,11 @@ class FtHybridVsimArm:
         Args:
             field (TEncodable): The vector field's identifier, without the leading ``@`` (added
                 automatically).
-            vector (TEncodable): The query vector, either as raw bytes/any `TEncodable` (an
-                internal PARAMS entry is generated automatically) or as an explicit ``$name``
-                string referencing an entry the caller has placed in `FtHybridOptions.params`.
-                A string starting with ``$`` is always treated as a parameter reference, never as
-                literal vector bytes.
+            vector (TEncodable): A ``$name`` reference to an entry the caller has placed in
+                `FtHybridOptions.params`. A string starting with ``$`` is always treated as a
+                parameter reference, never as literal vector bytes.
+                Deprecated: passing raw vector bytes, for which an internal PARAMS entry is
+                generated, is deprecated.
             k (Optional[int]): The number of nearest neighbours to return. Optional on the wire:
                 omitting the whole KNN block (which happens when `k` and `ef_runtime` are both
                 unset) defaults to 10.
@@ -202,6 +223,14 @@ class FtHybridVsimArm:
                 "(the server rejects this combination: "
                 '"EF_RUNTIME is irrelevant for POLICY ADHOC").'
             )
+        # TODO #8014: Remove the FtHybridVsimArm raw-bytes vector form.
+        if not _is_param_reference(vector):
+            warnings.warn(
+                "FtHybridVsimArm raw-bytes vector is deprecated. "
+                "Pass a $name reference and put the vector in FtHybridOptions.params.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.field = field
         self.vector = vector
         self.k = k
@@ -209,6 +238,8 @@ class FtHybridVsimArm:
         self.yield_score_as = yield_score_as
         self.filter = filter
 
+    # TODO #8014: Remove FtHybridVsimArm.is_param_reference.
+    @deprecated("FtHybridVsimArm.is_param_reference is deprecated.")
     def is_param_reference(self) -> bool:
         """
         True if `vector` is a ``$name`` parameter reference rather than raw vector bytes.
@@ -221,9 +252,12 @@ class FtHybridVsimArm:
             Only a `str` starting with ``$`` is a parameter reference. A raw vector's packed bytes
             can legitimately start with ``0x24`` (``$``), so `bytes`/`bytearray` are always raw
             vector data, whatever their first byte.
-        """
-        return isinstance(self.vector, str) and self.vector.startswith("$")
 
+        Deprecated: `is_param_reference` is deprecated.
+        """
+        return _is_param_reference(self.vector)
+
+    # TODO #8014: Remove generated_param_name with the raw-bytes vector form.
     def to_args(
         self, generated_param_name: Optional[TEncodable] = None
     ) -> List[TEncodable]:
@@ -235,12 +269,15 @@ class FtHybridVsimArm:
                 reference on the wire when `vector` was given as raw bytes rather than an explicit
                 ``$name`` string. Supplied by `FtHybridOptions.to_args` when needed; ignored if
                 `vector` is already a parameter reference.
+                Deprecated: ``generated_param_name`` supports only the deprecated raw-bytes
+                vector form.
 
         Returns:
             List[TEncodable]: A list of VSIM clause arguments.
         """
         param_ref: TEncodable
-        if self.is_param_reference():
+        # TODO #8014: Remove the raw-bytes branch.
+        if _is_param_reference(self.vector):
             param_ref = self.vector
         else:
             if generated_param_name is None:
@@ -515,19 +552,34 @@ class FtHybridOptions:
                 before PARAMS on the wire, and the server rejects it once PARAMS has been parsed.
                 `to_args` always emits it before `params` and `clauses`, so the order of the
                 options does not affect it.
+                Deprecated: ``local_only`` is deprecated.
             timeout (Optional[int]): Overrides the timeout parameter of the module, in
                 milliseconds.
             params (Optional[Mapping[TEncodable, TEncodable]]): Param key/value pairs referenced
                 from a VSIM arm's ``$name`` vector reference, or from FILTER and APPLY clause
                 expressions. The SEARCH arm never substitutes parameters: a ``$name`` written in the
-                SEARCH query is passed through as literal text. If a `FtHybridVsimArm` in the same
-                call is given raw vector bytes rather than an explicit ``$name`` string, an internally
-                generated entry is merged into this mapping automatically. A name collision with a
-                caller-supplied entry here raises `ValueError` rather than silently overwriting either
-                one.
+                SEARCH query is passed through as literal text.
+                Deprecated: if a `FtHybridVsimArm` in the same call is given raw vector bytes, an
+                internally generated entry is merged into this mapping, and a name collision with a
+                caller-supplied entry raises `ValueError`.
             dialect (Optional[int]): The query dialect version to use. FT.HYBRID is fixed at
                 dialect 2 server-side; passing any other value is rejected by the server.
+                Deprecated: ``dialect`` is deprecated.
         """
+        # TODO #8014: Remove FtHybridOptions local_only.
+        if local_only:
+            warnings.warn(
+                "FtHybridOptions local_only is deprecated.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        # TODO #8014: Remove FtHybridOptions dialect.
+        if dialect is not None:
+            warnings.warn(
+                "FtHybridOptions dialect is deprecated.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.combine = combine
         self.load_all = load_all
         self.load_fields = load_fields
@@ -538,6 +590,7 @@ class FtHybridOptions:
         self.params = params
         self.dialect = dialect
 
+    # TODO #8014: Remove _merge_params with the raw-bytes vector form.
     def _merge_params(
         self, generated_vsim_param: Optional[Mapping[TEncodable, TEncodable]]
     ) -> dict:
@@ -553,6 +606,7 @@ class FtHybridOptions:
                 merged_params[name] = value
         return merged_params
 
+    # TODO #8014: Remove generated_vsim_param with the raw-bytes vector form.
     def to_args(
         self, generated_vsim_param: Optional[Mapping[TEncodable, TEncodable]] = None
     ) -> List[TEncodable]:
@@ -564,6 +618,8 @@ class FtHybridOptions:
                 generated PARAMS entry for a `FtHybridVsimArm` given raw vector bytes, merged with
                 `params` here. Supplied by `glide.async_commands.ft.hybrid`/
                 `glide_sync.sync_commands.ft.hybrid`; not intended to be set directly by callers.
+                Deprecated: ``generated_vsim_param`` supports only the deprecated raw-bytes vector
+                form.
 
         Returns:
             List[TEncodable]: A list of FT.HYBRID optional arguments.

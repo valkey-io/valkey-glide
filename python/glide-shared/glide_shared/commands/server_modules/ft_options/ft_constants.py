@@ -11,13 +11,20 @@ class CommandNames:
     FT_LIST = "FT._LIST"
     FT_SEARCH = "FT.SEARCH"
     FT_INFO = "FT.INFO"
+    # TODO #8014: Remove FT.ALIASADD.
     FT_ALIASADD = "FT.ALIASADD"
+    # TODO #8014: Remove FT.ALIASDEL.
     FT_ALIASDEL = "FT.ALIASDEL"
+    # TODO #8014: Remove FT.ALIASUPDATE.
     FT_ALIASUPDATE = "FT.ALIASUPDATE"
+    # TODO #8014: Remove FT.EXPLAIN.
     FT_EXPLAIN = "FT.EXPLAIN"
+    # TODO #8014: Remove FT.EXPLAINCLI.
     FT_EXPLAINCLI = "FT.EXPLAINCLI"
     FT_AGGREGATE = "FT.AGGREGATE"
+    # TODO #8014: Remove FT.PROFILE.
     FT_PROFILE = "FT.PROFILE"
+    # TODO #8014: Remove FT._ALIASLIST.
     FT_ALIASLIST = "FT._ALIASLIST"
     FT_HYBRID = "FT.HYBRID"
     FT_CURSOR = "FT.CURSOR"
@@ -30,6 +37,7 @@ class FtCreateKeywords:
 
     SCHEMA = "SCHEMA"
     AS = "AS"
+    # TODO #8014: Remove SORTABLE.
     SORTABLE = "SORTABLE"
     FILTER = "FILTER"
     ON = "ON"
@@ -48,6 +56,7 @@ class FtCreateKeywords:
     LANGUAGE = "LANGUAGE"
     SKIPINITIALSCAN = "SKIPINITIALSCAN"
     MINSTEMSIZE = "MINSTEMSIZE"
+    # TODO #8014: Remove WITHOFFSETS.
     WITHOFFSETS = "WITHOFFSETS"
     NOOFFSETS = "NOOFFSETS"
     NOSTOPWORDS = "NOSTOPWORDS"
@@ -56,6 +65,7 @@ class FtCreateKeywords:
     NOSTEM = "NOSTEM"
     WITHSUFFIXTRIE = "WITHSUFFIXTRIE"
     NOSUFFIXTRIE = "NOSUFFIXTRIE"
+    # TODO #8014: Remove WEIGHT.
     WEIGHT = "WEIGHT"
 
 
@@ -71,6 +81,7 @@ class FtSearchKeywords:
     COUNT = "COUNT"
     AS = "AS"
     NOCONTENT = "NOCONTENT"
+    # TODO #8014: Remove DIALECT.
     DIALECT = "DIALECT"
     VERBATIM = "VERBATIM"
     INORDER = "INORDER"
@@ -80,6 +91,7 @@ class FtSearchKeywords:
     DESC = "DESC"
     WITHSORTKEYS = "WITHSORTKEYS"
     WITHSCORES = "WITHSCORES"
+    # TODO #8014: Remove SCORER.
     SCORER = "SCORER"
     ALLSHARDS = "ALLSHARDS"
     SOMESHARDS = "SOMESHARDS"
@@ -107,9 +119,11 @@ class FtAggregateKeywords:
     VERBATIM = "VERBATIM"
     INORDER = "INORDER"
     SLOP = "SLOP"
+    # TODO #8014: Remove DIALECT.
     DIALECT = "DIALECT"
     BY = "BY"
     ADDSCORES = "ADDSCORES"
+    # TODO #8014: Remove SCORER.
     SCORER = "SCORER"
     WITHCURSOR = "WITHCURSOR"
     COUNT = "COUNT"
@@ -133,6 +147,7 @@ class FtHybridKeywords:
 
     SEARCH = "SEARCH"
     VSIM = "VSIM"
+    # TODO #8014: Remove SCORER.
     SCORER = "SCORER"
     YIELD_SCORE_AS = "YIELD_SCORE_AS"
     KNN = "KNN"
@@ -150,18 +165,23 @@ class FtHybridKeywords:
     ALPHA = "ALPHA"
     BETA = "BETA"
     EXPR = "EXPR"
+    # TODO #8014: Remove LOCALONLY.
     LOCALONLY = "LOCALONLY"
     WITHCURSOR = "WITHCURSOR"
     COUNT = "COUNT"
     MAXIDLE = "MAXIDLE"
     PARAMS = "PARAMS"
+    # TODO #8014: Remove DIALECT.
     DIALECT = "DIALECT"
     TIMEOUT = "TIMEOUT"
 
 
+# TODO #8014: Remove FtProfileKeywords.
 class FtProfileKeywords:
     """
     Keywords used in the FT.PROFILE command.
+
+    Deprecated: `FT.PROFILE` is deprecated.
     """
 
     QUERY = "QUERY"
