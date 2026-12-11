@@ -12507,6 +12507,42 @@ mod cluster_async {
         assert_eq!(phase_while_waiting, redis::PHASE_QUEUED);
     }
 
+    /// A lock that already holds a copy keeps it, and the event loop still routes
+    /// the command it was given.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command() {
+        let name = "test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |received_cmd: &[u8], _port| {
+            respond_startup(name, received_cmd)?;
+            if contains_slice(received_cmd, b"new-key") {
+                Err(Ok(Value::BulkString(b"new".to_vec().into())))
+            } else {
+                Err(Ok(Value::BulkString(b"old".to_vec().into())))
+            }
+        });
+        let lock = OnceLock::new();
+        let mut old = cmd("GET");
+        old.arg("old-key");
+        let _ = lock.set(Arc::new(old));
+        let mut new = cmd("GET");
+        new.arg("new-key");
+
+        let value = runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &new,
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                &lock,
+            ))
+            .unwrap();
+        assert_eq!(value, Value::BulkString(b"new".to_vec().into()));
+    }
+
     mod mtls_test {
         use crate::support::mtls_test::create_cluster_client_from_cluster;
         use redis::ConnectionInfo;
