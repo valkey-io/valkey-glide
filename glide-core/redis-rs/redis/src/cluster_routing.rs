@@ -251,6 +251,12 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
         };
         let mut acc = if acc.is_empty() {
             vec![initial_value; values.len()]
+        } else if values.len() != acc.len() {
+            return Err((
+                ErrorKind::TypeError,
+                "expected all shards to return the same number of results",
+            )
+                .into());
         } else {
             acc
         };
@@ -1846,9 +1852,9 @@ fn random_slot() -> u16 {
 #[cfg(test)]
 mod tests_routing {
     use super::{
-        command_for_multi_slot_indices, AggregateOp, LogicalAggregateOp, MultiSlotArgPattern,
-        MultipleNodeRoutingInfo, ResponsePolicy, Route, RoutingInfo, ShardAddrs,
-        SingleNodeRoutingInfo, SlotAddr,
+        command_for_multi_slot_indices, AggregateOp, ArrayAggregateOp, LogicalAggregateOp,
+        MultiSlotArgPattern, MultipleNodeRoutingInfo, ResponsePolicy, Route, RoutingInfo,
+        ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
     };
     use crate::cluster_routing::{
         is_graph_write, is_readonly, is_readonly_cmd, is_resend_unsafe, is_resend_unsafe_cmd,
@@ -2543,6 +2549,36 @@ mod tests_routing {
                 Value::Array(vec![Value::Int(1), Value::Int(1)]),
             ],
             LogicalAggregateOp::And,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::TypeError);
+    }
+
+    #[test]
+    fn test_aggregate_array() {
+        // For example, `WAITAOF 1 1 0` where the second shard has fewer local and replica fsyncs
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                Value::Array(vec![Value::Int(0), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        )
+        .unwrap();
+
+        assert_eq!(results, Value::Array(vec![Value::Int(0), Value::Int(1)]));
+    }
+
+    #[test]
+    fn test_aggregate_array_shards_with_mismatched_response_lengths() {
+        // For example, `WAITAOF 1 1 0` where the second shard returns three values
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
         );
 
         let err = results.unwrap_err();
