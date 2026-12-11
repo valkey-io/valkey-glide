@@ -247,23 +247,17 @@ class CompressionConfiguration:
     """
     Represents the compression configuration for automatic compression of values.
 
-    WARNING: This feature is experimental and not recommended for production use.
+    For supported commands, see `compression_behavior() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
 
-    Compression is NOT compatible with commands that manipulate or compare string data on the server side:
-    - String manipulation: APPEND, GETRANGE, LCS, SETRANGE, STRLEN, SUBSTR
-    - Value comparison: DELEX, DELIFEQ, and SET with IFEQ or IFNE
-    - Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
-    - Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
-
-    Using these commands with compressed values will result in incorrect behavior or errors.
+    For incompatible commands, see `compression_incompatibility_reason() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
 
     Attributes:
         enabled (bool): Whether compression is enabled. Defaults to False.
         backend (CompressionBackend): The compression backend to use. Defaults to CompressionBackend.ZSTD.
         compression_level (Optional[int]): The compression level to use. If not set, the backend's default level will be used.
             Valid ranges are backend-specific and validated by the Rust core.
-            ZSTD default is 3
-            LZ4 default is 0
+            ZSTD: -131072 to 22 (default 3)
+            LZ4: -128 to 12 (default 0)
         min_compression_size (int): The minimum size in bytes for values to be compressed. Values smaller than this will not be compressed. Defaults to 64 bytes.
         max_decompressed_size (Optional[int]): Maximum allowed size in bytes for decompressed data.
             This limit prevents decompression bombs (maliciously crafted compressed data that expands to huge sizes).
@@ -401,10 +395,10 @@ class RdmaConfiguration:
     The configuration for enabling remote direct memory access (RDMA) transfers.
 
     RDMA moves values straight between server memory and host memory the caller
-    registered instead of through the RESP reply. Only the synchronous client
-    supports it and only on a machine with libfabric installed — check
-    :meth:`BaseClient.rdma_usable` first. Leaving this unset means that
-    no fabric is opened and libfabric is never loaded.
+    registered, or GPU memory with ``device_memory``, instead of through the RESP
+    reply. Only the synchronous client supports it and only on a machine with
+    libfabric installed — check :meth:`BaseClient.rdma_usable` first. Leaving
+    this unset means that no fabric is opened and libfabric is never loaded.
 
     Creating a client fails if RDMA is combined with enabled compression,
     ``lazy_connect``, read-only mode, or static node discovery.
@@ -415,6 +409,11 @@ class RdmaConfiguration:
         interface (Optional[str]): Fabric domain to pin to when a host has more
             than one card. If not set, the first domain the provider returns is
             used.
+        device_memory (bool): Open the fabric so it can also register GPU
+            memory, such as a CUDA ``torch.Tensor``. The provider must offer GPU
+            memory (``FI_HMEM``) on this host: efa-direct does on a GPU host whose
+            libfabric was built with CUDA. Creating the client fails otherwise,
+            for example with ``RdmaProvider.Tcp()``. Defaults to False.
 
     Example::
 
@@ -426,6 +425,7 @@ class RdmaConfiguration:
 
     provider: Union["RdmaProvider.EfaDirect", "RdmaProvider.Tcp"]
     interface: Optional[str] = None
+    device_memory: bool = False
 
     def __post_init__(self) -> None:
         """Validate the RDMA configuration parameters."""
@@ -470,6 +470,9 @@ class RdmaConfiguration:
 
         if self.interface is not None:
             config.interface = self.interface
+
+        if self.device_memory:
+            config.device_memory = True
 
         return config
 
@@ -1156,10 +1159,10 @@ class BaseClientConfiguration:
             If not set, connections are established immediately during client creation (equivalent to `False`).
 
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
-            ⚠️ WARNING: This feature is experimental and not recommended for production use.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
-            Compression is NOT compatible with server-side string manipulation commands (APPEND, GETRANGE, etc.).
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
 
         client_side_cache (Optional[ClientSideCache]): Configuration for client-side caching.
@@ -1542,6 +1545,8 @@ class GlideClientConfiguration(BaseClientConfiguration):
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
         read_only (bool): When True, enables read-only mode for the standalone client.
             In read-only mode:
@@ -1821,6 +1826,8 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
+            Commands that manipulate or compare string data on the server (APPEND, INCR, GETRANGE, bit commands
+            and others) are rejected with an error; see `CompressionConfiguration` for the full list.
             If not set, compression is disabled.
         client_side_cache (Optional[ClientSideCache]): Configuration for client-side caching.
             See `ClientSideCache` for caching behavior details, supported commands, and expiration semantics.
@@ -1832,6 +1839,18 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
               even if the configurations are identical.
             - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
+        search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH`,
+            `FT.AGGREGATE` and `FT.PROFILE`. Cluster mode only.
+
+            When set to `True`, these commands (without `WITHCURSOR` or `LOCALONLY`) are routed to a random slot,
+            which spreads queries across the shards of the cluster. Only the slot changes; `read_from` still picks
+            the node within that shard.
+
+            Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be running on
+            every shard. Without it, queries fail with `Index not found` on shards that do not hold the index,
+            or, when the index exists on every primary, return only the documents of the shard they reach.
+
+            If not set, the commands are routed by the slot of the index name (equivalent to `False`).
 
     Note:
         Currently, the reconnection strategy in cluster mode is not configurable, and exponential backoff
@@ -1906,6 +1925,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        search_coordinator: Optional[bool] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1932,6 +1952,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         self.periodic_checks = periodic_checks
         self.pubsub_subscriptions = pubsub_subscriptions
         self.recovery_requests_queue_size = recovery_requests_queue_size
+        self.search_coordinator = search_coordinator
 
     def _create_a_protobuf_conn_request(
         self, cluster_mode: bool = False
@@ -1972,6 +1993,8 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
             request.lazy_connect = self.lazy_connect
         if self.recovery_requests_queue_size is not None:
             request.recovery_requests_queue_size = self.recovery_requests_queue_size
+        if self.search_coordinator is not None:
+            request.search_coordinator = self.search_coordinator
         return request
 
     def _get_pubsub_callback_and_context(

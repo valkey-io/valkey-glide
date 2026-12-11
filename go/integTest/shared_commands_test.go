@@ -633,22 +633,91 @@ func (suite *GlideTestSuite) TestDelIfEq() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		key := uuid.New().String()
 		value := uuid.New().String()
-		wrongValue := uuid.New().String()
+		otherValue := uuid.New().String()
 
+		// key does not exist
 		res, err := client.DelIfEq(context.Background(), key, value)
 		suite.NoError(err)
 		assert.False(suite.T(), res)
 
 		suite.verifyOK(client.Set(context.Background(), key, value))
 
-		res, err = client.DelIfEq(context.Background(), key, wrongValue)
+		// value not equal, key is not deleted
+		res, err = client.DelIfEq(context.Background(), key, otherValue)
 		suite.NoError(err)
 		assert.False(suite.T(), res)
 		res1, err := client.Get(context.Background(), key)
 		suite.NoError(err)
 		assert.Equal(suite.T(), value, res1.Value())
 
+		// value equal, key is deleted
 		res, err = client.DelIfEq(context.Background(), key, value)
+		suite.NoError(err)
+		assert.True(suite.T(), res)
+		res1, err = client.Get(context.Background(), key)
+		suite.NoError(err)
+		assert.True(suite.T(), res1.IsNil())
+	})
+}
+
+func (suite *GlideTestSuite) TestDelEx_IfEq() {
+	suite.SkipIfServerVersionLowerThan("9.2.0", suite.T())
+
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		key := uuid.New().String()
+		value := uuid.New().String()
+		otherValue := uuid.New().String()
+
+		// key does not exist
+		res, err := client.DelEx(context.Background(), key, options.NewDelexOptionsOnlyIfEquals(value))
+		suite.NoError(err)
+		assert.False(suite.T(), res)
+
+		suite.verifyOK(client.Set(context.Background(), key, value))
+
+		// value not equal, key is not deleted
+		res, err = client.DelEx(context.Background(), key, options.NewDelexOptionsOnlyIfEquals(otherValue))
+		suite.NoError(err)
+		assert.False(suite.T(), res)
+		res1, err := client.Get(context.Background(), key)
+		suite.NoError(err)
+		assert.Equal(suite.T(), value, res1.Value())
+
+		// value equal, key is deleted
+		res, err = client.DelEx(context.Background(), key, options.NewDelexOptionsOnlyIfEquals(value))
+		suite.NoError(err)
+		assert.True(suite.T(), res)
+		res1, err = client.Get(context.Background(), key)
+		suite.NoError(err)
+		assert.True(suite.T(), res1.IsNil())
+	})
+}
+
+func (suite *GlideTestSuite) TestDelEx_IfNe() {
+	suite.SkipIfServerVersionLowerThan("9.2.0", suite.T())
+
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		key := uuid.New().String()
+		value := uuid.New().String()
+		otherValue := uuid.New().String()
+
+		// key does not exist
+		res, err := client.DelEx(context.Background(), key, options.NewDelexOptionsOnlyIfNotEquals(value))
+		suite.NoError(err)
+		assert.False(suite.T(), res)
+
+		suite.verifyOK(client.Set(context.Background(), key, value))
+
+		// value equal, key is not deleted
+		res, err = client.DelEx(context.Background(), key, options.NewDelexOptionsOnlyIfNotEquals(value))
+		suite.NoError(err)
+		assert.False(suite.T(), res)
+		res1, err := client.Get(context.Background(), key)
+		suite.NoError(err)
+		assert.Equal(suite.T(), value, res1.Value())
+
+		// value not equal, key is deleted
+		res, err = client.DelEx(context.Background(), key, options.NewDelexOptionsOnlyIfNotEquals(otherValue))
 		suite.NoError(err)
 		assert.True(suite.T(), res)
 		res1, err = client.Get(context.Background(), key)
@@ -4100,6 +4169,36 @@ func (suite *GlideTestSuite) TestExpire() {
 			resultGet, err := client.Get(context.Background(), key)
 			return err == nil && resultGet.Value() == ""
 		}, 10*time.Second, 100*time.Millisecond)
+	})
+}
+
+func (suite *GlideTestSuite) TestExpire_TTLOfOneMillionSecondsOrMore() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+	ttl := 1_000_000 * time.Second
+	testCases := []struct {
+		name   string
+		expire func(client interfaces.BaseClientCommands, key string) (bool, error)
+	}{
+		{"Expire", func(client interfaces.BaseClientCommands, key string) (bool, error) {
+			return client.Expire(context.Background(), key, ttl)
+		}},
+		{"ExpireWithOptions", func(client interfaces.BaseClientCommands, key string) (bool, error) {
+			return client.ExpireWithOptions(context.Background(), key, ttl, constants.HasNoExpiry)
+		}},
+	}
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		for _, tc := range testCases {
+			key := uuid.New().String()
+			suite.verifyOK(client.Set(context.Background(), key, "value"))
+
+			result, err := tc.expire(client, key)
+			suite.NoError(err, tc.name)
+			suite.True(result, tc.name)
+
+			remaining, err := client.TTL(context.Background(), key)
+			suite.NoError(err, tc.name)
+			suite.InDelta(1_000_000, remaining, 1, tc.name)
+		}
 	})
 }
 

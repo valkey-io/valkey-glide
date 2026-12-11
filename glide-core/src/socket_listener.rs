@@ -257,6 +257,7 @@ async fn write_result(
                     RequestErrorType::CircuitBreakerOpen => {
                         response::RequestErrorType::CircuitBreakerOpen
                     }
+                    RequestErrorType::Closing => response::RequestErrorType::Closing,
                 }
                 .into(),
                 message: error_message.into(),
@@ -321,13 +322,6 @@ fn get_redis_command(command: &Command) -> Result<Cmd, ClientUsageError> {
             ));
         }
     };
-
-    // TODO #7666: Remove this check once `Client::send_command` rejects empty commands.
-    if cmd.args_iter().next().is_none() {
-        return Err(ClientUsageError::User(
-            "Received command without a command name or arguments".into(),
-        ));
-    }
 
     Ok(cmd)
 }
@@ -539,21 +533,17 @@ async fn send_batch(
         pipeline.add_command(redis_cmd);
     }
 
+    let raise_on_error = request.raise_on_error.unwrap_or_default();
     let res: ClientUsageResult<Value> = match request.is_atomic {
         true => client
-            .send_transaction(
-                &pipeline,
-                routing,
-                request.timeout,
-                request.raise_on_error.unwrap_or_default(),
-            )
+            .send_transaction(&pipeline, routing, request.timeout, raise_on_error)
             .await
             .map_err(|err| err.into()),
         false => client
             .send_pipeline(
                 &pipeline,
                 routing,
-                request.raise_on_error.unwrap_or_default(),
+                raise_on_error,
                 request.timeout,
                 PipelineRetryStrategy {
                     retry_server_error: request.retry_server_error.unwrap_or_default(),
@@ -567,6 +557,7 @@ async fn send_batch(
     let decompressed = crate::compression::try_decompress_batch_response(
         res?,
         client.compression_manager().as_deref(),
+        raise_on_error,
     )
     .map_err(RedisError::from)?;
     Ok(decompressed)
@@ -647,8 +638,8 @@ fn get_route(
 
 fn handle_request(request: CommandRequest, mut client: Client, writer: Rc<Writer>) {
     task::spawn_local(async move {
-        // send_command() manages its own inflight tracking via InflightRequestTracker
-        // on the Cmd. All other paths (batch, pipeline, cluster_scan, script,
+        // send_command() reserves its own inflight slot (held by the request for a
+        // standalone client, by the Cmd for a cluster client). All other paths (batch, pipeline, cluster_scan, script,
         // update_password, refresh_iam) need inflight reservation at this level.
         // The tracker's Drop releases the slot automatically.
         let _inflight_guard = if !matches!(

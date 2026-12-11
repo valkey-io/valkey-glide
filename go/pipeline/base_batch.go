@@ -408,15 +408,41 @@ func (b *BaseBatch[T]) Append(key string, value string) *T {
 // Parameters:
 //
 //	key   - The key to delete.
-//	value - The comparison value. The key is only deleted if its current value matches exactly.
+//	value - The value to compare against the key.
 //
 // Command Response:
 //
-//	`true` if `key` was deleted, `false` if `key` did not exist or its value did not match `value`.
+//	`true` if `key` was deleted, `false` otherwise.
 //
 // [valkey.io]: https://valkey.io/commands/delifeq/
 func (b *BaseBatch[T]) DelIfEq(key string, value string) *T {
 	return b.addCmdAndTypeChecker(C.DelIfEq, []string{key, value}, reflect.Bool, false)
+}
+
+// Deletes `key` if its value meets the given condition.
+//
+// Since:
+//
+//	Valkey 9.2 and above.
+//
+// See [valkey.io] for details.
+//
+// Parameters:
+//
+//	key       - The key to delete.
+//	options   - The condition for deleting the key.
+//
+// Command Response:
+//
+//	`true` if `key` was deleted, `false` otherwise.
+//
+// [valkey.io]: https://valkey.io/commands/delex/
+func (b *BaseBatch[T]) DelEx(key string, options options.DelexOptions) *T {
+	optionArgs, err := options.ToArgs()
+	if err != nil {
+		return b.addError("DelEx", err)
+	}
+	return b.addCmdAndTypeChecker(C.DelEx, append([]string{key}, optionArgs...), reflect.Bool, false)
 }
 
 // Returns the longest common subsequence between strings stored at `key1` and `key2`.
@@ -2551,7 +2577,7 @@ func (b *BaseBatch[T]) Exists(keys []string) *T {
 //
 // [valkey.io]: https://valkey.io/commands/expire/
 func (b *BaseBatch[T]) Expire(key string, expireTime time.Duration) *T {
-	return b.addCmdAndTypeChecker(C.Expire, []string{key, utils.FloatToString(expireTime.Seconds())}, reflect.Bool, false)
+	return b.addCmdAndTypeChecker(C.Expire, []string{key, utils.DurationToSecondsString(expireTime)}, reflect.Bool, false)
 }
 
 // Sets a timeout on key. After the timeout has expired, the key will automatically be deleted.
@@ -2581,7 +2607,7 @@ func (b *BaseBatch[T]) ExpireWithOptions(key string, expireTime time.Duration, e
 	}
 	return b.addCmdAndTypeChecker(
 		C.Expire,
-		[]string{key, utils.FloatToString(expireTime.Seconds()), expireConditionStr},
+		[]string{key, utils.DurationToSecondsString(expireTime), expireConditionStr},
 		reflect.Bool,
 		false,
 	)
