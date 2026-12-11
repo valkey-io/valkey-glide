@@ -1,7 +1,6 @@
 use glide_ffi::*;
 use rstest::rstest;
 use std::ffi::{CStr, CString, c_char};
-use std::net::TcpListener;
 use std::process::{Child, Command};
 use std::ptr;
 use std::time::Duration;
@@ -24,11 +23,34 @@ impl Server {
     }
 
     fn get_available_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .ok()
-            .and_then(|listener| listener.local_addr().ok())
-            .map(|addr| addr.port())
-            .expect("Failed to find an available port")
+        use std::hash::{BuildHasher, Hasher};
+        // Each port is handed out once per process, from below Linux's ephemeral range
+        // (32768-60999), so outgoing connections can't take it. The check connects instead of
+        // binding: a test spawning a server at the same time inherits any socket this process
+        // has open until its exec, and the server on this port then fails to bind. The server
+        // binds IPv4 and IPv6 by default, so the check covers both loopback addresses. A listener
+        // with a full accept queue never answers, so a check that times out counts as taken.
+        static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let in_use = |addr: std::net::SocketAddr| {
+            let probe = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+            probe.map_or_else(|e| e.kind() == std::io::ErrorKind::TimedOut, |_| true)
+        };
+        for _ in 0..100 {
+            let random = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let port = 10000 + (random % 22768) as u16;
+            // The lock is released before the checks, so a slow check delays only this test.
+            let unclaimed = HANDED_OUT.lock().unwrap().insert(port);
+            if unclaimed
+                && !in_use((std::net::Ipv4Addr::LOCALHOST, port).into())
+                && !in_use((std::net::Ipv6Addr::LOCALHOST, port).into())
+            {
+                return port;
+            }
+        }
+        panic!("Failed to find an available port after 100 attempts");
     }
 
     fn start_server(port: u16, requirepass: Option<&str>) -> Child {
@@ -46,7 +68,7 @@ impl Server {
             cmd.spawn()
         };
 
-        let child = match run_server("valkey-server") {
+        let mut child = match run_server("valkey-server") {
             Ok(child) => child,
             Err(e) => {
                 eprintln!("Failed to start valkey-server: {e}. Trying redis-server...");
@@ -55,9 +77,27 @@ impl Server {
             }
         };
 
-        // Give the server some time to start
-        std::thread::sleep(Duration::from_millis(500));
+        // The server is ready once it answers PING. A server started with requirepass
+        // answers with a NOAUTH error, which also counts.
+        wait_until_ready(&mut child, &format!("answer PING on port {port}"), || {
+            Self::answers_ping(port)
+        });
         child
+    }
+
+    fn answers_ping(port: u16) -> bool {
+        use std::io::{Read, Write};
+        let addr = (std::net::Ipv4Addr::LOCALHOST, port).into();
+        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+        else {
+            return false;
+        };
+        let mut reply = [0u8; 1];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .is_ok()
+            && stream.write_all(b"PING\r\n").is_ok()
+            && stream.read_exact(&mut reply).is_ok()
     }
 }
 
@@ -65,6 +105,24 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.process.kill().ok();
         self.process.wait().ok();
+    }
+}
+
+/// Polls `ready` every 20 ms and panics if the server exits first or is not ready within 10 s.
+/// A server still running is killed before the panic, since `Server::start_server` calls this
+/// before `Server` owns `child`.
+fn wait_until_ready(child: &mut Child, what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("server exited before it could {what}: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("server did not {what} within 10 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -100,20 +158,16 @@ impl UnixSocketServer {
         let process = run_server("valkey-server")
             .or_else(|_| run_server("redis-server"))
             .expect("Failed to start both valkey-server and redis-server");
-        // The server creates the socket file once it listens.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !socket_path.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "server did not listen on {socket_path:?}"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Self {
+        // Built before the wait, so a failed wait still removes the directory on drop.
+        let mut server = Self {
             process,
             dir,
             socket_path,
-        }
+        };
+        // The server creates the socket file once it listens.
+        let what = format!("listen on {:?}", server.socket_path);
+        wait_until_ready(&mut server.process, &what, || server.socket_path.exists());
+        server
     }
 }
 

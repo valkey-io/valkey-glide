@@ -59,6 +59,14 @@ ffi/
 ├── src/                    # Rust code provides a C-compatible FFI (used in glide-sync)
 ```
 
+### CFFI cleanup during garbage collection
+
+In CFFI's ABI mode, the first lookup of a C function or type can take a non-reentrant lock. If Python runs garbage collection while the thread holds that lock, a finalizer that tries to take the same lock will deadlock.
+
+`_GlideFFI` resolves all declared library symbols when it opens the library, so `weakref.finalize` and `__del__` callbacks can read them from CFFI's cache. Pass pre-resolved C type objects to CFFI calls in cleanup callbacks, including error paths. The logger passes the parsed `char[]` type object to `ffi.new()` because script and cursor cleanup can log errors.
+
+Test new paths by collecting the object while its FFI instance's lock is held. If the path can use CFFI types, also hold CFFI's shared parser and type-cache locks, which apply across FFI instances. [RDMA regression test](tests/sync_tests/test_sync_rdma.py) · [Python cleanup regression tests](tests/test_ffi_finalizers.py)
+
 ### 📦 Packaging and Installation Notes
 
 - During development, `glide_shared` must be installed locally (editable or standard install).
