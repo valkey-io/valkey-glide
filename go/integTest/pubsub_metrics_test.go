@@ -19,6 +19,7 @@ func (suite *GlideTestSuite) TestSubscriptionSyncTimestampMetricOnSuccess() {
 			channel := "sync_timestamp_test"
 
 			channels := []ChannelDefn{{Channel: channel, Mode: ExactMode}}
+			beforeCreate := time.Now().UnixMilli()
 			receiver := suite.CreatePubSubReceiver(clientType, channels, 1, false, ConfigMethod, t)
 			defer receiver.Close()
 
@@ -30,37 +31,18 @@ func (suite *GlideTestSuite) TestSubscriptionSyncTimestampMetricOnSuccess() {
 
 			t.Logf("Initial sync timestamp: %d", initialTimestamp)
 
-			// Verify timestamp is set (non-zero)
-			assert.Greater(t, initialTimestamp, int64(0),
+			// Client creation waits for the subscriptions to sync, then records the timestamp with
+			// the same wall clock as time.Now()
+			assert.GreaterOrEqual(t, initialTimestamp, beforeCreate,
 				"Sync timestamp should be set after successful subscription")
 
-			// The sync timestamp is refreshed by the background reconciliation loop using the
-			// server clock, while "now" is read from the local clock. Poll until the reported
-			// timestamp is recent instead of sleeping a fixed amount and asserting once: a single
-			// fixed sleep can race the reconciliation cadence, and small clock skew between the
-			// two clocks can make the timestamp appear to be slightly in the future. Using signed
-			// arithmetic avoids the unsigned-underflow wraparound that made the previous
-			// comparison flaky.
-			//
-			// recencyWindowMs: how old the last sync is allowed to be.
-			// skewToleranceMs: how far the timestamp is allowed to appear ahead of the local clock.
-			const (
-				recencyWindowMs = int64(5000)
-				skewToleranceMs = int64(5000)
-			)
-
+			// Every in-sync pass of the background reconciliation loop records it again
 			var updatedTimestamp int64
 			require.Eventually(t, func() bool {
 				updatedTimestamp = getSyncTimestamp()
-				if updatedTimestamp <= 0 {
-					return false
-				}
-				age := time.Now().UnixMilli() - updatedTimestamp
-				// age < 0  => timestamp is ahead of the local clock (clock skew)
-				// age >= 0 => timestamp is in the past; must be within the recency window
-				return age >= -skewToleranceMs && age < recencyWindowMs
+				return updatedTimestamp > initialTimestamp
 			}, 15*time.Second, 100*time.Millisecond,
-				"Sync timestamp should be refreshed and recent")
+				"Sync timestamp should be refreshed by reconciliation")
 
 			t.Logf("Updated sync timestamp: %d", updatedTimestamp)
 		})
