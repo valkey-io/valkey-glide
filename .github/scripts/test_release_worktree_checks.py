@@ -43,6 +43,10 @@ VALIDATORS = {
         "ort.yml", "Validate attribution changes stay within declared scope"
     ),
 }
+# The step stages go/ before validating; the tests stage their own changes instead.
+VALIDATORS["go-release"] = workflow_step(
+    "go-cd.yml", "Stage and validate generated release files"
+).split("git add -f go\n")[1]
 # Exercise the function without starting a benchmark or editing its module.
 VALIDATORS["go-benchmark"] = (
     workflow_step("go-cd.yml", "test newly released go client").split(
@@ -66,6 +70,7 @@ ALLOWED_TRACKED = {
     "npm-rc": "utils/release-candidate-testing/node/package.json",
     "ort": ATTRIBUTIONS["NODE_ATTRIBUTIONS"],
     "go-benchmark": "go/benchmarks/go.mod",
+    "go-release": "go/internal/protobuf/fixture.txt",
 }
 
 
@@ -214,6 +219,13 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         self.validate("go-benchmark")
         self.write("go/benchmarks/results/go-results.json")
         self.validate("go-benchmark", expected=1)
+
+    def test_go_release_staged_rename_into_allowed_path_fails(self):
+        self.write("go/client.go", "original\n")
+        self.commit("go source")
+        (self.repo / "go/rustbin").mkdir()
+        self.git("mv", "go/client.go", "go/rustbin/client.go")
+        self.assertIn("go/client.go", self.validate("go-release", expected=1))
 
     def test_ort_enforcement_only_fails_on_worktree_violations(self):
         code = workflow_step(
