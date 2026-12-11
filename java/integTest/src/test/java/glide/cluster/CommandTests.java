@@ -107,6 +107,7 @@ import glide.api.models.configuration.RequestRoutingConfiguration;
 import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
+import glide.api.models.configuration.RequestRoutingConfiguration.SlotIdRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ConnectionException;
@@ -250,6 +251,14 @@ public class CommandTests {
                                         Arguments.of(clientArg.get()[0], named("multi node route", false))));
     }
 
+    public static Stream<Arguments> getClientsWithOutOfRangeSlotId() {
+        return getClients()
+                .flatMap(
+                        clientArg ->
+                                Stream.of(16384, 70000, -1)
+                                        .map(slotId -> Arguments.of(clientArg.get()[0], slotId)));
+    }
+
     public static Stream<Arguments> getClientsAndPrefixes() {
         return getClients()
                 .flatMap(
@@ -297,6 +306,25 @@ public class CommandTests {
     public void custom_command_ping_binary(GlideClusterClient clusterClient) {
         ClusterValue<Object> data = clusterClient.customCommand(new GlideString[] {gs("ping")}).get();
         assertEquals(gs("PONG"), data.getSingleValue());
+    }
+
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClientsWithOutOfRangeSlotId")
+    @SneakyThrows
+    public void custom_command_rejects_out_of_range_slot_id(
+            GlideClusterClient clusterClient, int slotId) {
+        SingleNodeRoute route = new SlotIdRoute(slotId, PRIMARY);
+        ExecutionException exception =
+                assertThrows(
+                        ExecutionException.class,
+                        () -> clusterClient.customCommand(new String[] {"PING"}, route).get());
+        assertInstanceOf(RequestException.class, exception.getCause());
+        // The "Routing error" prefix shows the JNI check rejected it, before glide-core admission.
+        assertEquals(
+                "Routing error - ClientError: Invalid route - ClientError: Invalid slot ID: "
+                        + slotId
+                        + ". Slot ID must be between 0 and 16383",
+                exception.getCause().getMessage());
     }
 
     @ParameterizedTest(autoCloseArguments = false)

@@ -149,6 +149,27 @@ fn no_fan_out_connections_error() -> RedisError {
     ))
 }
 
+/// Rejects a route to a slot outside `0..SLOT_SIZE` before anything is sent: no node
+/// owns such a slot, so the request would otherwise go to an arbitrary node or retry
+/// until it times out or runs out of retries.
+fn reject_out_of_range_slot(route: &SingleNodeRoutingInfo) -> RedisResult<()> {
+    match route {
+        SingleNodeRoutingInfo::SpecificNode(route)
+            if route.slot() >= crate::cluster_topology::SLOT_SIZE =>
+        {
+            Err(RedisError::from((
+                ErrorKind::ClientError,
+                "Invalid route",
+                format!(
+                    "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                    route.slot()
+                ),
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether a node's `error` means the client could not reach it: an I/O error
 /// other than a timeout, a dropped connection, or no connection to it.
 fn is_node_unreachable(error: &RedisError) -> bool {
@@ -358,12 +379,15 @@ where
             })
     }
 
-    /// Send a command to the given `routing`. If `routing` is [None], it will be computed from `cmd`.
+    /// Send a command to the given `routing`.
     pub async fn route_command(
         &mut self,
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
+        if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
+            reject_out_of_range_slot(route)?;
+        }
         log_trace_lazy!("cluster", "route_command");
         // The fast path sends the caller's command as it is: only the event loop needs an `Arc`
         // of it.
@@ -387,6 +411,9 @@ where
         routing: cluster_routing::RoutingInfo,
         fan_out_deadline: Option<std::time::Instant>,
     ) -> RedisResult<Value> {
+        if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
+            reject_out_of_range_slot(route)?;
+        }
         log_trace_lazy!("cluster", "route_command");
         let first_attempt_error = match self.route_on_fast_path(&cmd, &routing).await {
             Ok(value) => return Ok(value),
@@ -521,6 +548,16 @@ where
         route: Option<SingleNodeRoutingInfo>,
         pipeline_retry_strategy: Option<PipelineRetryStrategy>,
     ) -> RedisResult<Vec<Value>> {
+        if let Some(route) = &route {
+            reject_out_of_range_slot(route)?;
+        } else if pipeline.has_command_routes() {
+            // Without a pipeline-level route, each command added with its own route goes there.
+            for index in 0..pipeline.len() {
+                if let Some(route) = pipeline.command_route(index) {
+                    reject_out_of_range_slot(route)?;
+                }
+            }
+        }
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
@@ -8191,6 +8228,112 @@ pub(super) mod refresh_task_resolution_tests {
             .expect("connection found after superseding refresh");
         assert_eq!(found_address, address);
         assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn route_command_and_pipeline_reject_out_of_range_slot() {
+        use crate::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
+
+        let core = core_with_non_idempotent_resolver();
+        let (tx, mut rx) = mpsc::channel::<Message<_>>(1);
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg.cmd {
+                    CmdArg::Cmd { .. } => {
+                        let _ = msg
+                            .sender
+                            .send(Ok(Response::Single(Value::SimpleString("PONG".into()))));
+                    }
+                    CmdArg::Pipeline { .. } => {
+                        let _ = msg.sender.send(Ok(Response::Multiple(vec![])));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut conn = ClusterConnection {
+            sender: tx,
+            inner_core: core.clone(),
+        };
+        let cmd = crate::cmd("PING");
+        let pipeline = crate::Pipeline::new();
+        let route = |slot| SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master));
+        let routed_pipeline = |slot| {
+            let mut pipeline = crate::Pipeline::new();
+            pipeline.add_command(cmd.clone());
+            pipeline.add_command_with_route(cmd.clone(), route(slot));
+            pipeline
+        };
+
+        // The last valid slot is accepted and routed.
+        assert!(
+            conn.route_command(&cmd, RoutingInfo::SingleNode(route(16383)))
+                .await
+                .is_ok(),
+            "route_command should accept slot 16383"
+        );
+        assert!(
+            conn.route_command_with_fan_out_deadline(
+                Arc::new(cmd.clone()),
+                RoutingInfo::SingleNode(route(16383)),
+                None
+            )
+            .await
+            .is_ok(),
+            "route_command_with_fan_out_deadline should accept slot 16383"
+        );
+        assert!(
+            conn.route_pipeline(&pipeline, 0, 0, Some(route(16383)), None)
+                .await
+                .is_ok(),
+            "route_pipeline should accept slot 16383"
+        );
+        assert!(
+            conn.route_pipeline(&routed_pipeline(16383), 0, 2, None, None)
+                .await
+                .is_ok(),
+            "route_pipeline should accept a per-command route to slot 16383"
+        );
+
+        // Nothing is sent: on a closed channel, a request that is sent fails with BrokenPipe.
+        let (closed, _) = mpsc::channel(1);
+        let mut conn = ClusterConnection {
+            sender: closed,
+            inner_core: core,
+        };
+
+        #[track_caller]
+        fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, entry: &str) {
+            let err = res.expect_err(&format!("slot 16384 should be rejected by {entry}"));
+            assert_eq!(
+                err.to_string(),
+                "Invalid route - ClientError: Invalid slot ID: 16384. Slot ID must be between 0 and 16383"
+            );
+        }
+        assert_rejected(
+            conn.route_command(&cmd, RoutingInfo::SingleNode(route(16384)))
+                .await,
+            "route_command",
+        );
+        assert_rejected(
+            conn.route_command_with_fan_out_deadline(
+                Arc::new(cmd.clone()),
+                RoutingInfo::SingleNode(route(16384)),
+                None,
+            )
+            .await,
+            "route_command_with_fan_out_deadline",
+        );
+        assert_rejected(
+            conn.route_pipeline(&pipeline, 0, 0, Some(route(16384)), None)
+                .await,
+            "route_pipeline",
+        );
+        assert_rejected(
+            conn.route_pipeline(&routed_pipeline(16384), 0, 2, None, None)
+                .await,
+            "route_pipeline with a per-command route",
+        );
     }
 
     /// A core whose single slot range is served by `address`, with no connection installed.

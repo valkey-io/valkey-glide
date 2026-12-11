@@ -6318,14 +6318,27 @@ fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<RoutingInfo
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),
-        Value::SlotIdRoute(slot_id_route) => Ok(Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
-                // slots.
-                slot_id_route.slot_id as u16,
-                get_slot_addr(&slot_id_route.slot_type)?,
-            )),
-        ))),
+        Value::SlotIdRoute(slot_id_route) => {
+            let slot = match u16::try_from(slot_id_route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "Invalid route",
+                        format!(
+                            "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                            slot_id_route.slot_id
+                        ),
+                    )));
+                }
+            };
+            Ok(Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    slot,
+                    get_slot_addr(&slot_id_route.slot_type)?,
+                )),
+            )))
+        }
         Value::ByAddressRoute(by_address_route) => match u16::try_from(by_address_route.port) {
             Ok(port) => Ok(Some(RoutingInfo::SingleNode(
                 SingleNodeRoutingInfo::ByAddress {
@@ -6910,8 +6923,8 @@ impl From<&SlotType> for SlotAddr {
 /// * `route_type`, `slot_key` and `slot_type`, if route is a Slot key route;
 /// * `route_type`, `hostname` and `port`, if route is a Address route;
 ///
-/// A `slot_key` or `hostname` that is not valid UTF-8 fails the command or batch that uses the
-/// route with an error.
+/// A `slot_id` outside 0 to 16383, or a `slot_key` or `hostname` that is not valid UTF-8, fails
+/// the command or batch that uses the route with an error.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RouteInfo {
@@ -6939,8 +6952,8 @@ pub struct CmdInfo {
     ///   `Random` route may reuse a node another command in the batch already goes to.
     /// * A non-atomic batch on a standalone client ignores it, as it ignores a batch-level route.
     /// * The batch fails if the route is multi-node, if the batch is atomic, if the batch also has
-    ///   a batch-level route, or if the route's `slot_key` or `hostname` is not valid UTF-8 (use a
-    ///   `SlotId` route for a binary key).
+    ///   a batch-level route, if the route's `slot_id` is outside 0 to 16383, or if its `slot_key`
+    ///   or `hostname` is not valid UTF-8 (use a `SlotId` route for a binary key).
     /// * The whole batch also fails, whatever `raise_on_error` is, if the route selects no
     ///   connection, for example an address that isn't in the topology.
     /// * A `MOVED` or `ASK` reply to the command is followed like any other redirect, so the
@@ -7128,8 +7141,9 @@ unsafe fn ptr_to_str(ptr: *const c_char, field: &str) -> Result<String, String> 
 
 /// Convert route configuration to a corresponding object.
 ///
-/// Returns an error if the route's `slot_key` (for a `SlotKey` route) or `hostname` (for a
-/// `ByAddress` route) is not valid UTF-8.
+/// Returns an error if the route's `slot_id` (for a `SlotId` route) is outside 0 to 16383, or if
+/// its `slot_key` (for a `SlotKey` route) or `hostname` (for a `ByAddress` route) is not valid
+/// UTF-8.
 ///
 /// # Safety
 /// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`RouteInfo`] struct.
@@ -7156,10 +7170,17 @@ pub(crate) unsafe fn create_route(
                 .and_then(|name| ResponsePolicy::for_command(&name)),
         )),
         RouteType::SlotId => {
+            let slot = match u16::try_from(route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(format!(
+                        "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                        route.slot_id
+                    ));
+                }
+            };
             RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
-                // slots.
-                route.slot_id as u16,
+                slot,
                 (&route.slot_type).into(),
             )))
         }
@@ -7361,7 +7382,7 @@ mod tests_create_pipeline_routes {
     #[test]
     fn slot_id_random_and_address_routes_are_kept() {
         let route = RouteInfo {
-            slot_id: 42,
+            slot_id: 16383,
             slot_type: SlotType::Replica,
             ..route_info(RouteType::SlotId)
         };
@@ -7369,7 +7390,7 @@ mod tests_create_pipeline_routes {
         assert_eq!(
             pipeline.command_route(0),
             Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
-                42,
+                16383,
                 SlotAddr::ReplicaRequired
             )))
         );
@@ -7394,6 +7415,44 @@ mod tests_create_pipeline_routes {
                 port: 6379
             })
         );
+    }
+
+    #[test]
+    fn out_of_range_slot_ids_are_rejected() {
+        use glide_core::command_request::{SlotIdRoute, routes::Value};
+
+        let protobuf_route = |slot_id| {
+            let mut routes = Routes::new();
+            routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
+                slot_id,
+                slot_type: protobuf::EnumOrUnknown::new(SlotTypes::Primary),
+                ..Default::default()
+            }));
+            get_route(routes, None)
+        };
+        assert_eq!(
+            protobuf_route(16383).expect("last slot"),
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(16383, SlotAddr::Master))
+            ))
+        );
+
+        for slot_id in [-1, 16384, 70000] {
+            let message =
+                format!("Invalid slot ID: {slot_id}. Slot ID must be between 0 and 16383");
+            let route = RouteInfo {
+                slot_id,
+                ..route_info(RouteType::SlotId)
+            };
+            let err = pipeline_with_route(Some(&route)).expect_err("out-of-range C route");
+            assert!(err.contains(&message), "{err}");
+
+            let err = protobuf_route(slot_id).expect_err("out-of-range protobuf route");
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid route - ClientError: {message}")
+            );
+        }
     }
 
     #[test]

@@ -1050,10 +1050,13 @@ impl RoutingInfo {
                     .map(|key| RoutingInfo::for_key(cmd, key))
             }
 
+            // A slot past the last one has no owner: leave it unrouted, like one that does not
+            // parse, so the async client sends it to an arbitrary node and the server reports it.
             RouteBy::SecondArgSlot => r
                 .arg_idx(2)
                 .and_then(|arg| std::str::from_utf8(arg).ok())
                 .and_then(|slot| slot.parse::<u16>().ok())
+                .filter(|slot| *slot < crate::cluster_topology::SLOT_SIZE)
                 .map(|slot| {
                     RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
                         slot,
@@ -1799,7 +1802,6 @@ impl IntoIterator for &ShardAddrs {
 pub struct Route(u16, SlotAddr);
 
 impl Route {
-    // TODO #7681: Reject slot IDs above 16383 when building a slot-ID route.
     /// Returns a new Route.
     pub fn new(slot: u16, slot_addr: SlotAddr) -> Self {
         Self(slot, slot_addr)
@@ -1950,6 +1952,19 @@ mod tests_routing {
         assert!(RoutingInfo::is_key_routing_command(b"GET"));
         assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_GET"));
         assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_SET"));
+    }
+
+    #[test]
+    fn test_slot_argument_routes_only_to_an_existing_slot() {
+        let route =
+            |slot: &str| RoutingInfo::for_routable(cmd("CLUSTER").arg("COUNTKEYSINSLOT").arg(slot));
+        assert_eq!(
+            route("16383"),
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(16383, SlotAddr::Master))
+            ))
+        );
+        assert_eq!(route("16384"), None);
     }
 
     #[test]

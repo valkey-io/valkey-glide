@@ -481,7 +481,8 @@ export interface SlotIdTypes {
     type: "primarySlotId" | "replicaSlotId";
     /**
      * Slot number. There are 16384 slots in a Valkey cluster, and each shard manages a slot range.
-     * Unless the slot is known, it's better to route using `SlotKeyTypes`
+     * Unless the slot is known, it's better to route using `SlotKeyTypes`. Value must be an integer
+     * between 0 and 16383; any other value rejects the request with a {@link RequestError}.
      */
     id: number;
 }
