@@ -266,6 +266,12 @@ const (
 	NodeDiscoveryModeStatic NodeDiscoveryMode = 1
 	// NodeDiscoveryModeDiscoverAll discovers full topology (primary + all replicas) from any starting node.
 	// Provide any single node address and the client will find and connect to all other nodes.
+	//
+	// Discovery connects to the addresses that the servers report in INFO REPLICATION. If the
+	// client cannot reach them, as with managed services that report internal replication addresses,
+	// the client uses only the nodes it reached (reads may go to the primary), or fails with
+	// "No primary node found" when the primary is unreachable. In that case use
+	// NodeDiscoveryModeStandard with every node endpoint.
 	NodeDiscoveryModeDiscoverAll NodeDiscoveryMode = 2
 )
 

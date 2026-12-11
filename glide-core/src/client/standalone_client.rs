@@ -554,8 +554,13 @@ impl StandaloneClient {
         // Each discovered connection uses the same connection_timeout as initial connections.
         // Unreachable discovered nodes are logged and skipped (not fatal).
         // Discovery is bounded: at most 2 levels deep (replica → primary → primary's replicas).
+        // Discovered primaries that could not be connected, with the error, so that a
+        // "No primary node found" failure can name them.
+        let mut unreachable_primaries: Vec<(String, String)> = Vec::new();
         if node_discovery_mode == NodeDiscoveryMode::DiscoverAll {
             let mut discovered: Vec<NodeAddress> = Vec::new();
+            let mut discovered_primaries: Vec<String> = Vec::new();
+            let mut unreachable: Vec<String> = Vec::new();
             let existing: Vec<String> = connection_request
                 .addresses
                 .iter()
@@ -585,8 +590,18 @@ impl StandaloneClient {
                             primary_addr.host, primary_addr.port
                         ),
                     );
+                    let endpoint = primary_addr.endpoint();
                     if !address_is_known(&primary_addr, &existing, &discovered) {
+                        discovered_primaries.push(endpoint);
                         discovered.push(primary_addr);
+                    } else if let Some((_, err)) = addresses_and_errors
+                        .iter()
+                        .find(|(address, _)| address.as_deref() == Some(endpoint.as_str()))
+                    {
+                        // The reported primary is a seed address that could not be connected.
+                        if !unreachable_primaries.iter().any(|(a, _)| *a == endpoint) {
+                            unreachable_primaries.push((endpoint, err.to_string()));
+                        }
                     }
                 }
             }
@@ -627,7 +642,9 @@ impl StandaloneClient {
                         (address, result)
                     }
                 })
-                .buffer_unordered(discovered_count);
+                // At least 1: `buffer_unordered(0)` never polls the stream, so an empty
+                // `discovered` list would never complete.
+                .buffer_unordered(discovered_count.max(1));
 
             let mut phase3_addresses: Vec<NodeAddress> = Vec::new();
             while let Some((addr, result)) = phase2_stream.next().await {
@@ -663,6 +680,11 @@ impl StandaloneClient {
                                 addr.host, addr.port, err
                             ),
                         );
+                        let endpoint = addr.endpoint();
+                        if discovered_primaries.contains(&endpoint) {
+                            unreachable_primaries.push((endpoint.clone(), err.to_string()));
+                        }
+                        unreachable.push(endpoint);
                     }
                 }
             }
@@ -716,6 +738,7 @@ impl StandaloneClient {
                                     addr.host, addr.port, err
                                 ),
                             );
+                            unreachable.push(addr.endpoint());
                         }
                     }
                 }
@@ -726,6 +749,11 @@ impl StandaloneClient {
                     "topology discovery",
                     format!("Full topology: {} node(s) connected", nodes.len()),
                 );
+            }
+            if let Some(warning) =
+                unreachable_discovered_nodes_warning(&unreachable, primary_index.is_some())
+            {
+                log_warn("topology discovery", warning);
             }
         }
 
@@ -744,17 +772,8 @@ impl StandaloneClient {
                 Some(idx) => idx,
                 None => {
                     let mut errors = addresses_and_errors;
-                    if errors.is_empty() {
-                        errors.insert(
-                            0,
-                            (
-                                None,
-                                RedisError::from((
-                                    redis::ErrorKind::ClientError,
-                                    "No primary node found",
-                                )),
-                            ),
-                        )
+                    if errors.is_empty() || !unreachable_primaries.is_empty() {
+                        errors.insert(0, (None, no_primary_node_error(&unreachable_primaries)))
                     };
                     return Err(StandaloneClientConnectionError::FailedConnection(errors));
                 }
@@ -1776,6 +1795,51 @@ fn address_is_known(addr: &NodeAddress, existing: &[String], discovered: &[NodeA
     existing.contains(&key) || discovered.iter().any(|a| a.endpoint() == key)
 }
 
+/// Warning for `DISCOVER_ALL` when some addresses reported in `INFO REPLICATION`
+/// could not be connected and the client continues with the nodes it reached.
+/// Returns `None` when every address was connected, or when no primary was found:
+/// client creation then fails, and the `No primary node found` error carries the detail.
+fn unreachable_discovered_nodes_warning(
+    unreachable: &[String],
+    primary_found: bool,
+) -> Option<String> {
+    if unreachable.is_empty() || !primary_found {
+        return None;
+    }
+    Some(format!(
+        "Could not connect to {} node address(es) reported in INFO REPLICATION: {}. \
+         The client uses only the nodes it connected to, so reads meant for replicas may be \
+         served by the primary. Some managed services report internal replication addresses \
+         that clients cannot reach; in that case use the STANDARD node discovery mode and list \
+         every node endpoint.",
+        unreachable.len(),
+        unreachable.join(", ")
+    ))
+}
+
+/// Error for a standalone client that found no primary. When `DISCOVER_ALL` found a
+/// primary address in `INFO REPLICATION` but could not connect to it, the error names it.
+fn no_primary_node_error(unreachable_primaries: &[(String, String)]) -> RedisError {
+    if unreachable_primaries.is_empty() {
+        return RedisError::from((redis::ErrorKind::ClientError, "No primary node found"));
+    }
+    let primaries = unreachable_primaries
+        .iter()
+        .map(|(address, error)| format!("{address} ({error})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    RedisError::from((
+        redis::ErrorKind::ClientError,
+        "No primary node found",
+        format!(
+            "the primary reported in INFO REPLICATION could not be connected: {primaries}. \
+             Some managed services report internal replication addresses that clients cannot \
+             reach; in that case use the STANDARD node discovery mode and list every node \
+             endpoint, including the primary."
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2002,5 +2066,56 @@ mod tests {
         let primary = parse_primary_address(info).unwrap();
         assert_eq!(primary.host, "XXX.XXX.XXX.XXX");
         assert_eq!(primary.port, 6379);
+    }
+
+    #[test]
+    fn test_no_primary_node_error_without_discovered_primary() {
+        let err = no_primary_node_error(&[]);
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        let message = err.to_string();
+        assert!(message.starts_with("No primary node found"), "{message}");
+        assert!(!message.contains("INFO REPLICATION"), "{message}");
+    }
+
+    #[test]
+    fn test_no_primary_node_error_names_unreachable_primary() {
+        let err = no_primary_node_error(&[(
+            "primary.internal.example:6379".to_string(),
+            "timed out".to_string(),
+        )]);
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        let message = err.to_string();
+        assert!(message.starts_with("No primary node found"), "{message}");
+        assert!(
+            message.contains("primary.internal.example:6379 (timed out)"),
+            "{message}"
+        );
+        assert!(message.contains("STANDARD"), "{message}");
+    }
+
+    #[test]
+    fn test_unreachable_discovered_nodes_warning_lists_addresses() {
+        let message = unreachable_discovered_nodes_warning(
+            &["10.0.0.2:6379".to_string(), "10.0.0.3:6379".to_string()],
+            true,
+        )
+        .expect("a warning when a primary was found");
+        assert!(
+            message.contains(
+                "2 node address(es) reported in INFO REPLICATION: 10.0.0.2:6379, 10.0.0.3:6379"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("STANDARD"), "{message}");
+    }
+
+    #[test]
+    fn test_unreachable_discovered_nodes_warning_skipped_without_primary() {
+        // Client creation fails without a primary, so only the error reports the address.
+        assert_eq!(
+            unreachable_discovered_nodes_warning(&["10.0.0.2:6379".to_string()], false),
+            None
+        );
+        assert_eq!(unreachable_discovered_nodes_warning(&[], true), None);
     }
 }
