@@ -24,7 +24,7 @@ public final class GeoSearchParam extends AbstractGeoSearchParam<GeoSearchParam>
         return param;
     }
 
-    // Jedis 4 ignores a count of zero or less, so the search stays unlimited.
+    // Jedis 4 ignores a count of zero or less.
     @Override
     public GeoSearchParam count(int count) {
         return count > 0 ? super.count(count) : this;
