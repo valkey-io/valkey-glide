@@ -81,34 +81,8 @@ static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 
 const DEFAULT_CALLBACK_WORKER_THREADS: usize = 2;
 
-// =========================
-// Native buffer registry
-// =========================
-static NATIVE_BUFFER_REGISTRY: std::sync::OnceLock<dashmap::DashMap<u64, Vec<u8>>> =
-    std::sync::OnceLock::new();
-static NEXT_NATIVE_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static TIMED_OUT_CALLBACKS: std::sync::OnceLock<dashmap::DashMap<jlong, ()>> =
     std::sync::OnceLock::new();
-
-fn get_native_buffer_registry() -> &'static dashmap::DashMap<u64, Vec<u8>> {
-    NATIVE_BUFFER_REGISTRY.get_or_init(dashmap::DashMap::new)
-}
-
-pub fn register_native_buffer(bytes: Vec<u8>) -> (u64, *mut u8, usize) {
-    let id = NEXT_NATIVE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let registry = get_native_buffer_registry();
-    registry.insert(id, bytes);
-    // Obtain stable pointer/len from stored Vec
-    let guard = registry.get(&id).expect("buffer just inserted");
-    let ptr = guard.as_ptr() as *mut u8;
-    let len = guard.len();
-    (id, ptr, len)
-}
-
-pub fn free_native_buffer(id: u64) -> bool {
-    let registry = get_native_buffer_registry();
-    registry.remove(&id).is_some()
-}
 
 fn get_timed_out_callbacks() -> &'static dashmap::DashMap<jlong, ()> {
     TIMED_OUT_CALLBACKS.get_or_init(dashmap::DashMap::new)
@@ -294,6 +268,8 @@ pub(crate) struct MethodCache {
     complete_callback_method: JStaticMethodID,
     complete_error_with_code_method: JStaticMethodID,
     fail_all_method: JStaticMethodID,
+    byte_buffer_class: GlobalRef,
+    byte_buffer_wrap: JStaticMethodID,
 }
 
 static METHOD_CACHE: std::sync::OnceLock<Mutex<Option<MethodCache>>> = std::sync::OnceLock::new();
@@ -335,11 +311,23 @@ pub(crate) fn get_method_cache(env: &mut JNIEnv) -> Result<MethodCache> {
         .get_static_method_id(&class, "failAllWithError", "(Ljava/lang/String;)V")
         .map_err(|e| anyhow::anyhow!("Failed to get failAllWithError method ID: {e}"))?;
 
+    let byte_buffer_class = env
+        .find_class("java/nio/ByteBuffer")
+        .map_err(|e| anyhow::anyhow!("Failed to find ByteBuffer class: {e}"))?;
+    let byte_buffer_wrap = env
+        .get_static_method_id(&byte_buffer_class, "wrap", "([B)Ljava/nio/ByteBuffer;")
+        .map_err(|e| anyhow::anyhow!("Failed to get ByteBuffer.wrap method ID: {e}"))?;
+    let byte_buffer_class = env
+        .new_global_ref(&byte_buffer_class)
+        .map_err(|e| anyhow::anyhow!("Failed to create global class reference: {e}"))?;
+
     let method_cache = MethodCache {
         async_handle_table_class: global_class,
         complete_callback_method,
         complete_error_with_code_method,
         fail_all_method,
+        byte_buffer_class,
+        byte_buffer_wrap,
     };
 
     // Store in cache
@@ -434,13 +422,16 @@ fn process_callback_job_with_env(
         Ok(server_value) => {
             let _ = env.push_local_frame(16);
 
-            let java_result = if should_use_direct_buffer(&server_value) {
-                create_direct_byte_buffer(env, server_value, !binary_mode)
+            let java_result = if should_use_byte_buffer(&server_value) {
+                create_heap_byte_buffer(env, server_value, !binary_mode)
             } else {
                 crate::resp_value_to_java(env, server_value, !binary_mode)
             };
 
             if take_timed_out_callback(callback_id) {
+                if java_result.is_err() {
+                    let _ = env.exception_clear();
+                }
                 let _ = unsafe { env.pop_local_frame(&JObject::null()) };
                 return;
             }
@@ -458,6 +449,9 @@ fn process_callback_job_with_env(
                     }
                 }
                 Err(e) => {
+                    // A failed Java allocation (e.g. the byte[] of a large response) leaves an
+                    // exception pending, which must be cleared before the next JNI call.
+                    let _ = env.exception_clear();
                     let error_code = 0;
                     let error_msg = format!("Response conversion failed: {e}");
                     if let Err(e2) = complete_java_callback_with_error_code(
@@ -621,8 +615,8 @@ pub fn complete_java_callback_with_error_code(
     Ok(())
 }
 
-/// Check if response should use DirectByteBuffer based on size threshold (16KB)
-fn should_use_direct_buffer(value: &ServerValue) -> bool {
+/// Whether a response is handed to Java as one serialized `ByteBuffer` (over 16KB, scalars only)
+fn should_use_byte_buffer(value: &ServerValue) -> bool {
     const THRESHOLD: usize = 16 * 1024; // 16KB threshold
 
     match value {
@@ -638,7 +632,7 @@ fn should_use_direct_buffer(value: &ServerValue) -> bool {
             total_size > THRESHOLD
         }
         redis::Value::Map(map) => {
-            // Direct buffers are only safe when both keys and values are bulk strings; complex
+            // The serialized buffer is only safe when both keys and values are bulk strings; complex
             // structures (arrays, integers, maps) need full decoding to preserve types.
             if map.iter().any(|(k, v)| {
                 !matches!(k, redis::Value::BulkString(_))
@@ -712,72 +706,50 @@ fn estimate_value_size(value: &ServerValue) -> usize {
     }
 }
 
-/// Create DirectByteBuffer for large responses (>16KB) with zero-copy optimization
-fn create_direct_byte_buffer<'local>(
+/// Hand a large response (>16KB) to Java as a heap `ByteBuffer` that `DirectBufferResolver` decodes.
+///
+/// The bytes are copied into a Java `byte[]` and wrapped, so the GC owns them and Rust frees its
+/// buffer right away. For arrays and maps that adds one heap copy over a native-backed
+/// `DirectByteBuffer` (bulk strings decode directly from the wrapped `byte[]`), which is the right
+/// trade against keeping Rust allocations alive until a GC cleaner runs — under ZGC the cleaner
+/// did not keep up with allocation and native memory grew without bound (#7891).
+fn create_heap_byte_buffer<'local>(
     env: &mut JNIEnv<'local>,
     value: ServerValue,
     encoding_utf8: bool,
 ) -> Result<JObject<'local>, crate::errors::FFIError> {
-    match value {
-        redis::Value::BulkString(data) => {
-            let (id, ptr, len) = register_native_buffer(data.into());
-            let bb = unsafe { env.new_direct_byte_buffer(ptr.cast(), len)? };
-            // Register Java-side cleaner to free native buffer when GC'd
-            let obj: JObject = bb.into();
-            let out = env.new_local_ref(&obj)?;
-            register_buffer_cleaner(env, &out, id)?;
-            Ok(out)
-        }
-        redis::Value::Array(arr) => {
-            let serialized = serialize_array_to_bytes(arr, encoding_utf8)?;
-            let (id, ptr, len) = register_native_buffer(serialized);
-            let bb = unsafe { env.new_direct_byte_buffer(ptr.cast(), len)? };
-            let obj: JObject = bb.into();
-            let out = env.new_local_ref(&obj)?;
-            register_buffer_cleaner(env, &out, id)?;
-            Ok(out)
-        }
-        redis::Value::Map(map) => {
-            let serialized = serialize_map_vec_to_bytes(map, encoding_utf8)?;
-            let (id, ptr, len) = register_native_buffer(serialized);
-            let bb = unsafe { env.new_direct_byte_buffer(ptr.cast(), len)? };
-            let obj: JObject = bb.into();
-            let out = env.new_local_ref(&obj)?;
-            register_buffer_cleaner(env, &out, id)?;
-            Ok(out)
-        }
-        _ => {
-            // Fall back to regular conversion for other large types
-            crate::resp_value_to_java(env, value, encoding_utf8)
-        }
-    }
+    let bytes = match value {
+        redis::Value::BulkString(data) => return wrap_in_byte_buffer(env, &data),
+        redis::Value::Array(arr) => serialize_array_to_bytes(arr, encoding_utf8)?,
+        redis::Value::Map(map) => serialize_map_vec_to_bytes(map, encoding_utf8)?,
+        // Fall back to regular conversion for other large types
+        other => return crate::resp_value_to_java(env, other, encoding_utf8),
+    };
+    wrap_in_byte_buffer(env, &bytes)
 }
 
-fn register_buffer_cleaner<'local>(
+/// `java.nio.ByteBuffer.wrap(byte[])` over a copy of `bytes`.
+fn wrap_in_byte_buffer<'local>(
     env: &mut JNIEnv<'local>,
-    buffer: &JObject<'local>,
-    id: u64,
-) -> Result<(), crate::errors::FFIError> {
-    let cache = get_glide_core_client_cache_safe(env).map_err(|_e| {
+    bytes: &[u8],
+) -> Result<JObject<'local>, crate::errors::FFIError> {
+    let cache = get_method_cache(env).map_err(|_e| {
         // Map to a representative JNI error variant
-        jni::errors::Error::JNIEnvMethodNotFound("GlideCoreClient cache")
+        jni::errors::Error::JNIEnvMethodNotFound("ByteBuffer.wrap")
     })?;
-    unsafe {
+    let array = JObject::from(env.byte_array_from_slice(bytes)?);
+    let buffer = unsafe {
         env.call_static_method_unchecked(
-            &cache.class,
-            cache.register_native_buffer_cleaner,
-            signature::ReturnType::Primitive(signature::Primitive::Void),
-            &[
-                JValue::Object(buffer).as_jni(),
-                JValue::Long(id as jlong).as_jni(),
-            ],
+            &cache.byte_buffer_class,
+            cache.byte_buffer_wrap,
+            signature::ReturnType::Object,
+            &[JValue::Object(&array).as_jni()],
         )?
     };
-
-    Ok(())
+    Ok(buffer.l()?)
 }
 
-/// Serialize array to bytes for DirectByteBuffer (simplified binary format)
+/// Serialize array to bytes for the large-response ByteBuffer (simplified binary format)
 fn serialize_array_to_bytes(
     arr: Vec<ServerValue>,
     _encoding_utf8: bool,
@@ -859,7 +831,7 @@ fn serialize_array_to_bytes(
     Ok(bytes)
 }
 
-/// Serialize map Vec<(K,V)> to bytes for DirectByteBuffer (simplified binary format)
+/// Serialize map Vec<(K,V)> to bytes for the large-response ByteBuffer (simplified binary format)
 fn serialize_map_vec_to_bytes(
     map: Vec<(ServerValue, ServerValue)>,
     _encoding_utf8: bool,
@@ -932,41 +904,21 @@ pub extern "system" fn Java_glide_internal_GlideCoreClient_onNativeInit(
     // Cache GlideCoreClient class and method IDs with correct classloader context.
     // The 'class' parameter is GlideCoreClient, already loaded by the application classloader.
     if let Ok(global) = env.new_global_ref(&class)
-        && let (Ok(on_native_push), Ok(register_cleaner)) = (
-            env.get_static_method_id(&class, "onNativePush", "(J[B[B[B)V"),
-            env.get_static_method_id(
-                &class,
-                "registerNativeBufferCleaner",
-                "(Ljava/nio/ByteBuffer;J)V",
-            ),
-        )
+        && let Ok(on_native_push) = env.get_static_method_id(&class, "onNativePush", "(J[B[B[B)V")
     {
         let cache = GlideCoreClientCache {
             class: global,
             on_native_push,
-            register_native_buffer_cleaner: register_cleaner,
         };
         let cache_mutex = GLIDE_CORE_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
         *cache_mutex.lock() = Some(cache);
     }
 }
 
-/// Native free for DirectByteBuffer-backed native memory (called by Java Cleaner)
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_glide_internal_GlideCoreClient_freeNativeBuffer(
-    _env: JNIEnv,
-    _class: JClass,
-    id: jlong,
-) {
-    let id = id as u64;
-    let _ = free_native_buffer(id);
-}
-
 #[derive(Clone)]
 struct GlideCoreClientCache {
     class: GlobalRef,
     on_native_push: JStaticMethodID,
-    register_native_buffer_cleaner: JStaticMethodID,
 }
 
 static GLIDE_CORE_CLIENT_CACHE: std::sync::OnceLock<Mutex<Option<GlideCoreClientCache>>> =
@@ -991,16 +943,10 @@ fn get_glide_core_client_cache_safe(env: &mut JNIEnv) -> Result<GlideCoreClientC
     let class = env.find_class("glide/internal/GlideCoreClient")?;
     let global = env.new_global_ref(&class)?;
     let on_native_push = env.get_static_method_id(&class, "onNativePush", "(J[B[B[B)V")?;
-    let register_cleaner = env.get_static_method_id(
-        &class,
-        "registerNativeBufferCleaner",
-        "(Ljava/nio/ByteBuffer;J)V",
-    )?;
 
     let cache = GlideCoreClientCache {
         class: global,
         on_native_push,
-        register_native_buffer_cleaner: register_cleaner,
     };
 
     let mut guard = cache_mutex.lock();
@@ -1068,7 +1014,10 @@ pub fn complete_error_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes};
+    use super::{
+        client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes,
+        should_use_byte_buffer,
+    };
     use glide_core::errors::{RequestErrorType, error_type};
     use redis::{RedisError, Value, parse_redis_value};
 
@@ -1151,5 +1100,31 @@ mod tests {
             i32::from_be_bytes(bytes[null_offset + 1..null_offset + 5].try_into().unwrap()),
             -1
         );
+    }
+
+    fn bulk(len: usize) -> Value {
+        Value::BulkString(vec![b'x'; len].into())
+    }
+
+    #[test]
+    fn byte_buffer_path_starts_above_16kb_for_scalars_only() {
+        assert!(!should_use_byte_buffer(&bulk(16 * 1024)));
+        assert!(should_use_byte_buffer(&bulk(16 * 1024 + 1)));
+
+        let strings_16k = vec![bulk(1024); 16];
+        let strings_17k = vec![bulk(1024); 17];
+        assert!(!should_use_byte_buffer(&Value::Array(strings_16k)));
+        assert!(should_use_byte_buffer(&Value::Array(strings_17k.clone())));
+        // Nested arrays and maps with non-string entries lose fidelity in the serialized form.
+        let nested = Value::Array(vec![Value::Array(strings_17k)]);
+        assert!(!should_use_byte_buffer(&nested));
+        let string_map = Value::Map(vec![(bulk(1024), bulk(16 * 1024))]);
+        assert!(should_use_byte_buffer(&string_map));
+        let mixed_map = Value::Map(vec![
+            (bulk(1024), Value::Int(1)),
+            (bulk(1024), bulk(16 * 1024)),
+        ]);
+        assert!(!should_use_byte_buffer(&mixed_map));
+        assert!(!should_use_byte_buffer(&Value::Int(1)));
     }
 }
