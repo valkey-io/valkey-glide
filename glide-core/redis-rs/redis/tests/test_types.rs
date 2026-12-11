@@ -573,6 +573,74 @@ mod types {
     }
 
     #[test]
+    fn extract_error_returns_the_first_error_and_leaves_other_replies_unchanged() {
+        use redis::{PushKind, RedisError, ServerError, Value};
+        let err = |code: &str| {
+            Value::ServerError(ServerError::ExtensionError {
+                code: code.to_string(),
+                detail: None,
+            })
+        };
+        let first = || {
+            RedisError::from(ServerError::ExtensionError {
+                code: "E1".to_string(),
+                detail: None,
+            })
+        };
+
+        let no_error = Value::Array(vec![
+            Value::Int(1),
+            Value::Map(vec![(
+                Value::BulkString(b"k".to_vec().into()),
+                Value::Set(vec![Value::Okay]),
+            )]),
+            Value::Push {
+                kind: PushKind::Message,
+                data: vec![Value::Nil],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(2)),
+                attributes: vec![(Value::SimpleString("ttl".to_string()), Value::Double(1.5))],
+            },
+        ]);
+        assert_eq!(no_error.clone().extract_error(), Ok(no_error));
+
+        for value in [
+            err("E1"),
+            Value::Array(vec![Value::Okay, err("E1"), err("E2")]),
+            Value::Map(vec![(err("E1"), Value::Int(1))]),
+            Value::Map(vec![(err("E1"), err("E2"))]),
+            Value::Map(vec![(Value::Int(1), err("E1"))]),
+            Value::Set(vec![Value::Nil, err("E1")]),
+            Value::Push {
+                kind: PushKind::Message,
+                data: vec![err("E1"), err("E2")],
+            },
+            Value::Attribute {
+                data: Box::new(err("E1")),
+                attributes: vec![(Value::Int(1), Value::Int(2))],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(1)),
+                attributes: vec![(err("E1"), Value::Int(2))],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(1)),
+                attributes: vec![(Value::Int(2), err("E1"))],
+            },
+            Value::Array(vec![
+                Value::Array(vec![Value::Map(vec![(
+                    Value::Int(1),
+                    Value::Set(vec![err("E1")]),
+                )])]),
+                err("E2"),
+            ]),
+        ] {
+            assert_eq!(value.clone().extract_error(), Err(first()), "{value:?}");
+        }
+    }
+
+    #[test]
     fn test_expiry_is_single_arg() {
         assert!(Expiry::PERSIST.is_single_arg());
         assert!(!Expiry::EX(1).is_single_arg());

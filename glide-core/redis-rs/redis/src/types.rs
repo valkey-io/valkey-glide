@@ -881,11 +881,46 @@ impl Value {
     ///
     /// This function is useful for extracting errors from values that may contain errors.
     pub fn extract_error(self) -> RedisResult<Self> {
+        // Replies rarely hold an error, so look for one by borrowing first and rebuild
+        // the value only when it has one.
+        if !self.holds_error() {
+            return Ok(self);
+        }
+        self.extract_error_rebuild()
+    }
+
+    /// Returns true if this value or any value nested in it is a `ServerError`.
+    fn holds_error(&self) -> bool {
+        match self {
+            Value::ServerError(_) => true,
+            Value::Array(v) | Value::Set(v) | Value::Push { data: v, .. } => {
+                v.iter().any(Value::holds_error)
+            }
+            Value::Map(map) => map.iter().any(|(k, v)| k.holds_error() || v.holds_error()),
+            Value::Attribute { data, attributes } => {
+                data.holds_error()
+                    || attributes
+                        .iter()
+                        .any(|(k, v)| k.holds_error() || v.holds_error())
+            }
+            Value::BigNumber(_)
+            | Value::Boolean(_)
+            | Value::BulkString(_)
+            | Value::Double(_)
+            | Value::Int(_)
+            | Value::Nil
+            | Value::Okay
+            | Value::SimpleString(_)
+            | Value::VerbatimString { .. } => false,
+        }
+    }
+
+    fn extract_error_rebuild(self) -> RedisResult<Self> {
         match self {
             Self::Array(val) => Ok(Self::Array(Self::extract_error_vec(val)?)),
             Self::Map(map) => Ok(Self::Map(Self::extract_error_map(map)?)),
             Self::Attribute { data, attributes } => {
-                let data = Box::new((*data).extract_error()?);
+                let data = Box::new((*data).extract_error_rebuild()?);
                 let attributes = Self::extract_error_map(attributes)?;
                 Ok(Value::Attribute { data, attributes })
             }
@@ -910,14 +945,14 @@ impl Value {
     /// Extract an error from vec of Values
     pub fn extract_error_vec(vec: Vec<Self>) -> RedisResult<Vec<Self>> {
         vec.into_iter()
-            .map(Self::extract_error)
+            .map(Self::extract_error_rebuild)
             .collect::<RedisResult<Vec<_>>>()
     }
 
     fn extract_error_map(map: Vec<(Self, Self)>) -> RedisResult<Vec<(Self, Self)>> {
         let mut vec = Vec::with_capacity(map.len());
         for (key, value) in map.into_iter() {
-            vec.push((key.extract_error()?, value.extract_error()?));
+            vec.push((key.extract_error_rebuild()?, value.extract_error_rebuild()?));
         }
         Ok(vec)
     }
