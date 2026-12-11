@@ -1924,13 +1924,13 @@ pub(crate) mod test_cache {
             let addr = server.get_client_addr();
 
             // A user that may run everything except CLIENT commands.
-            let admin = redis::Client::open(redis::ConnectionInfo {
+            let admin_client = redis::Client::open(redis::ConnectionInfo {
                 addr: addr.clone(),
                 redis: redis::RedisConnectionInfo::default(),
             })
             .unwrap();
             let admin = retry(|| async {
-                admin
+                admin_client
                     .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                     .await
                     .ok()

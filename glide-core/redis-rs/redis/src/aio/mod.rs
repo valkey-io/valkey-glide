@@ -267,14 +267,16 @@ where
 
 /// Wraps a failed `CLIENT TRACKING ON BCAST`.
 ///
-/// A `NOPERM` reply (an ACL user without `+client`) or an `ERR` reply (a
-/// server without tracking) will not change on retry, so it gets
-/// [`ErrorKind::InvalidClientConfig`] and client creation fails at once. Any
-/// other failure keeps [`ErrorKind::ClientError`] and is retried: a dropped
-/// connection, or a reply that can clear, such as `BUSY` while a script runs.
-/// The detail keeps the server's error code and message.
+/// A `NOPERM` or `ERR` reply from the server will not change on retry, for
+/// example for an ACL user that may not run `CLIENT TRACKING`, or a server
+/// without tracking. It gets [`ErrorKind::InvalidClientConfig`], so client
+/// creation fails at once. Any other failure keeps [`ErrorKind::ClientError`]
+/// and is retried: a dropped connection, or a reply that can clear, such as
+/// `BUSY` while a script runs. The detail keeps the server's error code and
+/// message.
 fn tracking_error(e: RedisError) -> RedisError {
-    let permanent = e.is_server_reply()
+    let server_reply = e.is_server_reply();
+    let permanent = server_reply
         && matches!(
             e.kind(),
             ErrorKind::PermissionDenied | ErrorKind::ResponseError
@@ -284,9 +286,9 @@ fn tracking_error(e: RedisError) -> RedisError {
     } else {
         ErrorKind::ClientError
     };
-    let detail = match (e.code(), e.detail()) {
-        (Some(code), Some(detail)) => format!("{code} {detail}"),
-        (Some(code), None) => code.to_string(),
+    let detail = match (server_reply, e.code(), e.detail()) {
+        (true, Some(code), Some(detail)) => format!("{code} {detail}"),
+        (true, Some(code), None) => code.to_string(),
         _ => e.to_string(),
     };
     RedisError::from((
@@ -314,20 +316,19 @@ mod tests {
     use super::*;
     use crate::types::{ServerError, ServerErrorKind};
 
-    fn server_error(kind: ServerErrorKind, detail: &str) -> RedisError {
-        ServerError::KnownError {
-            kind,
-            detail: Some(detail.to_string()),
+    /// Parses a RESP error reply the way it arrives from the server.
+    fn parsed_error(reply: &[u8]) -> RedisError {
+        match crate::parse_redis_value(reply) {
+            Ok(Value::ServerError(e)) => e.into(),
+            other => panic!("expected a server error, got {other:?}"),
         }
-        .into()
     }
 
     #[test]
     fn tracking_error_noperm_is_permanent_and_keeps_reply() {
-        let err = tracking_error(server_error(
-            ServerErrorKind::PermissionDenied,
-            "User notrack has no permissions to run the 'client|tracking' command",
-        ));
+        let reply =
+            b"-NOPERM User notrack has no permissions to run the 'client|tracking' command\r\n";
+        let err = tracking_error(parsed_error(reply));
         assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
         assert_eq!(
             err.detail(),
@@ -340,20 +341,22 @@ mod tests {
 
     #[test]
     fn tracking_error_err_reply_is_permanent() {
-        let err = tracking_error(server_error(
-            ServerErrorKind::ResponseError,
-            "unknown subcommand 'TRACKING'",
-        ));
+        let err = tracking_error(parsed_error(b"-ERR unknown subcommand 'TRACKING'\r\n"));
         assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
         assert_eq!(err.detail(), Some("ERR unknown subcommand 'TRACKING'"));
     }
 
-    /// Parses a RESP error reply the way it arrives from the server.
-    fn parsed_error(reply: &[u8]) -> RedisError {
-        match crate::parse_redis_value(reply) {
-            Ok(Value::ServerError(e)) => e.into(),
-            other => panic!("expected a server error, got {other:?}"),
-        }
+    #[test]
+    fn tracking_error_reply_without_message_keeps_code() {
+        let err = tracking_error(
+            ServerError::KnownError {
+                kind: ServerErrorKind::PermissionDenied,
+                detail: None,
+            }
+            .into(),
+        );
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(err.detail(), Some("NOPERM"));
     }
 
     #[test]
@@ -368,15 +371,13 @@ mod tests {
     }
 
     #[test]
-    fn tracking_error_noperm_reply_from_parser_is_permanent() {
-        let reply =
-            b"-NOPERM User notrack has no permissions to run the 'client|tracking' command\r\n";
-        let err = tracking_error(parsed_error(reply));
-        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
-        assert_eq!(
-            err.detail(),
-            Some("NOPERM User notrack has no permissions to run the 'client|tracking' command")
-        );
+    fn tracking_error_local_response_error_is_transient() {
+        let err = tracking_error(RedisError::from((
+            ErrorKind::ResponseError,
+            "raised by the client",
+        )));
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(err.detail().unwrap().contains("raised by the client"));
     }
 
     #[test]
