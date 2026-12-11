@@ -925,6 +925,11 @@ impl RoutingInfo {
                     // yet, so that replica would report a missing key. Failing instead makes the
                     // client refresh its slot map and retry against the primary.
                     false
+                } else if is_cursor_cmd(cmd) {
+                    // A random node may be a READONLY replica, which would answer with a cursor
+                    // it did not issue. Failing instead refreshes the slot map and retries on
+                    // the primary.
+                    false
                 } else {
                     true
                 }
@@ -1959,6 +1964,13 @@ mod tests_routing {
         let mut read = cmd("HGET");
         read.arg("foo").arg("field");
         assert_eq!(slot_addr_of(&read), SlotAddr::ReplicaOptional);
+    }
+    #[test]
+    fn test_key_scans_do_not_fall_back_to_a_random_node() {
+        for name in [&b"HSCAN"[..], b"SSCAN", b"ZSCAN"] {
+            assert!(!RoutingInfo::is_key_routing_command(name));
+        }
+        assert!(RoutingInfo::is_key_routing_command(b"HGET"));
     }
     #[test]
     fn test_rdma_transfers_do_not_fall_back_to_a_random_node() {
