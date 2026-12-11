@@ -454,7 +454,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: android_system_properties:0.1.6
+Package: android_system_properties:0.1.7
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -683,7 +683,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: anyhow:1.0.104
+Package: anyhow:1.0.105
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -912,7 +912,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: arc-swap:1.9.3
+Package: arc-swap:1.9.5
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -6891,7 +6891,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: bumpalo:3.20.3
+Package: bumpalo:3.20.4
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -7120,7 +7120,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: bytes:1.12.1
+Package: bytes:1.12.2
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -8061,7 +8061,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: chrono:0.4.45
+Package: chrono:0.4.46
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -8290,7 +8290,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: combine:4.6.9
+Package: combine:4.6.10
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -9002,7 +9002,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: cpufeatures:0.3.1
+Package: cpufeatures:0.3.2
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -9256,7 +9256,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: crc32fast:1.5.4
+Package: crc32fast:1.5.6
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -11800,7 +11800,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: errno:0.3.14
+Package: errno:0.3.15
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -12283,7 +12283,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: flate2:1.1.10
+Package: flate2:1.1.11
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -12741,7 +12741,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: form_urlencoded:1.2.2
+Package: form_urlencoded:1.2.3
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -15743,7 +15743,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: getrandom:0.4.3
+Package: getrandom:0.4.4
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -16409,7 +16409,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: h2:0.4.20
+Package: h2:0.4.21
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -16892,7 +16892,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: hashbrown:0.17.1
+Package: hashbrown:0.17.2
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -18037,7 +18037,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: http:1.5.0
+Package: http:1.6.0
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -18799,7 +18799,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: hyper:1.12.0
+Package: hyper:1.13.1
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -19296,7 +19296,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: hyper-util:0.1.21
+Package: hyper-util:0.1.22
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -20961,7 +20961,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: ipnet:2.12.2
+Package: ipnet:2.12.3
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -21419,7 +21419,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: itoa:1.0.18
+Package: itoa:1.0.19
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -24057,7 +24057,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: memchr:2.8.3
+Package: memchr:2.8.4
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -24109,7 +24109,7 @@ For more information, please refer to <http://unlicense.org/>
 
 ----
 
-Package: mime:0.3.17
+Package: mime:0.3.18
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -24587,7 +24587,7 @@ the following restrictions:
 
 ----
 
-Package: mio:1.2.4
+Package: mio:1.2.5
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -27813,7 +27813,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: pin-project:1.1.13
+Package: pin-project:1.2.0
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -28042,7 +28042,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: pin-project-internal:1.1.13
+Package: pin-project-internal:1.2.0
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -28271,7 +28271,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: pin-project-lite:0.2.17
+Package: pin-project-lite:0.2.19
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -30906,7 +30906,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: r-efi:6.0.0
+Package: r-efi:7.2.0
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -32121,7 +32121,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: rand:0.10.3
+Package: rand:0.10.5
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -34231,7 +34231,7 @@ THIS SOFTWARE.
 
 ----
 
-Package: rustls:0.23.46
+Package: rustls:0.23.48
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -34717,7 +34717,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: rustls-pki-types:1.15.1
+Package: rustls-pki-types:1.16.0
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -35404,7 +35404,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: rustls-webpki:0.103.16
+Package: rustls-webpki:0.103.17
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -35885,7 +35885,7 @@ DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: schannel:0.1.30
+Package: schannel:0.1.31
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -36597,7 +36597,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde:1.0.229
+Package: serde:1.0.230
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -36826,7 +36826,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde_core:1.0.229
+Package: serde_core:1.0.230
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -37055,7 +37055,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde_derive:1.0.229
+Package: serde_derive:1.0.230
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -37284,7 +37284,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: serde_json:1.0.154
+Package: serde_json:1.0.157
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -38027,7 +38027,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: signal-hook-registry:1.4.8
+Package: signal-hook-registry:1.4.9
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -38306,7 +38306,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: smallvec:1.16.4
+Package: smallvec:1.16.6
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39811,7 +39811,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: syn:3.0.9
+Package: syn:3.0.10
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -40040,7 +40040,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: sync_wrapper:1.0.2
+Package: sync_wrapper:1.0.3
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -43565,7 +43565,7 @@ THIS SOFTWARE.
 
 ----
 
-Package: url:2.5.8
+Package: url:2.5.9
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -46878,7 +46878,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: webpki-root-certs:1.0.11
+Package: webpki-root-certs:1.0.12
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -53666,7 +53666,7 @@ authorization of the copyright holder.
 
 ----
 
-Package: zerocopy:0.8.63
+Package: zerocopy:0.8.66
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -53918,7 +53918,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: zerocopy-derive:0.8.63
+Package: zerocopy-derive:0.8.66
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -54246,7 +54246,7 @@ authorization of the copyright holder.
 
 ----
 
-Package: zeroize:1.9.1
+Package: zeroize:1.9.2
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -54589,7 +54589,7 @@ authorization of the copyright holder.
 
 ----
 
-Package: zlib-rs:0.6.8
+Package: zlib-rs:0.6.9
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -54638,7 +54638,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: zstd:0.13.4
+Package: zstd:0.13.6
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -54669,7 +54669,7 @@ THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ----
 
-Package: zstd-safe:7.4.0
+Package: zstd-safe:7.4.2
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -54700,9 +54700,32 @@ THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ----
 
-Package: zstd-sys:2.1.2+zstd.1.5.7
+Package: zstd-sys:2.2.0+zstd.1.6.0
 
 The following copyrights and licenses were found in the source code of this package:
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this list
+of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice, this
+list of conditions and the following disclaimer in the documentation and/or
+other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+  --
 
 Redistribution and use in source and binary forms, with or without modification,
 are permitted provided that the following conditions are met:
