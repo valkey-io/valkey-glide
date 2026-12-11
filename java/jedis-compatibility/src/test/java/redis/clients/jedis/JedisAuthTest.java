@@ -1,0 +1,50 @@
+/** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
+package redis.clients.jedis;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import glide.api.GlideClient;
+import glide.api.models.exceptions.RequestException;
+import java.util.concurrent.CompletableFuture;
+import org.junit.jupiter.api.Test;
+import redis.clients.jedis.exceptions.JedisException;
+
+/** Verifies that {@link Jedis#auth} sends AUTH to the server and reports its reply. */
+class JedisAuthTest {
+
+    private static final JedisClientConfig CONFIG = DefaultJedisClientConfig.builder().build();
+
+    @Test
+    void auth_with_password_sends_auth() {
+        GlideClient client = mock(GlideClient.class);
+        when(client.customCommand(new String[] {"AUTH", "pw"}))
+                .thenReturn(CompletableFuture.completedFuture("OK"));
+
+        assertEquals("OK", new Jedis(client, CONFIG).auth("pw"));
+        verify(client).customCommand(new String[] {"AUTH", "pw"});
+    }
+
+    @Test
+    void auth_with_user_and_password_sends_auth() {
+        GlideClient client = mock(GlideClient.class);
+        when(client.customCommand(new String[] {"AUTH", "reader", "pw"}))
+                .thenReturn(CompletableFuture.completedFuture("OK"));
+
+        assertEquals("OK", new Jedis(client, CONFIG).auth("reader", "pw"));
+        verify(client).customCommand(new String[] {"AUTH", "reader", "pw"});
+    }
+
+    @Test
+    void auth_with_wrong_password_throws() {
+        GlideClient client = mock(GlideClient.class);
+        CompletableFuture<Object> wrongPass = new CompletableFuture<>();
+        wrongPass.completeExceptionally(new RequestException("WRONGPASS invalid username-password"));
+        when(client.customCommand(new String[] {"AUTH", "reader", "bad"})).thenReturn(wrongPass);
+
+        assertThrows(JedisException.class, () -> new Jedis(client, CONFIG).auth("reader", "bad"));
+    }
+}
