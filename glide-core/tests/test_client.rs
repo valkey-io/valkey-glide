@@ -4082,32 +4082,19 @@ pub(crate) mod shared_client_tests {
                     assert!(client_info.contains("db=5"));
                 }
                 Ok(response) => {
-                    // Command succeeded. CLIENT KILL is processed asynchronously by the server,
-                    // so the command may have been served by the old connection right before it
-                    // closed. Poll until the new connection reports a different client ID.
-                    let parse = |response: Value| match response {
+                    // Command succeeded, so it ran on a new connection: the server stops serving
+                    // a killed connection once CLIENT KILL replies. Verify the client ID changed.
+                    let new_client_info = match response {
                         Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).to_string(),
                         Value::VerbatimString { text, .. } => text,
                         _ => panic!("Unexpected CLIENT INFO response type: {:?}", response),
                     };
-                    let mut new_client_info = parse(response);
-                    if utilities::extract_client_id(&new_client_info)
-                        .expect("Failed to extract new client ID")
-                        == initial_client_id
-                    {
-                        new_client_info = retry(|| async {
-                            let mut client = test_basics.client.clone();
-                            let mut cmd = client_info_cmd.clone();
-                            let response = client
-                                .send_command(&mut cmd, client_info_route.clone())
-                                .await
-                                .ok()?;
-                            let info = parse(response);
-                            let id = utilities::extract_client_id(&info)?;
-                            (id != initial_client_id).then_some(info)
-                        })
-                        .await;
-                    }
+                    let new_client_id = utilities::extract_client_id(&new_client_info)
+                        .expect("Failed to extract new client ID");
+                    assert_ne!(
+                        initial_client_id, new_client_id,
+                        "Client ID should change after reconnection if command succeeds"
+                    );
                     // Check that the database ID is still 5 (from SELECT command)
                     assert!(new_client_info.contains("db=5"));
                 }
