@@ -1586,7 +1586,7 @@ pub fn create_direct_client<'a>(
     // Spawn a pinned worker task that owns the Client and processes commands.
     // Client::new is called INSIDE spawn_pinned so the push listener is set up
     // atomically with the connection — this prevents a race where PubSub push
-    // notifications (subscription confirmations) arrive before the listener task
+    // notifications (pub/sub messages) arrive before the listener task
     // is running, which would cause them to buffer silently with no wake_callback
     // fired, resulting in PubSub tests timing out.
     worker_pool.spawn_pinned(move || async move {
@@ -1650,7 +1650,7 @@ pub fn create_direct_client<'a>(
         // Use a weak wake handle to avoid extending callback lifetime after close().
         // Push messages arrive from glide-core via the push_receiver channel.
         // NOTE: push listener is spawned BEFORE resolving the promise so that
-        // cluster-mode push notifications (e.g. subscription confirmations)
+        // cluster-mode push notifications (e.g. pub/sub messages)
         // cannot arrive in the window between promise resolution and listener
         // scheduling.
         task::spawn_local(async move {
