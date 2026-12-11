@@ -68,9 +68,9 @@ pub mod rdma {
     pub use glide_core::rdma::RdmaUnavailable;
 }
 
-/// Re-exports the real worker_pool helper, which only reads an environment variable.
+/// Re-exports the real worker_pool helpers, which only read an environment variable.
 pub mod worker_pool {
-    pub use glide_core::worker_pool::tokio_worker_threads;
+    pub use glide_core::worker_pool::{tokio_worker_threads, tokio_worker_threads_override};
 }
 
 /// Mock iam module — minimal stubs needed by ffi/src/lib.rs for miri tests.
