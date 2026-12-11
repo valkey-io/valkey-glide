@@ -7,6 +7,8 @@ use protobuf::Message;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_ulong, c_void};
+#[cfg(feature = "rdma-tcp-dev")]
+use std::net::TcpListener;
 use std::process::{Child, Command};
 use std::sync::{
     Arc, RwLock,
