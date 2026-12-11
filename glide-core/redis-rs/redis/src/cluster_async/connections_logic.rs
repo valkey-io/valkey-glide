@@ -290,6 +290,12 @@ pub async fn connect_and_check_prepared<C>(
 where
     C: ConnectionLike + Connect + Send + Sync + 'static + Clone,
 {
+    // Without management connections, every connection refresh is a user-connection refresh.
+    let conn_type = if params.disable_management_connections {
+        RefreshConnectionType::OnlyUserConnection
+    } else {
+        conn_type
+    };
     match conn_type {
         RefreshConnectionType::OnlyUserConnection => {
             let user_conn = match create_and_setup_user_connection(
@@ -440,6 +446,8 @@ where
 {
     let timeout = params.connection_timeout;
     let (check_mgmt_connection, check_user_connection) = match conn_type {
+        // The user connection is the only one, and carries the topology queries too.
+        _ if params.disable_management_connections => (false, true),
         RefreshConnectionType::OnlyUserConnection => (false, true),
         RefreshConnectionType::OnlyManagementConnection => (true, false),
         RefreshConnectionType::AllConnections => (true, true),
