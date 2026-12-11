@@ -5,6 +5,7 @@
 import contextvars
 import os
 import threading
+import warnings
 import weakref
 from contextlib import contextmanager
 from enum import IntEnum
@@ -132,6 +133,46 @@ class _CredentialProviderCallbackOwner:
         with self._lock:
             self._closed = True
         _credential_provider_owners.unregister(self.callback_id, self)
+
+
+_unclosed_monitor_callbacks: list[Any] = []
+
+
+def _close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
+    """Close the native client of a monitor client dropped without close().
+
+    The core calls ``callback`` until the native close returns, so the close
+    holds a reference to it until then. Closing waits for the monitor task, and
+    a garbage collection inside a monitor callback runs this finalizer on that
+    task's thread, so the close runs on a new thread.
+    """
+    if create_pid != os.getpid():
+        return
+    # finally: under -W error::ResourceWarning the warning raises, and a
+    # finalizer does not run twice, so the monitor would never close.
+    try:
+        warnings.warn(
+            "MonitorClient was garbage-collected without being closed; closing "
+            "its connection. Close it, or use it as a context manager.",
+            ResourceWarning,
+            stacklevel=2,
+        )
+    finally:
+        try:
+            threading.Thread(
+                target=_close_monitor_client,
+                args=(lib, core_client, callback),
+                name="glide-monitor-cleanup",
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            # No thread to close on: the monitor stays open, so its callback
+            # must live for the rest of the process.
+            _unclosed_monitor_callbacks.append(callback)
+
+
+def _close_monitor_client(lib, core_client, _callback) -> None:
+    lib.close_monitor_client(core_client)
 
 
 ENCODING = "utf-8"
