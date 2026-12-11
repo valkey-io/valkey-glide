@@ -673,14 +673,15 @@ jobs:
                   total=$(echo "$failed" | jq length)
                   other=$(echo "$failed" | jq --arg wait "$WAIT_STEP" '[.[] | select(.steps != [$wait])] | length')
                   if [ "$total" -gt 0 ] && [ "$other" -eq 0 ]; then
-                      echo "::warning::Every failure is an npm propagation timeout. Not deprecating; rerun the failed jobs once the version is installable."
+                      echo "::warning::Every failure is an npm propagation timeout. Not deprecating. Rerun the failed jobs; if they time out again, the release may be uninstallable and should be checked and deprecated by hand."
                       echo "propagation_only=true" >> "$GITHUB_OUTPUT"
                   else
                       echo "propagation_only=false" >> "$GITHUB_OUTPUT"
                   fi
 
             - name: Setup Node.js
-              if: steps.classify.outputs.propagation_only != 'true'
+              # !cancelled(): if the classify step itself fails (e.g. a GitHub API error), still deprecate.
+              if: ${{ !cancelled() && steps.classify.outputs.propagation_only != 'true' }}
               uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
                   node-version: latest
@@ -688,7 +689,8 @@ jobs:
                   scope: "@valkey"
 
             - name: Deprecate Published Packages
-              if: steps.classify.outputs.propagation_only != 'true'
+              # !cancelled(): if the classify step itself fails (e.g. a GitHub API error), still deprecate.
+              if: ${{ !cancelled() && steps.classify.outputs.propagation_only != 'true' }}
               run: |
                   echo "Deprecating packages due to failure…"
                   VERSION="${{ needs.get-build-parameters.outputs.release_version }}"
