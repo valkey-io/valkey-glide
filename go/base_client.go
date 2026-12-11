@@ -145,12 +145,40 @@ func buildAsyncClientType(successCb C.SuccessCallback, failureCb C.FailureCallba
 	return clientType, nil
 }
 
+// connectionRequest serializes cfg and rejects Unix domain socket addresses in cluster mode, mixed with TCP
+// addresses, or with TLS, as a ConfigurationError with the core's wording. Go checks these itself because it
+// reports every core creation error as a ConnectionError, and the monitor client only looks at the first address,
+// so it would miss a mixed address list. The core checks the rest, such as the path.
+func connectionRequest(cfg clientConfiguration) (*protobuf.ConnectionRequest, error) {
+	request, err := cfg.ToProtobuf()
+	if err != nil {
+		return nil, err
+	}
+	sockets := 0
+	for _, address := range request.Addresses {
+		if address.UnixSocketPath != nil {
+			sockets++
+		}
+	}
+	switch {
+	case sockets == 0:
+		return request, nil
+	case request.ClusterModeEnabled:
+		return nil, NewConfigurationError("Unix domain socket addresses are not supported in cluster mode")
+	case sockets != len(request.Addresses):
+		return nil, NewConfigurationError("Unix domain socket addresses cannot be combined with TCP addresses")
+	case request.TlsMode != protobuf.TlsMode_NoTls:
+		return nil, NewConfigurationError("TLS is not supported over Unix domain sockets")
+	}
+	return request, nil
+}
+
 // Creates a connection by invoking the `create_client` function from Rust library via FFI.
 // Passes the pointers to callback functions which will be invoked when the command succeeds or fails.
 // Once the connection is established, this function invokes `free_connection_response` exposed by rust library to free the
 // connection_response to avoid any memory leaks.
 func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient, error) {
-	request, err := cfg.ToProtobuf()
+	request, err := connectionRequest(cfg)
 	if err != nil {
 		return nil, err
 	}
