@@ -2853,7 +2853,7 @@ func (client *ClusterClient) FunctionKill(ctx context.Context) (string, error) {
 	if err != nil {
 		return models.DefaultStringResponse, err
 	}
-	return handleStringResponse(result)
+	return handleOkResponse(result)
 }
 
 // Kills a function that is currently executing.
