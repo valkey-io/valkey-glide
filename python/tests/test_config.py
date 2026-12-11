@@ -25,6 +25,7 @@ from glide_shared.connection_request import (
     _create_async_connection_request,
     _create_sync_connection_request,
 )
+from glide_shared.exceptions import ClosingError, get_connection_error_class
 from glide_shared.protobuf.connection_request_pb2 import ConnectionRequest
 from glide_shared.protobuf.connection_request_pb2 import ReadFrom as ProtobufReadFrom
 from glide_shared.protobuf.connection_request_pb2 import TlsMode
@@ -138,7 +139,7 @@ def test_sync_pool_connection_request_lib_name(lib_name, client_info_tag, expect
         addresses=[], lib_name=lib_name, client_info_tag=client_info_tag
     )
 
-    with mock.patch.object(sync_pool, "_GlideFFI", return_value=_fake_ffi_instance()):
+    with mock.patch.object(sync_pool, "_SYNC_FFI", _fake_ffi_instance()):
         pool = sync_pool.ClientPool(
             config, sync_pool.PoolConfig(max_size=1, min_idle=0)
         )
@@ -150,6 +151,20 @@ def test_sync_pool_connection_request_lib_name(lib_name, client_info_tag, expect
         _pool_conn_req_lib_name(pool._conn_req_bytes)
         == _create_sync_connection_request(config).lib_name
     )
+
+
+def test_sync_pool_uses_the_sync_client_ffi_instance():
+    """A new ClientPool uses the same FFI instance as direct sync clients."""
+    from glide_sync import client_pool as sync_pool
+    from glide_sync.glide_client import _SYNC_FFI
+
+    with mock.patch.object(_SYNC_FFI, "_lib", _FakeLib()):
+        pool = sync_pool.ClientPool(
+            GlideClientConfiguration(addresses=[]),
+            sync_pool.PoolConfig(max_size=1, min_idle=0),
+        )
+        assert pool._ffi is _SYNC_FFI.ffi
+        assert pool._lib is _SYNC_FFI.lib
 
 
 @pytest.mark.parametrize(
@@ -167,14 +182,27 @@ def test_async_pool_connection_request_lib_name(lib_name, client_info_tag, expec
     fake = _fake_ffi_instance()
     # The async pool reads the module-level _ASYNC_FFI, sets up the shared pipe
     # (module globals + native lib), and casts a buffer. Stub all of that so only
-    # the connection-request-building code runs.
+    # the connection-request-building code runs. The pool still opens a real
+    # os.pipe() into the module globals; isolate and close it so later real
+    # clients in this process still call the native init_async_pipe.
     with (
         mock.patch.object(async_pool, "_ASYNC_FFI", fake),
         mock.patch.object(async_glide_client, "_detect_fork_and_reset", lambda: None),
+        mock.patch.object(async_glide_client, "_async_pipe_read_fd", -1),
+        mock.patch.object(async_glide_client, "_async_pipe_write_fd", -1),
+        mock.patch.object(async_glide_client, "_async_pipe_init_pid", -1),
     ):
-        pool = async_pool.AsyncClientPool(
-            config, async_pool.PoolConfig(max_size=1, min_idle=0)
-        )
+        try:
+            pool = async_pool.AsyncClientPool(
+                config, async_pool.PoolConfig(max_size=1, min_idle=0)
+            )
+        finally:
+            for fd in (
+                async_glide_client._async_pipe_read_fd,
+                async_glide_client._async_pipe_write_fd,
+            ):
+                if fd >= 0:
+                    os.close(fd)
 
     assert _pool_conn_req_lib_name(pool._conn_req_bytes) == expected.format(
         default="GlidePy"
@@ -388,6 +416,25 @@ def test_convert_config_with_azaffinity_all_nodes_to_protobuf():
     assert request.tls_mode is TlsMode.SecureTls
     assert request.read_from == ProtobufReadFrom.AZAffinityAllNodes
     assert request.client_az == az
+
+
+@pytest.mark.parametrize(
+    "read_from",
+    [
+        ReadFrom.AZ_AFFINITY,
+        ReadFrom.AZ_AFFINITY_REPLICAS_AND_PRIMARY,
+        ReadFrom.AZ_AFFINITY_ALL_NODES,
+    ],
+)
+def test_whitespace_only_client_az_is_rejected_like_empty(read_from):
+    def error_for(client_az):
+        with pytest.raises(ValueError) as error:
+            BaseClientConfiguration(
+                [NodeAddress("127.0.0.1")], read_from=read_from, client_az=client_az
+            )
+        return str(error.value)
+
+    assert error_for(" \t\n ") == error_for("")
 
 
 def test_connection_timeout_in_protobuf_request():
@@ -1462,3 +1509,26 @@ def test_recovery_requests_queue_size_in_proto():
     )
     request_custom = config_custom._create_a_protobuf_conn_request(cluster_mode=True)
     assert request_custom.recovery_requests_queue_size == 500
+
+
+def test_connection_error_class_maps_only_configuration_type():
+    # 1 is ConnectionErrorType::Configuration in ffi/src/lib.rs.
+    assert get_connection_error_class(1) is ConfigurationError
+    assert get_connection_error_class(0) is ClosingError
+    assert get_connection_error_class(0, default=RuntimeError) is RuntimeError
+    assert get_connection_error_class(1, default=RuntimeError) is ConfigurationError
+
+
+@pytest.mark.parametrize(
+    "configured,expected",
+    [(None, False), (False, False), (True, True)],
+)
+def test_search_coordinator_in_protobuf_request(configured, expected):
+    addresses = [NodeAddress("127.0.0.1")]
+    config = (
+        GlideClusterClientConfiguration(addresses)
+        if configured is None
+        else GlideClusterClientConfiguration(addresses, search_coordinator=configured)
+    )
+    request = config._create_a_protobuf_conn_request(cluster_mode=True)
+    assert request.search_coordinator is expected

@@ -14,10 +14,11 @@ on:
             - benchmarks/rust/**
 
             # Rust dependencies
-            - glide-telemetry/**
             - glide-logger/**
+            - glide-telemetry/**
             - glide-rdma/**
             - deny.toml
+            - .cargo/config.toml
 
             # GitHub workflows
             - .github/workflows/glide-core.yml
@@ -28,13 +29,17 @@ on:
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-zig/action.yml
             - .github/actions/setup-dns-tests/action.yml
-            - .github/workflows/create-test-matrices/action.yml
-            - .github/workflows/lint-rust/action.yml
-            - .github/workflows/test-benchmark/action.yml
+            - .github/actions/create-test-matrices/action.yml
+            - .github/actions/lint-rust/action.yml
+            - .github/actions/test-benchmark/action.yml
             - .github/json_matrices/**
             - benchmarks/install_and_test.sh
             - benchmarks/utilities/**
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
+
+            # Exclusions
             - "!**/*.md"
             - "!**/THIRD_PARTY_LICENSES*"
     pull_request:
@@ -43,10 +48,11 @@ on:
             - benchmarks/rust/**
 
             # Rust dependencies
-            - glide-telemetry/**
             - glide-logger/**
+            - glide-telemetry/**
             - glide-rdma/**
             - deny.toml
+            - .cargo/config.toml
 
             # GitHub workflows
             - .github/workflows/glide-core.yml
@@ -57,13 +63,17 @@ on:
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-zig/action.yml
             - .github/actions/setup-dns-tests/action.yml
-            - .github/workflows/create-test-matrices/action.yml
-            - .github/workflows/lint-rust/action.yml
-            - .github/workflows/test-benchmark/action.yml
+            - .github/actions/create-test-matrices/action.yml
+            - .github/actions/lint-rust/action.yml
+            - .github/actions/test-benchmark/action.yml
             - .github/json_matrices/**
             - benchmarks/install_and_test.sh
             - benchmarks/utilities/**
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
+
+            # Exclusions
             - "!**/*.md"
             - "!**/THIRD_PARTY_LICENSES*"
     workflow_dispatch:
@@ -105,7 +115,7 @@ on:
                 default: false
 
 concurrency:
-    group: glide-core-${{ github.head_ref || github.ref }}-${{ toJson(inputs) }}
+    group: glide-core-${{ github.head_ref || github.ref }}-${{ github.workflow }}-${{ toJson(inputs) }}
     cancel-in-progress: true
 
 env:
@@ -130,7 +140,7 @@ jobs:
               with:
                   persist-credentials: false
             - id: get-matrices
-              uses: ./.github/workflows/create-test-matrices
+              uses: ./.github/actions/create-test-matrices
               with:
                   language-name: rust
                   # Run full test matrix if job started by cron or it was explictly specified by a person who triggered the workflow
@@ -151,7 +161,7 @@ jobs:
         runs-on: ${{ matrix.host.RUNNER }}
         needs: [get-matrices, approve-self-hosted]
         if: always() && needs.get-matrices.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped')
-        timeout-minutes: 35
+        timeout-minutes: 60
         strategy:
             fail-fast: false
             matrix:
@@ -159,6 +169,7 @@ jobs:
                 host: ${{ fromJson(needs.get-matrices.outputs.host-matrix-output) }}
         env:
             VALKEY_GLIDE_DNS_TESTS_ENABLED: "1"
+            CARGO_INCREMENTAL: "0"
 
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -177,8 +188,9 @@ jobs:
               with:
                   path: |
                       glide-core/target
-                  key: ${{ matrix.host.TARGET }}-glide-core
-                  restore-keys: ${{ matrix.host.TARGET }}
+                  key: ${{ matrix.host.TARGET }}-glide-core-v2-${{ hashFiles('glide-core/Cargo.lock') }}
+                  restore-keys: |
+                      ${{ matrix.host.TARGET }}-glide-core-v2-
 
             - uses: ./.github/actions/setup-dns-tests
               with:
@@ -186,7 +198,14 @@ jobs:
 
             - name: Run glide-core tests
               working-directory: ./glide-core
-              run: cargo test --features "proto,socket-layer,standalone_heartbeat"
+              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat"
+
+            - name: Run glide-core tests over a Unix socket
+              if: ${{ !cancelled() && (inputs.full-matrix == true || github.event_name == 'schedule') && matrix.host.OS == 'ubuntu' }}
+              working-directory: ./glide-core
+              env:
+                  GLIDE_TEST_UNIX_SOCKET: "1"
+              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat"
 
             - name: Install libfabric
               uses: ./.github/actions/install-libfabric
@@ -195,29 +214,88 @@ jobs:
             - name: Run glide-core RDMA tests
               working-directory: ./glide-core
               run: |
-                  cargo test --features rdma --lib
-                  cargo test --features rdma --test test_rdma
+                  cargo test --locked --features rdma-tcp-dev --lib
+                  cargo test --locked --features rdma-tcp-dev --test test_rdma
+                  # The release shape: `rdma` alone carries no tcp provider.
+                  cargo test --locked --features rdma --lib -- rdma tcp_provider
 
             - name: Check features
               working-directory: ./glide-core
               run: |
-                  cargo check --benches --all-features
-                  cargo check --no-default-features
+                  cargo check --locked --benches --all-features
+                  cargo check --locked --no-default-features
 
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-              with:
-                  path: |
-                      glide-core/target
-                  key: ${{ matrix.host.TARGET }}-benchmarks/rust
-                  restore-keys: |
-                      ${{ matrix.host.TARGET }}-glide-core
-                      ${{ matrix.host.TARGET }}
-
-            - uses: ./.github/workflows/test-benchmark
+            - uses: ./.github/actions/test-benchmark
               with:
                   language-flag: -rust
                   engine-run: ${{ matrix.engine.run }}
                   target: ${{ matrix.host.TARGET }}
+
+            # A fresh checkout is newer than the restored dep-info, so cargo rebuilds these
+            # crates on every run; only the registry crates are worth saving.
+            - name: Remove the path crates from the cargo cache
+              if: always()
+              working-directory: ./glide-core
+              run: cargo clean -p glide-core -p glide-core-engine -p glide-logger -p glide-telemetry -p glide-rdma -p glide-libfabric-sys
+
+    # Routing of raw FalkorDB GRAPH.* commands, against real FalkorDB servers.
+    # A full-matrix run (nightly or requested) also runs the FalkorDB module on
+    # Valkey 7.2, 8.0, 8.1 and 9.0; otherwise only on the image's own Valkey 9.2.
+    test-graph:
+        name: Graph routing (${{ matrix.falkordb }} on Valkey${{ matrix.valkey != 'bundled' && format(' {0}', matrix.valkey) || '' }})
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                # The FalkorDB image tag, here so the job name and FALKORDB_IMAGE
+                # share it. Only FalkorDB 6.x on Valkey is supported; 4.x (a Redis
+                # module) is not tested. Pinned by version; bump it in a reviewed PR.
+                falkordb: ["6.2.1"]
+                # "bundled" is the Valkey that the FalkorDB image ships (9.2). The
+                # others are pinned by patch version; bump them in a reviewed PR.
+                valkey: ${{ fromJSON((inputs.full-matrix == true || github.event_name == 'schedule') && '["7.2.16", "8.0.13", "8.1.12", "9.0.8", "bundled"]' || '["bundled"]') }}
+        env:
+            CARGO_INCREMENTAL: "0"
+            FALKORDB_IMAGE: falkordb/falkordb:${{ matrix.falkordb }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: ./.github/actions/install-rust
+
+            - uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            # Restore only: the `tests` job builds these features (and more) and
+            # saves this entry, so a second entry of our own would only push others out.
+            - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      glide-core/target
+                  key: x86_64-unknown-linux-gnu-glide-core-v2-${{ hashFiles('glide-core/Cargo.lock') }}
+                  restore-keys: |
+                      x86_64-unknown-linux-gnu-glide-core-v2-
+
+            - uses: ./.github/actions/start-falkordb-docker
+              with:
+                  image: ${{ env.FALKORDB_IMAGE }}
+                  valkey-image: ${{ matrix.valkey != 'bundled' && format('valkey/valkey:{0}', matrix.valkey) || '' }}
+
+            - name: Run graph routing tests
+              working-directory: ./glide-core
+              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing -- --ignored
+
+            - name: Server logs
+              if: failure()
+              run: |
+                  for name in $(docker ps -a --format '{{.Names}}' | grep '^glide-falkordb-'); do
+                      echo "::group::${name}"
+                      docker logs "$name" 2>&1 | tail -50
+                      echo "::endgroup::"
+                  done
 
     lint:
         runs-on: ubuntu-24.04
@@ -227,13 +305,13 @@ jobs:
               with:
                   persist-credentials: false
 
-            - uses: ./.github/workflows/lint-rust
+            - uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: glide-core
                   github-token: ${{ secrets.GITHUB_TOKEN }}
               name: lint glide-core
 
-            - uses: ./.github/workflows/lint-rust
+            - uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: benchmarks/rust
                   github-token: ${{ secrets.GITHUB_TOKEN }}

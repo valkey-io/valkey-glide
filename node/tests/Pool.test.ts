@@ -5,14 +5,17 @@
  * Parameterized over cluster/standalone for parity with Java/Python/Go.
  */
 
-import { afterAll, beforeAll, describe, expect, it } from "@jest/globals";
+import { afterAll, beforeAll, describe, expect, it, jest } from "@jest/globals";
 import {
     ClientPool,
+    ClosingError,
+    ConfigurationError,
     GlideClient,
     GlideClientConfiguration,
     ServiceType,
 } from "..";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
+import { connection_request } from "../build-ts/ProtobufMessage";
 import {
     getClientConfigurationOption,
     getServerVersion,
@@ -78,7 +81,7 @@ describe("ClientPool", () => {
                 };
                 await expect(
                     ClientPool.create(badConfig, { maxSize: 1, minIdle: 1 }),
-                ).rejects.toThrow();
+                ).rejects.toThrow(ClosingError);
             },
             TIMEOUT,
         );
@@ -92,7 +95,70 @@ describe("ClientPool", () => {
                         minIdle: 1,
                         clusterMode: true,
                     }),
-                ).rejects.toThrow();
+                ).rejects.toThrow(ClosingError);
+            },
+            TIMEOUT,
+        );
+
+        it(
+            "create with failed authentication rejects with ClosingError",
+            async () => {
+                const error = await ClientPool.create(
+                    {
+                        ...standaloneConfig,
+                        credentials: {
+                            username: `no-such-user-${Date.now()}`,
+                            password: "wrong-password",
+                        },
+                    },
+                    { maxSize: 1, minIdle: 1 },
+                ).then(
+                    (pool) => {
+                        pool.close();
+                        throw new Error("Expected pool creation to fail");
+                    },
+                    (error: Error) => error,
+                );
+                expect(error).toBeInstanceOf(ClosingError);
+                expect(error.message).toContain("WRONGPASS");
+            },
+            TIMEOUT,
+        );
+
+        it(
+            "create rejects with ConfigurationError when the core refuses the connection request",
+            async () => {
+                // The TypeScript layer validates libName itself, so change the
+                // encoded request to reach the core's own validation.
+                const serializeConfig =
+                    GlideClient.serializeConfig.bind(GlideClient);
+                const spy = jest
+                    .spyOn(GlideClient, "serializeConfig")
+                    .mockImplementation((options) => {
+                        const serialized = serializeConfig(options);
+                        const request =
+                            connection_request.ConnectionRequest.decode(
+                                serialized.bytes,
+                            );
+                        request.libName = "lib name with spaces";
+                        return {
+                            ...serialized,
+                            bytes: connection_request.ConnectionRequest.encode(
+                                request,
+                            ).finish(),
+                        };
+                    });
+
+                try {
+                    await expect(
+                        ClientPool.create(standaloneConfig, {
+                            maxSize: 1,
+                            minIdle: 1,
+                        }),
+                    ).rejects.toThrow(ConfigurationError);
+                } finally {
+                    spy.mockRestore();
+                }
             },
             TIMEOUT,
         );
@@ -437,6 +503,56 @@ describe("ClientPool", () => {
                     expect(client2.getClientId()).not.toBe(originalId);
                     await pool.release(client2);
                 } finally {
+                    pool.close();
+                }
+            },
+            TIMEOUT,
+        );
+
+        it(
+            "a reclaimed borrow fails with ClosingError and its connection closes",
+            async () => {
+                const pool = await ClientPool.create(standaloneConfig, {
+                    maxSize: 1,
+                    minIdle: 1,
+                    abandonTimeoutMs: 300,
+                });
+                await waitForIdle(pool, 1);
+                const observer =
+                    await GlideClient.createClient(standaloneConfig);
+
+                try {
+                    const client = (await pool.acquire()) as GlideClient;
+                    const connection = String(
+                        await client.customCommand(["CLIENT", "ID"]),
+                    );
+                    const listed = async () =>
+                        String(
+                            await observer.customCommand([
+                                "CLIENT",
+                                "LIST",
+                                "ID",
+                                connection,
+                            ]),
+                        );
+
+                    const deadline = Date.now() + 5000;
+
+                    while (pool.totalCount > 0 && Date.now() < deadline) {
+                        await new Promise((r) => setTimeout(r, 100));
+                    }
+
+                    expect(pool.totalCount).toBe(0);
+                    await expect(client.ping()).rejects.toThrow(ClosingError);
+
+                    while ((await listed()) && Date.now() < deadline) {
+                        await new Promise((r) => setTimeout(r, 100));
+                    }
+
+                    expect(await listed()).toBe("");
+                    await pool.release(client);
+                } finally {
+                    observer.close();
                     pool.close();
                 }
             },

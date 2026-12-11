@@ -192,6 +192,11 @@ pub unsafe extern "C" fn free_drop_script_error(error: *mut c_char) {
 #[derive(Debug, Clone)]
 pub struct CommandResponse {
     pub response_type: ResponseType,
+    /// The integer of an `Int` response. For an `Error` response (an error
+    /// nested in a reply, such as a failed node in a partial-results map),
+    /// [`RequestErrorType::Timeout`] for a node that did not answer in time,
+    /// [`RequestErrorType::Disconnect`] for a node the client lost or could not
+    /// connect to, else 0.
     pub int_value: i64,
     pub float_value: c_double,
     pub bool_value: bool,
@@ -404,6 +409,20 @@ type NonNullAddressResolverCallback = unsafe extern "C-unwind" fn(
 
 /// Nullable address resolver callback. C represents this as the same typed
 /// function pointer, where `NULL` selects the built-in resolver.
+///
+/// # Threads
+/// While an FFI call blocks its caller on the client's work, the callback runs on the thread of
+/// a caller blocked on the client. That covers creating the client, a lazy client's first
+/// command, and every resolution made while a command, batch or script of a synchronous client
+/// waits, such as for a redirect or a topology refresh. When several threads are blocked on one
+/// client, it runs on one of them, not necessarily the one whose call needed it. Otherwise, for
+/// example during a periodic topology check between commands, an RDMA transfer, or a command of
+/// an asynchronous client, it runs on a GLIDE runtime thread.
+///
+/// The callback must not call back into GLIDE. On a blocked caller's thread, creating a client
+/// with a `create_client` function, or running a command, batch or script on a synchronous
+/// client, from inside it fails with an error; other calls are not checked. It should also
+/// return quickly, since the client waits for it.
 pub type AddressResolverCallback = Option<
     unsafe extern "C-unwind" fn(
         client_id: usize,
@@ -416,7 +435,8 @@ pub type AddressResolverCallback = Option<
     ) -> u16,
 >;
 
-/// A wrapper around an FFI address resolver callback that implements the `AddressResolver` trait.
+/// A wrapper around an FFI address resolver callback.
+#[derive(Clone, Copy)]
 struct FFIAddressResolver {
     callback: NonNullAddressResolverCallback,
     client_id: usize,
@@ -432,7 +452,28 @@ impl std::fmt::Debug for FFIAddressResolver {
     }
 }
 
-impl redis::AddressResolver for FFIAddressResolver {
+/// The client's [`redis::AddressResolver`]: runs the callback on an FFI caller blocked on the
+/// client when there is one; see [`CallerDispatch`].
+struct DispatchedResolver {
+    resolver: FFIAddressResolver,
+    dispatch: Arc<CallerDispatch>,
+}
+
+impl std::fmt::Debug for DispatchedResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.resolver.fmt(f)
+    }
+}
+
+impl redis::AddressResolver for DispatchedResolver {
+    fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+        let (resolver, host) = (self.resolver, host.to_owned());
+        self.dispatch.run(move || resolver.resolve(&host, port))
+    }
+}
+
+impl FFIAddressResolver {
+    /// Calls the foreign resolver on this thread.
     fn resolve(&self, host: &str, port: u16) -> (String, u16) {
         // Provide a buffer for the resolved host (1024 bytes should be more than enough for a hostname)
         let mut resolved_host_buf = vec![0u8; 1024];
@@ -480,6 +521,36 @@ impl redis::AddressResolver for FFIAddressResolver {
 pub struct ConnectionResponse {
     pub conn_ptr: *const c_void,
     pub connection_error_message: *const c_char,
+    /// The kind of error in `connection_error_message`; [`ConnectionErrorType::Unspecified`] on success.
+    /// Appended last so callers built against the two-field layout still read the first two fields.
+    pub connection_error_type: ConnectionErrorType,
+}
+
+/// The kind of error a [`ConnectionResponse`] carries, so the wrapper can raise a matching exception.
+///
+/// cbindgen:prefix-with-name
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionErrorType {
+    /// Any other failure, including failing to connect or authenticate.
+    Unspecified = 0,
+    /// The connection request was rejected by validation, before any connection was attempted.
+    Configuration = 1,
+}
+
+/// A client creation failure and its [`ConnectionErrorType`].
+struct CreateClientError {
+    error_type: ConnectionErrorType,
+    message: String,
+}
+
+impl From<String> for CreateClientError {
+    fn from(message: String) -> Self {
+        CreateClientError {
+            error_type: ConnectionErrorType::Unspecified,
+            message,
+        }
+    }
 }
 
 /// Represents an error returned from a command execution.
@@ -834,9 +905,6 @@ pub unsafe extern "C" fn reinit_async_pipe(pipe_write_fd: i32) {
     // Replace the stale writer. The old one is intentionally leaked —
     // its mutex/condvar are in undefined state post-fork.
     ASYNC_PIPE.store(ptr, std::sync::atomic::Ordering::Release);
-
-    // Also reinitialize the timeout watchdog — its thread is dead post-fork.
-    glide_core::timeout_watchdog::TimeoutWatchdog::reinit_global();
 }
 
 #[cfg(windows)]
@@ -897,8 +965,9 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
     expires_at_epoch_millis: *mut i64,
 ) -> u8;
 
-/// Nullable custom AWS credential-provider callback accepted by [`create_client`]. Pass
-/// `None`/`NULL` to use the default AWS credential chain.
+/// Nullable custom AWS credential-provider callback accepted by
+/// [`create_client_with_credential_provider`] and [`create_client_from_uri`]. Pass `None`/`NULL`
+/// to use the default AWS credential chain.
 ///
 /// The Rust core invokes the callback whenever it needs fresh credentials to generate an IAM
 /// token, possibly many times while the client is active. All string outputs must be UTF-8. The
@@ -926,7 +995,7 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 /// All other status values are invalid.
 ///
 /// # Parameters
-/// * `client_id` - The client identifier passed to `create_client`.
+/// * `client_id` - The client identifier passed to the client creation function.
 /// * `access_key_id_buf` - Buffer to write the AWS Access Key ID into.
 /// * `access_key_id_buf_len` - Capacity of `access_key_id_buf`.
 /// * `access_key_id_len` - Output: actual or required byte length of the AWS Access Key ID.
@@ -1997,6 +2066,8 @@ fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
 pub struct ClientAdapter {
     runtime: ManuallyDrop<Runtime>,
     pipe_client_id: std::sync::atomic::AtomicU64,
+    /// How an async client's push handler delivers pushes, fixed at creation.
+    async_push_delivery: AsyncPushDeliveryMode,
     /// Provider callbacks may outlive their timeout and must not block runtime destruction.
     has_external_blocking_provider: bool,
     /// Background runtime for spawned tasks (connection drivers, reconnection, cluster manager).
@@ -2006,6 +2077,9 @@ pub struct ClientAdapter {
     background_runtime: ManuallyDrop<Option<Runtime>>,
     core: Arc<CommandExecutionCore>,
     pubsub_callback: Arc<std::sync::RwLock<PubSubCallback>>,
+    /// Set when the client has an address resolver, which then runs on the thread blocked in a
+    /// sync command; see [`CallerDispatch`].
+    caller_dispatch: Option<Arc<CallerDispatch>>,
 }
 
 impl Drop for ClientAdapter {
@@ -2070,6 +2144,11 @@ impl ClientAdapter {
     where
         Fut: Future<Output = RedisResult<Value>> + Send + 'static,
     {
+        // Boxed first, so only a pointer moves through the frames below (`block_on_sync`,
+        // `block_on_worker`, the runtime's spawn) on the foreign caller's thread, whose stack can
+        // be 128 KiB (musl). A request future of a few KiB, such as one that awaits the unboxed
+        // `send_command`, moved by value through them overflows that stack in a debug build.
+        let request_future = Box::pin(request_future);
         match self.core.client_type {
             ClientType::AsyncClient {
                 success_callback,
@@ -2136,22 +2215,59 @@ impl ClientAdapter {
                 std::ptr::null_mut()
             }
             ClientType::SyncClient => {
-                // Enter background runtime context inside the future so tokio::spawn
-                // calls within the command (e.g. reconnection, lazy subscribe) land
-                // on the background runtime where TCP I/O is registered.
-                // Note: block_on overrides any context entered before it, so the
-                // guard must be held inside the future being polled.
-                let bg = self
-                    .background_runtime
-                    .as_ref()
-                    .map(|rt| rt.handle().clone());
-                let result = self.runtime.block_on(async {
-                    let _guard = bg.as_ref().map(|h| h.enter());
-                    request_future.await
-                });
+                let result = self.block_on_sync(request_future).and_then(|result| result);
                 Self::handle_result(result, None, None, request_id, response_buf, false)
             }
         }
+    }
+
+    /// Blocks the calling thread until `future` finishes. Sync clients only.
+    ///
+    /// A lazy client connects inside its first command, so until it has connected the future
+    /// runs on the background worker, off the caller's stack. Otherwise the caller polls it.
+    /// Either way, a client with an address resolver runs the resolver on the caller meanwhile.
+    fn block_on_sync<F>(&self, future: F) -> RedisResult<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if CallerDispatch::is_pumping() {
+            return Err(reentrant_call_error());
+        }
+        let dispatch = self.caller_dispatch.as_deref();
+        if self.core.client.is_lazy()
+            && let Some(bg) = self.background_runtime.as_ref()
+        {
+            return block_on_worker(bg, dispatch, future).map_err(|err| {
+                RedisError::from((
+                    ErrorKind::ClientError,
+                    "Command task on the runtime worker failed",
+                    err,
+                ))
+            });
+        }
+        // Enter background runtime context inside the future so tokio::spawn
+        // calls within the command (e.g. reconnection, lazy subscribe) land
+        // on the background runtime where TCP I/O is registered.
+        // Note: block_on overrides any context entered before it, so the
+        // guard must be held inside the future being polled.
+        let bg = self
+            .background_runtime
+            .as_ref()
+            .map(|rt| rt.handle().clone());
+        Ok(match dispatch {
+            None => self.runtime.block_on(async {
+                let _guard = bg.as_ref().map(|h| h.enter());
+                future.await
+            }),
+            Some(dispatch) => {
+                let caller = dispatch.register();
+                self.runtime.block_on(async {
+                    let _guard = bg.as_ref().map(|h| h.enter());
+                    caller.pump(future).await
+                })
+            }
+        })
     }
 
     /// Handles the result of a command and returns a `CommandResult`.
@@ -2604,6 +2720,431 @@ fn dispatch_async_push_notification(
     true
 }
 
+/// Stack size of every runtime thread that runs a connect. It is exact: `RUST_MIN_STACK` in the
+/// host process neither shrinks nor grows these threads.
+const RUNTIME_THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
+
+/// Builds a multi-thread runtime whose threads have [`RUNTIME_THREAD_STACK_SIZE`] stacks.
+/// `worker_threads` of `None` keeps tokio's default worker count.
+#[allow(clippy::disallowed_methods)] // the one place allowed to build a multi-thread runtime
+fn worker_runtime(name: &str, worker_threads: Option<usize>) -> std::io::Result<Runtime> {
+    let mut builder = Builder::new_multi_thread();
+    builder
+        .enable_all()
+        .thread_name(name)
+        .thread_stack_size(RUNTIME_THREAD_STACK_SIZE);
+    if let Some(count) = worker_threads {
+        builder.worker_threads(count);
+    }
+    builder.build()
+}
+
+/// Runs `future` on a worker thread of `rt` and blocks the caller until it finishes.
+///
+/// Foreign callers choose the calling thread, and its stack can be too small for a connect:
+/// musl gives non-main threads 128 KiB, while a TLS cluster connect needs more. Runtimes built
+/// by [`worker_runtime`] give their workers [`RUNTIME_THREAD_STACK_SIZE`]. A panic in `future`
+/// resumes on the caller, as if the caller had polled it. With a `dispatch`, the caller runs the
+/// callbacks the worker hands it while it waits.
+fn block_on_worker<F>(
+    rt: &Runtime,
+    dispatch: Option<&CallerDispatch>,
+    future: F,
+) -> Result<F::Output, String>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    assert!(
+        rt.handle().runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread,
+        "block_on_worker needs worker threads; current_thread polls on the caller"
+    );
+    let joined = match dispatch {
+        None => rt.block_on(rt.spawn(future)),
+        Some(dispatch) => {
+            // Registered before the spawn, so the worker never misses the caller.
+            let caller = dispatch.register();
+            rt.block_on(caller.pump(rt.spawn(future)))
+        }
+    };
+    match joined {
+        Ok(output) => Ok(output),
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+thread_local! {
+    /// Set while this thread is blocked in an FFI call and runs the callbacks handed to it.
+    static PUMPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A foreign callback a runtime thread hands to the FFI caller blocked on its work.
+type CallerJob = Box<dyn FnOnce() + Send>;
+
+/// Runs a client's foreign callbacks on the thread that called into the FFI.
+///
+/// While an FFI call blocks its caller on the client's work (creation, a sync command), the
+/// caller registers here and runs the callbacks the client's runtime threads hand it, until the
+/// work finishes. Some bindings can only run their code on that thread: PHP runs PHP code only
+/// on the request thread. With no caller blocked, a callback runs where it is raised.
+///
+/// There is one per client and nothing process-wide, so a forked child that creates a client
+/// starts with a fresh one.
+#[derive(Default)]
+struct CallerDispatch {
+    queue: std::sync::Mutex<CallerQueue>,
+    /// Wakes a blocked caller when a callback is queued for it.
+    queued: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct CallerQueue {
+    /// Callers blocked on the client and running its callbacks.
+    callers: usize,
+    jobs: std::collections::VecDeque<CallerJob>,
+}
+
+impl CallerDispatch {
+    /// Whether this thread is blocked in an FFI call and runs callbacks meanwhile. An FFI call
+    /// made on it now comes from one of those callbacks, and would wait on the call running it.
+    fn is_pumping() -> bool {
+        PUMPING.get()
+    }
+
+    /// Runs `f` on a caller blocked on the client if there is one, otherwise here, and returns
+    /// its result.
+    fn run<R, F>(&self, f: F) -> R
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        if Self::is_pumping() {
+            // This thread is a blocked caller, polling the work itself.
+            return f();
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut queue = self.lock();
+            if queue.callers == 0 {
+                drop(queue);
+                return f();
+            }
+            queue.jobs.push_back(Box::new(move || {
+                let _ = reply_tx.send(f());
+            }));
+        }
+        self.queued.notify_one();
+        // A caller leaving runs what is still queued, so every queued job runs.
+        reply_rx
+            .recv()
+            .expect("the caller running this callback unwound")
+    }
+
+    /// Registers the calling thread as blocked on the client until the returned guard drops.
+    fn register(&self) -> BlockedCaller<'_> {
+        self.lock().callers += 1;
+        BlockedCaller {
+            dispatch: self,
+            _pumping: PumpingMark {
+                was_pumping: PUMPING.replace(true),
+            },
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CallerQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn run_queued(&self) {
+        let jobs = std::mem::take(&mut self.lock().jobs);
+        jobs.into_iter().for_each(|job| job());
+    }
+}
+
+/// A caller registered with a [`CallerDispatch`]. Dropping it unregisters the caller and runs
+/// the callbacks still queued, so none waits for a caller that has left.
+struct BlockedCaller<'a> {
+    dispatch: &'a CallerDispatch,
+    /// Dropped after the queue is drained, so the drain still counts as pumping.
+    _pumping: PumpingMark,
+}
+
+/// Restores [`PUMPING`] when dropped, also when a callback unwinds.
+struct PumpingMark {
+    was_pumping: bool,
+}
+
+impl Drop for PumpingMark {
+    fn drop(&mut self) {
+        PUMPING.set(self.was_pumping);
+    }
+}
+
+impl BlockedCaller<'_> {
+    /// Awaits `future`, running the callbacks handed to this caller meanwhile.
+    async fn pump<F: Future>(&self, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut queued = std::pin::pin!(self.dispatch.queued.notified());
+        std::future::poll_fn(|cx| {
+            while queued.as_mut().poll(cx).is_ready() {
+                self.dispatch.run_queued();
+                queued.set(self.dispatch.queued.notified());
+            }
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+}
+
+impl Drop for BlockedCaller<'_> {
+    fn drop(&mut self) {
+        let jobs = {
+            let mut queue = self.dispatch.lock();
+            queue.callers -= 1;
+            std::mem::take(&mut queue.jobs)
+        };
+        // Still marked as pumping, so a callback run here cannot call back in either.
+        jobs.into_iter().for_each(|job| job());
+    }
+}
+
+/// The error for an FFI call made from inside a callback that a blocked caller is running.
+const REENTRANT_CALL: &str = "GLIDE cannot be called from inside an address resolver callback";
+
+fn reentrant_call_error() -> RedisError {
+    RedisError::from((ErrorKind::ClientError, REENTRANT_CALL))
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests_block_on_worker {
+    use super::*;
+
+    fn runtime() -> Runtime {
+        worker_runtime("test worker", Some(1)).unwrap()
+    }
+
+    #[test]
+    fn runs_the_future_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let polled_on = block_on_worker(&runtime(), None, async { std::thread::current().id() });
+        assert_ne!(polled_on.unwrap(), caller);
+    }
+
+    /// Raises a callback on a new thread. The receiver gets the thread it was raised on and the
+    /// thread it ran on.
+    fn raise_on_another_thread(
+        dispatch: &Arc<CallerDispatch>,
+    ) -> std::sync::mpsc::Receiver<(std::thread::ThreadId, std::thread::ThreadId)> {
+        let (sent, received) = std::sync::mpsc::channel();
+        let dispatch = dispatch.clone();
+        std::thread::spawn(move || {
+            let ran_on = dispatch.run(|| std::thread::current().id());
+            let _ = sent.send((std::thread::current().id(), ran_on));
+        });
+        received
+    }
+
+    /// Waits for `received` with a deadline, so a callback that never returns fails the test
+    /// instead of hanging it.
+    fn within_deadline<T>(received: &std::sync::mpsc::Receiver<T>) -> T {
+        received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the callback did not return in time")
+    }
+
+    #[test]
+    fn a_callback_raised_after_its_caller_left_runs_where_it_is_raised() {
+        let dispatch = Arc::new(CallerDispatch::default());
+        drop(dispatch.register());
+        let (raised_on, ran_on) = within_deadline(&raise_on_another_thread(&dispatch));
+        assert_eq!(ran_on, raised_on);
+    }
+
+    #[test]
+    fn a_callback_raised_on_the_blocked_caller_runs_inline() {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dispatch = CallerDispatch::default();
+            let _caller = dispatch.register();
+            let ran_on = dispatch.run(|| std::thread::current().id());
+            let _ = sent.send((std::thread::current().id(), ran_on));
+        });
+        let (caller, ran_on) = within_deadline(&received);
+        assert_eq!(ran_on, caller);
+    }
+
+    /// Waits until another thread has queued a callback on `dispatch`.
+    fn wait_until_queued(dispatch: &CallerDispatch) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while dispatch.lock().jobs.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the callback was never queued"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_callback_queued_as_its_caller_leaves_runs_on_that_caller() {
+        let dispatch = Arc::new(CallerDispatch::default());
+        let caller = dispatch.register();
+        let ran = raise_on_another_thread(&dispatch);
+        wait_until_queued(&dispatch);
+        drop(caller);
+        let (_, ran_on) = within_deadline(&ran);
+        assert_eq!(ran_on, std::thread::current().id());
+    }
+
+    #[test]
+    fn a_caller_whose_last_callback_unwinds_stops_pumping() {
+        let dispatch = CallerDispatch::default();
+        let caller = dispatch.register();
+        std::thread::scope(|scope| {
+            let raiser = scope.spawn(|| dispatch.run(|| panic!("the resolver panicked")));
+            wait_until_queued(&dispatch);
+            let left = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(caller)));
+            assert!(left.is_err(), "the callback did not run as the caller left");
+            assert!(!CallerDispatch::is_pumping());
+            assert!(raiser.join().is_err(), "the raiser missed the unwind");
+        });
+    }
+
+    #[test]
+    fn creating_a_client_from_a_callback_on_the_blocked_caller_fails() {
+        let dispatch = Arc::new(CallerDispatch::default());
+        let in_task = dispatch.clone();
+        let error = block_on_worker(&runtime(), Some(&dispatch), async move {
+            in_task.run(|| {
+                create_client_internal(&[], ClientType::SyncClient, None, None, None, 0, 0)
+                    .err()
+                    .map(|error| error.message)
+            })
+        })
+        .unwrap();
+        assert_eq!(error.as_deref(), Some(REENTRANT_CALL));
+    }
+
+    /// A lazy sync client: creating it connects nowhere.
+    #[cfg(feature = "pool-support")]
+    fn lazy_sync_client() -> *const c_void {
+        let mut request = connection_request::ConnectionRequest::new();
+        request.lazy_connect = true;
+        let mut address = connection_request::NodeAddress::new();
+        address.host = "127.0.0.1".into();
+        address.port = 1;
+        request.addresses.push(address);
+        let bytes = request.write_to_bytes().unwrap();
+        create_client_internal(&bytes, ClientType::SyncClient, None, None, None, 0, 0)
+            .unwrap_or_else(|error| panic!("{}", error.message))
+            .cast()
+    }
+
+    #[cfg(feature = "pool-support")]
+    unsafe fn blocking_command(client: *const c_void) -> *mut CommandResult {
+        let args = [b"key".as_slice(), b"0".as_slice()];
+        let ptrs = args.map(|arg| arg.as_ptr() as usize);
+        let lens = args.map(|arg| arg.len() as c_ulong);
+        unsafe {
+            command(
+                client,
+                0,
+                RequestType::BLPop,
+                2,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        }
+    }
+
+    #[cfg(feature = "pool-support")]
+    unsafe fn script(client: *const c_void) -> *mut CommandResult {
+        let hash = c"0000000000000000000000000000000000000000";
+        unsafe {
+            invoke_script(
+                client,
+                0,
+                hash.as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+            )
+        }
+    }
+
+    #[cfg(feature = "pool-support")]
+    unsafe fn empty_batch(client: *const c_void) -> *mut CommandResult {
+        let info = BatchInfo {
+            cmd_count: 0,
+            cmds: std::ptr::NonNull::dangling().as_ptr(),
+            is_atomic: false,
+        };
+        unsafe { batch(client, 0, &info, false, std::ptr::null(), 0) }
+    }
+
+    /// A pooled client marks a blocking call in flight before dispatching it. A call rejected
+    /// on the blocked caller must clear that mark, or the pool discards the client on release.
+    #[cfg(feature = "pool-support")]
+    #[rstest::rstest]
+    #[case::command(blocking_command)]
+    #[case::script(script)]
+    #[case::batch(empty_batch)]
+    fn a_rejected_call_clears_its_pooled_blocking_mark(
+        #[case] call: unsafe fn(*const c_void) -> *mut CommandResult,
+    ) {
+        let client = lazy_sync_client();
+        let client_id = client as u64;
+        crate::pool_ffi::get_pool_adapter_map().insert(client as usize, (u64::MAX, client_id));
+        let blocking = Arc::new(AtomicU32::new(0));
+        glide_core::pool::register_blocking_flag(client_id, blocking.clone());
+
+        let dispatch = CallerDispatch::default();
+        let caller = dispatch.register();
+        let result = unsafe { call(client) };
+        drop(caller);
+
+        let error = unsafe {
+            assert!(!result.is_null() && !(*result).command_error.is_null());
+            let message = CStr::from_ptr((*(*result).command_error).command_error_message)
+                .to_string_lossy()
+                .into_owned();
+            free_command_result(result);
+            message
+        };
+        glide_core::pool::unregister_blocking_flag(client_id);
+        crate::pool_ffi::get_pool_adapter_map().remove(&(client as usize));
+        unsafe { close_client(client) };
+        assert!(error.contains(REENTRANT_CALL), "unexpected error: {error}");
+        assert_eq!(blocking.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_panic_resumes_on_the_caller_with_its_payload() {
+        let rt = runtime();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_worker(&rt, None, async {
+                std::panic::panic_any("connect panicked")
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"connect panicked"));
+    }
+}
+
+/// `client_id` is passed to the address resolver and credential provider callbacks.
+/// `pipe_client_id` routes an async client's results and pushes through the async pipe; 0 opts out.
 fn create_client_internal(
     connection_request_bytes: &[u8],
     client_type: ClientType,
@@ -2611,7 +3152,12 @@ fn create_client_internal(
     address_resolver: AddressResolverCallback,
     credential_provider: Option<NonNullCredentialProviderCallback>,
     client_id: usize,
-) -> Result<*const ClientAdapter, String> {
+    pipe_client_id: u64,
+) -> Result<*const ClientAdapter, CreateClientError> {
+    // Checked before any runtime is built: dropping one here would panic.
+    if CallerDispatch::is_pumping() {
+        return Err(REENTRANT_CALL.to_string().into());
+    }
     let request = connection_request::ConnectionRequest::parse_from_bytes(connection_request_bytes)
         .map_err(|err| err.to_string())?;
     if request.credential_provider_key.is_some() {
@@ -2619,7 +3165,8 @@ fn create_client_internal(
             "Direct C FFI clients cannot mix the credential_provider callback with the unsupported credential_provider_key protobuf field".to_string()
         } else {
             "The credential_provider_key protobuf field is not supported by direct C FFI clients; pass a credential_provider callback instead".to_string()
-        });
+        }
+        .into());
     }
     let has_external_blocking_provider = credential_provider.is_some();
     let runtime = match &client_type {
@@ -2638,22 +3185,13 @@ fn create_client_internal(
         ClientType::AsyncClient { .. } => {
             // Async clients need a background worker thread to drive the reactor
             // since the calling thread is owned by the foreign language's event loop.
-            // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads
-            // (default 1). More workers can help concurrent large-response workloads.
-            let worker_threads = std::env::var("GLIDE_TOKIO_WORKER_THREADS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
-            Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(worker_threads)
-                .thread_name("Valkey-GLIDE thread")
-                .build()
-                .map_err(|err| {
-                    let redis_error: redis::RedisError = err.into();
-                    errors::error_message(&redis_error)
-                })?
+            // GLIDE_TOKIO_WORKER_THREADS controls the number of tokio worker threads.
+            // More workers can help concurrent large-response workloads.
+            let worker_threads = glide_core::worker_pool::tokio_worker_threads();
+            worker_runtime("Valkey-GLIDE thread", Some(worker_threads)).map_err(|err| {
+                let redis_error: redis::RedisError = err.into();
+                errors::error_message(&redis_error)
+            })?
         }
     };
 
@@ -2663,21 +3201,17 @@ fn create_client_internal(
     // current_thread runtime which only polls tasks inside block_on.
     let background_runtime = match &client_type {
         ClientType::SyncClient => Some(
-            Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(1)
-                .thread_name("Valkey-GLIDE background")
-                .build()
-                .map_err(|err| {
-                    let redis_error: redis::RedisError = err.into();
-                    errors::error_message(&redis_error)
-                })?,
+            worker_runtime("Valkey-GLIDE background", Some(1)).map_err(|err| {
+                let redis_error: redis::RedisError = err.into();
+                errors::error_message(&redis_error)
+            })?,
         ),
         _ => None,
     };
 
     // Always create push channels to support dynamic pubsub
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let caller_dispatch = address_resolver.map(|_| Arc::new(CallerDispatch::default()));
 
     let client = {
         // Create the client on the background runtime so all TCP I/O and spawned
@@ -2694,15 +3228,19 @@ fn create_client_internal(
         {
             return Err(
                 "A credential_provider callback was supplied but the connection request contains no IAM configuration"
-                    .to_string(),
+                    .to_string()
+                    .into(),
             );
         }
 
         // Set the address resolver if provided
-        if let Some(resolver_callback) = address_resolver {
-            connection_request.address_resolver = Some(Arc::new(FFIAddressResolver {
-                callback: resolver_callback,
-                client_id,
+        if let (Some(resolver_callback), Some(dispatch)) = (address_resolver, &caller_dispatch) {
+            connection_request.address_resolver = Some(Arc::new(DispatchedResolver {
+                resolver: FFIAddressResolver {
+                    callback: resolver_callback,
+                    client_id,
+                },
+                dispatch: dispatch.clone(),
             }));
         }
 
@@ -2720,9 +3258,22 @@ fn create_client_internal(
                 .credentials_provider = Some(Arc::new(move || provider.call()));
         }
 
-        create_rt
-            .block_on(GlideClient::new(connection_request, Some(push_tx)))
-            .map_err(|err| err.to_string())
+        block_on_worker(
+            create_rt,
+            caller_dispatch.as_deref(),
+            GlideClient::new(connection_request, Some(push_tx)),
+        )
+        .map_err(CreateClientError::from)
+        .and_then(|client| {
+            client.map_err(|err| CreateClientError {
+                error_type: if err.is_configuration() {
+                    ConnectionErrorType::Configuration
+                } else {
+                    ConnectionErrorType::Unspecified
+                },
+                message: err.to_string(),
+            })
+        })
     };
     let client = match client {
         Ok(client) => client,
@@ -2746,11 +3297,13 @@ fn create_client_internal(
     let pubsub_callback_store = Arc::new(std::sync::RwLock::new(pubsub_callback));
     let client_adapter = Arc::new(ClientAdapter {
         runtime: ManuallyDrop::new(runtime),
-        pipe_client_id: std::sync::atomic::AtomicU64::new(client_id as u64),
+        pipe_client_id: std::sync::atomic::AtomicU64::new(pipe_client_id),
+        async_push_delivery: async_push_delivery_mode(pubsub_callback, pipe_client_id),
         has_external_blocking_provider,
         background_runtime: ManuallyDrop::new(background_runtime),
         core,
         pubsub_callback: pubsub_callback_store.clone(),
+        caller_dispatch,
     });
     let client_adapter_ptr = Arc::as_ptr(&client_adapter).addr();
 
@@ -2761,7 +3314,7 @@ fn create_client_internal(
         .as_ref()
         .unwrap_or(&client_adapter.runtime);
     let callback_store = pubsub_callback_store.clone();
-    let async_push_delivery = async_push_delivery_mode(pubsub_callback, client_id as u64);
+    let async_push_delivery = client_adapter.async_push_delivery;
     if is_sync {
         // Sync clients: direct callback (CFFI acquires GIL automatically).
         spawn_runtime.spawn(async move {
@@ -2821,23 +3374,33 @@ unsafe fn create_client_response(
     let request_bytes =
         unsafe { std::slice::from_raw_parts(connection_request_bytes, connection_request_len) };
     let client_type = unsafe { &*client_type };
-    let response = match create_client_internal(
+    connection_response(create_client_internal(
         request_bytes,
         client_type.clone(),
         pubsub_callback,
         address_resolver,
         credential_provider,
         client_id,
-    ) {
+        client_id as u64,
+    ))
+}
+
+/// Boxes a client creation result as the `ConnectionResponse` returned across the C ABI.
+fn connection_response(
+    result: Result<*const ClientAdapter, CreateClientError>,
+) -> *const ConnectionResponse {
+    let response = match result {
         Err(err) => ConnectionResponse {
             conn_ptr: std::ptr::null(),
             connection_error_message: CString::into_raw(
-                CString::new(err).expect("Couldn't convert error message to CString"),
+                CString::new(err.message).expect("Couldn't convert error message to CString"),
             ),
+            connection_error_type: err.error_type,
         },
         Ok(client) => ConnectionResponse {
             conn_ptr: client as *const c_void,
             connection_error_message: std::ptr::null(),
+            connection_error_type: ConnectionErrorType::Unspecified,
         },
     };
     Box::into_raw(Box::new(response))
@@ -2940,6 +3503,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
+///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
 ///   - `compression_config`: Compression settings with `enabled` (bool), `backend` ("ZSTD" or "LZ4"), optional `compression_level` (i32), and `min_compression_size` (u32) (object)
@@ -2952,6 +3516,13 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///
 /// * `pubsub_callback`: Optional callback function for pub/sub messages (0 for none).
 ///
+/// * `client_id`: Passed to `credential_provider`. Allocate it with [`glide_allocate_client_id`]
+///   (cast to `usize`); pass 0 when there is no provider.
+///
+/// * `credential_provider`: Optional custom AWS credential provider. Pass `NULL` to use the default
+///   AWS credential chain. A non-null provider requires `iam_credentials` in `extra_options_json`
+///   and must satisfy the [`CredentialProviderCallback`] contract.
+///
 /// # Returns
 ///
 /// A pointer to a `ConnectionResponse`. The caller must call [`free_connection_response`] when done.
@@ -2960,11 +3531,11 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///
 /// ```c
 /// // Simple URI
-/// create_client_from_uri("valkey://localhost:6379", NULL, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", NULL, &client_type, 0, 0, NULL);
 ///
 /// // URI with basic options
 /// const char* basic_opts = "{\"request_timeout\": 5000, \"client_name\": \"myapp\"}";
-/// create_client_from_uri("valkey://localhost:6379", basic_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", basic_opts, &client_type, 0, 0, NULL);
 ///
 /// // URI with advanced options
 /// const char* advanced_opts = "{"
@@ -2978,7 +3549,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///     "},"
 ///     "\"client_az\": \"us-west-2a\""
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", advanced_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", advanced_opts, &client_type, 0, 0, NULL);
 ///
 /// // TLS with custom CA certificates
 /// const char* tls_opts = "{"
@@ -2986,7 +3557,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///     "\"client_cert\": \"-----BEGIN CERTIFICATE-----\\n...\","
 ///     "\"client_key\": \"-----BEGIN PRIVATE KEY-----\\n...\""
 /// "}";
-/// create_client_from_uri("valkeys://secure.example.com:6380", tls_opts, &client_type, 0);
+/// create_client_from_uri("valkeys://secure.example.com:6380", tls_opts, &client_type, 0, 0, NULL);
 ///
 /// // Compression and periodic checks
 /// const char* compression_opts = "{"
@@ -3000,7 +3571,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"manual_interval\": {\"duration_in_sec\": 30}"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", compression_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", compression_opts, &client_type, 0, 0, NULL);
 ///
 /// // AWS IAM authentication
 /// const char* iam_opts = "{"
@@ -3011,7 +3582,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"refresh_interval_seconds\": 900"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://my-cluster.aws.com:6379", iam_opts, &client_type, 0);
+/// create_client_from_uri("valkey://my-cluster.aws.com:6379", iam_opts, &client_type, 0, 0, NULL);
 ///
 /// // Pre-subscribe to pub/sub channels
 /// const char* pubsub_opts = "{"
@@ -3021,7 +3592,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"2\": [\"shard-channel\"]"      // Sharded
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", pubsub_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", pubsub_opts, &client_type, 0, 0, NULL);
 ///
 /// // Client-side caching
 /// const char* cache_opts = "{"
@@ -3032,7 +3603,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///         "\"enable_metrics\": true"
 ///     "}"
 /// "}";
-/// create_client_from_uri("valkey://localhost:6379", cache_opts, &client_type, 0);
+/// create_client_from_uri("valkey://localhost:6379", cache_opts, &client_type, 0, 0, NULL);
 /// ```
 ///
 /// # Safety
@@ -3041,62 +3612,38 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 /// * If `extra_options_json` is non-null, it must be a valid null-terminated C string containing valid JSON.
 /// * `client_type` must be a valid pointer to a `ClientType`.
 /// * If `pubsub_callback` is non-zero, it must be a valid function pointer that lives while the client is open/active.
+/// * If `credential_provider` is non-null, the [`CredentialProviderCallback`] safety contract applies.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn create_client_from_uri(
     uri_str: *const c_char,
     extra_options_json: *const c_char,
     client_type: *const ClientType,
     pubsub_callback: PubSubCallback,
+    client_id: usize,
+    credential_provider: CredentialProviderCallback,
 ) -> *const ConnectionResponse {
     assert!(!uri_str.is_null());
     let client_type = unsafe { &*client_type };
-
-    let response = match create_client_from_uri_internal(uri_str, extra_options_json) {
-        Err(err) => ConnectionResponse {
-            conn_ptr: std::ptr::null(),
-            connection_error_message: CString::into_raw(
-                CString::new(err).expect("Couldn't convert error message to CString"),
-            ),
-        },
-        Ok(connection_request) => {
-            // Convert ConnectionRequest to protobuf bytes to reuse existing logic
-            let request_bytes = connection_request
+    let result = create_client_from_uri_internal(uri_str, extra_options_json)
+        .and_then(|request| {
+            // Serialize to protobuf bytes to reuse the protobuf client creation path.
+            request
                 .write_to_bytes()
-                .map_err(|err| format!("Failed to serialize connection request: {}", err));
-
-            match request_bytes {
-                Err(err) => ConnectionResponse {
-                    conn_ptr: std::ptr::null(),
-                    connection_error_message: CString::into_raw(
-                        CString::new(err).expect("Couldn't convert error message to CString"),
-                    ),
-                },
-                Ok(bytes) => {
-                    match create_client_internal(
-                        &bytes,
-                        client_type.clone(),
-                        pubsub_callback,
-                        None,
-                        None,
-                        0,
-                    ) {
-                        Err(err) => ConnectionResponse {
-                            conn_ptr: std::ptr::null(),
-                            connection_error_message: CString::into_raw(
-                                CString::new(err)
-                                    .expect("Couldn't convert error message to CString"),
-                            ),
-                        },
-                        Ok(client) => ConnectionResponse {
-                            conn_ptr: client as *const c_void,
-                            connection_error_message: std::ptr::null(),
-                        },
-                    }
-                }
-            }
-        }
-    };
-    Box::into_raw(Box::new(response))
+                .map_err(|err| format!("Failed to serialize connection request: {err}"))
+        })
+        .map_err(CreateClientError::from)
+        .and_then(|bytes| {
+            create_client_internal(
+                &bytes,
+                client_type.clone(),
+                pubsub_callback,
+                None,
+                credential_provider,
+                client_id,
+                0, // URI clients never use the async pipe.
+            )
+        });
+    connection_response(result)
 }
 
 /// Normalizes Valkey URI schemes to their Redis equivalents understood by `parse_redis_url`.
@@ -3287,6 +3834,97 @@ fn create_client_from_uri_internal(
 }
 
 #[cfg(test)]
+mod tests_pipe_client_id {
+    //! Only the protobuf entry points set a nonzero pipe ID.
+    use super::*;
+    use std::ffi::CString;
+
+    const CLIENT_ID: usize = 0x1234;
+
+    unsafe extern "C-unwind" fn ignore_success(_: usize, _: *const CommandResponse) {}
+
+    unsafe extern "C-unwind" fn ignore_failure(_: usize, _: *const c_char, _: RequestErrorType) {}
+
+    fn async_client() -> ClientType {
+        ClientType::AsyncClient {
+            success_callback: ignore_success,
+            failure_callback: ignore_failure,
+            allow_stack_response: false,
+        }
+    }
+
+    /// Returns the pipe ID and push delivery mode of the created client, then closes it.
+    unsafe fn pipe_routing(response: *const ConnectionResponse) -> (u64, AsyncPushDeliveryMode) {
+        unsafe {
+            let adapter = (*response).conn_ptr as *const ClientAdapter;
+            assert!(
+                !adapter.is_null(),
+                "{:?}",
+                CStr::from_ptr((*response).connection_error_message)
+            );
+            let routing = (
+                (*adapter).pipe_client_id.load(Ordering::Relaxed),
+                (*adapter).async_push_delivery,
+            );
+            close_client((*response).conn_ptr);
+            free_connection_response(response as *mut ConnectionResponse);
+            routing
+        }
+    }
+
+    #[test]
+    fn uri_client_never_uses_the_async_pipe() {
+        let uri = CString::new("valkey://127.0.0.1:1").unwrap();
+        let options = CString::new(r#"{"lazy_connect": true}"#).unwrap();
+        let client_type = async_client();
+        let response = unsafe {
+            create_client_from_uri(
+                uri.as_ptr(),
+                options.as_ptr(),
+                &client_type,
+                None,
+                CLIENT_ID,
+                None,
+            )
+        };
+        assert_eq!(
+            unsafe { pipe_routing(response) },
+            (0, AsyncPushDeliveryMode::Disabled)
+        );
+    }
+
+    #[test]
+    fn protobuf_client_uses_its_client_id_as_pipe_id() {
+        let mut request = connection_request::ConnectionRequest::new();
+        request.lazy_connect = true;
+        let mut address = connection_request::NodeAddress::new();
+        address.host = "127.0.0.1".into();
+        address.port = 1;
+        request.addresses.push(address);
+        let request = request.write_to_bytes().unwrap();
+        let client_type = async_client();
+        let response = unsafe {
+            create_client_with_credential_provider(
+                request.as_ptr(),
+                request.len(),
+                &client_type,
+                None,
+                None,
+                CLIENT_ID,
+                None,
+            )
+        };
+        assert_eq!(
+            unsafe { pipe_routing(response) },
+            (
+                CLIENT_ID as u64,
+                AsyncPushDeliveryMode::Pipe(CLIENT_ID as u64)
+            )
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests_create_client_from_uri_internal {
     //! Direct unit tests for `create_client_from_uri_internal`. The wider
     //! integration suite in `ffi/tests/test_create_client_from_uri.rs` only
@@ -3449,6 +4087,27 @@ mod tests_create_client_from_uri_internal {
         format!(
             r#"{{"iam_credentials": {{"cluster_name": "my-cluster", "region": "us-east-1", "service_type": "ELASTICACHE", "refresh_interval_seconds": {refresh_interval_seconds}}}}}"#
         )
+    }
+
+    #[test]
+    fn search_coordinator_option_defaults_off_and_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        assert!(!request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": true}"#).unwrap();
+        assert!(request.search_coordinator);
+        apply_json_options(&mut request, r#"{"search_coordinator": false}"#).unwrap();
+        assert!(!request.search_coordinator);
+    }
+
+    #[test]
+    fn search_coordinator_option_rejects_non_boolean() {
+        let mut request = connection_request::ConnectionRequest::new();
+        let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
+            .expect_err("expected type error");
+        assert!(
+            err.contains("search_coordinator must be a boolean"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3684,6 +4343,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "lib_name"
             | "tcp_nodelay"
             | "lazy_connect"
+            | "search_coordinator"
             | "read_only"
             | "node_discovery_mode"
             | "pubsub_reconciliation_interval_ms"
@@ -3942,6 +4602,14 @@ fn apply_json_options(
             .as_bool()
             .ok_or_else(|| "lazy_connect must be a boolean".to_string())?;
         request.lazy_connect = enabled;
+    }
+
+    // Handle search_coordinator
+    if let Some(coordinator) = obj.get("search_coordinator") {
+        let enabled = coordinator
+            .as_bool()
+            .ok_or_else(|| "search_coordinator must be a boolean".to_string())?;
+        request.search_coordinator = enabled;
     }
 
     // Handle read_only
@@ -4498,9 +5166,11 @@ impl ResponseArena {
     /// Accepts anything convertible to `Bytes`; `Vec<u8>` converts zero-copy.
     ///
     /// The returned pointer aliases the (possibly shared) `Bytes` buffer —
-    /// for zero-copy `BulkString`s that is the decoded network frame, shared
-    /// by every other slice of the same response and recycled through
-    /// `buf_pool` after release. It is therefore read-only and valid only
+    /// for zero-copy `BulkString`s that is the buffer the decoder took the
+    /// frame from: for most frames up to 4 KiB, the connection's read buffer
+    /// itself, shared with other responses decoded from it; otherwise a copy
+    /// of the frame (recycled through `buf_pool` after release above 4 KiB),
+    /// shared by every slice of that frame. It is therefore read-only and valid only
     /// until the arena releases its strings (`return_to_pool`); see the
     /// `CommandResponse::string_value` contract.
     fn store_string(&mut self, data: impl Into<bytes::Bytes>) -> (*mut c_char, i64) {
@@ -4645,8 +5315,19 @@ impl ResponseArena {
                 self.nodes[idx].sets_value = child_start as *mut CommandResponse;
             }
             Value::ServerError(server_error) => {
-                let msg = error_message(&server_error.into()).into_bytes();
+                let error = server_error.into();
+                let msg = error_message(&error).into_bytes();
                 let (ptr, len) = self.store_string(msg);
+                // Only a node that did not answer in time or that the client has
+                // no connection to is marked, so a nested error without partial
+                // results keeps `int_value` 0.
+                let error_type = errors::error_type(&error);
+                if matches!(
+                    error_type,
+                    RequestErrorType::Timeout | RequestErrorType::Disconnect
+                ) {
+                    self.nodes[idx].int_value = error_type as i64;
+                }
                 self.nodes[idx].response_type = ResponseType::Error;
                 self.nodes[idx].string_value = ptr;
                 self.nodes[idx].string_value_len = len;
@@ -4757,6 +5438,50 @@ mod tests_response_arena {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn error_nodes_carry_their_request_error_type() {
+        let value = Value::Array(vec![
+            redis::parse_redis_value(b"-EXECABORT aborted\r\n").unwrap(),
+            redis::parse_redis_value(b"-ERR boom\r\n").unwrap(),
+            // A server reply coded `Timeout` is not a client timeout.
+            redis::parse_redis_value(b"-Timeout limit was reached\r\n").unwrap(),
+            // A node that did not answer in a partial-results reply.
+            Value::ServerError(redis::ServerError::ExtensionError {
+                code: redis::TIMEOUT_ERROR_CODE.into(),
+                detail: Some("timed out".into()),
+            }),
+            // A node the client has no connection to.
+            Value::ServerError(redis::ServerError::from_error_keeping_kind(
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
+            )),
+        ]);
+
+        let (root, arena_ptr) =
+            valkey_value_to_arena_response(value, &[]).expect("arena build failed");
+        unsafe {
+            let root = &*root;
+            // Only a client timeout or connection error is marked; other
+            // nested errors keep 0.
+            let expected = [
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Unspecified,
+                RequestErrorType::Timeout,
+                RequestErrorType::Disconnect,
+            ];
+            for (i, error_type) in expected.into_iter().enumerate() {
+                let node = &*root.array_value.add(i);
+                assert!(matches!(node.response_type, ResponseType::Error));
+                // MIRI links a stub `glide_core::errors::error_type` that always
+                // returns `Unspecified`; the classification is only real here.
+                if !cfg!(miri) {
+                    assert_eq!(node.int_value, error_type as i64, "node {i}");
+                }
+            }
+            free_response_arena(arena_ptr);
+        }
+    }
 
     /// Owner for `Bytes::from_owner` that records when the allocation is
     /// released, so tests can observe whether a `Bytes` slice is still
@@ -4950,6 +5675,54 @@ pub unsafe extern "C-unwind" fn command(
     }
 }
 
+/// Same as [`command`], but a command sent to all nodes or all primaries whose
+/// reply is a map keyed by node address (such as `INFO`) returns an entry for
+/// every target node instead of failing on the first node error. A failed
+/// node's entry is an `Error` response whose `int_value` is `Timeout` if the
+/// node did not answer in time, `Disconnect` if the client lost its connection
+/// to the node or could not connect to it, and `Unspecified` otherwise. A node
+/// has not answered in time when it has not answered by the request timeout
+/// minus a margin of a tenth of it, kept between 2 ms and 100 ms (a quarter of
+/// it under 8 ms), and the call itself fails with a timeout if it has not
+/// finished by the request timeout plus the same margin. Node failures fail the
+/// call only when the client has no connection to any target node; otherwise
+/// every target node gets an entry, even when all of them fail. Other routes
+/// behave as with [`command`].
+///
+/// # Safety
+///
+/// Same contract as [`command`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn command_with_partial_results(
+    client_adapter_ptr: *const c_void,
+    request_id: usize,
+    command_type: RequestType,
+    arg_count: c_ulong,
+    args: *const usize,
+    args_len: *const c_ulong,
+    route_bytes: *const u8,
+    route_bytes_len: usize,
+    span_ptr: u64,
+) -> *mut CommandResult {
+    unsafe {
+        execute_command(
+            client_adapter_ptr,
+            request_id,
+            command_type,
+            arg_count,
+            args,
+            args_len,
+            RouteInput::ProtobufBytes {
+                route_bytes,
+                route_bytes_len,
+            },
+            None,
+            span_ptr,
+            true,
+        )
+    }
+}
+
 /// Where routing info came from across the FFI boundary: legacy protobuf
 /// bytes ([`command_with_buffer`]) or a [`RouteInfo`] C-struct
 /// ([`command_with_route_info`]).
@@ -4976,7 +5749,8 @@ impl RouteInput {
                 route_bytes,
                 route_bytes_len,
             } => unsafe { Self::resolve_protobuf_bytes(route_bytes, route_bytes_len, cmd) },
-            RouteInput::RouteInfo(route_info) => unsafe { Ok(create_route(route_info, Some(cmd))) },
+            RouteInput::RouteInfo(route_info) => unsafe { create_route(route_info, Some(cmd)) }
+                .map_err(|err| RedisError::from((ErrorKind::ClientError, "Invalid route", err))),
         }
     }
 
@@ -5120,6 +5894,7 @@ unsafe fn execute_command(
     route_input: RouteInput,
     response_buffer: Option<ResponseBuffer>,
     span_ptr: u64,
+    allow_partial_results: bool,
 ) -> *mut CommandResult {
     let client_adapter = unsafe {
         // we increment the strong count to ensure that the client is not dropped just because we turned it into an Arc.
@@ -5199,6 +5974,7 @@ unsafe fn execute_command(
     if span_ptr != 0 {
         cmd.set_span(unsafe { get_unsafe_span_from_ptr(Some(span_ptr)) });
     }
+    cmd.set_allow_partial_results(allow_partial_results);
 
     if let Some(ref span) = cmd.span() {
         set_db_attributes(span, &cmd, &client_adapter.core.client);
@@ -5211,7 +5987,7 @@ unsafe fn execute_command(
         }
     };
 
-    // Inflight tracking is handled by send_command() via InflightRequestTracker on Cmd.
+    // Inflight tracking is handled by send_command(), which reserves its own slot.
     let mut client = client_adapter.core.client.clone();
 
     // Abandon monitor integration: for pool-borrowed clients refresh the inactivity
@@ -5235,17 +6011,18 @@ unsafe fn execute_command(
         });
     #[cfg(not(feature = "pool-support"))]
     let blocking_flag: Option<(u64, u64, std::sync::Arc<std::sync::atomic::AtomicU32>)> = None;
+    // Armed now and moved into the future, so the counter is decremented on every exit path,
+    // including a future dropped before its first poll (a call the client rejects).
+    #[cfg(feature = "pool-support")]
+    let unmark_guard = blocking_flag
+        .as_ref()
+        .map(|(_, _, arc)| UnmarkOnDrop(Some(arc.clone())));
 
     client_adapter.execute_request_with_buffer(
         request_id,
         async move {
-            // Guard arms immediately on task entry — flag was already set true before request.
-            // This ensures the flag is cleared on every exit path including task abort.
-            // UnmarkOnDrop(None) is a no-op for the non-blocking case.
             #[cfg(feature = "pool-support")]
-            let _unmark_guard = blocking_flag
-                .as_ref()
-                .map(|(_, _, arc)| UnmarkOnDrop(Some(arc.clone())));
+            let _unmark_guard = unmark_guard;
             // No pool support — blocking flag guard not needed (blocking_flag is always None).
             let result = client.send_command(&mut cmd, routing_info).await;
             // Refresh activity BEFORE the UnmarkOnDrop guard fires so the abandon
@@ -5326,6 +6103,7 @@ unsafe fn execute_command_with_buffer(
             },
             response_buffer,
             span_ptr,
+            false,
         )
     }
 }
@@ -5538,6 +6316,8 @@ fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<RoutingInfo
         ))),
         Value::SlotIdRoute(slot_id_route) => Ok(Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
+                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
+                // slots.
                 slot_id_route.slot_id as u16,
                 get_slot_addr(&slot_id_route.slot_type)?,
             )),
@@ -6060,13 +6840,15 @@ pub unsafe extern "C-unwind" fn invoke_script(
     if let Some(ref arc) = script_blocking_arc {
         arc.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
+    // RAII guard: ensures is_blocking counter is decremented on every exit path: routing
+    // errors (get_route ?), normal completion, cancellation, or a future dropped before its
+    // first poll. Armed with the increment and moved into the future.
+    #[cfg(feature = "pool-support")]
+    let unmark_guard = UnmarkOnDrop(script_blocking_arc.clone());
 
     client_adapter.execute_request(request_id, async move {
-        // RAII guard: ensures is_blocking counter is decremented on every exit path —
-        // routing errors (get_route ?), normal completion, or cancellation.
-        // Guard arms immediately on task entry — counter was already incremented before spawn.
         #[cfg(feature = "pool-support")]
-        let _unmark_guard = UnmarkOnDrop(script_blocking_arc.clone());
+        let _unmark_guard = unmark_guard;
 
         let routing_info = get_route(route, None)?;
         let result = client
@@ -6123,6 +6905,9 @@ impl From<&SlotType> for SlotAddr {
 /// * `route_type`, `slot_id` and `slot_type`, if route is a Slot ID route;
 /// * `route_type`, `slot_key` and `slot_type`, if route is a Slot key route;
 /// * `route_type`, `hostname` and `port`, if route is a Address route;
+///
+/// A `slot_key` or `hostname` that is not valid UTF-8 fails the command or batch that uses the
+/// route with an error.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RouteInfo {
@@ -6143,6 +6928,23 @@ pub struct CmdInfo {
     pub args: *const *const u8,
     pub arg_count: usize,
     pub args_len: *const usize,
+    /// Optional route for this command alone; `null` for none. Borrowed: it must stay valid until
+    /// [`batch`] returns.
+    ///
+    /// * A non-atomic batch on a cluster client sends the command to the route's node. A
+    ///   `Random` route may reuse a node another command in the batch already goes to.
+    /// * A non-atomic batch on a standalone client ignores it, as it ignores a batch-level route.
+    /// * The batch fails if the route is multi-node, if the batch is atomic, if the batch also has
+    ///   a batch-level route, or if the route's `slot_key` or `hostname` is not valid UTF-8 (use a
+    ///   `SlotId` route for a binary key).
+    /// * The whole batch also fails, whatever `raise_on_error` is, if the route selects no
+    ///   connection, for example an address that isn't in the topology.
+    /// * A `MOVED` or `ASK` reply to the command is followed like any other redirect, so the
+    ///   command can end up on another node than the route selected.
+    ///
+    /// A caller that builds `CmdInfo` field by field must set this field: a caller written for the
+    /// layout without it still compiles, and leaves it uninitialised.
+    pub route_info: *const RouteInfo,
 }
 
 #[repr(C)]
@@ -6234,7 +7036,19 @@ pub unsafe extern "C" fn batch(
         set_db_batch_attributes(span, pipeline.commands(), &client_adapter.core.client);
     }
 
-    let (routing, timeout, pipeline_retry_strategy) = unsafe { get_pipeline_options(options_ptr) };
+    let (routing, timeout, pipeline_retry_strategy) =
+        match unsafe { get_pipeline_options(options_ptr) } {
+            Ok(options) => options,
+            Err(err) => {
+                return unsafe {
+                    client_adapter.handle_custom_error(
+                        err,
+                        RequestErrorType::Unspecified,
+                        callback_index,
+                    )
+                };
+            }
+        };
 
     // Increment the blocking counter BEFORE spawning — on the synchronous caller's thread — so the
     // abandon monitor cannot observe a window where the task is in-flight but the counter
@@ -6245,13 +7059,15 @@ pub unsafe extern "C" fn batch(
     if let Some(ref arc) = batch_blocking_arc {
         arc.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
+    // RAII guard: ensures is_blocking counter is decremented on every exit path: normal
+    // completion, decompression error, cancellation, or a future dropped before its first
+    // poll. Armed with the increment and moved into the future.
+    #[cfg(feature = "pool-support")]
+    let unmark_guard = UnmarkOnDrop(batch_blocking_arc.clone());
 
     client_adapter.execute_request(callback_index, async move {
-        // RAII guard: ensures is_blocking counter is decremented on every exit path —
-        // normal completion, decompression error, or cancellation.
-        // Guard arms immediately on task entry — counter was already incremented before spawn.
         #[cfg(feature = "pool-support")]
-        let _unmark_guard = UnmarkOnDrop(batch_blocking_arc.clone());
+        let _unmark_guard = unmark_guard;
 
         let result = if pipeline.is_atomic() {
             client
@@ -6281,38 +7097,35 @@ pub unsafe extern "C" fn batch(
         let _ = batch_pool_ids;
         let _ = batch_blocking_arc;
 
-        // Process batch response for decompression if compression is enabled
-        match result {
-            Ok(value) => glide_core::compression::try_decompress_batch_response(
-                value,
-                compression_manager_for_decompression.as_deref(),
-            )
-            .map_err(|e| {
-                redis::RedisError::from((
-                    redis::ErrorKind::IoError,
-                    "Decompression error",
-                    e.to_string(),
-                ))
-            }),
-            Err(e) => Err(e),
-        }
+        let decompressed = glide_core::compression::try_decompress_batch_response(
+            result?,
+            compression_manager_for_decompression.as_deref(),
+            raise_on_error,
+        )?;
+        Ok(decompressed)
     })
 }
 
-/// Convert raw C string to a rust string.
+/// Convert a route's raw C string to a rust string; `field` names it in the error.
 ///
 /// # Safety
 ///
 /// * `ptr` must be able to be safely casted to a valid [`CStr`] via [`CStr::from_ptr`]. See the safety documentation of [`std::ffi::CStr::from_ptr`].
-unsafe fn ptr_to_str(ptr: *const c_char) -> String {
+unsafe fn ptr_to_str(ptr: *const c_char, field: &str) -> Result<String, String> {
     if !ptr.is_null() {
-        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().into()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map(Into::into)
+            .map_err(|_| format!("the route's {field} is not valid UTF-8"))
     } else {
-        "".into()
+        Ok("".into())
     }
 }
 
 /// Convert route configuration to a corresponding object.
+///
+/// Returns an error if the route's `slot_key` (for a `SlotKey` route) or `hostname` (for a
+/// `ByAddress` route) is not valid UTF-8.
 ///
 /// # Safety
 /// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`RouteInfo`] struct.
@@ -6321,38 +7134,44 @@ unsafe fn ptr_to_str(ptr: *const c_char) -> String {
 pub(crate) unsafe fn create_route(
     route_ptr: *const RouteInfo,
     cmd: Option<&Cmd>,
-) -> Option<RoutingInfo> {
+) -> Result<Option<RoutingInfo>, String> {
     if route_ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     let route = unsafe { *route_ptr };
-    match route.route_type {
-        RouteType::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
-        RouteType::AllNodes => Some(RoutingInfo::MultiNode((
+    Ok(Some(match route.route_type {
+        RouteType::Random => RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        RouteType::AllNodes => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllNodes,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::AllPrimaries => Some(RoutingInfo::MultiNode((
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
+        )),
+        RouteType::AllPrimaries => RoutingInfo::MultiNode((
             MultipleNodeRoutingInfo::AllMasters,
-            cmd.and_then(|c| ResponsePolicy::for_command(&c.command().unwrap())),
-        ))),
-        RouteType::SlotId => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
+            cmd.and_then(|c| c.command())
+                .and_then(|name| ResponsePolicy::for_command(&name)),
+        )),
+        RouteType::SlotId => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
+                // slots.
                 route.slot_id as u16,
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::SlotKey => Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(unsafe { ptr_to_str(route.slot_key) }.as_bytes()),
+            )))
+        }
+        RouteType::SlotKey => {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(
+                    unsafe { ptr_to_str(route.slot_key, "slot_key") }?.as_bytes(),
+                ),
                 (&route.slot_type).into(),
-            )),
-        )),
-        RouteType::ByAddress => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-            host: unsafe { ptr_to_str(route.hostname) },
+            )))
+        }
+        RouteType::ByAddress => RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: unsafe { ptr_to_str(route.hostname, "hostname") }?,
             port: route.port as u16,
-        })),
-    }
+        }),
+    }))
 }
 
 /// Applies compression to command arguments if compression is enabled.
@@ -6440,6 +7259,8 @@ pub(crate) unsafe fn create_cmd(
 ///   They must be able to be safely casted to a valid to a slice of the corresponding type via [`from_raw_parts`]. See the safety documentation of [`from_raw_parts`].
 /// * Every pointer stored in `cmds` must not be `null` and must point to a valid [`CmdInfo`] structure.
 /// * All data in referred [`CmdInfo`] structure(s) should be valid. See the safety documentation of [`create_cmd`].
+/// * `route_info` in each [`CmdInfo`] could be `null`, but if it is not `null`, it must be a valid pointer to a
+///   [`RouteInfo`] struct. See the safety documentation of [`create_route`].
 pub(crate) unsafe fn create_pipeline(
     ptr: *const BatchInfo,
     compression_manager: Option<&std::sync::Arc<glide_core::compression::CompressionManager>>,
@@ -6448,9 +7269,22 @@ pub(crate) unsafe fn create_pipeline(
     let cmd_pointers = unsafe { from_raw_parts(info.cmds, info.cmd_count) };
     let mut pipeline = Pipeline::with_capacity(info.cmd_count);
     for (i, cmd_ptr) in cmd_pointers.iter().enumerate() {
-        match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
-            Ok(cmd) => pipeline.add_command(cmd),
+        let cmd = match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
+            Ok(cmd) => cmd,
             Err(err) => return Err(format!("Coudln't create {i:?}'th command: {err:?}")),
+        };
+        let route_info = unsafe { (**cmd_ptr).route_info };
+        // No command: it only serves a multi-node route's response policy, and those are rejected
+        let route = unsafe { create_route(route_info, None) }
+            .map_err(|err| format!("Invalid route for the {i:?}'th command: {err}"))?;
+        match route {
+            None => pipeline.add_command(cmd),
+            Some(RoutingInfo::SingleNode(route)) => pipeline.add_command_with_route(cmd, route),
+            Some(RoutingInfo::MultiNode(_)) => {
+                return Err(format!(
+                    "Invalid route for the {i:?}'th command: per-command routes must be single-node routes"
+                ));
+            }
         };
     }
     if info.is_atomic {
@@ -6460,7 +7294,174 @@ pub(crate) unsafe fn create_pipeline(
     Ok(pipeline)
 }
 
+#[cfg(all(test, not(miri)))]
+mod tests_create_pipeline_routes {
+    use super::*;
+    use redis::cluster_routing::{Route, SlotAddr};
+
+    /// Builds a `CLUSTER MYID` command with `route` and converts a one-command batch.
+    fn pipeline_with_route(route: Option<&RouteInfo>) -> Result<Pipeline, String> {
+        let args: [&[u8]; 2] = [b"CLUSTER", b"MYID"];
+        let arg_ptrs: Vec<*const u8> = args.iter().map(|a| a.as_ptr()).collect();
+        let arg_lens: Vec<usize> = args.iter().map(|a| a.len()).collect();
+        let cmd = CmdInfo {
+            request_type: RequestType::CustomCommand,
+            args: arg_ptrs.as_ptr(),
+            arg_count: args.len(),
+            args_len: arg_lens.as_ptr(),
+            route_info: route.map_or(std::ptr::null(), |r| r as *const RouteInfo),
+        };
+        let cmds = [&cmd as *const CmdInfo];
+        let batch = BatchInfo {
+            cmd_count: cmds.len(),
+            cmds: cmds.as_ptr(),
+            is_atomic: false,
+        };
+        unsafe { create_pipeline(&batch, None) }
+    }
+
+    fn route_info(route_type: RouteType) -> RouteInfo {
+        RouteInfo {
+            route_type,
+            slot_id: 0,
+            slot_key: std::ptr::null(),
+            slot_type: SlotType::Primary,
+            hostname: std::ptr::null(),
+            port: 0,
+        }
+    }
+
+    #[test]
+    fn null_route_adds_an_unrouted_command() {
+        let pipeline = pipeline_with_route(None).expect("pipeline");
+        assert!(!pipeline.has_command_routes());
+    }
+
+    #[test]
+    fn slot_key_route_is_kept_for_its_command() {
+        let key = CString::new("a").unwrap();
+        let route = RouteInfo {
+            slot_key: key.as_ptr(),
+            ..route_info(RouteType::SlotKey)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(b"a"),
+                SlotAddr::Master
+            )))
+        );
+    }
+
+    #[test]
+    fn slot_id_random_and_address_routes_are_kept() {
+        let route = RouteInfo {
+            slot_id: 42,
+            slot_type: SlotType::Replica,
+            ..route_info(RouteType::SlotId)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
+                42,
+                SlotAddr::ReplicaRequired
+            )))
+        );
+
+        let pipeline = pipeline_with_route(Some(&route_info(RouteType::Random))).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::Random)
+        );
+
+        let host = CString::new("localhost").unwrap();
+        let route = RouteInfo {
+            hostname: host.as_ptr(),
+            port: 6379,
+            ..route_info(RouteType::ByAddress)
+        };
+        let pipeline = pipeline_with_route(Some(&route)).expect("pipeline");
+        assert_eq!(
+            pipeline.command_route(0),
+            Some(&SingleNodeRoutingInfo::ByAddress {
+                host: "localhost".to_string(),
+                port: 6379
+            })
+        );
+    }
+
+    #[test]
+    fn non_utf8_route_strings_are_rejected_without_panicking() {
+        let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+        for route in [
+            RouteInfo {
+                slot_key: bad.as_ptr(),
+                ..route_info(RouteType::SlotKey)
+            },
+            RouteInfo {
+                hostname: bad.as_ptr(),
+                port: 6379,
+                ..route_info(RouteType::ByAddress)
+            },
+        ] {
+            let err = pipeline_with_route(Some(&route)).expect_err("non-UTF-8 route string");
+            assert!(err.contains("is not valid UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_utf8_batch_and_command_routes_are_rejected_without_panicking() {
+        let bad = CString::new(vec![0xff, 0xfe]).unwrap();
+        for route in [
+            RouteInfo {
+                slot_key: bad.as_ptr(),
+                ..route_info(RouteType::SlotKey)
+            },
+            RouteInfo {
+                hostname: bad.as_ptr(),
+                port: 6379,
+                ..route_info(RouteType::ByAddress)
+            },
+        ] {
+            let options = BatchOptionsInfo {
+                retry_server_error: false,
+                retry_connection_error: false,
+                has_timeout: false,
+                timeout: 0,
+                route_info: &route,
+            };
+            let Err(err) = (unsafe { get_pipeline_options(&options) }) else {
+                panic!("non-UTF-8 batch route string was accepted");
+            };
+            assert!(err.contains("is not valid UTF-8"), "{err}");
+
+            let mut cmd = redis::cmd("CLUSTER");
+            cmd.arg("MYID");
+            let err = unsafe { RouteInput::RouteInfo(&route).resolve(&cmd) }
+                .expect_err("non-UTF-8 command route string");
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(err.to_string().contains("is not valid UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn multi_node_routes_are_rejected() {
+        for route_type in [RouteType::AllNodes, RouteType::AllPrimaries] {
+            let err = pipeline_with_route(Some(&route_info(route_type)))
+                .expect_err("multi-node per-command route");
+            assert!(
+                err.contains("per-command routes must be single-node routes"),
+                "{err}"
+            );
+        }
+    }
+}
+
 /// Convert [`BatchOptionsInfo`] to a tuple of corresponding values.
+///
+/// Returns an error if the route is invalid. See [`create_route`].
 ///
 /// # Safety
 /// * `ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`BatchOptionsInfo`] struct.
@@ -6468,9 +7469,9 @@ pub(crate) unsafe fn create_pipeline(
 ///   See description of [`RouteInfo`] and the safety documentation of [`create_route`].
 pub(crate) unsafe fn get_pipeline_options(
     ptr: *const BatchOptionsInfo,
-) -> (Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy) {
+) -> Result<(Option<RoutingInfo>, Option<u32>, PipelineRetryStrategy), String> {
     if ptr.is_null() {
-        return (None, None, PipelineRetryStrategy::new(false, false));
+        return Ok((None, None, PipelineRetryStrategy::new(false, false)));
     }
     let info = unsafe { *ptr };
     let timeout = if info.has_timeout {
@@ -6478,13 +7479,14 @@ pub(crate) unsafe fn get_pipeline_options(
     } else {
         None
     };
-    let route = unsafe { create_route(info.route_info, None) };
+    let route = unsafe { create_route(info.route_info, None) }
+        .map_err(|err| format!("Invalid batch route: {err}"))?;
 
-    (
+    Ok((
         route,
         timeout,
         PipelineRetryStrategy::new(info.retry_server_error, info.retry_connection_error),
-    )
+    ))
 }
 
 /// Helper function to extract and validate command name from RequestType.
@@ -7528,18 +8530,19 @@ pub extern "C" fn get_statistics() -> Statistics {
     }
 }
 
-/// Returns the minimum size in bytes for compression.
+/// Returns the smallest value accepted for the compression `min_compression_size` setting.
 ///
-/// This constant represents the minimum size a value must be to be eligible for compression.
-/// It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is always larger
-/// than just the compression header itself.
+/// This constant is the lower bound for the configurable minimum compression size; the default
+/// threshold is 64 bytes. It is calculated as `HEADER_SIZE + 1` to ensure that compressed data is
+/// always larger than just the compression header itself.
 ///
 /// This function allows language bindings to validate compression configuration without
 /// hardcoding the constant, ensuring consistency with the Rust core implementation.
 ///
 /// # Returns
 ///
-/// The minimum compression size in bytes (currently 6 bytes: 5-byte header + 1 byte data).
+/// The smallest accepted `min_compression_size` in bytes (currently 6 bytes: 5-byte header + 1 byte
+/// data).
 #[unsafe(no_mangle)]
 pub extern "C" fn get_min_compressed_size() -> c_ulong {
     glide_core::compression::MIN_COMPRESSED_SIZE as c_ulong
@@ -7674,6 +8677,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
                 return Box::into_raw(Box::new(ConnectionResponse {
                     conn_ptr: std::ptr::null(),
                     connection_error_message: err_msg.into_raw(),
+                    connection_error_type: ConnectionErrorType::Unspecified,
                 }));
             }
         };
@@ -7690,6 +8694,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         return Box::into_raw(Box::new(ConnectionResponse {
             conn_ptr: std::ptr::null(),
             connection_error_message: err_msg.into_raw(),
+            connection_error_type: ConnectionErrorType::Unspecified,
         }));
     }
     // Extract address, tls, and auth from the protobuf ConnectionRequest BEFORE .into(),
@@ -7699,6 +8704,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         return Box::into_raw(Box::new(ConnectionResponse {
             conn_ptr: std::ptr::null(),
             connection_error_message: err_msg.into_raw(),
+            connection_error_type: ConnectionErrorType::Unspecified,
         }));
     };
     let address = NodeAddress {
@@ -7756,7 +8762,20 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         cache: None,
     };
 
-    let runtime = match Builder::new_multi_thread().enable_all().build() {
+    // Only the request validation is a configuration error. `MonitorClient::new` can also fail
+    // with `InvalidClientConfig` while setting up the connection (for example TLS), and those
+    // failures keep the unspecified type they had before 2.6.
+    if let Err(e) = MonitorClient::validate(&address, &redis_conn_info, tls_mode) {
+        let err_msg =
+            CString::new(format!("Failed to create monitor client: {e}")).unwrap_or_default();
+        return Box::into_raw(Box::new(ConnectionResponse {
+            conn_ptr: std::ptr::null(),
+            connection_error_message: err_msg.into_raw(),
+            connection_error_type: ConnectionErrorType::Configuration,
+        }));
+    }
+
+    let runtime = match worker_runtime("Valkey-GLIDE monitor", None) {
         Ok(r) => r,
         Err(e) => {
             let err_msg =
@@ -7764,6 +8783,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
             return Box::into_raw(Box::new(ConnectionResponse {
                 conn_ptr: std::ptr::null(),
                 connection_error_message: err_msg.into_raw(),
+                connection_error_type: ConnectionErrorType::Unspecified,
             }));
         }
     };
@@ -7799,8 +8819,10 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         }
     });
 
-    let monitor_client = match runtime
-        .block_on(async { MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await })
+    let monitor_client = match block_on_worker(&runtime, None, async move {
+        MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await
+    })
+    .and_then(|client| client.map_err(|err| err.to_string()))
     {
         Ok(c) => c,
         Err(e) => {
@@ -7809,6 +8831,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
             return Box::into_raw(Box::new(ConnectionResponse {
                 conn_ptr: std::ptr::null(),
                 connection_error_message: err_msg.into_raw(),
+                connection_error_type: ConnectionErrorType::Unspecified,
             }));
         }
     };
@@ -7830,6 +8853,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
     Box::into_raw(Box::new(ConnectionResponse {
         conn_ptr,
         connection_error_message: std::ptr::null(),
+        connection_error_type: ConnectionErrorType::Unspecified,
     }))
 }
 
@@ -7901,6 +8925,7 @@ pub unsafe extern "C-unwind" fn command_with_route_info(
             RouteInput::RouteInfo(route_info),
             buf_option,
             span_ptr,
+            false,
         )
     }
 }

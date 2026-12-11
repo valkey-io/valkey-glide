@@ -32,7 +32,7 @@
     "license": "Apache-2.0",
     "dependencies": {
         "long": "5",
-        "protobufjs": "^7.6.3"
+        "protobufjs": "^7.6.6"
     },
     "keywords": [
         "valkey",
@@ -57,7 +57,7 @@
     ],
     "scripts": {
         "clean:build": "shx rm -rf build-ts dist/*/target rust-client/target rust-client/valkey-glide.*.node src/valkey-glide.*.node build/*.tsbuildinfo",
-        "clean": "shx rm -rf build-ts dist/*/target node_modules rust-client/node_modules */node_modules rust-client/target glide-logs rust-client/valkey-glide.*.node src/valkey-glide.*.node rust-client/index.* src/ProtobufMessage.* *.tsbuildinfo test-report*.html yarn.lock package-lock.json rust-client/package-lock.json rust-client/Cargo.lock",
+        "clean": "shx rm -rf build-ts dist/*/target node_modules rust-client/node_modules */node_modules rust-client/target glide-logs rust-client/valkey-glide.*.node src/valkey-glide.*.node rust-client/index.* src/ProtobufMessage.* *.tsbuildinfo test-report*.html yarn.lock package-lock.json rust-client/package-lock.json",
         "prebuild": "npm ci && npm run clean:build",
         "build": "npm run build-protobuf && npm run build:rust-client && npm run build:ts",
         "build:release": "npm run prereq && npm run build-protobuf && npm run build:rust-client:release && npm run build:ts",
@@ -120,7 +120,8 @@
         "replace": {
             "minimatch": "3.1.5"
         },
-        "markdown-it@<14.2.0": "^14.2.0",
+        "glob": "^14.0.6",
+        "markdown-it@<14.3.3": "^14.3.3",
         "@babel/core@<7.29.6": "^7.29.6",
         "js-yaml@<4.2.0": "^4.2.0"
     },

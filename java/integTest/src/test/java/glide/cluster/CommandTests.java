@@ -12,6 +12,7 @@ import static glide.TestUtilities.assertClientTrackingInfo;
 import static glide.TestUtilities.assertDeepEquals;
 import static glide.TestUtilities.assertMemoryStatsDbEntry;
 import static glide.TestUtilities.assertMemoryStatsFields;
+import static glide.TestUtilities.assertMigrateIoError;
 import static glide.TestUtilities.checkFunctionListResponse;
 import static glide.TestUtilities.checkFunctionListResponseBinary;
 import static glide.TestUtilities.checkFunctionStatsBinaryResponse;
@@ -24,6 +25,7 @@ import static glide.TestUtilities.generateLuaLibCode;
 import static glide.TestUtilities.generateLuaLibCodeBinary;
 import static glide.TestUtilities.getFirstEntryFromMultiValue;
 import static glide.TestUtilities.getFirstKeyFromMultiValue;
+import static glide.TestUtilities.getFreePort;
 import static glide.TestUtilities.getInfo;
 import static glide.TestUtilities.getReplicaCount;
 import static glide.TestUtilities.getUnixSeconds;
@@ -77,6 +79,7 @@ import glide.api.GlideClusterClient;
 import glide.api.models.ClusterBatch;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
+import glide.api.models.NodeResult;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.FlushMode;
@@ -105,14 +108,18 @@ import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
+import glide.api.models.configuration.ServerCredentials;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.GlideException;
 import glide.api.models.exceptions.RequestException;
+import glide.api.models.exceptions.TimeoutException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -134,6 +141,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 @Timeout(30) // seconds
@@ -532,6 +540,157 @@ public class CommandTests {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(ProtocolVersion.class)
+    @SneakyThrows
+    public void infoWithPartialResults_keeps_replies_when_a_primary_is_slow(
+            ProtocolVersion protocol) {
+        try (GlideClusterClient client =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().requestTimeout(1000).protocol(protocol).build())
+                                .get();
+                // A second client pauses the primary, so the pause is not queued behind the
+                // client under test.
+                GlideClusterClient pauser =
+                        GlideClusterClient.createClient(commonClusterClientConfig().protocol(protocol).build())
+                                .get()) {
+            List<String> primaries = new ArrayList<>(client.info().get().getMultiValue().keySet());
+            Collections.sort(primaries);
+            String paused = primaries.get(0);
+            int portIndex = paused.lastIndexOf(':');
+            ByAddressRoute route =
+                    new ByAddressRoute(
+                            paused.substring(0, portIndex), Integer.parseInt(paused.substring(portIndex + 1)));
+
+            // Long enough for both calls below to see the node as slow.
+            pauser.customCommand(new String[] {"CLIENT", "PAUSE", "4500", "ALL"}, route).get();
+            try {
+                // Without partial results, one slow primary fails the whole call.
+                ExecutionException error =
+                        assertThrows(ExecutionException.class, () -> client.info().get());
+                assertInstanceOf(TimeoutException.class, error.getCause());
+
+                Map<String, NodeResult> results = client.infoWithPartialResults(new Section[0]).get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                assertTrue(results.get(paused).isError());
+                assertInstanceOf(TimeoutException.class, results.get(paused).getError());
+                for (String address : primaries.subList(1, primaries.size())) {
+                    assertTrue(results.get(address).getReply().contains("# Server"));
+                }
+            } finally {
+                // CLIENT UNPAUSE would wait for the pause too; wait for it to end.
+                waitFor(
+                        () -> {
+                            try {
+                                pauser.customCommand(new String[] {"PING"}, route).get();
+                                return true;
+                            } catch (ExecutionException e) {
+                                return false;
+                            }
+                        },
+                        "paused primary did not recover");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProtocolVersion.class)
+    @SneakyThrows
+    public void infoWithPartialResults_keeps_the_error_reply_of_a_denied_primary(
+            ProtocolVersion protocol) {
+        String username = "partial-" + UUID.randomUUID();
+        String password = "password";
+        try (GlideClusterClient admin =
+                GlideClusterClient.createClient(commonClusterClientConfig().protocol(protocol).build())
+                        .get()) {
+            admin
+                    .customCommand(
+                            new String[] {"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+                            ALL_NODES)
+                    .get();
+            try (GlideClusterClient denied =
+                    GlideClusterClient.createClient(
+                                    commonClusterClientConfig()
+                                            .protocol(protocol)
+                                            .credentials(
+                                                    ServerCredentials.builder().username(username).password(password).build())
+                                            .build())
+                            .get()) {
+                List<String> primaries = new ArrayList<>(denied.info().get().getMultiValue().keySet());
+                Collections.sort(primaries);
+                String deniedPrimary = primaries.get(0);
+                int portIndex = deniedPrimary.lastIndexOf(':');
+                admin
+                        .customCommand(
+                                new String[] {"ACL", "SETUSER", username, "-info"},
+                                new ByAddressRoute(
+                                        deniedPrimary.substring(0, portIndex),
+                                        Integer.parseInt(deniedPrimary.substring(portIndex + 1))))
+                        .get();
+
+                // Without partial results, the denied primary fails the whole call.
+                ExecutionException plain =
+                        assertThrows(ExecutionException.class, () -> denied.info().get());
+                assertInstanceOf(RequestException.class, plain.getCause());
+
+                Map<String, NodeResult> results = denied.infoWithPartialResults().get();
+                assertEquals(new HashSet<>(primaries), results.keySet());
+                NodeResult error = results.get(deniedPrimary);
+                assertTrue(error.isError());
+                assertInstanceOf(RequestException.class, error.getError());
+                assertEquals(plain.getCause().getMessage(), error.getError().getMessage());
+                for (String address : primaries.subList(1, primaries.size())) {
+                    assertTrue(results.get(address).getReply().contains("# Server"));
+                }
+            } finally {
+                admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
+            }
+        }
+    }
+
+    @Test
+    @SneakyThrows
+    public void infoWithPartialResults_returns_a_connection_exception_for_a_lost_primary() {
+        String username = "partial-" + UUID.randomUUID();
+        String password = "password";
+        try (GlideClusterClient admin =
+                GlideClusterClient.createClient(commonClusterClientConfig().build()).get()) {
+            admin
+                    .customCommand(
+                            new String[] {"ACL", "SETUSER", username, "on", ">" + password, "~*", "&*", "+@all"},
+                            ALL_NODES)
+                    .get();
+            // A request already sent on the killed connection takes about 2.5 s to fail with a
+            // connection error, so a short timeout would report the node as timed out.
+            try (GlideClusterClient cutOff =
+                    GlideClusterClient.createClient(
+                                    commonClusterClientConfig()
+                                            .requestTimeout(5000)
+                                            .credentials(
+                                                    ServerCredentials.builder().username(username).password(password).build())
+                                            .build())
+                            .get()) {
+                List<String> primaries = new ArrayList<>(cutOff.info().get().getMultiValue().keySet());
+                Collections.sort(primaries);
+                String lost = primaries.get(0);
+                int portIndex = lost.lastIndexOf(':');
+                ByAddressRoute route =
+                        new ByAddressRoute(
+                                lost.substring(0, portIndex), Integer.parseInt(lost.substring(portIndex + 1)));
+
+                // Drop the client's connection to one primary and keep it from reconnecting.
+                admin.customCommand(new String[] {"ACL", "SETUSER", username, "off"}, route).get();
+                admin.customCommand(new String[] {"CLIENT", "KILL", "USER", username}, route).get();
+
+                NodeResult result = cutOff.infoWithPartialResults().get().get(lost);
+                assertTrue(result.isError());
+                assertInstanceOf(ConnectionException.class, result.getError());
+            } finally {
+                admin.customCommand(new String[] {"ACL", "DELUSER", username}, ALL_NODES).get();
+            }
+        }
+    }
+
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
     @SneakyThrows
@@ -652,23 +811,23 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void config_reset_stat(GlideClusterClient clusterClient) {
-        // Ensure some network activity has occurred to guarantee valueBefore > 0
-        clusterClient.info(new Section[] {STATS}).get();
-        clusterClient.info(new Section[] {STATS}).get();
-
+        // Other clients keep adding to the stats after the reset, such as a replica sending
+        // REPLCONF ACK every second. Pin one node and count commands so 100 PINGs outweigh them.
         ClusterValue<String> data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        final String firstNodeAddress = getFirstKeyFromMultiValue(data);
-        String firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueBefore = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        final ByAddressRoute route = new ByAddressRoute(getFirstKeyFromMultiValue(data));
 
-        String result = clusterClient.configResetStat().get();
+        for (int i = 0; i < 100; i++) {
+            clusterClient.ping(route).get();
+        }
+
+        String firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueBefore = getValueFromInfo(firstNodeInfo, "total_commands_processed");
+
+        String result = clusterClient.configResetStat(route).get();
         assertEquals(OK, result);
 
-        data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueAfter = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueAfter = getValueFromInfo(firstNodeInfo, "total_commands_processed");
 
         assertTrue(
                 valueAfter < valueBefore,
@@ -4240,9 +4399,8 @@ public class CommandTests {
     public void migrate_cluster_mode_basic() {
         // Note: This test verifies the command works in cluster mode
         // Full MIGRATE testing requires a second cluster which is complex to set up
-        // Use a generous requestTimeout because the MIGRATE command blocks server-side
-        // while resolving the destination host, and the default client timeout (250ms)
-        // can fire before the server responds under CI load (see #5728).
+        // Use a generous requestTimeout so the client timer cannot fire before the server's
+        // MIGRATE reply under CI load (see #5728).
         GlideClusterClient client =
                 GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
                         .get();
@@ -4254,44 +4412,15 @@ public class CommandTests {
             // Set a key
             assertEquals(OK, client.set(key, value).get());
 
-            // Attempt to migrate to a non-existent destination
+            // Attempt to migrate to a local port with no listener
             // This will fail but verifies the command is properly routed in cluster mode.
-            // Use a short server-side timeout (500ms) since we only need DNS resolution
-            // to fail; a long timeout increases the chance of client-side timeout firing first.
             ExecutionException exception =
                     assertThrows(
                             ExecutionException.class,
-                            () -> client.migrate("nonexistent.host", 6379, key, 0, 500).get());
+                            () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000).get());
 
             // The error should be about connection, not about the command being unsupported
-            assertNotNull(exception.getCause(), "Exception should have a cause");
-            // A client-side timeout means the server never replied, so it must not count as the
-            // expected connection error.
-            assertInstanceOf(
-                    RequestException.class,
-                    exception.getCause(),
-                    "Expected a server error but got: " + exception.getCause());
-            String errorMessage = exception.getCause().getMessage();
-            assertNotNull(errorMessage, "Error message should not be null");
-
-            // Check for various connection-related error messages
-            boolean isConnectionError =
-                    errorMessage.contains("Connection refused")
-                            || errorMessage.contains("Name or service not known")
-                            || errorMessage.contains("nodename nor servname provided")
-                            || errorMessage.contains("Temporary failure")
-                            || errorMessage.contains("IOERR")
-                            || errorMessage.contains("timed out")
-                            || errorMessage.toLowerCase().contains("timeout")
-                            || errorMessage.toLowerCase().contains("error");
-
-            // If not a connection error, print the actual message for debugging
-            if (!isConnectionError) {
-                System.err.println("Unexpected error message: " + errorMessage);
-                System.err.println("Exception type: " + exception.getCause().getClass().getName());
-            }
-
-            assertTrue(isConnectionError, "Expected connection error but got: " + errorMessage);
+            assertMigrateIoError(exception);
 
             // Clean up
             client.del(new String[] {key}).get();

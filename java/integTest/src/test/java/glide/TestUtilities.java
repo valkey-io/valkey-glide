@@ -41,6 +41,7 @@ import glide.api.models.exceptions.RequestException;
 import glide.cluster.ValkeyCluster;
 import java.io.ByteArrayInputStream;
 import java.io.FileOutputStream;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1127,6 +1128,28 @@ public class TestUtilities {
         return Long.parseLong(((GlideClient) client).time().get()[0]);
     }
 
+    /** Returns a local port with no listener, by binding an ephemeral port and releasing it. */
+    @SneakyThrows
+    public static int getFreePort() {
+        try (ServerSocket s = new ServerSocket(0)) {
+            return s.getLocalPort();
+        }
+    }
+
+    /**
+     * Asserts that a MIGRATE to {@code 127.0.0.1:}{@link #getFreePort()} failed on the server with
+     * {@code IOERR}. A client-side {@code TimeoutException} is not a {@link RequestException}, so it
+     * fails this check instead of passing as a connection error.
+     */
+    public static void assertMigrateIoError(ExecutionException exception) {
+        assertInstanceOf(
+                RequestException.class,
+                exception.getCause(),
+                "Expected a server error but got: " + exception.getCause());
+        assertTrue(
+                exception.getCause().getMessage().contains("IOERR"), exception.getCause().getMessage());
+    }
+
     /** Asserts that a CLIENT TRACKINGINFO response matches expected tracking state. */
     @SuppressWarnings("unchecked")
     public static void assertClientTrackingInfo(Map<String, Object> info, boolean on) {
@@ -1169,7 +1192,18 @@ public class TestUtilities {
 
         assertTrue((Long) stats.get("allocator.active") > 0);
         assertTrue((Long) stats.get("allocator.allocated") > 0);
-        assertTrue((Long) stats.get("allocator-fragmentation.bytes") >= 0);
+        // Before 8.0 this is allocator.active - allocator.allocated. Without jemalloc (macOS),
+        // active is the RAM in use, which can be less than what was allocated, so it can go
+        // negative.
+        Long allocatorFragBytes = (Long) stats.get("allocator-fragmentation.bytes");
+        assertNotNull(allocatorFragBytes);
+        if (SERVER_VERSION.isLowerThan("8.0.0")) {
+            assertEquals(
+                    (Long) stats.get("allocator.active") - (Long) stats.get("allocator.allocated"),
+                    allocatorFragBytes);
+        } else {
+            assertTrue(allocatorFragBytes >= 0);
+        }
         assertTrue((Long) stats.get("allocator.resident") > 0);
         assertInstanceOf(Long.class, stats.get("allocator-rss.bytes"));
         assertTrue((Long) stats.get("aof.buffer") >= 0);
