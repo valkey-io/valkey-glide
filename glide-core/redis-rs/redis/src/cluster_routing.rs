@@ -459,7 +459,17 @@ pub(crate) fn combine_and_sort_array_results(
     for (key_indices, value) in result_indices.into_iter().zip(values) {
         match value {
             Value::Array(values) => {
-                assert_eq!(values.len(), key_indices.len());
+                if values.len() != key_indices.len() {
+                    return Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "Mismatch in the number of results returned by a shard in a multi-slot command.",
+                        format!(
+                            "Expected: {:?}, Found: {:?}",
+                            key_indices.len(),
+                            values.len()
+                        ),
+                    )));
+                }
                 for (index, value) in key_indices.iter().zip(values) {
                     results[*index] = value;
                 }
@@ -2464,6 +2474,42 @@ mod tests_routing {
                 Value::Nil
             ])
         );
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_too_few_results() {
+        // For example, `MGET k1 k2 k3 k4` where the second slot's shard returns one value
+        let res1 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let res2 = Value::Array(vec![Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0, 1]),
+                (Route(12182, SlotAddr::Master), vec![2, 3]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_too_many_results() {
+        // For example, `MGET k1 k2 k3` where the second slot's shard returns two values
+        let res1 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let res2 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0, 1]),
+                (Route(12182, SlotAddr::Master), vec![2]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ClientError);
     }
 
     // TODO #7689: Add a case with a channel repeated within one node's reply.
