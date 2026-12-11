@@ -66,7 +66,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{self, AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     task::{self, Poll},
     time::SystemTime,
@@ -364,6 +364,21 @@ where
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
+        self.route_command_with_event_loop_copy(cmd, routing, &OnceLock::new())
+            .await
+    }
+
+    /// Same as [`Self::route_command`]. If the event loop routes `cmd` (the fast path doesn't
+    /// apply, or its attempt fails), the copy of it that the event loop routes is stored in
+    /// `event_loop_cmd` before the event loop gets it, so the caller can read that copy's watchdog
+    /// fields while the request runs. A lock that already holds a copy keeps it, and the event
+    /// loop still routes `cmd`.
+    pub async fn route_command_with_event_loop_copy(
+        &mut self,
+        cmd: &Cmd,
+        routing: cluster_routing::RoutingInfo,
+        event_loop_cmd: &OnceLock<Arc<Cmd>>,
+    ) -> RedisResult<Value> {
         log_trace_lazy!("cluster", "route_command");
         // The fast path sends the caller's command as it is: only the event loop needs an `Arc`
         // of it.
@@ -371,7 +386,9 @@ where
             Ok(value) => return Ok(value),
             Err(first_attempt_error) => first_attempt_error,
         };
-        self.route_on_event_loop(Arc::new(cmd.clone()), routing, None, first_attempt_error)
+        let cmd = Arc::new(cmd.clone());
+        let _ = event_loop_cmd.set(cmd.clone());
+        self.route_on_event_loop(cmd, routing, None, first_attempt_error)
             .await
     }
 
@@ -442,8 +459,9 @@ where
                     set_routed_node_on_span(&span, &address);
                 }
                 // Mark command as sent for watchdog diagnostics, as `try_cmd_request` does. That
-                // marks the event loop's clone of the command, which the caller never reads; this
-                // marks the caller's command, so a timeout after this point is reported as Sent.
+                // marks the event loop's clone of the command, which the caller reads only through
+                // `route_command_with_event_loop_copy`; this marks the caller's command, so a
+                // timeout after this point is reported as Sent.
                 // "Sent" means handed to the connection: `req_packed_command` may still wait for
                 // room in the connection's pipeline channel. glide-core's standalone
                 // `send_request` marks it at the same point (before even getting the connection).
@@ -1178,6 +1196,17 @@ impl<C> CmdArg<C> {
             CmdArg::ClusterScan { .. } | CmdArg::OperationRequest(_) => false,
         }
     }
+
+    /// Mark the command as queued for watchdog diagnostics while it waits for
+    /// its retry to send it.
+    fn mark_waiting_to_retry(&self) {
+        if let CmdArg::Cmd { cmd, .. } = self {
+            cmd.watchdog_phase.store(
+                crate::cmd::PHASE_QUEUED,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1818,6 +1847,19 @@ enum Next<C> {
     Done,
 }
 
+impl<C> Next<C> {
+    /// The request this outcome keeps to send again, if any.
+    fn retried_request(&self) -> Option<&PendingRequest<C>> {
+        match self {
+            Next::Retry { request } | Next::RetryBusyLoadingError { request, .. } => Some(request),
+            Next::Reconnect { request, .. }
+            | Next::RefreshSlots { request, .. }
+            | Next::ReconnectToInitialNodes { request } => request.as_ref(),
+            Next::Done => None,
+        }
+    }
+}
+
 impl<C> Future for Request<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
@@ -2064,6 +2106,7 @@ where
                     }
                     RetryMethod::WaitAndRetry => {
                         let sleep_duration = this.retry_params.wait_time_for_retry(request.retry);
+                        request.info.cmd.mark_waiting_to_retry();
                         // Sleep and retry.
                         this.future.set(RequestState::Sleep {
                             sleep: boxed_sleep(sleep_duration),
@@ -3847,8 +3890,16 @@ where
                 }
             };
         }
+        let mut sent = false;
         for request in requests.into_iter().flatten() {
+            sent = true;
             let _ = core.pending_requests_tx.send(request);
+        }
+        if sent {
+            // Mark the command as sent for watchdog diagnostics. A multi-slot
+            // command's parts are commands of their own, so only this marks it.
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
         }
 
         let result = if partial_results {
@@ -4786,6 +4837,9 @@ where
                 Poll::Ready(Some(result)) => result,
                 Poll::Ready(None) | Poll::Pending => break,
             };
+            if let Some(request) = result.retried_request() {
+                request.info.cmd.mark_waiting_to_retry();
+            }
             match result {
                 Next::Done => {}
                 Next::Retry { request } => {

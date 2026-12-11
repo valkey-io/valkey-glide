@@ -12443,6 +12443,106 @@ mod cluster_async {
         );
     }
 
+    /// A failed attempt reads as queued only while the command waits for its
+    /// retry: a failure that is not retried stays sent, for the timeout watchdog.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_watchdog_phase_after_a_failed_attempt() {
+        let name = "test_async_cluster_watchdog_phase_after_a_failed_attempt";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(3)
+                .min_retry_wait(60_000),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                if contains_slice(received_cmd, b"not-retried") {
+                    Err(parse_redis_value(b"-ERR mock\r\n"))
+                } else {
+                    Err(parse_redis_value(b"-TRYAGAIN mock\r\n"))
+                }
+            },
+        );
+        let shared_cmd = |key: &str| {
+            let mut cmd = cmd("GET");
+            cmd.arg(key);
+            Arc::new(cmd)
+        };
+        let routing = || RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+
+        let not_retried = shared_cmd("not-retried");
+        runtime
+            .block_on(connection.route_command_with_fan_out_deadline(
+                not_retried.clone(),
+                routing(),
+                None,
+            ))
+            .expect_err("the mock fails the command");
+        assert_eq!(not_retried.watchdog_retry_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            not_retried.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT
+        );
+
+        let retried = shared_cmd("retried");
+        let phase_while_waiting = runtime.block_on(async {
+            let request =
+                connection.route_command_with_fan_out_deadline(retried.clone(), routing(), None);
+            let probe = async {
+                while retried.watchdog_retry_count.load(Ordering::Acquire) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                retried.watchdog_phase.load(Ordering::Acquire)
+            };
+            tokio::select! {
+                result = request => panic!("the retry must still be waiting, got {result:?}"),
+                phase = probe => phase,
+            }
+        });
+        assert_eq!(phase_while_waiting, redis::PHASE_QUEUED);
+    }
+
+    /// A lock that already holds a copy keeps it, and the event loop still routes
+    /// the command it was given.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command() {
+        let name = "test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |received_cmd: &[u8], _port| {
+            respond_startup(name, received_cmd)?;
+            if contains_slice(received_cmd, b"new-key") {
+                Err(Ok(Value::BulkString(b"new".to_vec().into())))
+            } else {
+                Err(Ok(Value::BulkString(b"old".to_vec().into())))
+            }
+        });
+        let lock = OnceLock::new();
+        let mut old = cmd("GET");
+        old.arg("old-key");
+        let _ = lock.set(Arc::new(old));
+        let mut new = cmd("GET");
+        new.arg("new-key");
+
+        let value = runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &new,
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                &lock,
+            ))
+            .unwrap();
+        assert_eq!(value, Value::BulkString(b"new".to_vec().into()));
+    }
+
     mod mtls_test {
         use crate::support::mtls_test::create_cluster_client_from_cluster;
         use redis::ConnectionInfo;

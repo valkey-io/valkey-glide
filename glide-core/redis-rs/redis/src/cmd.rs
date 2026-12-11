@@ -1063,10 +1063,9 @@ impl Cmd {
         self.inflight_tracker = None;
     }
 
-    /// Mark the command as sent and record the resolved node address.
-    /// Called from the routing layer after connection resolution.
-    /// Zero heap allocation for addresses ≤63 bytes (inline storage).
-    /// Record a retry attempt on this command.
+    /// Record a failed attempt on this command. It does not change the phase:
+    /// the cluster connection sets it back to queued only when it keeps the
+    /// command for a retry, so a failure that is not retried still reads as sent.
     #[inline]
     pub fn mark_retry(&self) {
         self.watchdog_retry_count.fetch_add(1, Ordering::Relaxed);
