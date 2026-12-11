@@ -878,12 +878,7 @@ where
         let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
             .map(Ok)
             .forward(sink);
-        // However the driver future completes (read EOF, write error, `kill()`), no
-        // request can be sent afterwards, so the connection is closed from that point.
-        let closed_on_exit = is_stream_closed.clone();
-        let f = Abortable::new(f, abort_registration).map(move |_| {
-            closed_on_exit.store(true, Ordering::Relaxed);
-        });
+        let f = Abortable::new(f, abort_registration).map(|_| ());
         (
             Pipeline {
                 sender,
@@ -1062,11 +1057,15 @@ where
         self.push_manager.store(Arc::new(push_manager));
     }
 
-    /// Whether the pipeline can no longer carry a request: the driver has exited
-    /// or was killed. Set before the failure that ends the driver (write error,
-    /// read error, EOF) is reported to any caller.
+    /// Whether the pipeline can no longer carry a request.
+    ///
+    /// The flag is set before a failure that ends the driver (write error, read
+    /// error, EOF) is reported to any caller, so a caller woken by that failure
+    /// reads `true`. The channel covers every other end of the driver: the driver
+    /// owns the receiver, so a driver that was aborted or dropped unfinished
+    /// closes it without running any code of its own.
     pub fn is_closed(&self) -> bool {
-        self.is_stream_closed.load(Ordering::Relaxed)
+        self.is_stream_closed.load(Ordering::Relaxed) || self.sender.is_closed()
     }
 
     /// Tears the connection down immediately by aborting the driver task.
@@ -1807,6 +1806,18 @@ mod tests {
             .await
             .expect("driver must exit after a write failure")
             .expect("driver task must not panic");
+
+        assert!(connection.is_closed());
+    }
+
+    /// A driver dropped before it completes (an aborted task, a runtime shutting
+    /// down) runs no completion code, so `is_closed` must not depend on any.
+    #[tokio::test]
+    async fn aborted_driver_marks_the_connection_closed() {
+        let (connection, _command_rx, _response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        driver.abort();
+        assert!(driver.await.unwrap_err().is_cancelled());
 
         assert!(connection.is_closed());
     }
