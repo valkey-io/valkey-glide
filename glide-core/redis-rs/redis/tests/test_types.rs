@@ -573,7 +573,36 @@ mod types {
     }
 
     #[test]
-    fn extract_error_returns_the_first_error_and_leaves_other_replies_unchanged() {
+    fn extract_error_returns_a_reply_without_an_error_as_is() {
+        use redis::{PushKind, Value};
+        let entries = vec![(
+            Value::BulkString(b"k".to_vec().into()),
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Set(vec![Value::Okay]),
+                Value::Push {
+                    kind: PushKind::Message,
+                    data: vec![Value::Nil],
+                },
+                Value::Attribute {
+                    data: Box::new(Value::Int(2)),
+                    attributes: vec![(Value::SimpleString("ttl".to_string()), Value::Double(1.5))],
+                },
+            ]),
+        )];
+        let expected = Value::Map(entries.clone());
+        let buffer = entries.as_ptr();
+
+        let Ok(Value::Map(entries)) = Value::Map(entries).extract_error() else {
+            panic!("expected the map back");
+        };
+        // Rebuilding a map allocates a new buffer, so the same buffer means it was not rebuilt.
+        assert_eq!(entries.as_ptr(), buffer);
+        assert_eq!(Value::Map(entries), expected);
+    }
+
+    #[test]
+    fn extract_error_returns_the_first_error() {
         use redis::{PushKind, RedisError, ServerError, Value};
         let err = |code: &str| {
             Value::ServerError(ServerError::ExtensionError {
@@ -587,23 +616,6 @@ mod types {
                 detail: None,
             })
         };
-
-        let no_error = Value::Array(vec![
-            Value::Int(1),
-            Value::Map(vec![(
-                Value::BulkString(b"k".to_vec().into()),
-                Value::Set(vec![Value::Okay]),
-            )]),
-            Value::Push {
-                kind: PushKind::Message,
-                data: vec![Value::Nil],
-            },
-            Value::Attribute {
-                data: Box::new(Value::Int(2)),
-                attributes: vec![(Value::SimpleString("ttl".to_string()), Value::Double(1.5))],
-            },
-        ]);
-        assert_eq!(no_error.clone().extract_error(), Ok(no_error));
 
         for value in [
             err("E1"),
