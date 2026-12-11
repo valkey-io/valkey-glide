@@ -699,10 +699,10 @@ pub unsafe extern "C" fn set_sync_value_results(client_ptr: *const c_void, enabl
         .store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Fingerprint of the `Value` this build was made for: its layout, the resolved versions of
-/// the crates whose private layout it embeds, and the compiler that laid it out. A consumer
-/// of `CommandResult.value` must have been built against the same, so it compares this with
-/// its own token before opting in.
+/// Fingerprint of the `Value` this build was made for: its definition and layout, the
+/// resolved versions of the crates whose private layout it embeds, and the compiler that laid
+/// it out. A consumer of `CommandResult.value` must have been built against the same, so it
+/// compares this with its own token before opting in.
 ///
 /// The versions come from the build script. `ffi/miri-tests` compiles this file without it,
 /// so a build that has no record reports `unknown` rather than failing to compile.

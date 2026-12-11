@@ -13,12 +13,19 @@
 //! discriminant, which moves when the enum's own layout does. A dependency bump or a
 //! compiler change that lays any of those out differently changes the fingerprint.
 //!
+//! Sizes cannot see an edit to `Value` itself that keeps them, such as two variants
+//! swapping places, so the fingerprint also folds in `types.rs`, the file that defines
+//! `Value` and every type of this crate inside it. Any edit to that file moves the
+//! fingerprint, which costs a pair of libraries built from different sources only the arena
+//! path.
+//!
 //! What it cannot see on its own is a dependency build whose `Bytes` or `BigInt` keeps its
 //! size, alignment and niche while moving a field, which a version bump is free to do. So
 //! the token a library reports is this fingerprint folded together with the resolved
 //! versions of those crates and the compiler that produced it, both recorded at build time
 //! by the `build.rs` next to each library. Two builds agree only when they used the same
-//! `bytes`, the same `num-bigint` and the same rustc, and laid `Value` out the same way.
+//! `bytes`, the same `num-bigint` and the same rustc, and compiled `Value` from the same
+//! source.
 
 use std::mem::{align_of, size_of};
 
@@ -31,18 +38,37 @@ const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a prime.
 const PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// `types.rs`, which defines [`Value`] and the types of this crate it embeds
+/// (`ServerError`, `ServerErrorKind`, `PushKind`, `VerbatimFormat`).
+const VALUE_SOURCE: &[u8] = include_bytes!("types.rs");
+
+/// [`VALUE_SOURCE`] folded once, at compile time.
+const VALUE_SOURCE_HASH: u64 = fold_bytes(BASIS, VALUE_SOURCE);
+
+/// Folds `bytes` into `hash`.
+const fn fold_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i] as u64).wrapping_mul(PRIME);
+        i += 1;
+    }
+    hash
+}
+
 /// Folds one type's size and alignment into `hash`.
 const fn fold(hash: u64, size: usize, align: usize) -> u64 {
     let hash = (hash ^ size as u64).wrapping_mul(PRIME);
     (hash ^ align as u64).wrapping_mul(PRIME)
 }
 
-/// Layout fingerprint of [`Value`] and of the dependency types it embeds.
+/// Fingerprint of the definition of [`Value`] and of the layout of `Value` and the
+/// dependency types it embeds.
 ///
-/// Two builds that report the same fingerprint lay `Value` out the same way, so either may
-/// hand a `Value` to the other. Being a `const fn`, the value is fixed at compile time.
+/// Builds that report different fingerprints define or lay out `Value` differently. Equal
+/// fingerprints do not show that the private fields of `Bytes` and `BigInt` agree, which is
+/// why [`value_abi_token`] also folds in the versions of those crates and the compiler.
 pub const fn value_abi_fingerprint() -> u64 {
-    let mut hash = BASIS;
+    let mut hash = VALUE_SOURCE_HASH;
     hash = fold(hash, size_of::<Value>(), align_of::<Value>());
     // `Option<Value>` shows how the enum packs a discriminant, which is the part of a
     // `repr(Rust)` layout a compiler change is most likely to move.
@@ -74,9 +100,7 @@ pub const fn value_abi_fingerprint() -> u64 {
 pub fn value_abi_token(dependency_versions: &str, rustc_version: &str) -> u64 {
     let mut hash = value_abi_fingerprint();
     for part in [dependency_versions, rustc_version] {
-        for byte in part.as_bytes() {
-            hash = (hash ^ u64::from(*byte)).wrapping_mul(PRIME);
-        }
+        hash = fold_bytes(hash, part.as_bytes());
     }
     hash
 }
@@ -108,6 +132,25 @@ mod tests {
             value_abi_token(VERSIONS, RUSTC),
             value_abi_token(VERSIONS, "rustc 1.98.0 (000000000 2026-06-01)")
         );
+    }
+
+    /// The token sees an edit to `Value` through the file it folds in, so that file has to
+    /// stay the one that defines `Value` and the types of this crate inside it.
+    #[test]
+    fn the_folded_source_defines_value_and_its_types() {
+        let source = std::str::from_utf8(VALUE_SOURCE).expect("types.rs is UTF-8");
+        for definition in [
+            "pub enum Value {",
+            "pub enum ServerError {",
+            "pub enum ServerErrorKind {",
+            "pub enum PushKind {",
+            "pub enum VerbatimFormat {",
+        ] {
+            assert!(
+                source.contains(definition),
+                "`{definition}` is not in types.rs"
+            );
+        }
     }
 
     /// The same build inputs report the same token, whichever library asks.
