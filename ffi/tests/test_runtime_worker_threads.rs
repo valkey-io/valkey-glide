@@ -1,0 +1,159 @@
+// Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
+
+// Each runtime that `GLIDE_TOKIO_WORKER_THREADS` sizes has exactly that many workers. The
+// variable is read from the process environment, and test_tokio_worker_threads.rs sets a
+// different value, so these tests have a binary of their own and all set the same value.
+// They count threads by name through /proc, so they run on Linux only.
+#![cfg(target_os = "linux")]
+
+use glide_core::connection_request::{ConnectionRequest, NodeAddress};
+use glide_ffi::*;
+use protobuf::Message;
+use std::ffi::{CStr, c_void};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+const WORKER_THREADS: usize = 3;
+
+fn set_worker_threads() {
+    static SET: Once = Once::new();
+    // SAFETY: every test in this binary sets the variable through this `Once` before it builds
+    // a runtime, so no thread reads the environment while it is written.
+    SET.call_once(|| unsafe {
+        std::env::set_var("GLIDE_TOKIO_WORKER_THREADS", WORKER_THREADS.to_string())
+    });
+}
+
+/// Waits until `WORKER_THREADS` threads carry `name` (each worker names itself once it starts,
+/// which can be just after its runtime is built), then returns how many do.
+/// Linux cuts thread names to 15 bytes, so `name` is the cut form.
+fn threads_named(name: &str) -> usize {
+    let count = || {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
+            .filter(|comm| comm.trim_end() == name)
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count() < WORKER_THREADS && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    count()
+}
+
+fn request_to(port: u16) -> Vec<u8> {
+    let mut request = ConnectionRequest::new();
+    request.lazy_connect = true;
+    let mut address = NodeAddress::new();
+    address.host = "127.0.0.1".into();
+    address.port = port.into();
+    request.addresses.push(address);
+    request.write_to_bytes().unwrap()
+}
+
+unsafe fn assert_connected(response: *const ConnectionResponse) -> *const c_void {
+    unsafe {
+        let error = (*response).connection_error_message;
+        assert!(
+            error.is_null(),
+            "{}",
+            CStr::from_ptr(error).to_string_lossy()
+        );
+        (*response).conn_ptr
+    }
+}
+
+#[test]
+fn sync_client_background_runtime_honors_the_worker_thread_count() {
+    set_worker_threads();
+    // Lazy, so the client resolves no address and starts no blocking-pool thread, which would
+    // carry the same name.
+    let bytes = request_to(1);
+    unsafe {
+        let response = create_client(
+            bytes.as_ptr(),
+            bytes.len(),
+            &ClientType::SyncClient,
+            None,
+            None,
+            0,
+        );
+        let client = assert_connected(response);
+        assert_eq!(threads_named("Valkey-GLIDE ba"), WORKER_THREADS);
+        close_client(client);
+        free_connection_response(response as *mut ConnectionResponse);
+    }
+}
+
+#[cfg(feature = "pool-support")]
+#[test]
+fn pool_runtime_honors_the_worker_thread_count() {
+    set_worker_threads();
+    let bytes = request_to(1);
+    // No idle clients and no abandon monitor, so creating the pool builds its runtime and
+    // connects to nothing.
+    let pool_id = unsafe {
+        glide_pool_create(
+            1,
+            0,
+            300_000,
+            1_000,
+            0,
+            bytes.as_ptr(),
+            bytes.len(),
+            &ClientType::SyncClient,
+        )
+    };
+    assert!(pool_id > 0, "pool create failed: {pool_id}");
+    assert_eq!(threads_named("glide-pool"), WORKER_THREADS);
+    assert_eq!(glide_pool_destroy(pool_id as u64), 0);
+}
+
+unsafe extern "C-unwind" fn ignore_monitor_line(
+    _: usize,
+    _: f64,
+    _: i64,
+    _: *const u8,
+    _: i64,
+    _: *const u8,
+    _: i64,
+    _: *const u8,
+    _: i64,
+) {
+}
+
+#[test]
+fn monitor_runtime_honors_the_worker_thread_count() {
+    set_worker_threads();
+    // A monitor client connects at once, so a stand-in server answers every RESP2 command it
+    // sends during the handshake and MONITOR with +OK, then stays open until the client closes.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut writer = socket.try_clone().unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        // A command is an array header (`*N`) followed by N length and value line pairs.
+        while let Some(Ok(header)) = lines.next() {
+            let args: usize = header.trim_start_matches('*').parse().unwrap_or(0);
+            for _ in 0..2 * args {
+                lines.next();
+            }
+            if writer.write_all(b"+OK\r\n").is_err() {
+                break;
+            }
+        }
+    });
+    let bytes = request_to(port);
+    unsafe {
+        let response = create_monitor_client(bytes.as_ptr(), bytes.len(), ignore_monitor_line);
+        let client = assert_connected(response);
+        assert_eq!(threads_named("Valkey-GLIDE mo"), WORKER_THREADS);
+        close_monitor_client(client);
+        free_connection_response(response as *mut ConnectionResponse);
+    }
+    server.join().unwrap();
+}
