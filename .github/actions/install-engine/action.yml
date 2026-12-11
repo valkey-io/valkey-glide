@@ -78,11 +78,13 @@ runs:
         - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
           id: cache-valkey
           with:
+              # runner.temp names the host path even inside a container job; VALKEY_DIR is the
+              # path the build steps wrote to.
               path: |
-                  ${{ runner.temp }}/valkey-engine/src/valkey-server
-                  ${{ runner.temp }}/valkey-engine/src/valkey-cli
-                  ${{ runner.temp }}/valkey-engine/src/redis-server
-                  ${{ runner.temp }}/valkey-engine/src/redis-cli
+                  ${{ env.VALKEY_DIR }}/src/valkey-server
+                  ${{ env.VALKEY_DIR }}/src/valkey-cli
+                  ${{ env.VALKEY_DIR }}/src/redis-server
+                  ${{ env.VALKEY_DIR }}/src/redis-cli
               key: valkey-${{ steps.prepare-sources.outputs.SOURCES_SHA }}-${{ inputs.target }}-${{ steps.runner-image.outputs.IMAGE_ID }}
 
         # Manual install, because makefile target rebuilds everything, we want to avoid that
