@@ -825,10 +825,13 @@ mod reconnect_ownership_tests {
 
         // Sockets from the creation attempts may still be queued.
         let _ = drain(&listener);
-        assert!(
-            accept_within(&listener, Duration::from_secs(2)).await,
-            "the reconnect task should attempt a connection while the connection is owned"
-        );
+        // Two attempts: an owned connection must keep redialling after a failed attempt.
+        for _ in 0..2 {
+            assert!(
+                accept_within(&listener, Duration::from_secs(2)).await,
+                "the reconnect task should keep attempting while the connection is owned"
+            );
+        }
 
         drop(connection);
 
