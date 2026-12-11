@@ -14682,8 +14682,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
     /**
      * Searches for members in a sorted set representing geospatial data using a {@code
-     * AbstractGeoSearchParam<?>} and stores the result with distances in a destination key. The
-     * sort order and the count are applied; withCoord, withDist and withHash are not sent, because
+     * AbstractGeoSearchParam<?>} and stores the result with distances in a destination key. The sort
+     * order and the count are applied; withCoord, withDist and withHash are not sent, because
      * GEOSEARCHSTORE rejects them.
      *
      * @param dest the destination key to store the result

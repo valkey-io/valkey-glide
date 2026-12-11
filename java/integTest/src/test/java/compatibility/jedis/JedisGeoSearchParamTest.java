@@ -150,18 +150,14 @@ public class JedisGeoSearchParamTest {
     private long geosearchStore(boolean binary, GeoSearchParam params) {
         return binary
                 ? jedis.geosearchStore(
-                        destKey.getBytes(StandardCharsets.UTF_8),
-                        key.getBytes(StandardCharsets.UTF_8),
-                        params)
+                        destKey.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8), params)
                 : jedis.geosearchStore(destKey, key, params);
     }
 
     private long geosearchStoreStoreDist(boolean binary, GeoSearchParam params) {
         return binary
                 ? jedis.geosearchStoreStoreDist(
-                        destKey.getBytes(StandardCharsets.UTF_8),
-                        key.getBytes(StandardCharsets.UTF_8),
-                        params)
+                        destKey.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8), params)
                 : jedis.geosearchStoreStoreDist(destKey, key, params);
     }
 
@@ -202,8 +198,7 @@ public class JedisGeoSearchParamTest {
         // the first two matches it finds, which for this data set are Palermo and edge1.
         List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().count(2, true));
 
-        assertEquals(
-                new HashSet<>(Arrays.asList("Palermo", "edge1")), new HashSet<>(members(results)));
+        assertEquals(new HashSet<>(Arrays.asList("Palermo", "edge1")), new HashSet<>(members(results)));
     }
 
     @Test
@@ -343,8 +338,7 @@ public class JedisGeoSearchParamTest {
     void geosearch_params_by_box_from_coordinate_honors_count_and_sort(boolean binary) {
         List<GeoRadiusResponse> results =
                 geosearch(
-                        binary,
-                        GeoSearchParam.fromLonLat(15, 37).byBox(400, 400, GeoUnit.KM).asc().count(2));
+                        binary, GeoSearchParam.fromLonLat(15, 37).byBox(400, 400, GeoUnit.KM).asc().count(2));
 
         assertEquals(Arrays.asList("Catania", "Palermo"), members(results));
     }
