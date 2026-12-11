@@ -64,9 +64,9 @@ pub struct Cmd {
     /// waits that are within the blocking window, because long waits are expected
     /// and not indicative of a slow connection.
     is_blocking: bool,
-    /// Whether glide-core's graph hook handles this command: set only for typed
-    /// graph calls (`RequestType::GraphQuery`, `RequestType::GraphRoQuery` and
-    /// the Rust client's graph methods), never for a raw `GRAPH.*` command.
+    /// Whether glide-core's graph hook builds and decodes this command: set only
+    /// for typed graph calls, never for a raw `GRAPH.*` command. Batches and
+    /// scoped connections refuse a marked command.
     is_typed_graph_call: bool,
     /// Per-command response timeout. When set, overrides the connection-level
     /// response_timeout for this specific command. Used to propagate the
@@ -1316,6 +1316,22 @@ mod tests {
         // a larger size class, and 64-task SET/GET throughput drops by about 5%.
         let size = std::mem::size_of::<Cmd>();
         assert!(size <= 104, "Cmd is {size} bytes");
+    }
+
+    #[test]
+    fn test_typed_graph_call_defaults_to_false_and_round_trips() {
+        let mut cmd = Cmd::new();
+        cmd.arg("GRAPH.QUERY");
+        assert!(!cmd.is_typed_graph_call());
+        cmd.set_typed_graph_call(true);
+        assert!(cmd.is_typed_graph_call());
+        assert!(
+            cmd.clone().is_typed_graph_call(),
+            "clone must keep the typed-call flag"
+        );
+        cmd.set_typed_graph_call(false);
+        assert!(!cmd.is_typed_graph_call());
+        assert!(!crate::cmd("GRAPH.QUERY").is_typed_graph_call());
     }
 
     #[test]

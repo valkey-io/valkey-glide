@@ -1,5 +1,5 @@
 {
-  "about": "Shared graph reply fixtures (R1a: plain values). 'server_reply' is FalkorDB 6.2.1's compact reply, captured under RESP2; RESP3 sends the same values (only the statistics' timings differ between calls), and core's tagged form is the same under both protocols; 'tagged' is what glide-core returns the bindings, [format version, columns, rows, statistics]; 'expected' is the decoded value every binding must produce. Values are typed JSON: nil, int, bulk, double, bool, array and map ([[key, value], ...]). Regenerate 'tagged' with GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query fixtures.",
+  "about": "Shared graph reply fixtures (R1a: plain values). See README.md in this directory for the format. Regenerate 'tagged' with GRAPH_FIXTURES_BLESS=1 cargo test --features proto --test test_graph_query fixtures.",
   "cases": [
     {
       "command": "GRAPH.RO_QUERY",
@@ -40,16 +40,24 @@
       "query": "MATCH (n:NoSuchLabel) SET n.x = 1",
       "server_reply": {"array":[{"array":[{"bulk":"Cached execution: 1"},{"bulk":"Query internal execution time: 0.108917 milliseconds"},{"bulk":"Graph version: 2"}]}]},
       "tagged": {"array":[{"int":1},{"array":[]},{"array":[]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":true}],[{"bulk":"internal_execution_time"},{"double":0.108917}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 1"},{"bulk":"Query internal execution time: 0.108917 milliseconds"},{"bulk":"Graph version: 2"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.RO_QUERY",
+      "expected": {"columns":["pos","neg","nan"],"rows":[[{"double":"inf"},{"double":"-inf"},{"double":"nan"}]]},
+      "name": "non_finite_doubles",
+      "query": "RETURN 1.0/0.0 AS pos, -1.0/0.0 AS neg, 0.0/0.0 AS nan",
+      "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"pos"}]},{"array":[{"int":1},{"bulk":"neg"}]},{"array":[{"int":1},{"bulk":"nan"}]}]},{"array":[{"array":[{"array":[{"int":5},{"bulk":"inf"}]},{"array":[{"int":5},{"bulk":"-inf"}]},{"array":[{"int":5},{"bulk":"nan"}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.049833 milliseconds"},{"bulk":"Graph version: 1"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"pos"},{"bulk":"neg"},{"bulk":"nan"}]},{"array":[{"array":[{"array":[{"int":5},{"double":"inf"}]},{"array":[{"int":5},{"double":"-inf"}]},{"array":[{"int":5},{"double":"nan"}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.049833}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.049833 milliseconds"},{"bulk":"Graph version: 1"}]}]]}]}
     }
   ],
   "decode_errors": [
     {
-      "error": ["column `a`","node (tag 8)"],
+      "error": ["row 1, column 1","node (tag 8)"],
       "name": "node_before_r2a",
       "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"a"}]}]},{"array":[{"array":[{"array":[{"int":8},{"array":[{"int":0},{"array":[]},{"array":[]}]}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
     },
     {
-      "error": ["column `v`","unknown graph value tag 99"],
+      "error": ["row 1, column 1","unknown graph value tag 99"],
       "name": "unknown_tag",
       "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"v"}]}]},{"array":[{"array":[{"array":[{"int":99},{"nil":null}]}]}]},{"array":[{"bulk":"Cached execution: 0"}]}]}
     }

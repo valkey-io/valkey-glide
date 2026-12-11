@@ -1647,13 +1647,7 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
         async move {
-            // Checked first so a discarded pooled client keeps returning `ClientClosed`.
-            self.reject_if_pool_discarded()?;
-            reject_empty_command(cmd)?;
-            // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
-            crate::rdma::refuse_direct_command(cmd)?;
-            // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
-            self.reconcile_iam_before_dispatch().await?;
+            self.admit(cmd).await?;
             // A typed graph call: core completes the server command and decodes
             // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
             // Boxed: the cold branch would otherwise add its future's size to
@@ -1671,26 +1665,50 @@ impl Client {
         }
     }
 
-    /// Sends a typed graph call and returns core's decoded reply, for the Rust
-    /// client, which converts it to its own types. The other bindings send the
-    /// same marked command through [`Self::send_command`], which returns the
-    /// tagged form of this reply.
+    /// The checks every command passes before it is sent, shared by
+    /// [`Self::send_command`] and [`Self::send_graph_command`].
+    async fn admit(&mut self, cmd: &Cmd) -> RedisResult<()> {
+        // Checked first so a discarded pooled client keeps returning `ClientClosed`.
+        self.reject_if_pool_discarded()?;
+        reject_empty_command(cmd)?;
+        // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
+        crate::rdma::refuse_direct_command(cmd)?;
+        // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
+        self.reconcile_iam_before_dispatch().await
+    }
+
+    /// Sends a typed graph call and returns core's decoded reply. Glide-core's
+    /// Rust callers use it (the Rust client, which converts the reply to its
+    /// own types); the other bindings send the same marked command through
+    /// [`Self::send_command`], which returns the tagged form of this reply.
     ///
     /// `cmd` must be marked with `Cmd::set_typed_graph_call`, as
     /// [`crate::graph::typed_command`] builds it.
+    ///
+    /// # Errors
+    ///
+    /// - `ClientError`, before anything is sent: `cmd` isn't marked, isn't a
+    ///   `GRAPH.QUERY` or `GRAPH.RO_QUERY` with exactly a graph name and a query,
+    ///   has a graph name with a NUL byte, or `routing` names several nodes.
+    /// - A server error (a Cypher error, or `GRAPH.RO_QUERY` given a write),
+    ///   unchanged, as for any command.
+    /// - `TypeError` when the reply doesn't decode, for example a value type
+    ///   this version doesn't support yet. The query has run on the server by
+    ///   then: a write is not undone, and sending it again repeats it.
+    /// - Any error [`Self::send_command`] returns: connection, timeout,
+    ///   read-only client.
     pub async fn send_graph_command(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
+        self.admit(cmd).await?;
         if !cmd.is_typed_graph_call() {
             return Err(RedisError::from((
                 ErrorKind::ClientError,
                 "send_graph_command takes a typed graph command",
             )));
         }
-        self.reject_if_pool_discarded()?;
-        self.reconcile_iam_before_dispatch().await?;
         self.send_graph_command_ungated(cmd, routing).await
     }
 
@@ -1702,10 +1720,10 @@ impl Client {
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
-        let kind = crate::graph::prepare(cmd)?;
+        crate::graph::prepare(cmd, routing.as_ref())?;
         let cmd_name = CmdName::of(cmd);
         let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
-        crate::graph::finish(kind, reply)
+        crate::graph::decode_query_reply(reply)
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -2138,6 +2156,8 @@ impl Client {
         last_auth_generation: &mut AuthGeneration,
         defer_reauth: bool,
     ) -> RedisResult<Value> {
+        // This path skips the graph hook, so a typed graph call can't go here.
+        crate::graph::refuse_typed_on_connection(cmd)?;
         // Re-authenticate when the credential rotated (generation advanced since
         // this connection last applied one). `defer_reauth` skips it where AUTH
         // can't run — an open transaction (queued, corrupting the EXEC reply) or

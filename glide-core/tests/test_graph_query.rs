@@ -14,13 +14,14 @@
 //!
 //! `graph_fixtures/query_plain_values.json` holds FalkorDB's compact replies,
 //! the tagged form core returns the bindings, and the values every binding
-//! must decode. After a change to the tagged form, regenerate its `tagged`
-//! fields with `GRAPH_FIXTURES_BLESS=1` and review the diff.
+//! must decode; `graph_fixtures/README.md` describes its format. After a
+//! change to the tagged form, regenerate its `tagged` fields with
+//! `GRAPH_FIXTURES_BLESS=1` and review the diff.
 
 mod constants;
 mod utilities;
 
-use glide_core::graph::{GraphReply, GraphValue, decode_query_reply};
+use glide_core::graph::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphValue, decode_query_reply};
 use redis::Value;
 use serde_json::{Value as Json, json};
 
@@ -45,7 +46,11 @@ fn value_from_json(j: &Json) -> Value {
         "int" => Value::Int(v.as_i64().expect("int")),
         "bulk" => Value::BulkString(v.as_str().expect("bulk").as_bytes().to_vec().into()),
         "simple" => Value::SimpleString(v.as_str().expect("simple").to_string()),
-        "double" => Value::Double(v.as_f64().expect("double")),
+        // A non-finite double is a string: "inf", "-inf" or "nan".
+        "double" => Value::Double(match v.as_str() {
+            Some(text) => text.parse().expect("inf, -inf or nan"),
+            None => v.as_f64().expect("double"),
+        }),
         "bool" => Value::Boolean(v.as_bool().expect("bool")),
         "array" => Value::Array(
             v.as_array()
@@ -75,7 +80,7 @@ fn value_to_json(v: &Value) -> Json {
         Value::Int(i) => json!({ "int": i }),
         Value::BulkString(b) => json!({ "bulk": String::from_utf8(b.to_vec()).expect("UTF-8") }),
         Value::SimpleString(s) => json!({ "simple": s }),
-        Value::Double(d) => json!({ "double": d }),
+        Value::Double(d) => json!({ "double": double_json(*d) }),
         Value::Boolean(b) => json!({ "bool": b }),
         Value::Array(items) => {
             json!({ "array": items.iter().map(value_to_json).collect::<Vec<_>>() })
@@ -90,6 +95,18 @@ fn value_to_json(v: &Value) -> Json {
     }
 }
 
+/// A double as fixture JSON: a number, or "inf", "-inf" or "nan", which JSON
+/// numbers can't hold.
+fn double_json(d: f64) -> Json {
+    if d.is_nan() {
+        json!("nan")
+    } else if d.is_infinite() {
+        json!(if d > 0.0 { "inf" } else { "-inf" })
+    } else {
+        json!(d)
+    }
+}
+
 /// A decoded value as the fixtures' `expected` JSON. Maps compare without
 /// order here; the `tagged` comparison checks their order.
 fn graph_to_json(v: &GraphValue) -> Json {
@@ -98,6 +115,7 @@ fn graph_to_json(v: &GraphValue) -> Json {
         GraphValue::String(s) => json!(std::str::from_utf8(s).expect("UTF-8")),
         GraphValue::Integer(i) => json!(i),
         GraphValue::Boolean(b) => json!(b),
+        GraphValue::Double(d) if !d.is_finite() => json!({ "double": double_json(*d) }),
         GraphValue::Double(d) => json!(d),
         GraphValue::List(items) => Json::Array(items.iter().map(graph_to_json).collect()),
         GraphValue::Map(entries) => Json::Object(
@@ -207,7 +225,7 @@ fn fixtures_text(fixtures: &Json) -> String {
 }
 
 #[test]
-fn fixture_decode_errors_name_the_column_and_the_tag() {
+fn fixture_decode_errors_name_the_position_and_the_tag() {
     let fixtures = load_fixtures();
     for case in fixtures["decode_errors"].as_array().expect("decode_errors") {
         let name = case["name"].as_str().expect("name");
@@ -221,16 +239,31 @@ fn fixture_decode_errors_name_the_column_and_the_tag() {
     }
 }
 
+/// The fixtures describe this core's format version, and every case's tagged
+/// form carries it. The bindings check `tagged_errors`; core only checks that
+/// they are tagged replies.
 #[test]
-fn fixture_tagged_errors_are_well_formed() {
-    // The bindings decode these; core only checks they parse.
+fn fixtures_match_this_format_version() {
     let fixtures = load_fixtures();
+    assert_eq!(
+        fixtures["format_version"],
+        json!(GRAPH_REPLY_FORMAT_VERSION),
+        "the fixtures' format_version"
+    );
+    for case in fixtures["cases"].as_array().expect("cases") {
+        assert_eq!(
+            case["tagged"]["array"][0],
+            json!({ "int": GRAPH_REPLY_FORMAT_VERSION }),
+            "{}",
+            case["name"]
+        );
+    }
     for case in fixtures["tagged_errors"].as_array().expect("tagged_errors") {
         let Value::Array(parts) = value_from_json(&case["tagged"]) else {
             panic!("{}: tagged is an array", case["name"]);
         };
         assert_eq!(parts.len(), 4, "{}", case["name"]);
-        assert!(case["error"].is_string());
+        assert!(case["error"].is_string(), "{}", case["name"]);
     }
 }
 
@@ -241,6 +274,9 @@ mod graph_query {
     use glide_core::client::Client;
     use glide_core::connection_request::{ProtocolVersion, ReadFrom};
     use glide_core::request_type::RequestType;
+    use redis::cluster_routing::{
+        MultipleNodeRoutingInfo, Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr,
+    };
     use redis::{Cmd, ConnectionAddr, ErrorKind, RedisResult};
     use rstest::rstest;
     use std::time::Duration;
@@ -516,8 +552,9 @@ mod graph_query {
             .unwrap_err();
             assert!(err.to_string().contains("read-only"), "{err}");
 
-            // A node can't be decoded before R2a: a decode error naming the column
-            // and the tag. The write ran, and the connection stays usable.
+            // A node can't be decoded before R2a: a decode error naming the
+            // position and the tag, and saying the query ran. The write ran, and
+            // the connection stays usable.
             let err = send(
                 &mut client,
                 typed(RequestType::GraphQuery, &graph, "CREATE (n:N) RETURN n"),
@@ -525,8 +562,9 @@ mod graph_query {
             .await
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::TypeError);
-            assert!(err.to_string().contains("column `n`"), "{err}");
+            assert!(err.to_string().contains("row 1, column 1"), "{err}");
             assert!(err.to_string().contains("node (tag 8)"), "{err}");
+            assert!(err.to_string().contains("ran on the server"), "{err}");
 
             let reply = send(
                 &mut client,
@@ -593,6 +631,15 @@ mod graph_query {
                 panic!("an array");
             };
             assert_eq!(replies.len(), 1);
+            // The raw compact reply, statistics aside: header [[1, "1"]] and
+            // one row [[3, 1]].
+            assert_eq!(
+                without_statistics(&value_to_json(&replies[0]), 2),
+                json!([
+                    { "array": [{ "array": [{ "int": 1 }, { "bulk": "1" }] }] },
+                    { "array": [{ "array": [{ "array": [{ "int": 3 }, { "int": 1 }] }] }] }
+                ])
+            );
             delete(&mut client, &graph).await;
         });
     }
@@ -697,6 +744,24 @@ mod graph_query {
                     expected,
                     "read_from {read_from:?}: (primary, replica) calls"
                 );
+                // A typed QUERY can write, so it stays on the primary.
+                for _ in 0..5 {
+                    send(
+                        &mut reader,
+                        typed(
+                            RequestType::GraphQuery,
+                            &graph,
+                            "MATCH (a:A) RETURN count(a)",
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(
+                    calls_by_role(servers, "graph.QUERY"),
+                    (5, 0),
+                    "read_from {read_from:?}: GRAPH.QUERY (primary, replica) calls"
+                );
             }
             delete(&mut writer, &graph).await;
         });
@@ -744,6 +809,194 @@ mod graph_query {
             assert_eq!(err.kind(), ErrorKind::ReadOnly, "{err}");
             assert_eq!(calls_by_role(servers, "graph.QUERY"), (0, 0));
             delete(&mut writer, &graph).await;
+        });
+    }
+
+    /// A typed call goes where its route says, like any command; a route to
+    /// several nodes is refused before sending, since the nodes' replies would
+    /// be merged into something that isn't a query reply. The client reads
+    /// from replicas: otherwise its replica connections aren't `READONLY`, and
+    /// a replica redirects the query to its primary, as for a raw command.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_typed_calls_follow_an_explicit_route(#[values(2, 3)] protocol: i64) {
+        block_on_all(async {
+            let servers = Servers::Cluster;
+            let mut client =
+                connect_with(servers, protocol, Some(ReadFrom::PreferReplica), false).await;
+            let graph = graph_name("route");
+            send(
+                &mut client,
+                typed(RequestType::GraphQuery, &graph, "CREATE (:A)"),
+            )
+            .await
+            .unwrap();
+            send(&mut client, raw(&["WAIT", "1", "1000"]))
+                .await
+                .unwrap();
+
+            let slot = redis::cluster_topology::get_slot(graph.as_bytes());
+            let to_replica = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                Route::new(slot, SlotAddr::ReplicaRequired),
+            ));
+            reset_stats(servers);
+            for _ in 0..3 {
+                let mut cmd = typed(
+                    RequestType::GraphRoQuery,
+                    &graph,
+                    "MATCH (a:A) RETURN count(a)",
+                );
+                let reply = client
+                    .send_command(&mut cmd, Some(to_replica.clone()))
+                    .await
+                    .unwrap();
+                let Value::Array(parts) = reply else {
+                    panic!("a tagged reply");
+                };
+                assert_eq!(
+                    parts[2],
+                    Value::Array(vec![Value::Array(vec![Value::Array(vec![
+                        Value::Int(3),
+                        Value::Int(1)
+                    ])])])
+                );
+            }
+            assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (0, 3));
+
+            for multi in [
+                RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
+                RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None)),
+            ] {
+                let mut cmd = typed(RequestType::GraphRoQuery, &graph, "RETURN 1");
+                let err = client
+                    .send_command(&mut cmd, Some(multi.clone()))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError, "{multi:?}");
+            }
+            assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (0, 3));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A typed call with the wrong arguments, or with a NUL byte in its graph
+    /// name, fails with a `ClientError` and never reaches a server. FalkorDB
+    /// cuts a graph name at its first NUL (FalkorDB/FalkorDB#4138), so
+    /// `victim\0x` would otherwise run on, and here replace, graph `victim`.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_invalid_typed_calls_fail_before_sending(
+        #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
+        #[values(2, 3)] protocol: i64,
+    ) {
+        block_on_all(async {
+            let mut client = connect(servers, protocol).await;
+            let victim = graph_name("victim");
+            send(
+                &mut client,
+                typed(RequestType::GraphQuery, &victim, "CREATE (:A)"),
+            )
+            .await
+            .unwrap();
+            reset_stats(servers);
+
+            let with_args = |request: RequestType, args: &[&[u8]]| {
+                let mut cmd = request.get_command().unwrap();
+                for arg in args {
+                    cmd.arg(*arg);
+                }
+                cmd
+            };
+            let nul_name = format!("{victim}\0x");
+            for request in [RequestType::GraphQuery, RequestType::GraphRoQuery] {
+                for cmd in [
+                    with_args(request, &[victim.as_bytes()]),
+                    with_args(request, &[victim.as_bytes(), b"RETURN 1", b"TIMEOUT"]),
+                    with_args(request, &[nul_name.as_bytes(), b"MATCH (n) DELETE n"]),
+                ] {
+                    let err = send(&mut client, cmd).await.unwrap_err();
+                    assert_eq!(err.kind(), ErrorKind::ClientError, "{request:?}: {err}");
+                }
+            }
+            assert_eq!(calls_by_role(servers, "graph.QUERY"), (0, 0));
+            assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (0, 0));
+
+            let reply = send(
+                &mut client,
+                typed(
+                    RequestType::GraphRoQuery,
+                    &victim,
+                    "MATCH (a:A) RETURN count(a)",
+                ),
+            )
+            .await
+            .unwrap();
+            let Value::Array(parts) = reply else {
+                panic!("a tagged reply");
+            };
+            assert_eq!(
+                parts[2],
+                Value::Array(vec![Value::Array(vec![Value::Array(vec![
+                    Value::Int(3),
+                    Value::Int(1)
+                ])])]),
+                "graph {victim} is untouched"
+            );
+            delete(&mut client, &victim).await;
+        });
+    }
+
+    /// A typed call can't be sent on a scoped connection, which skips the
+    /// graph hook; nothing reaches the server. A raw `GRAPH.QUERY` still can.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_call_is_refused_on_a_scoped_connection(#[values(2, 3)] protocol: i64) {
+        block_on_all(async {
+            let servers = Servers::Standalone;
+            let client = connect(servers, protocol).await;
+            let ConnectionAddr::Tcp(host, port) = &addresses(servers)[0] else {
+                panic!("a TCP address");
+            };
+            let mut connection = redis::Client::open(format!("redis://{host}:{port}/"))
+                .unwrap()
+                .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                .await
+                .unwrap();
+            let mut auth_generation = glide_core::client::AuthGeneration::NEVER;
+            let graph = graph_name("scoped");
+            reset_stats(servers);
+
+            let err = client
+                .send_command_on_connection(
+                    &typed(RequestType::GraphQuery, &graph, "RETURN 1"),
+                    &mut connection,
+                    &mut auth_generation,
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            assert!(err.to_string().contains("scoped connection"), "{err}");
+            assert_eq!(calls_by_role(servers, "graph.QUERY"), (0, 0));
+
+            client
+                .send_command_on_connection(
+                    &raw(&["GRAPH.QUERY", &graph, "RETURN 1"]),
+                    &mut connection,
+                    &mut auth_generation,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(calls_by_role(servers, "graph.QUERY"), (1, 0));
+            let mut client = client;
+            delete(&mut client, &graph).await;
         });
     }
 }

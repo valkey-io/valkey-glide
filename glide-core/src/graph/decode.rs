@@ -11,20 +11,28 @@ use redis::{ErrorKind, RedisError, RedisResult, Value};
 /// only bounds a `Value` built outside the parser.
 const MAX_DEPTH: usize = 128;
 
+/// A reply that doesn't decode. The server has run the query by then, so the
+/// error says so: a write is not undone, and sending it again repeats it.
 fn decode_error(detail: String) -> RedisError {
     RedisError::from((
         ErrorKind::TypeError,
-        "Could not decode the graph reply",
+        "The graph query ran on the server, but its reply could not be decoded",
         detail,
     ))
 }
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply:
-/// `[header, rows, statistics]`, or `[statistics]` when the query returns
-/// nothing. String values keep the reply's buffers: they are checked for
-/// UTF-8 in place, not copied.
-pub(crate) fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
-    let Value::Array(parts) = reply else {
+/// `[header, rows, statistics]`, or `[statistics]` when the query has no
+/// `RETURN` clause. String values keep the reply's buffers: they are checked
+/// for UTF-8 in place, not copied.
+///
+/// A server error in place of a header entry, a column name or type, a row, a
+/// cell, a tag, a value, a map key or a statistics line fails the call with
+/// that error.
+/// Errors found here never quote the reply's content, which can hold user
+/// data: they name the row and column by position, and the value's type.
+pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
+    let Value::Array(mut parts) = reply else {
         return Err(decode_error(format!(
             "expected an array, got {}",
             kind(&reply)
@@ -33,7 +41,6 @@ pub(crate) fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
     // A run-time error arrives as the whole reply, so `send_command` has
     // already returned it; an error element inside the array is treated the
     // same way, should a server send one.
-    let mut parts = parts;
     if let Some(i) = parts
         .iter()
         .position(|p| matches!(p, Value::ServerError(_)))
@@ -50,7 +57,7 @@ pub(crate) fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
         }),
         (3, Some(header), Some(rows), Some(stats)) => {
             let columns = decode_header(header)?;
-            let rows = decode_rows(rows, &columns)?;
+            let rows = decode_rows(rows, columns.len())?;
             Ok(GraphReply {
                 columns,
                 rows,
@@ -70,23 +77,35 @@ fn decode_header(header: Value) -> RedisResult<Vec<String>> {
     };
     entries
         .into_iter()
-        .map(|entry| match entry {
+        .enumerate()
+        .map(|(i, entry)| {
+            let column = i + 1;
             // [column type, name]; FalkorDB always sends type 1.
-            Value::Array(pair) if pair.len() == 2 => {
-                let mut pair = pair.into_iter();
-                pair.next();
-                let name = pair.next().unwrap_or(Value::Nil);
-                text(name).map_err(|e| decode_error(format!("column name: {e}")))
+            let [column_type, name]: [Value; 2] = match entry {
+                Value::Array(pair) => pair.try_into().map_err(|pair: Vec<Value>| {
+                    decode_error(format!(
+                        "header entry {column}: expected [type, name], got {} elements",
+                        pair.len()
+                    ))
+                })?,
+                Value::ServerError(err) => return Err(err.into()),
+                other => {
+                    return Err(decode_error(format!(
+                        "header entry {column}: expected [type, name], got {}",
+                        kind(&other)
+                    )));
+                }
+            };
+            match (column_type, name) {
+                (Value::ServerError(err), _) | (_, Value::ServerError(err)) => Err(err.into()),
+                (_, name) => text(name)
+                    .map_err(|e| decode_error(format!("header entry {column}: name: {e}"))),
             }
-            other => Err(decode_error(format!(
-                "expected a header entry [type, name], got {}",
-                kind(&other)
-            ))),
         })
         .collect()
 }
 
-fn decode_rows(rows: Value, columns: &[String]) -> RedisResult<Vec<Vec<GraphValue>>> {
+fn decode_rows(rows: Value, columns: usize) -> RedisResult<Vec<Vec<GraphValue>>> {
     let Value::Array(rows) = rows else {
         return Err(decode_error(format!(
             "expected the rows to be an array, got {}",
@@ -94,41 +113,47 @@ fn decode_rows(rows: Value, columns: &[String]) -> RedisResult<Vec<Vec<GraphValu
         )));
     };
     rows.into_iter()
-        .map(|row| decode_row(row, columns))
+        .enumerate()
+        .map(|(i, row)| decode_row(row, i + 1, columns))
         .collect()
 }
 
-/// Decodes one row; the error names the column of the cell that failed.
-fn decode_row(row: Value, columns: &[String]) -> RedisResult<Vec<GraphValue>> {
-    let Value::Array(cells) = row else {
-        return Err(decode_error(format!(
-            "expected a row to be an array, got {}",
-            kind(&row)
-        )));
+/// Decodes row number `row` (from 1). An error names the row and the column
+/// by position (from 1, in `RETURN` order), not by name: a column without an
+/// alias is named after its expression, which can hold user data.
+fn decode_row(row_value: Value, row: usize, columns: usize) -> RedisResult<Vec<GraphValue>> {
+    let cells = match row_value {
+        Value::Array(cells) => cells,
+        Value::ServerError(err) => return Err(err.into()),
+        other => {
+            return Err(decode_error(format!(
+                "row {row}: expected an array, got {}",
+                kind(&other)
+            )));
+        }
     };
-    if cells.len() != columns.len() {
+    if cells.len() != columns {
         return Err(decode_error(format!(
-            "a row has {} cells for {} columns",
-            cells.len(),
-            columns.len()
+            "row {row}: {} cells for {columns} columns",
+            cells.len()
         )));
     }
     cells
         .into_iter()
-        .zip(columns)
-        .map(|(cell, column)| {
+        .enumerate()
+        .map(|(i, cell)| {
             decode_cell(cell, 0).map_err(|e| match e {
                 // A server error inside the reply fails the call with that
                 // error, as a whole-reply error does.
                 CellError::Server(err) => err.into(),
-                CellError::Message(m) => decode_error(format!("column `{column}`: {m}")),
+                CellError::Message(m) => decode_error(format!("row {row}, column {}: {m}", i + 1)),
             })
         })
         .collect()
 }
 
 /// Why a cell didn't decode: a server error sent in its place, or a shape the
-/// decoder doesn't accept (completed with the column by [`decode_row`]).
+/// decoder doesn't accept (completed with the position by [`decode_row`]).
 enum CellError {
     Server(redis::ServerError),
     Message(String),
@@ -145,26 +170,22 @@ fn decode_cell(cell: Value, depth: usize) -> Result<GraphValue, CellError> {
     if depth > MAX_DEPTH {
         return Err(format!("a value nests deeper than {MAX_DEPTH} levels").into());
     }
-    let pair = match cell {
-        Value::Array(pair) => pair,
+    let [tag, payload]: [Value; 2] = match cell {
+        Value::Array(pair) => pair.try_into().map_err(|pair: Vec<Value>| {
+            format!(
+                "expected a [tag, payload] cell, got {} elements",
+                pair.len()
+            )
+        })?,
         Value::ServerError(err) => return Err(CellError::Server(err)),
         other => {
             return Err(format!("expected a [tag, payload] cell, got {}", kind(&other)).into());
         }
     };
-    if pair.len() != 2 {
-        return Err(format!(
-            "expected a [tag, payload] cell, got {} elements",
-            pair.len()
-        )
-        .into());
-    }
-    let mut pair = pair.into_iter();
-    let (Some(tag), Some(payload)) = (pair.next(), pair.next()) else {
-        unreachable!("the length is checked above");
-    };
-    let Value::Int(tag) = tag else {
-        return Err(format!("expected an integer tag, got {}", kind(&tag)).into());
+    let tag = match tag {
+        Value::Int(tag) => tag,
+        Value::ServerError(err) => return Err(CellError::Server(err)),
+        other => return Err(format!("expected an integer tag, got {}", kind(&other)).into()),
     };
     if let Value::ServerError(err) = payload {
         return Err(CellError::Server(err));
@@ -172,7 +193,10 @@ fn decode_cell(cell: Value, depth: usize) -> Result<GraphValue, CellError> {
     // Errors found at this level name the tag; nested cells name their own.
     let here = |m: String| CellError::Message(format!("tag {tag}: {m}"));
     match tag {
-        tag::NULL => Ok(GraphValue::Null),
+        tag::NULL => match payload {
+            Value::Nil => Ok(GraphValue::Null),
+            other => Err(here(expected("a nil", &other))),
+        },
         tag::STRING => text_bytes(payload).map(GraphValue::String).map_err(here),
         tag::INTEGER => match payload {
             Value::Int(i) => Ok(GraphValue::Integer(i)),
@@ -203,35 +227,34 @@ fn decode_cell(cell: Value, depth: usize) -> Result<GraphValue, CellError> {
             other => Err(here(expected("a list", &other))),
         },
         tag::MAP => decode_map(payload, depth, here),
-        tag::EDGE
-        | tag::NODE
-        | tag::PATH
-        | tag::POINT
-        | tag::VECTOR_F32
-        | tag::DATETIME
-        | tag::DATE
-        | tag::TIME
-        | tag::DURATION => Err(format!(
-            "graph value type {} (tag {tag}) is not supported by this client version",
-            tag_name(tag)
-        )
+        _ => Err(match unsupported_tag_name(tag) {
+            Some(name) => format!(
+                "graph value type {name} (tag {tag}) is not supported by this client version"
+            ),
+            None => format!("unknown graph value tag {tag}"),
+        }
         .into()),
-        _ => Err(format!("unknown graph value tag {tag}").into()),
     }
 }
 
 /// A map is a flat `[key, cell, key, cell, …]` array; its keys are plain
-/// strings. A RESP3 map is accepted too.
+/// strings. FalkorDB 6.2 sends that form under RESP2 and RESP3 alike (the
+/// fixture test checks the raw reply); a RESP3 map is accepted as well, should
+/// a later server send one. A key that appears twice is an error: Cypher maps
+/// have unique keys, and the bindings' map types would keep only one value.
 fn decode_map(
     payload: Value,
     depth: usize,
     here: impl Fn(String) -> CellError,
 ) -> Result<GraphValue, CellError> {
     let entry = |(key, cell): (Value, Value)| -> Result<(String, GraphValue), CellError> {
-        let key = text(key).map_err(|m| here(format!("map key: {m}")))?;
+        let key = match key {
+            Value::ServerError(err) => return Err(CellError::Server(err)),
+            key => text(key).map_err(|m| here(format!("map key: {m}")))?,
+        };
         Ok((key, decode_cell(cell, depth + 1)?))
     };
-    match payload {
+    let entries: Vec<(String, GraphValue)> = match payload {
         Value::Array(flat) => {
             if flat.len() % 2 != 0 {
                 return Err(here(format!(
@@ -244,27 +267,56 @@ fn decode_map(
             while let (Some(key), Some(cell)) = (flat.next(), flat.next()) {
                 entries.push(entry((key, cell))?);
             }
-            Ok(GraphValue::Map(entries))
+            entries
         }
-        Value::Map(pairs) => pairs
-            .into_iter()
-            .map(entry)
-            .collect::<Result<_, _>>()
-            .map(GraphValue::Map),
-        other => Err(here(expected("a map", &other))),
+        Value::Map(pairs) => pairs.into_iter().map(entry).collect::<Result<_, _>>()?,
+        other => return Err(here(expected("a map", &other))),
+    };
+    if has_duplicate_key(&entries) {
+        return Err(here("a map has a duplicate key".to_string()));
     }
+    Ok(GraphValue::Map(entries))
 }
 
+/// Whether two entries share a key. Small maps are compared pairwise, with no
+/// allocation; larger ones through a set.
+fn has_duplicate_key(entries: &[(String, GraphValue)]) -> bool {
+    const PAIRWISE_UP_TO: usize = 16;
+    if entries.len() <= PAIRWISE_UP_TO {
+        return entries
+            .iter()
+            .enumerate()
+            .any(|(i, (key, _))| entries[i + 1..].iter().any(|(other, _)| other == key));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    !entries.iter().all(|(key, _)| seen.insert(key.as_str()))
+}
+
+/// The statistics lines. A line that isn't valid UTF-8 is kept with its
+/// invalid bytes replaced, so it can't fail a query that has already run.
 fn decode_statistics(stats: Value) -> RedisResult<GraphStatistics> {
-    let Value::Array(lines) = stats else {
-        return Err(decode_error(format!(
-            "expected the statistics to be an array, got {}",
-            kind(&stats)
-        )));
+    let lines = match stats {
+        Value::Array(lines) => lines,
+        Value::ServerError(err) => return Err(err.into()),
+        other => {
+            return Err(decode_error(format!(
+                "expected the statistics to be an array, got {}",
+                kind(&other)
+            )));
+        }
     };
     let lines = lines
         .into_iter()
-        .map(|line| text(line).map_err(|e| decode_error(format!("statistics: {e}"))))
+        .map(|line| match line {
+            Value::BulkString(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Value::SimpleString(s) => Ok(s),
+            Value::VerbatimString { text, .. } => Ok(text),
+            Value::ServerError(err) => Err(err.into()),
+            other => Err(decode_error(format!(
+                "statistics: {}",
+                expected("a string", &other)
+            ))),
+        })
         .collect::<RedisResult<_>>()?;
     Ok(GraphStatistics::from_lines(lines))
 }
@@ -285,8 +337,7 @@ fn text_bytes(value: Value) -> Result<Bytes, String> {
     }
 }
 
-/// A string payload as an owned `String`, for column names, map keys and
-/// statistics lines.
+/// A string payload as an owned `String`, for column names and map keys.
 fn text(value: Value) -> Result<String, String> {
     match value {
         Value::SimpleString(s) => Ok(s),
@@ -309,8 +360,10 @@ fn expected(what: &str, got: &Value) -> String {
     format!("expected {what} payload, got {}", kind(got))
 }
 
-fn tag_name(tag: i64) -> &'static str {
-    match tag {
+/// The name of a value type FalkorDB sends that this version doesn't decode
+/// yet, or `None` for a tag that isn't one.
+fn unsupported_tag_name(tag: i64) -> Option<&'static str> {
+    Some(match tag {
         tag::EDGE => "edge",
         tag::NODE => "node",
         tag::PATH => "path",
@@ -320,8 +373,8 @@ fn tag_name(tag: i64) -> &'static str {
         tag::DATE => "date",
         tag::TIME => "time",
         tag::DURATION => "duration",
-        _ => "unknown",
-    }
+        _ => return None,
+    })
 }
 
 /// The value's RESP kind, for error messages; never its content, which can
@@ -492,8 +545,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::TypeError);
         let text = error_text(err);
-        assert!(text.contains("column `a`"), "{text}");
+        assert!(text.contains("row 1, column 1"), "{text}");
         assert!(text.contains("node (tag 8)"), "{text}");
+        assert!(text.contains("ran on the server"), "{text}");
     }
 
     #[test]
@@ -504,7 +558,7 @@ mod tests {
         ))
         .unwrap_err();
         let text = error_text(err);
-        assert!(text.contains("column `l`"), "{text}");
+        assert!(text.contains("row 1, column 1"), "{text}");
         assert!(text.contains("unknown graph value tag 99"), "{text}");
     }
 
@@ -522,12 +576,15 @@ mod tests {
             cell(6, Value::Int(1)),
             cell(10, Value::Array(vec![bulk("k")])),
             cell(10, Value::Array(vec![Value::Int(1), cell(1, Value::Nil)])),
+            cell(10, Value::Map(vec![(Value::Int(1), cell(1, Value::Nil))])),
+            cell(1, Value::Int(0)),
+            Value::Array(vec![Value::Int(3), Value::Int(1), Value::Int(2)]),
         ];
         for bad in bad_cells {
             let err = decode_query_reply(reply(&["c"], vec![vec![bad.clone()]]))
                 .expect_err(&format!("{bad:?} must fail"));
             assert_eq!(err.kind(), ErrorKind::TypeError, "{bad:?}");
-            assert!(error_text(err).contains("column `c`"), "{bad:?}");
+            assert!(error_text(err).contains("row 1, column 1"), "{bad:?}");
         }
     }
 
@@ -562,16 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn nesting_past_the_limit_is_an_error_not_a_stack_overflow() {
-        let mut value = cell(3, Value::Int(1));
-        for _ in 0..=MAX_DEPTH {
-            value = cell(6, Value::Array(vec![value]));
-        }
-        let err = decode_query_reply(reply(&["deep"], vec![vec![value]])).unwrap_err();
-        assert!(err.to_string().contains("nests deeper"), "{err}");
-    }
-
-    #[test]
     fn a_nested_error_fails_the_call_with_that_error() {
         let server_error = redis::parse_redis_value(b"-ERR inner failure\r\n").unwrap();
         for bad in [
@@ -598,7 +645,7 @@ mod tests {
         ] {
             let err = decode_query_reply(reply(&["c"], vec![vec![bad]])).unwrap_err();
             assert!(err.to_string().contains(tag), "{err}");
-            assert!(err.to_string().contains("column `c`"), "{err}");
+            assert!(err.to_string().contains("row 1, column 1"), "{err}");
         }
     }
 
@@ -616,9 +663,179 @@ mod tests {
     }
 
     #[test]
-    fn errors_never_quote_cell_content() {
+    fn errors_never_quote_cell_content_or_column_names() {
+        // A column without an alias is named after its expression.
         let secret = "s3cr3t-value";
-        let err = decode_query_reply(reply(&["c"], vec![vec![cell(3, bulk(secret))]])).unwrap_err();
+        let column = format!("'{secret}'");
+        let err =
+            decode_query_reply(reply(&[&column], vec![vec![cell(3, bulk(secret))]])).unwrap_err();
         assert!(!err.to_string().contains(secret), "{err}");
+    }
+
+    #[test]
+    fn errors_name_the_row_and_column_by_position() {
+        let err = decode_query_reply(reply(
+            &["a", "b"],
+            vec![
+                vec![cell(3, Value::Int(1)), cell(3, Value::Int(2))],
+                vec![cell(3, Value::Int(3)), cell(3, bulk("4"))],
+            ],
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("row 2, column 2"), "{err}");
+    }
+
+    #[test]
+    fn every_unsupported_tag_is_named_and_others_are_unknown() {
+        for (tag, name) in [
+            (7, "edge"),
+            (8, "node"),
+            (9, "path"),
+            (11, "point"),
+            (12, "vector_f32"),
+            (13, "datetime"),
+            (14, "date"),
+            (15, "time"),
+            (16, "duration"),
+        ] {
+            let err =
+                decode_query_reply(reply(&["c"], vec![vec![cell(tag, Value::Nil)]])).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains(&format!("{name} (tag {tag})")), "{text}");
+            assert!(text.contains("not supported"), "{text}");
+        }
+        for tag in [0, 17, -1, i64::MAX] {
+            let err =
+                decode_query_reply(reply(&["c"], vec![vec![cell(tag, Value::Nil)]])).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("unknown graph value tag {tag}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_map_with_a_duplicate_key_is_an_error() {
+        let flat = |keys: &[String]| {
+            Value::Array(
+                keys.iter()
+                    .flat_map(|k| [bulk(k), cell(1, Value::Nil)])
+                    .collect(),
+            )
+        };
+        // Pairwise for small maps, through a set for larger ones.
+        for size in [2, 40] {
+            let mut keys: Vec<String> = (0..size).map(|i| format!("k{i}")).collect();
+            assert!(
+                decode_query_reply(reply(&["m"], vec![vec![cell(10, flat(&keys))]])).is_ok(),
+                "{size} distinct keys"
+            );
+            keys.push("k0".to_string());
+            let err =
+                decode_query_reply(reply(&["m"], vec![vec![cell(10, flat(&keys))]])).unwrap_err();
+            assert!(err.to_string().contains("duplicate key"), "{err}");
+        }
+        let resp3 = Value::Map(vec![
+            (bulk("k"), cell(1, Value::Nil)),
+            (bulk("k"), cell(1, Value::Nil)),
+        ]);
+        let err = decode_query_reply(reply(&["m"], vec![vec![cell(10, resp3)]])).unwrap_err();
+        assert!(err.to_string().contains("duplicate key"), "{err}");
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_decodes_through_lists_and_maps() {
+        let list = |inner| cell(6, Value::Array(vec![inner]));
+        let map = |inner| cell(10, Value::Array(vec![bulk("k"), inner]));
+        for wrap in [list, map] {
+            let mut value = cell(3, Value::Int(1));
+            for _ in 0..MAX_DEPTH {
+                value = wrap(value);
+            }
+            assert!(
+                decode_query_reply(reply(&["c"], vec![vec![value.clone()]])).is_ok(),
+                "{MAX_DEPTH} levels"
+            );
+            let err = decode_query_reply(reply(&["c"], vec![vec![wrap(value)]])).unwrap_err();
+            assert!(err.to_string().contains("nests deeper"), "{err}");
+        }
+    }
+
+    #[test]
+    fn string_payloads_of_every_string_kind_decode() {
+        for payload in [
+            bulk("x"),
+            Value::SimpleString("x".to_string()),
+            Value::VerbatimString {
+                format: redis::VerbatimFormat::Text,
+                text: "x".to_string(),
+            },
+        ] {
+            let got = decode_query_reply(reply(&["s"], vec![vec![cell(2, payload)]])).unwrap();
+            assert_eq!(got.rows[0][0], GraphValue::String(Bytes::from_static(b"x")));
+        }
+    }
+
+    #[test]
+    fn a_server_error_in_the_header_or_statistics_fails_with_that_error() {
+        let server_error = redis::parse_redis_value(b"-ERR inner failure\r\n").unwrap();
+        let rows = || Value::Array(vec![]);
+        for bad in [
+            Value::Array(vec![
+                Value::Array(vec![server_error.clone()]),
+                rows(),
+                stats(),
+            ]),
+            Value::Array(vec![
+                Value::Array(vec![Value::Array(vec![
+                    Value::Int(1),
+                    server_error.clone(),
+                ])]),
+                rows(),
+                stats(),
+            ]),
+            Value::Array(vec![
+                header(&["a"]),
+                rows(),
+                Value::Array(vec![server_error.clone()]),
+            ]),
+            Value::Array(vec![
+                header(&["a"]),
+                Value::Array(vec![server_error.clone()]),
+                stats(),
+            ]),
+            Value::Array(vec![
+                Value::Array(vec![Value::Array(vec![server_error.clone(), bulk("a")])]),
+                rows(),
+                stats(),
+            ]),
+            reply(
+                &["c"],
+                vec![vec![Value::Array(vec![server_error.clone(), Value::Nil])]],
+            ),
+            reply(
+                &["c"],
+                vec![vec![cell(
+                    10,
+                    Value::Array(vec![server_error.clone(), cell(1, Value::Nil)]),
+                )]],
+            ),
+        ] {
+            let err = decode_query_reply(bad.clone()).unwrap_err();
+            assert!(err.is_server_reply(), "{bad:?}: {err}");
+            assert!(err.to_string().contains("inner failure"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_statistics_line_that_is_not_utf8_is_kept_lossily() {
+        let got = decode_query_reply(Value::Array(vec![Value::Array(vec![
+            bulk("Nodes created: 1"),
+            Value::BulkString(vec![b'N', 0xff, b':', b' ', b'1'].into()),
+        ])]))
+        .unwrap();
+        assert_eq!(got.statistics.nodes_created(), 1);
+        assert_eq!(got.statistics.lines()[1], "N\u{fffd}: 1");
     }
 }
