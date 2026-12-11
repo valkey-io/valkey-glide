@@ -4,7 +4,7 @@ use crate::connection::{get_resp3_hello_command_error, RedisConnectionInfo};
 use crate::pipeline::PipelineRetryStrategy;
 use crate::types::{
     ErrorKind, FromRedisValue, InfoDict, ProtocolVersion, RedisError, RedisFuture, RedisResult,
-    RetryMethod, Value,
+    Value,
 };
 use ::tokio::io::{AsyncRead, AsyncWrite};
 use async_trait::async_trait;
@@ -267,14 +267,19 @@ where
 
 /// Wraps a failed `CLIENT TRACKING ON BCAST`.
 ///
-/// A server that refuses the command, such as an ACL user without `+client`
-/// (`NOPERM`) or a server without tracking (`ERR`), refuses it on every retry,
-/// so it gets [`ErrorKind::InvalidClientConfig`] and client creation fails at
-/// once. Any other failure, such as a dropped connection or `LOADING`, keeps
-/// [`ErrorKind::ClientError`] and is retried. The detail keeps the server's
-/// error code and message.
+/// A `NOPERM` reply (an ACL user without `+client`) or an `ERR` reply (a
+/// server without tracking) will not change on retry, so it gets
+/// [`ErrorKind::InvalidClientConfig`] and client creation fails at once. Any
+/// other failure keeps [`ErrorKind::ClientError`] and is retried: a dropped
+/// connection, or a reply that can clear, such as `BUSY` while a script runs.
+/// The detail keeps the server's error code and message.
 fn tracking_error(e: RedisError) -> RedisError {
-    let kind = if e.is_server_reply() && e.retry_method() == RetryMethod::NoRetry {
+    let permanent = e.is_server_reply()
+        && matches!(
+            e.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ResponseError
+        );
+    let kind = if permanent {
         ErrorKind::InvalidClientConfig
     } else {
         ErrorKind::ClientError
@@ -343,29 +348,34 @@ mod tests {
         assert_eq!(err.detail(), Some("ERR unknown subcommand 'TRACKING'"));
     }
 
-    #[test]
-    fn tracking_error_extension_reply_is_permanent() {
-        let err = tracking_error(
-            ServerError::ExtensionError {
-                code: "UNSUPPORTED".to_string(),
-                detail: Some("tracking is disabled".to_string()),
-            }
-            .into(),
-        );
-        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
-        assert_eq!(err.detail(), Some("UNSUPPORTED tracking is disabled"));
+    /// Parses a RESP error reply the way it arrives from the server.
+    fn parsed_error(reply: &[u8]) -> RedisError {
+        match crate::parse_redis_value(reply) {
+            Ok(Value::ServerError(e)) => e.into(),
+            other => panic!("expected a server error, got {other:?}"),
+        }
     }
 
     #[test]
-    fn tracking_error_loading_is_transient() {
-        let err = tracking_error(server_error(
-            ServerErrorKind::BusyLoadingError,
-            "Valkey is loading the dataset in memory",
-        ));
+    fn tracking_error_busy_is_transient() {
+        let reply = b"-BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SCRIPT KILL.\r\n";
+        let err = tracking_error(parsed_error(reply));
         assert_eq!(err.kind(), ErrorKind::ClientError);
         assert_eq!(
             err.detail(),
-            Some("LOADING Valkey is loading the dataset in memory")
+            Some("BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SCRIPT KILL.")
+        );
+    }
+
+    #[test]
+    fn tracking_error_noperm_reply_from_parser_is_permanent() {
+        let reply =
+            b"-NOPERM User notrack has no permissions to run the 'client|tracking' command\r\n";
+        let err = tracking_error(parsed_error(reply));
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(
+            err.detail(),
+            Some("NOPERM User notrack has no permissions to run the 'client|tracking' command")
         );
     }
 
