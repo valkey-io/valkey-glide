@@ -239,7 +239,7 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         self.commit("go source")
         (self.repo / "go/rustbin").mkdir()
         self.git("mv", "go/client.go", "go/rustbin/client.go")
-        self.assertIn("go/client.go", self.validate("go-release", expected=1))
+        self.assertIn("\n  go/client.go\n", self.validate("go-release", expected=1))
 
     def test_ort_enforcement_only_fails_on_worktree_violations(self):
         code = workflow_step(
