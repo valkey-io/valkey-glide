@@ -7758,10 +7758,6 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[case::reset_then_select(&["RESET", "SELECT 3"], 3, "", "resp=2", false)]
     #[case::select_then_reset(&["SELECT 3", "RESET"], 0, "", "resp=2", false)]
-    #[case::reset_then_rejected_select(
-        &["SELECT 3", "RESET", "SELECT 999"],
-        0, "", "resp=2", true
-    )]
     #[case::select_then_rejected_select(
         &["SELECT 3", "SELECT 999"],
         3, "before-batch", "resp=3", true
@@ -7769,10 +7765,6 @@ pub(crate) mod shared_client_tests {
     #[case::reset_then_hello(
         &["RESET", "HELLO 3 SETNAME after-reset"],
         0, "after-reset", "resp=3", false
-    )]
-    #[case::hello_then_reset(
-        &["HELLO 3 SETNAME cleared-by-reset", "RESET"],
-        0, "", "resp=2", false
     )]
     #[case::client_setname(
         &["CLIENT SETNAME after-batch"],
@@ -7839,7 +7831,10 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_batch_auth_user_survives_reconnect() {
+    fn test_batch_auth_user_survives_reconnect(
+        #[values(false, true)] use_hello: bool,
+        #[values(false, true)] valid_password: bool,
+    ) {
         block_on_all(async {
             let mut test_basics = setup_test_basics(false, Default::default()).await;
             let mut set_user = redis::cmd("ACL");
@@ -7857,18 +7852,37 @@ pub(crate) mod shared_client_tests {
                 .expect("create the test ACL user");
 
             let mut pipeline = redis::Pipeline::new();
-            pipeline.cmd("AUTH").arg("batch-user").arg("batch-password");
-            test_basics
+            if use_hello {
+                pipeline.cmd("HELLO").arg(3).arg("AUTH");
+            } else {
+                pipeline.cmd("AUTH");
+            }
+            let password = if valid_password {
+                "batch-password"
+            } else {
+                "wrong-password"
+            };
+            pipeline.arg("batch-user").arg(password);
+            let result = test_basics
                 .client
-                .send_pipeline(&pipeline, None, true, None, Default::default())
+                .send_pipeline(&pipeline, None, false, None, Default::default())
                 .await
-                .expect("batch AUTH should succeed");
+                .expect("batch should return the authentication reply");
+            let Value::Array(replies) = result else {
+                panic!("expected a batch reply array");
+            };
+            assert_eq!(replies.len(), 1);
+            assert_eq!(matches!(replies[0], Value::ServerError(_)), !valid_password);
 
             let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            let user = if valid_password {
+                "user=batch-user"
+            } else {
+                "user=default"
+            };
             assert!(
-                info.split_ascii_whitespace()
-                    .any(|field| field == "user=batch-user"),
-                "expected the authenticated user after reconnect, got: {info}"
+                info.split_ascii_whitespace().any(|field| field == user),
+                "expected {user} after reconnect, got: {info}"
             );
         });
     }

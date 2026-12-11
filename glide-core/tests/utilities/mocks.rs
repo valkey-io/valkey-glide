@@ -62,12 +62,8 @@ fn read_from_socket(
                 return Some(size);
             }
             Err(ref e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::TimedOut
-                ) =>
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
             {
                 continue;
             }
