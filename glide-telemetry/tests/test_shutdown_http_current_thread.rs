@@ -6,9 +6,9 @@ use glide_telemetry::{
 use std::{net::TcpListener, sync::mpsc, thread, time::Duration};
 
 #[test]
-fn http_metrics_shutdown_returns_on_a_current_thread_runtime() {
+fn http_traces_and_metrics_shutdown_share_a_deadline_on_a_current_thread_runtime() {
     let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/metrics", endpoint.local_addr().unwrap());
+    let addr = endpoint.local_addr().unwrap();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
 
@@ -20,9 +20,16 @@ fn http_metrics_shutdown_returns_on_a_current_thread_runtime() {
         runtime.block_on(async {
             let config = GlideOpenTelemetryConfigBuilder::default()
                 .with_flush_interval(Duration::from_secs(60))
-                .with_metrics_exporter(GlideOpenTelemetrySignalsExporter::Http(url))
+                .with_trace_exporter(
+                    GlideOpenTelemetrySignalsExporter::Http(format!("http://{addr}/v1/traces")),
+                    Some(100),
+                )
+                .with_metrics_exporter(GlideOpenTelemetrySignalsExporter::Http(format!(
+                    "http://{addr}/v1/metrics"
+                )))
                 .build();
             GlideOpenTelemetry::initialise(config).unwrap();
+            GlideOpenTelemetry::new_span("shutdown-test").end();
             GlideOpenTelemetry::record_retry_attempt().unwrap();
             ready_tx.send(()).unwrap();
 

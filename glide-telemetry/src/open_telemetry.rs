@@ -1232,38 +1232,59 @@ impl GlideOpenTelemetry {
         GlideSpan::new(name)
     }
 
+    fn start_shutdown(
+        signal: &'static str,
+        shutdown: impl FnOnce() -> Result<(), OTelSdkError> + Send + 'static,
+    ) -> std::io::Result<std::sync::mpsc::Receiver<Result<(), OTelSdkError>>> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name(format!("glide-{signal}-shutdown"))
+            .spawn(move || {
+                let _ = send.send(shutdown());
+            })?;
+        Ok(receive)
+    }
+
     /// Shut down the tracer and meter providers, flushing pending telemetry.
     pub fn shutdown() {
-        if let Some(provider) = TRACER_PROVIDER.get()
-            && let Err(e) = provider.shutdown()
-        {
-            log_warn(
-                "opentelemetry",
-                format!("Failed to shut down tracer provider: {e}"),
-            );
-        }
+        use std::sync::mpsc::RecvTimeoutError;
 
-        let Some(provider) = METER_PROVIDER.get().cloned() else {
-            return;
-        };
-        // The async reader can wait on the same Tokio thread that called shutdown.
-        // Bound the caller's wait to the SDK's default shutdown timeout.
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let result = match std::thread::Builder::new()
-            .name("glide-metrics-shutdown".into())
-            .spawn(move || {
-                let _ = send.send(provider.shutdown());
-            }) {
-            Ok(_) => match receive.recv_timeout(Duration::from_secs(5)) {
-                Ok(result) => result.map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            },
-            Err(error) => Err(error.to_string()),
-        };
-        if let Err(error) = result {
+        // An async exporter may need the same runtime thread that called shutdown.
+        // Start both providers before waiting so they share one deadline.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let traces = TRACER_PROVIDER
+            .get()
+            .map(|provider| Self::start_shutdown("traces", move || provider.shutdown()));
+        let metrics = METER_PROVIDER
+            .get()
+            .map(|provider| Self::start_shutdown("metrics", move || provider.shutdown()));
+
+        for (signal, pending) in [("traces", traces), ("metrics", metrics)] {
+            let Some(pending) = pending else { continue };
+            let error = match pending {
+                Ok(receive) => match receive
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error.to_string(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        log_warn(
+                            "opentelemetry",
+                            format!(
+                                "Shutdown timed out after 5 s. Pending {signal} may not have been exported."
+                            ),
+                        );
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        "shutdown worker disconnected".to_string()
+                    }
+                },
+                Err(error) => error.to_string(),
+            };
             log_warn(
                 "opentelemetry",
-                format!("Failed to shut down meter provider: {error}"),
+                format!("Failed to shut down {signal} provider: {error}"),
             );
         }
     }
