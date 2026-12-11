@@ -197,6 +197,12 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
         };
         let mut acc = if acc.is_empty() {
             vec![initial_value; values.len()]
+        } else if values.len() != acc.len() {
+            return Err((
+                ErrorKind::TypeError,
+                "expected all shards to return the same number of results",
+            )
+                .into());
         } else {
             acc
         };
@@ -1840,8 +1846,9 @@ fn random_slot() -> u16 {
 #[cfg(test)]
 mod tests_routing {
     use super::{
-        command_for_multi_slot_indices, AggregateOp, MultiSlotArgPattern, MultipleNodeRoutingInfo,
-        ResponsePolicy, Route, RoutingInfo, ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
+        command_for_multi_slot_indices, AggregateOp, LogicalAggregateOp, MultiSlotArgPattern,
+        MultipleNodeRoutingInfo, ResponsePolicy, Route, RoutingInfo, ShardAddrs,
+        SingleNodeRoutingInfo, SlotAddr,
     };
     use crate::cluster_routing::{
         is_graph_write, is_readonly, is_readonly_cmd, is_resend_unsafe, is_resend_unsafe_cmd,
@@ -2510,6 +2517,36 @@ mod tests_routing {
 
         let err = results.unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+    }
+
+    #[test]
+    fn test_logical_aggregate() {
+        // For example, `SCRIPT EXISTS sha1 sha2` where the second script is missing from the first shard
+        let results = super::logical_aggregate(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(0)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            LogicalAggregateOp::And,
+        )
+        .unwrap();
+
+        assert_eq!(results, Value::Array(vec![Value::Int(1), Value::Int(0)]));
+    }
+
+    #[test]
+    fn test_logical_aggregate_shards_with_mismatched_response_lengths() {
+        // For example, `SCRIPT EXISTS sha1` where the second shard returns two values
+        let results = super::logical_aggregate(
+            vec![
+                Value::Array(vec![Value::Int(1)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            LogicalAggregateOp::And,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::TypeError);
     }
 
     // TODO #7689: Add a case with a channel repeated within one node's reply.
