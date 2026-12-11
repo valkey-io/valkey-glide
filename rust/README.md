@@ -129,6 +129,27 @@ client.custom_command_with_route(&["PING"], Route::AllPrimaries).await?;
 # Ok(()) }
 ```
 
+## Unix domain sockets
+
+A standalone client can connect through the server's Unix domain socket (its
+`unixsocket` setting, as an absolute path) instead of TCP. Unix domain sockets
+are available on Unix platforms only, and are not supported in cluster mode,
+with TLS, with `NodeDiscoveryMode::DiscoverAll`, or together with TCP addresses.
+
+```rust,no_run
+use glide::{CustomCommand, GlideClient, GlideClientConfiguration};
+
+# async fn demo() -> glide::ValkeyResult<()> {
+let client = GlideClient::connect(
+    GlideClientConfiguration::with_unix_socket("/run/valkey/valkey.sock"),
+).await?;
+client.custom_command(&["PING"]).await?;
+# Ok(()) }
+```
+
+`GlideClientConfiguration::from_url` also accepts `unix:///run/valkey/valkey.sock`
+and `redis+unix://` URLs, with `db`, `user` and `pass` query parameters.
+
 ## Migrating from redis-rs
 
 GLIDE's command API **mirrors redis-rs 1.7.0**, so most call sites migrate with
