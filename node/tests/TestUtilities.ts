@@ -48,7 +48,6 @@ import {
     TimeUnit,
     UnsignedEncoding,
     convertRecordToGlideRecord,
-    parseInfoResponse,
 } from "../build-ts";
 const execAsync = promisify(exec);
 
@@ -2962,8 +2961,18 @@ export async function getInfo(
             : await (client as GlideClient).info(sections);
     const replies = typeof info === "string" ? [info] : Object.values(info);
 
-    // TODO #7368: Inline `parseInfoResponse` here when it is removed.
-    return replies.map((reply) => parseInfoResponse(reply));
+    return replies.map((reply) => {
+        const fields: Record<string, string> = {};
+
+        for (const line of reply.split("\n")) {
+            if (!line.startsWith("#")) {
+                const [key, value] = line.trim().split(":");
+                fields[key] = value;
+            }
+        }
+
+        return fields;
+    });
 }
 
 /**
