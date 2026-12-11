@@ -17,7 +17,10 @@ use futures::FutureExt;
 use glide_logger::{log_debug, log_error, log_info, log_warn, log_warn_rate_limited};
 use once_cell::sync::OnceCell;
 use redis::aio::ConnectionLike;
-use redis::cache::{get_or_create_cache, glide_cache::GlideCache};
+use redis::cache::{
+    get_or_create_cache,
+    glide_cache::{CachedKeyType, GlideCache},
+};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{
     MultipleNodeRoutingInfo, ResponsePolicy, Routable, Route, RoutingInfo, SingleNodeRoutingInfo,
@@ -2303,6 +2306,35 @@ impl Client {
             .try_read()
             .map(|client| matches!(&*client, ClientWrapper::Lazy(_)))
             .unwrap_or(true)
+    }
+
+    /// Returns the cached value for `GET key`, or `None` to send the command as usual (which
+    /// counts the miss and fills the cache). A hit uses no connection, so it is served whatever
+    /// the in-flight limit, the circuit breaker or the connection state.
+    /// Declines while compression is on (the cache holds compressed bytes), while the client
+    /// is lazy, pooled or discarded, and while a raw MULTI is open.
+    /// Call [`Self::record_cache_hit`] once the value is served.
+    pub fn peek_cached_string(&self, key: &[u8]) -> Option<bytes::Bytes> {
+        let cache = self.client_side_cache.as_ref()?;
+        if self.is_compression_enabled()
+            || self.is_pool_managed.load(Ordering::Acquire)
+            || self.pool_discarded.load(Ordering::Acquire)
+            || self.multi_active.load(Ordering::Acquire)
+            || self.is_lazy()
+        {
+            return None;
+        }
+        match cache.get(key, CachedKeyType::String)? {
+            Value::BulkString(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Counts a hit for a value returned by [`Self::peek_cached_string`].
+    pub fn record_cache_hit(&self) {
+        if let Some(cache) = &self.client_side_cache {
+            cache.increment_hit();
+        }
     }
 
     /// Returns the cache hit rate (hits / total requests).

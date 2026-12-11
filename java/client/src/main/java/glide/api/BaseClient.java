@@ -333,6 +333,7 @@ import glide.managers.CommandManager;
 import glide.managers.ConnectionManager;
 import glide.utils.ArgsBuilder;
 import glide.utils.BufferUtils;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -459,11 +460,27 @@ public abstract class BaseClient
     protected static final String[] EMPTY_STRING_ARRAY = new String[0];
     protected static final GlideString[] EMPTY_GLIDE_STRING_ARRAY = new GlideString[0];
 
+    /**
+     * The client-side cache fast path for {@code GET}, on unless {@code
+     * GLIDE_CLIENT_SIDE_CACHE_FAST_PATH=0} or {@code -Dglide.clientSideCache.fastPath=false}.
+     */
+    private static final boolean CLIENT_SIDE_CACHE_FAST_PATH =
+            isNotDisabled(System.getenv("GLIDE_CLIENT_SIDE_CACHE_FAST_PATH"))
+                    && isNotDisabled(System.getProperty("glide.clientSideCache.fastPath"));
+
+    /** True unless {@code value} is {@code 0} or {@code false} (unset means enabled). */
+    private static boolean isNotDisabled(String value) {
+        return value == null || !("0".equals(value.trim()) || "false".equalsIgnoreCase(value.trim()));
+    }
+
     // Client components
     protected final CommandManager commandManager;
     protected final ConnectionManager connectionManager;
     protected final MessageHandler messageHandler;
     protected final Optional<BaseSubscriptionConfiguration> subscriptionConfiguration;
+
+    /** Whether {@code GET} may answer client-side cache hits on the calling thread. */
+    private final boolean cacheFastPath;
 
     // Native library loading
     static {
@@ -504,6 +521,17 @@ public abstract class BaseClient
         this.commandManager = builder.commandManager;
         this.messageHandler = builder.messageHandler;
         this.subscriptionConfiguration = builder.subscriptionConfiguration;
+        this.cacheFastPath =
+                CLIENT_SIDE_CACHE_FAST_PATH
+                        && connectionManager != null
+                        && connectionManager.isClientSideCacheEnabled();
+    }
+
+    /**
+     * Checked before the key is converted. OpenTelemetry keeps every {@code GET} on the regular path.
+     */
+    private boolean useCacheFastPath() {
+        return cacheFastPath && !OpenTelemetry.isInitialized();
     }
 
     /** Auxiliary builder which wraps all fields */
@@ -1341,12 +1369,24 @@ public abstract class BaseClient
 
     @Override
     public CompletableFuture<String> get(@NonNull String key) {
+        if (useCacheFastPath()) {
+            byte[] cached = commandManager.tryGetCached(key.getBytes(StandardCharsets.UTF_8), true);
+            if (cached != null) {
+                return CompletableFuture.completedFuture(new String(cached, StandardCharsets.UTF_8));
+            }
+        }
         return commandManager.submitNewCommand(
                 Get, new String[] {key}, this::handleStringOrNullResponse);
     }
 
     @Override
     public CompletableFuture<GlideString> get(@NonNull GlideString key) {
+        if (useCacheFastPath()) {
+            byte[] cached = commandManager.tryGetCached(key.getBytes(), false);
+            if (cached != null) {
+                return CompletableFuture.completedFuture(GlideString.of(cached));
+            }
+        }
         return commandManager.submitNewCommand(
                 Get, new GlideString[] {key}, this::handleGlideStringOrNullResponse);
     }

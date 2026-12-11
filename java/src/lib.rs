@@ -1492,6 +1492,41 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_isConnected(
     .unwrap_or(0)
 }
 
+/// Answers `GET key` from the client-side cache on the calling thread. Returns null to send
+/// the command as usual: no hit, a declined client state, a pool-borrowed handle, or (with
+/// `require_utf8`) a value that is not valid UTF-8.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_internal_GlideNativeBridge_tryGetCached<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    client_ptr: jlong,
+    key: JByteArray<'local>,
+    require_utf8: jni::sys::jboolean,
+) -> jni::sys::jbyteArray {
+    run_ffi(|| {
+        let handle_id = client_ptr as u64;
+        if crate::jni_pool::get_pool_client_map().contains_key(&handle_id) {
+            return None;
+        }
+        let value = {
+            // Release the handle-table guard before allocating the Java array.
+            let client = get_handle_table().get(&handle_id)?;
+            let key = env.convert_byte_array(&key).ok()?;
+            let value = client.peek_cached_string(&key)?;
+            if require_utf8 != 0 && std::str::from_utf8(&value).is_err() {
+                return None;
+            }
+            client.record_cache_hit();
+            value
+        };
+        // If allocation fails, the pending Java exception is thrown on return.
+        env.byte_array_from_slice(&value)
+            .ok()
+            .map(|array| array.into_raw())
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
+
 /// Get client information from native layer.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_glide_internal_GlideNativeBridge_getClientInfo<'local>(
