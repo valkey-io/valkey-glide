@@ -44,6 +44,27 @@ async function waitForIdle(
     }
 }
 
+/** Polls `observer`'s CLIENT LIST for connection `id` until `done` holds. */
+async function waitForClientList(
+    observer: GlideClient,
+    id: number,
+    done: (line: string) => boolean,
+    failure: string,
+    timeoutMs = 10_000,
+): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() < deadline) {
+        const line = String(
+            await observer.customCommand(["CLIENT", "LIST", "ID", String(id)]),
+        );
+        if (done(line)) return;
+        await new Promise((r) => setTimeout(r, 50));
+    }
+
+    throw new Error(failure);
+}
+
 describe("ClientPool", () => {
     let standaloneCluster: ValkeyCluster;
 
@@ -629,6 +650,104 @@ describe("ClientPool", () => {
                     expect(pool.totalCount).toBeLessThanOrEqual(maxSize);
                     expect(pool.idleCount).toBeLessThanOrEqual(maxSize);
                 } finally {
+                    pool.close();
+                }
+            },
+            TIMEOUT,
+        );
+
+        it(
+            "release with a blocking command in flight does not lose later data",
+            async () => {
+                const pool = await ClientPool.create(standaloneConfig, {
+                    maxSize: 1,
+                    minIdle: 1,
+                });
+                const observer =
+                    await GlideClient.createClient(standaloneConfig);
+                const key = makeKey(false, "jobs");
+
+                try {
+                    await waitForIdle(pool);
+                    const first = (await pool.acquire()) as GlideClient;
+                    const firstId = Number(
+                        await first.customCommand(["CLIENT", "ID"]),
+                    );
+                    const blocked = first.blpop([key], 0);
+                    await waitForClientList(
+                        observer,
+                        firstId,
+                        (line) => line.includes("cmd=blpop "),
+                        "BLPOP never blocked",
+                    );
+                    const abandoned =
+                        expect(blocked).rejects.toThrow(ClosingError);
+                    await pool.release(first);
+                    await abandoned;
+
+                    const second = (await pool.acquire()) as GlideClient;
+                    const secondId = Number(
+                        await second.customCommand(["CLIENT", "ID"]),
+                    );
+                    const reply = second.blpop([key], 5);
+                    await waitForClientList(
+                        observer,
+                        secondId,
+                        (line) => line.includes("cmd=blpop "),
+                        "second BLPOP never blocked",
+                    );
+                    await observer.lpush(key, ["job-1"]);
+
+                    expect(await reply).toEqual([key, "job-1"]);
+                    await pool.release(second);
+                } finally {
+                    await observer.del([key]);
+                    observer.close();
+                    pool.close();
+                }
+            },
+            TIMEOUT,
+        );
+
+        it(
+            "close fails a command in flight on a borrowed client",
+            async () => {
+                const pool = await ClientPool.create(standaloneConfig, {
+                    maxSize: 1,
+                    minIdle: 1,
+                });
+                const observer =
+                    await GlideClient.createClient(standaloneConfig);
+                const key = makeKey(false, "paused");
+
+                try {
+                    await waitForIdle(pool);
+                    const client = (await pool.acquire()) as GlideClient;
+                    const id = Number(
+                        await client.customCommand(["CLIENT", "ID"]),
+                    );
+                    // Shorter than the 5 s requestTimeout, so the SET can't time out.
+                    await observer.customCommand([
+                        "CLIENT",
+                        "PAUSE",
+                        "2000",
+                        "WRITE",
+                    ]);
+                    const set = client.set(key, "value");
+                    await waitForClientList(
+                        observer,
+                        id,
+                        (line) => line.includes("cmd=set "),
+                        "SET never reached the server",
+                    );
+
+                    pool.close();
+
+                    await expect(set).rejects.toThrow(ClosingError);
+                } finally {
+                    await observer.customCommand(["CLIENT", "UNPAUSE"]);
+                    await observer.del([key]);
+                    observer.close();
                     pool.close();
                 }
             },

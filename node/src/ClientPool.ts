@@ -280,6 +280,7 @@ export class ClientPool {
         }
 
         this.activeClients.delete(client);
+        client.rejectPendingCalls("Pooled client was returned to the pool");
 
         // Stop the handle's worker thread without removing from scope registry.
         // This is pool-safe: the underlying Client remains registered so that
@@ -344,6 +345,16 @@ export class ClientPool {
         if (!this.closed) {
             this.closed = true;
             poolDestroy(this.poolId);
+
+            for (const client of this.activeClients) {
+                client.rejectPendingCalls(
+                    "Pooled client was returned to the pool",
+                );
+                // `closed` is set, so the close() override runs BaseClient.close().
+                void client.close();
+            }
+
+            this.activeClients.clear();
 
             // Clean up the address resolver registration if one was used.
             // Pool paths use get() (not remove()), so the entry persists until

@@ -2506,6 +2506,247 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A pooled client built from the test server's request, borrowed from a pool of one.
+    async fn borrowed_pooled_client(
+        server: &BackingServer,
+        configuration: &TestConfiguration,
+    ) -> (std::sync::Arc<glide_core::pool::PoolMutex>, u64, Client) {
+        use protobuf::Message as _;
+        let bytes = scope_request_bytes(server, configuration);
+        let request =
+            glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
+        let client = Client::new(request.into(), None)
+            .await
+            .expect("pooled client connects");
+        let pool_arc = std::sync::Arc::new(glide_core::pool::PoolMutex::new(
+            glide_core::pool::ClientPool::new(glide_core::pool::PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                idle_timeout: std::time::Duration::from_secs(300),
+                request_timeout: std::time::Duration::from_secs(1),
+                test_on_borrow: false,
+                connection_request: bytes,
+                is_async: true,
+                configured_database_id: 0,
+                abandon_timeout: std::time::Duration::from_secs(300),
+            })
+            .expect("valid pool config"),
+        ));
+        let client_id = {
+            let mut pool = pool_arc.lock();
+            let id = pool.add_client(client.clone());
+            assert_eq!(pool.try_acquire(), id as i64);
+            id
+        };
+        (pool_arc, client_id, client)
+    }
+
+    fn slot_route(use_cluster: bool, slot: u16) -> Option<RoutingInfo> {
+        use_cluster.then(|| {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                slot,
+                SlotAddr::Master,
+            )))
+        })
+    }
+
+    /// The server-side id of `client`'s connection to the node owning `slot`.
+    async fn connection_id_for_slot(client: &mut Client, use_cluster: bool, slot: u16) -> i64 {
+        match client
+            .send_command(
+                &mut cmd("CLIENT").arg("ID").to_owned(),
+                slot_route(use_cluster, slot),
+            )
+            .await
+        {
+            Ok(Value::Int(id)) => id,
+            other => panic!("unexpected CLIENT ID reply: {other:?}"),
+        }
+    }
+
+    /// The `CLIENT LIST` line for `conn_id` on the node owning `slot`, empty once it is gone.
+    async fn client_list_line(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+    ) -> String {
+        let mut list = cmd("CLIENT");
+        list.arg("LIST").arg("ID").arg(conn_id);
+        match client
+            .send_command(&mut list, slot_route(use_cluster, slot))
+            .await
+        {
+            Ok(Value::BulkString(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(Value::VerbatimString { text, .. }) => text,
+            other => panic!("unexpected CLIENT LIST reply: {other:?}"),
+        }
+    }
+
+    /// Polls until the server shows `conn_id` running `command`.
+    async fn wait_until_running(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+        command: &str,
+    ) {
+        let field = format!("cmd={command} ");
+        for _ in 0..40 {
+            if client_list_line(client, use_cluster, slot, conn_id)
+                .await
+                .contains(&field)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("precondition: connection {conn_id} never showed {field}");
+    }
+
+    /// Releasing a pooled client with a blocking command in flight closes its
+    /// socket, so the server drops the waiter instead of letting it take later data.
+    /// A-B: pre-fix the socket stays open with BLPOP blocked.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_released_pooled_client_closes_socket_under_blocking_command(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(use_cluster, config.clone()).await;
+            let key = generate_random_string(10);
+            let slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let (pool_arc, client_id, mut pooled) =
+                borrowed_pooled_client(&test_basics.server, &config).await;
+            let conn_id = connection_id_for_slot(&mut pooled, use_cluster, slot).await;
+
+            // What a binding does around a blocking dispatch.
+            glide_core::pool::get_blocking_flag(client_id)
+                .expect("pooled client has a flag")
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let blpop = tokio::spawn(async move {
+                pooled
+                    .send_command(cmd("BLPOP").arg(key).arg(0), None)
+                    .await
+            });
+            wait_until_running(&mut test_basics.client, use_cluster, slot, conn_id, "blpop").await;
+
+            glide_core::pool::release_client_async(pool_arc, client_id).await;
+
+            assert_eq!(
+                blocked_blpop_clients_after_settle(
+                    &mut test_basics.client,
+                    use_cluster,
+                    slot,
+                    conn_id
+                )
+                .await,
+                0,
+                "the released client's socket is still open with BLPOP blocked"
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), blpop)
+                .await
+                .expect("the blocked send returns once its socket closes")
+                .expect("join");
+            assert!(result.is_err(), "BLPOP on a killed socket: {result:?}");
+        });
+    }
+
+    /// The same for `XREADGROUP ... BLOCK 0`: an entry added after the release
+    /// stays out of the released consumer's pending list. A-B: pre-fix the orphaned
+    /// read takes it, so the PEL holds 1.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_released_pooled_client_xreadgroup_takes_no_later_entry() {
+        block_on_all(async {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(false, config.clone()).await;
+            let stream = generate_random_string(10);
+            test_basics
+                .client
+                .send_command(
+                    cmd("XGROUP")
+                        .arg("CREATE")
+                        .arg(&stream)
+                        .arg("g")
+                        .arg("$")
+                        .arg("MKSTREAM"),
+                    None,
+                )
+                .await
+                .expect("XGROUP CREATE");
+            let (pool_arc, client_id, mut pooled) =
+                borrowed_pooled_client(&test_basics.server, &config).await;
+            let conn_id = connection_id_for_slot(&mut pooled, false, 0).await;
+
+            glide_core::pool::get_blocking_flag(client_id)
+                .expect("pooled client has a flag")
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let read_stream = stream.clone();
+            let read = tokio::spawn(async move {
+                pooled
+                    .send_command(
+                        cmd("XREADGROUP")
+                            .arg("GROUP")
+                            .arg("g")
+                            .arg("c")
+                            .arg("BLOCK")
+                            .arg(0)
+                            .arg("STREAMS")
+                            .arg(read_stream)
+                            .arg(">"),
+                        None,
+                    )
+                    .await
+            });
+            wait_until_running(&mut test_basics.client, false, 0, conn_id, "xreadgroup").await;
+
+            glide_core::pool::release_client_async(pool_arc, client_id).await;
+            for _ in 0..40 {
+                if client_list_line(&mut test_basics.client, false, 0, conn_id)
+                    .await
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            test_basics
+                .client
+                .send_command(cmd("XADD").arg(&stream).arg("*").arg("f").arg("v"), None)
+                .await
+                .expect("XADD");
+
+            let pending = match test_basics
+                .client
+                .send_command(cmd("XPENDING").arg(&stream).arg("g"), None)
+                .await
+            {
+                Ok(Value::Array(summary)) => summary.into_iter().next(),
+                other => panic!("unexpected XPENDING reply: {other:?}"),
+            };
+            assert_eq!(
+                pending,
+                Some(Value::Int(0)),
+                "the released consumer took an entry added after release"
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+                .await
+                .expect("the blocked read returns once its socket closes")
+                .expect("join");
+            assert!(result.is_err(), "XREADGROUP on a killed socket: {result:?}");
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]

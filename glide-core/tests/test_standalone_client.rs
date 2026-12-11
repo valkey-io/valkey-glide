@@ -125,6 +125,455 @@ mod standalone_client_tests {
         });
     }
 
+    /// A killed node doesn't reconnect, and its connection leaves the telemetry
+    /// count once across the kill, the failed send's reconnect and the client's drop.
+    /// A-B: drops by 2 without `reconnect`'s early return for a dropped node.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_does_not_reconnect() {
+        block_on_all(async move {
+            let mut test_basics = setup_test_basics_internal(&TestConfiguration {
+                cluster_mode: ClusterMode::Disabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            // Headroom: other tests leave the global count low, and a decrement
+            // past zero saturates, which would hide a double count-out.
+            glide_core::Telemetry::incr_total_connections(10);
+            let before = glide_core::Telemetry::total_connections();
+
+            test_basics.client.kill();
+            let mut ping = redis::Cmd::new();
+            ping.arg("PING");
+            test_basics
+                .client
+                .send_command(&ping)
+                .await
+                .expect_err("a send on a killed node fails");
+            drop(test_basics.client);
+
+            let counted_out = before - glide_core::Telemetry::total_connections();
+            glide_core::Telemetry::decr_total_connections(10);
+            assert_eq!(
+                counted_out, 1,
+                "a killed connection is counted out exactly once"
+            );
+        });
+    }
+
+    /// A send waiting for a reconnect fails once the client is killed. A-B: hangs
+    /// without the kill's signal, spins without `get_connection`'s dropped check.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_wakes_waiting_sends() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+            let configuration = TestConfiguration {
+                // A reconnect backoff longer than the wait below, so only the kill
+                // can wake the waiting send.
+                connection_retry_strategy: Some(
+                    glide_core::connection_request::ConnectionRetryStrategy {
+                        number_of_retries: 1,
+                        factor: 5_000,
+                        exponent_base: 2,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            };
+            let connection_request =
+                create_connection_request(&[server.get_client_addr()], &configuration);
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            drop(server);
+
+            // A send on the dead socket starts the reconnect.
+            let mut ping = redis::Cmd::new();
+            ping.arg("PING");
+            while let Ok(Ok(_)) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                client.send_command(&ping),
+            )
+            .await
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+
+            let mut waiting_client = client.clone();
+            let waiter = tokio::spawn(async move {
+                let mut ping = redis::Cmd::new();
+                ping.arg("PING");
+                waiting_client.send_command(&ping).await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(!waiter.is_finished(), "the send waits for the reconnect");
+
+            client.kill();
+
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .expect("the waiting send fails promptly after kill()")
+                .expect("waiter task panicked");
+            assert_eq!(
+                result.map_err(|err| err.kind()),
+                Err(redis::ErrorKind::ClientClosed)
+            );
+        });
+    }
+
+    /// A cached read fails after the kill. A-B: the cache hit succeeds while `kill`
+    /// leaves the lock-free connection handle set.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_rejects_cache_hits() {
+        block_on_all(async move {
+            let mut test_basics = setup_test_basics_internal(&TestConfiguration {
+                cluster_mode: ClusterMode::Disabled,
+                shared_server: true,
+                client_side_cache: Some(glide_core::connection_request::ClientSideCache {
+                    cache_id: "test_killed_standalone_cache".into(),
+                    max_cache_kb: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
+            let mut set = redis::Cmd::new();
+            set.arg("SET").arg("killed_cache_key").arg("value");
+            test_basics.client.send_command(&set).await.unwrap();
+            let mut get = redis::Cmd::new();
+            get.arg("GET").arg("killed_cache_key");
+            for _ in 0..2 {
+                assert_eq!(
+                    test_basics.client.send_command(&get).await.unwrap(),
+                    Value::BulkString(b"value".to_vec().into())
+                );
+            }
+
+            test_basics.client.kill();
+
+            assert_eq!(
+                test_basics
+                    .client
+                    .send_command(&get)
+                    .await
+                    .map_err(|err| err.kind()),
+                Err(redis::ErrorKind::ClientClosed)
+            );
+        });
+    }
+
+    /// A reconnect whose dial completes after the kill installs nothing and sends no
+    /// probe, so nothing reaches the new socket. A-B: without the dropped check before
+    /// the install, the send after the kill succeeds on the new connection; without the
+    /// one before the probe, the server sees its PING.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_mid_reconnect_installs_nothing() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let server_addr = match server.get_client_addr() {
+                redis::ConnectionAddr::Tcp(host, port) => format!("{host}:{port}"),
+                other => panic!("unexpected server address {other:?}"),
+            };
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+
+            // A proxy that holds the second connection (the reconnect's dial) until
+            // `release` is notified.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = listener.local_addr().unwrap().port();
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+            let proxy = tokio::spawn({
+                let release = release.clone();
+                async move {
+                    for n in 0..u32::MAX {
+                        let (mut inbound, _) = listener.accept().await.unwrap();
+                        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                        let release = release.clone();
+                        let server_addr = server_addr.clone();
+                        let task = tokio::spawn(async move {
+                            if n == 1 {
+                                release.notified().await;
+                            }
+                            let mut outbound =
+                                tokio::net::TcpStream::connect(server_addr).await.unwrap();
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            let _ = done_tx.send(());
+                        });
+                        accepted_tx.send((task, done_rx)).unwrap();
+                    }
+                }
+            });
+
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(
+                    "127.0.0.1".to_string(),
+                    proxy_port,
+                )],
+                &Default::default(),
+            );
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            let (first, _) = accepted_rx.recv().await.expect("the initial connection");
+
+            // Cut the initial connection; the client's next send reconnects.
+            first.abort();
+            let mut ping = redis::Cmd::new();
+            ping.arg("PING");
+            let _ = client.send_command(&ping).await;
+            let (_second, second_done) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), accepted_rx.recv())
+                    .await
+                    .expect("the client reconnects")
+                    .expect("the reconnect's dial");
+
+            client.kill();
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: server.get_client_addr(),
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            let _: () = redis::cmd("CONFIG")
+                .arg("RESETSTAT")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(2), second_done)
+                .await
+                .expect("the candidate connection closes")
+                .expect("the proxy reports the close");
+            let stats: String = redis::cmd("INFO")
+                .arg("commandstats")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            assert!(
+                !stats.contains("cmdstat_ping"),
+                "the killed reconnect sent its probe: {stats}"
+            );
+
+            let result = client.send_command(&ping).await;
+            assert!(
+                result.is_err(),
+                "a send after the kill must not reach the new connection: {result:?}"
+            );
+            proxy.abort();
+        });
+    }
+
+    /// A reconnect leaves the connection it replaces open, so requests in flight on
+    /// it finish, and `kill` still closes it. The proxy stops forwarding the first
+    /// connection's requests, which fills its send channel until a send fails and
+    /// reconnects with the socket still open. A-B: with a kill in `reconnect`, the
+    /// first `BLPOP` fails; without `kill` closing replaced connections, the second stays.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_reconnect_lets_outgoing_requests_finish() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let server_addr = match server.get_client_addr() {
+                redis::ConnectionAddr::Tcp(host, port) => format!("{host}:{port}"),
+                other => panic!("unexpected server address {other:?}"),
+            };
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+
+            // Forwards every connection; the first one's client-to-server direction
+            // pauses while `stalled` is true.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = listener.local_addr().unwrap().port();
+            let (stall_tx, stall_rx) = tokio::sync::watch::channel(false);
+            let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+            let forwarded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let proxy_forwarded = forwarded.clone();
+            let proxy = tokio::spawn(async move {
+                for n in 0..u32::MAX {
+                    let (mut inbound, _) = listener.accept().await.unwrap();
+                    let mut outbound = tokio::net::TcpStream::connect(server_addr.clone())
+                        .await
+                        .unwrap();
+                    let mut stall_rx = stall_rx.clone();
+                    let forwarded = proxy_forwarded.clone();
+                    accepted_tx.send(()).unwrap();
+                    tokio::spawn(async move {
+                        if n > 0 {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            return;
+                        }
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let (mut in_read, mut in_write) = inbound.into_split();
+                        let (mut out_read, mut out_write) = outbound.into_split();
+                        let replies = tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut out_read, &mut in_write).await;
+                        });
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            while *stall_rx.borrow_and_update() {
+                                if stall_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                            match in_read.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => {
+                                    if out_write.write_all(&buf[..read]).await.is_err() {
+                                        break;
+                                    }
+                                    forwarded.fetch_add(read, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        // Dropping the write half sends FIN, so the server closes its side.
+                        drop(out_write);
+                        replies.abort();
+                    });
+                }
+            });
+
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(
+                    "127.0.0.1".to_string(),
+                    proxy_port,
+                )],
+                &TestConfiguration {
+                    request_timeout: Some(10_000),
+                    ..Default::default()
+                },
+            );
+            let client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            accepted_rx.recv().await.expect("the initial connection");
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: server.get_client_addr(),
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            let blpop_count = |list: &str| list.lines().filter(|l| l.contains("cmd=blpop")).count();
+
+            let blpop = |key: &'static str| {
+                let mut client = client.clone();
+                tokio::spawn(async move {
+                    let mut blpop = redis::Cmd::new();
+                    blpop.arg("BLPOP").arg(key).arg(0);
+                    client.send_command(&blpop).await
+                })
+            };
+            let first = blpop("reconnect_outgoing_a");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let list: String = redis::cmd("CLIENT")
+                    .arg("LIST")
+                    .query_async(&mut admin)
+                    .await
+                    .unwrap();
+                if blpop_count(&list) == 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the BLPOP never blocked: {list}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // The server runs it once the first is served, so CLIENT LIST can't show it
+            // yet; wait for the proxy to forward it instead.
+            let before = forwarded.load(std::sync::atomic::Ordering::SeqCst);
+            let second = blpop("reconnect_outgoing_b");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while forwarded.load(std::sync::atomic::Ordering::SeqCst) == before {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the second BLPOP never reached the server"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            // Fill the socket and the send channel until a send fails and reconnects.
+            stall_tx.send(true).unwrap();
+            let value = vec![b'x'; 256 * 1024];
+            let senders: Vec<_> = (0..200)
+                .map(|_| {
+                    let mut client = client.clone();
+                    let mut set = redis::Cmd::new();
+                    set.arg("SET").arg("reconnect_outgoing_filler").arg(&value);
+                    tokio::spawn(async move { client.send_command(&set).await })
+                })
+                .collect();
+            tokio::time::timeout(std::time::Duration::from_secs(10), accepted_rx.recv())
+                .await
+                .expect("the client reconnects")
+                .expect("the reconnect's dial");
+            stall_tx.send(false).unwrap();
+
+            let _: i64 = redis::cmd("LPUSH")
+                .arg("reconnect_outgoing_a")
+                .arg("job")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+                .await
+                .expect("the first BLPOP returns")
+                .expect("the first BLPOP task does not panic");
+            assert_eq!(
+                reply,
+                Ok(Value::Array(vec![
+                    Value::BulkString(b"reconnect_outgoing_a".to_vec().into()),
+                    Value::BulkString(b"job".to_vec().into()),
+                ]))
+            );
+
+            client.kill();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let list: String = redis::cmd("CLIENT")
+                    .arg("LIST")
+                    .query_async(&mut admin)
+                    .await
+                    .unwrap();
+                if blpop_count(&list) == 0 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the killed client's replaced connection still blocks on BLPOP: {list}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+                .await
+                .expect("the second BLPOP returns")
+                .expect("the second BLPOP task does not panic");
+            assert!(reply.is_err(), "the killed BLPOP returned {reply:?}");
+            for sender in senders {
+                sender.abort();
+            }
+            proxy.abort();
+        });
+    }
+
     fn get_mock_addresses(mocks: &[ServerMock]) -> Vec<redis::ConnectionAddr> {
         mocks.iter().flat_map(|mock| mock.get_addresses()).collect()
     }
@@ -1422,6 +1871,7 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::parallel]
     #[case("ACL", &["SETUSER", "foo"])]
     #[case("SELECT", &["1"])]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -1977,6 +2427,7 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_unsupported_client_setinfo_does_not_prevent_connection() {
         let mut responses = create_primary_responses();
@@ -2007,6 +2458,7 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_setinfo_in_library_name_keeps_setup_responses_synchronized() {
         let mut responses = create_primary_responses();
@@ -2435,6 +2887,7 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::parallel]
     #[timeout(LONG_STANDALONE_TEST_TIMEOUT)]
     fn test_drop_after_request_timed_out_closes_connection() {
         // A request that timed out while the server was paused is still owed a reply.
