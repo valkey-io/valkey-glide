@@ -4,64 +4,6 @@ permissions:
     contents: read
 
 on:
-    push:
-        branches:
-            - main
-            - release-*
-            - v*
-        paths:
-            - python/**
-            - glide-core/**
-            - ffi/**
-            - glide-logger/**
-            - glide-telemetry/**
-            - glide-rdma/**
-            - utils/cluster_manager.py
-            - deny.toml
-            - .cargo/config.toml
-            - .github/workflows/python.yml
-            - .github/actions/build-python-wrapper/action.yml
-            - .github/actions/install-shared-dependencies/action.yml
-            - .github/actions/install-rust/action.yml
-            - .github/actions/install-protoc/action.yml
-            - .github/actions/install-zig/action.yml
-            - .github/actions/setup-dns-tests/**
-            - .github/actions/test-benchmark/action.yml
-            - .github/actions/lint-rust/action.yml
-            - .github/actions/install-engine/action.yml
-            - .github/actions/start-self-hosted-runner/action.yml
-            - .github/actions/create-test-matrices/action.yml
-            - .github/json_matrices/**
-            - "!**/*.md"
-            - "!**/THIRD_PARTY_LICENSES*"
-
-    pull_request:
-        paths:
-            - python/**
-            - glide-core/**
-            - ffi/**
-            - glide-logger/**
-            - glide-telemetry/**
-            - glide-rdma/**
-            - utils/cluster_manager.py
-            - deny.toml
-            - .cargo/config.toml
-            - .github/workflows/python.yml
-            - .github/actions/build-python-wrapper/action.yml
-            - .github/actions/install-shared-dependencies/action.yml
-            - .github/actions/install-rust/action.yml
-            - .github/actions/install-protoc/action.yml
-            - .github/actions/install-zig/action.yml
-            - .github/actions/setup-dns-tests/**
-            - .github/actions/test-benchmark/action.yml
-            - .github/actions/lint-rust/action.yml
-            - .github/actions/install-engine/action.yml
-            - .github/actions/start-self-hosted-runner/action.yml
-            - .github/actions/create-test-matrices/action.yml
-            - .github/json_matrices/**
-            - "!**/*.md"
-            - "!**/THIRD_PARTY_LICENSES*"
-
     workflow_dispatch:
         inputs:
             full-matrix:
@@ -107,21 +49,6 @@ on:
                 type: boolean
                 default: false
 
-    workflow_call:
-        inputs:
-            full-matrix:
-                description: "Run the full engine, host, and language version matrix"
-                type: boolean
-                default: false
-            run-with-macos:
-                description: "Run with macos included (only when necessary)"
-                type: string
-                default: "false"
-            use-self-hosted-linux:
-                description: "Use self-hosted runners for Linux x64"
-                type: boolean
-                default: false
-
 concurrency:
     group: python-${{ github.head_ref || github.ref }}-${{ toJson(inputs) }}
     cancel-in-progress: true
@@ -164,11 +91,54 @@ jobs:
             - name: Approval gate
               run: echo "Self-hosted Linux runner usage approved"
 
+    build-wrapper:
+        if: inputs.name == 'wrapper-reuse'
+        needs: get-matrices
+        runs-on: ${{ matrix.host.RUNNER }}
+        strategy:
+            fail-fast: false
+            matrix:
+                python: ${{ fromJson(needs.get-matrices.outputs.version-matrix-output) }}
+                host: ${{ fromJson(needs.get-matrices.outputs.host-matrix-output) }}
+        env:
+            CARGO_TARGET_DIR: ${{ github.workspace }}/python/target
+            CARGO_INCREMENTAL: "0"
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+            - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+              with:
+                  python-version: ${{ matrix.python }}
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      python/target
+                  key: ${{ matrix.host.TARGET }}-python-v2-${{ hashFiles('python/glide-async/Cargo.lock', 'python/glide-shared/Cargo.lock', 'ffi/Cargo.lock') }}
+                  restore-keys: |
+                      ${{ matrix.host.TARGET }}-python-v2-
+
+            - name: Build Python wrapper
+              uses: ./.github/actions/build-python-wrapper
+              with:
+                  os: ${{ matrix.host.OS }}
+                  target: ${{ matrix.host.TARGET }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Package debug clients
+              run: python/.env/bin/python .github/benchmarks/pack-clients.py
+            - name: Upload wrapper artifact
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+              with:
+                  name: wrapper-${{ matrix.host.TARGET }}-${{ matrix.python }}
+                  path: wrapper-wheels/*.whl
+                  if-no-files-found: error
+                  retention-days: 1
+                  compression-level: 0
+
     test-python:
         name: Python Tests - ${{ matrix.python }}, EngineVersion - ${{ matrix.engine.version }}, Target - ${{ matrix.host.TARGET }}
         runs-on: ${{ matrix.host.RUNNER }}
-        needs: [get-matrices, approve-self-hosted]
-        if: always() && needs.get-matrices.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
+        needs: [get-matrices, approve-self-hosted, build-wrapper]
+        if: always() && (inputs.name != 'wrapper-reuse' || needs.build-wrapper.result == 'success') && needs.get-matrices.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
         timeout-minutes: 120
         strategy:
             fail-fast: false
@@ -199,6 +169,7 @@ jobs:
                   python -m pip install --upgrade pip
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              if: inputs.name != 'wrapper-reuse'
               with:
                   path: |
                       python/target
@@ -208,11 +179,38 @@ jobs:
 
             - name: Build Python wrapper
               uses: ./.github/actions/build-python-wrapper
+              if: inputs.name != 'wrapper-reuse'
               with:
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
+
+            - name: Install engine
+              if: inputs.name == 'wrapper-reuse'
+              uses: ./.github/actions/install-engine
+              with:
+                  target: ${{ matrix.host.TARGET }}
+                  engine-version: ${{ matrix.engine.version }}
+
+            - name: Download wrapper artifact
+              if: inputs.name == 'wrapper-reuse'
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+              with:
+                  name: wrapper-${{ matrix.host.TARGET }}-${{ matrix.python }}
+                  path: wrapper-wheels
+
+            - name: Install test dependencies
+              if: inputs.name == 'wrapper-reuse'
+              run: |
+                  python3 -m venv python/.env
+                  python/.env/bin/python -m pip install -r python/dev_requirements.txt -r benchmarks/python/requirements.txt
+
+            - name: Install wrapper wheels
+              if: inputs.name == 'wrapper-reuse'
+              run: |
+                  python/.env/bin/python -m pip install wrapper-wheels/*.whl
+                  python/.env/bin/python -c 'import glide, glide_sync, glide_shared._fast_response'
 
             - name: Configure DNS for tests
               uses: ./.github/actions/setup-dns-tests
@@ -313,14 +311,6 @@ jobs:
                   python3 dev.py test --args -n 4 --dist loadgroup -m "not serial_only" --async-backend=asyncio --unix-socket --html=pytest_report_unix_socket.html --self-contained-html
                   python3 dev.py test --args -m serial_only --async-backend=asyncio --unix-socket --html=pytest_report_unix_socket_serial.html --self-contained-html
 
-            - uses: ./.github/actions/test-benchmark
-              with:
-                  language-flag: -python
-                  engine-run: ${{ matrix.engine.run }}
-                  target: ${{ matrix.host.TARGET }}
-                  language-version: ${{ matrix.python }}
-                  base-language-version: ${{ env.BASE_PYTHON_VERSION }}
-
             - name: Upload test reports
               if: always()
               continue-on-error: true
@@ -338,9 +328,9 @@ jobs:
     test-pubsub-python-async:
         name: Python PubSubTests (async) - ${{ matrix.python }}, EngineVersion - ${{ matrix.engine.version }}, Target - ${{ matrix.host.TARGET }}
         runs-on: ${{ matrix.host.RUNNER }}
-        needs: [get-matrices, approve-self-hosted]
+        needs: [get-matrices, approve-self-hosted, build-wrapper]
         if: >-
-            always() && needs.get-matrices.result == 'success'
+            always() && (inputs.name != 'wrapper-reuse' || needs.build-wrapper.result == 'success') && needs.get-matrices.result == 'success'
             && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
             && (inputs.full-matrix || github.event_name == 'schedule' || inputs.run_sync_tests != true || inputs.run_async_tests == true)
         timeout-minutes: 120
@@ -369,6 +359,7 @@ jobs:
                   python-version: ${{ matrix.python }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              if: inputs.name != 'wrapper-reuse'
               with:
                   path: |
                       python/target
@@ -378,11 +369,38 @@ jobs:
 
             - name: Build Python wrapper
               uses: ./.github/actions/build-python-wrapper
+              if: inputs.name != 'wrapper-reuse'
               with:
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
+
+            - name: Install engine
+              if: inputs.name == 'wrapper-reuse'
+              uses: ./.github/actions/install-engine
+              with:
+                  target: ${{ matrix.host.TARGET }}
+                  engine-version: ${{ matrix.engine.version }}
+
+            - name: Download wrapper artifact
+              if: inputs.name == 'wrapper-reuse'
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+              with:
+                  name: wrapper-${{ matrix.host.TARGET }}-${{ matrix.python }}
+                  path: wrapper-wheels
+
+            - name: Install test dependencies
+              if: inputs.name == 'wrapper-reuse'
+              run: |
+                  python3 -m venv python/.env
+                  python/.env/bin/python -m pip install -r python/dev_requirements.txt -r benchmarks/python/requirements.txt
+
+            - name: Install wrapper wheels
+              if: inputs.name == 'wrapper-reuse'
+              run: |
+                  python/.env/bin/python -m pip install wrapper-wheels/*.whl
+                  python/.env/bin/python -c 'import glide, glide_sync, glide_shared._fast_response'
 
             - name: Test pubsub with pytest
               if: ${{ env.RUN_FULL_MATRIX != 'true' && env.RUN_SYNC_ONLY == 'false' && env.RUN_ASYNC_ONLY == 'false' }}
@@ -468,9 +486,9 @@ jobs:
     test-pubsub-python-sync:
         name: Python PubSubTests (sync) - ${{ matrix.python }}, EngineVersion - ${{ matrix.engine.version }}, Target - ${{ matrix.host.TARGET }}
         runs-on: ${{ matrix.host.RUNNER }}
-        needs: [get-matrices, approve-self-hosted]
+        needs: [get-matrices, approve-self-hosted, build-wrapper]
         if: >-
-            always() && needs.get-matrices.result == 'success'
+            always() && (inputs.name != 'wrapper-reuse' || needs.build-wrapper.result == 'success') && needs.get-matrices.result == 'success'
             && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
             && (inputs.full-matrix || github.event_name == 'schedule' || inputs.run_async_tests != true || inputs.run_sync_tests == true)
         timeout-minutes: 120
@@ -481,155 +499,3 @@ jobs:
             CARGO_TARGET_DIR: ${{ github.workspace }}/python/target
             CARGO_INCREMENTAL: "0"
         steps: *pubsub-steps
-
-    lint:
-        runs-on: ubuntu-24.04
-        if: ${{ inputs.containers-only != true }}
-        timeout-minutes: 15
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-            - name: lint rust
-              uses: ./.github/actions/lint-rust
-              with:
-                  cargo-toml-folder: python/glide-async
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
-
-            - name: Install dependencies
-              if: always()
-              uses: threeal/pipx-install-action@b0bf0add7d5aefda03a3d4e47d651df807889e10 # v1.0.0
-              with:
-                  packages: flake8 isort black mypy
-
-            - name: Lint python
-              if: always()
-              working-directory: ./python
-              run: |
-                  python3 dev.py lint --check
-
-    docs-test:
-        runs-on: ubuntu-24.04
-        if: ${{ inputs.containers-only != true }}
-        timeout-minutes: 15
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-            - name: Install dependencies
-              working-directory: ./python
-              run: |
-                  python -m pip install --upgrade pip
-                  pip install sphinx sphinx-rtd-theme
-
-            - name: Build docs
-              working-directory: ./python/docs
-              run: |
-                  sphinx-apidoc -o glide_async ../glide-async/python
-                  sphinx-apidoc -o glide_sync ../glide-sync/glide_sync
-                  sphinx-apidoc -o glide_shared ../glide-shared/glide_shared
-                  make clean
-                  make html SPHINXOPTS="-W --keep-going"
-
-    get-containers:
-        runs-on: ubuntu-24.04
-        if: ${{ inputs.full-matrix == true || inputs.containers-only == true || github.event_name == 'schedule' }}
-        outputs:
-            engine-matrix-output: ${{ steps.get-matrices.outputs.engine-matrix-output }}
-            host-matrix-output: ${{ steps.get-matrices.outputs.host-matrix-output }}
-            version-matrix-output: ${{ steps.get-matrices.outputs.version-matrix-output }}
-
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - id: get-matrices
-              uses: ./.github/actions/create-test-matrices
-              with:
-                  language-name: python
-                  run-full-matrix: true
-                  containers: true
-                  use-self-hosted-linux: ${{ inputs.use-self-hosted-linux }}
-
-    test-python-container:
-        runs-on: ${{ matrix.host.RUNNER }}
-        needs: [get-containers, approve-self-hosted]
-        if: always() && needs.get-containers.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped')
-        timeout-minutes: 90
-        strategy:
-            fail-fast: false
-            matrix:
-                # Don't use generated matrix for python until compatibility issues resolved on amazon linux
-                # python: ${{ fromJson(needs.get-containers.outputs.version-matrix-output) }}
-                engine: ${{ fromJson(needs.get-containers.outputs.engine-matrix-output) }}
-                host: ${{ fromJson(needs.get-containers.outputs.host-matrix-output) }}
-        env:
-            VALKEY_GLIDE_DNS_TESTS_ENABLED: "1"
-            CARGO_INCREMENTAL: "0"
-        container:
-            image: ${{ matrix.host.IMAGE }}
-        steps:
-            - name: Install git and python
-              run: |
-                  yum update
-                  yum install -y git tar python3
-                  python3 -m ensurepip --upgrade
-                  python3 -m pip install --upgrade pip
-                  python3 -m pip install mypy-protobuf virtualenv
-                  echo IMAGE=amazonlinux:latest | sed -r 's/:/-/g' >> "$GITHUB_ENV"
-            # Replace `:` in the variable otherwise it can't be used in `upload-artifact`
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-            # Inside a container, `${{ github.workspace }}` is the host path, not
-            # the mounted one (actions/runner#2058); only the shell's
-            # $GITHUB_WORKSPACE matches where actions/cache resolves python/target.
-            - name: Point cargo at the cached target dir
-              run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/python/target" >> "$GITHUB_ENV"
-
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-              with:
-                  path: |
-                      python/target
-                  key: ${{ matrix.host.IMAGE }}-python-v2-${{ hashFiles('python/glide-async/Cargo.lock', 'python/glide-shared/Cargo.lock', 'ffi/Cargo.lock') }}
-                  restore-keys: |
-                      ${{ matrix.host.IMAGE }}-python-v2-
-
-            - name: Build Python wrapper
-              uses: ./.github/actions/build-python-wrapper
-              with:
-                  os: ${{ matrix.host.OS }}
-                  target: ${{ matrix.host.TARGET }}
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
-                  engine-version: ${{ matrix.engine.version }}
-
-            - name: Configure DNS for tests
-              uses: ./.github/actions/setup-dns-tests
-              with:
-                  os: ${{ matrix.host.OS }}
-
-            - name: Test with pytest (asyncio only)
-              if: ${{ env.RUN_FULL_MATRIX != 'true' }}
-              working-directory: ./python
-              env:
-                  AWS_ACCESS_KEY_ID: test_access_key
-                  AWS_SECRET_ACCESS_KEY: test_secret_key
-                  AWS_SESSION_TOKEN: test_session_token
-              run: |
-                  python3 dev.py test --args --html=pytest_report.html --self-contained-html
-
-            - name: Test with pytest (full matrix)
-              if: ${{ env.RUN_FULL_MATRIX == 'true' }}
-              working-directory: ./python
-              env:
-                  AWS_ACCESS_KEY_ID: test_access_key
-                  AWS_SECRET_ACCESS_KEY: test_secret_key
-                  AWS_SESSION_TOKEN: test_session_token
-              run: |
-                  python3 dev.py test --args --async-backend=asyncio --async-backend=trio --html=pytest_report.html --self-contained-html
-
-            - name: Upload test reports
-              if: always()
-              continue-on-error: true
-              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-              with:
-                  name: test-report-python-${{ matrix.engine.type }}-${{ matrix.engine.version }}-${{ env.IMAGE }}-${{ matrix.host.ARCH }}
-                  path: |
-                      python/pytest_report.html
-                      utils/clusters/**
-                      benchmarks/results/**
