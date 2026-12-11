@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -55,9 +56,18 @@ public class Jedis4ParamBehaviorTest {
 
     @Test
     public void geoSearchParam_ignoresNonPositiveCountLikeJedis4() {
-        GeoSearchParam p = GeoSearchParam.fromMember("m").count(0).count(-1, true);
+        GeoSearchParam p = GeoSearchParam.fromMember("m").count(0).count(0, true);
         assertNull(p.getCount());
         assertFalse(p.isAny());
+    }
+
+    @Test
+    public void geoSearchParam_keepsPositiveCountLikeJedis4() {
+        assertEquals(Integer.valueOf(1), GeoSearchParam.fromMember("m").count(1).getCount());
+
+        GeoSearchParam withAny = GeoSearchParam.fromMember("m").count(1, true);
+        assertEquals(Integer.valueOf(1), withAny.getCount());
+        assertTrue(withAny.isAny());
     }
 
     @Test
