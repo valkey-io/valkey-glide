@@ -4,6 +4,7 @@ on:
     pull_request:
         paths:
             - .github/actions/install-engine/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/json_matrices/**
             - .github/workflows/go-cd.yml

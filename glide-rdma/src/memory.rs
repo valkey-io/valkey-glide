@@ -83,8 +83,10 @@ pub enum DeviceRuntime {
     /// CUDA memory, such as from `cudaMalloc`.
     Cuda,
     /// Host memory registered as if it were device memory (`FI_HMEM_SYSTEM`), so
-    /// tests exercise the device path on providers without a GPU.
-    #[cfg(test)]
+    /// tests exercise the device path on providers without a GPU. Only in builds
+    /// with the `tcp-dev` feature; see [`crate::RdmaFabric::register_system_as_device`].
+    #[cfg(any(test, feature = "tcp-dev"))]
+    #[doc(hidden)]
     SystemForTests,
 }
 
