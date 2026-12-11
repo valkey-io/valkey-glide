@@ -273,12 +273,12 @@ pub async fn execute_scope_command(
     for arg in args {
         cmd.arg(arg.as_slice());
     }
-    // Before any state tracking, so a rejected command leaves the scope untouched.
-    if let Some(c) = client {
-        c.reject_write_in_read_only(&cmd)?;
-    }
-
     let mut conn = entry.lock().await;
+
+    // Before any state tracking, so a rejected command leaves the tracked state untouched.
+    if let Some(c) = client {
+        reject_write_in_read_only_scope(c, &mut conn, cmd_name, &cmd).await?;
+    }
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
@@ -388,6 +388,50 @@ pub async fn execute_scope_command(
     }
 
     result
+}
+
+/// The read-only gate of a read-only standalone parent, applied to a scope.
+///
+/// The transaction commands write nothing themselves, so they pass, and each command queued
+/// between MULTI and EXEC is gated on its own. They cannot join `is_readonly_cmd`
+/// instead: that list also routes commands to replicas, and a read-only EXEC would
+/// send transactions there.
+///
+/// A write rejected while a MULTI is open never reaches the server, so EXEC would
+/// commit the rest of the queue. The scope sends a GET with no key in its place:
+/// the server refuses it before queueing it, and that refusal flags the transaction,
+/// so EXEC fails with the server's own EXECABORT, as if it had refused the write.
+/// Outside a transaction that refusal changes nothing.
+async fn reject_write_in_read_only_scope(
+    client: &Client,
+    conn: &mut ScopedConnection,
+    cmd_name: &str,
+    cmd: &Cmd,
+) -> RedisResult<()> {
+    if ["WATCH", "MULTI", "EXEC", "DISCARD", "UNWATCH"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(cmd_name))
+    {
+        return Ok(());
+    }
+    let Err(rejected) = client.reject_write_in_read_only(cmd) else {
+        return Ok(());
+    };
+    if conn.state.multi_active {
+        let ScopedConnection {
+            connection,
+            last_auth_generation,
+            ..
+        } = conn;
+        // The reply is the refusal. A GET the connection has written stays ahead of any
+        // EXEC, so even unanswered it flags the transaction first; one still unwritten
+        // when its request times out is dropped, and EXEC then commits the queue.
+        // Re-AUTH is deferred: inside the MULTI the server would only queue it.
+        let _ = client
+            .send_command_on_connection(&redis::cmd("GET"), connection, last_auth_generation, true)
+            .await;
+    }
+    Err(rejected)
 }
 
 /// Whether a failed blocking command may have left a server-side waiter armed or the
