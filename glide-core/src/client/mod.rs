@@ -1463,22 +1463,11 @@ impl Client {
                 )
                 .await
                 .map_err(|e| {
-                    // A config error is not a failed connection, so it keeps its kind.
-                    let kind = match &e {
-                        standalone_client::StandaloneClientConnectionError::NoAddressesProvided => {
-                            ErrorKind::InvalidClientConfig
-                        }
-                        standalone_client::StandaloneClientConnectionError::FailedConnection(
-                            errs,
-                        ) if errs
-                            .iter()
-                            .any(|(_, err)| err.kind() == ErrorKind::InvalidClientConfig) =>
-                        {
-                            ErrorKind::InvalidClientConfig
-                        }
-                        _ => ErrorKind::AllConnectionsUnavailable,
-                    };
-                    RedisError::from((kind, "Standalone connect failed", format!("{e:?}")))
+                    RedisError::from((
+                        Self::lazy_standalone_error_kind(&e),
+                        "Standalone connect failed",
+                        format!("{e:?}"),
+                    ))
                 })?;
                 let _ = self.cert_material.set(client.cert_material().clone());
                 ClientWrapper::Standalone(client)
@@ -1507,6 +1496,29 @@ impl Client {
         let guard = self.internal_client.read().await;
         self.reject_if_pool_discarded()?;
         Ok(guard.clone()) // ✅ Return clone of the now-initialized wrapper
+    }
+
+    /// The kind of a failed lazy standalone connect. A config error is not a failed
+    /// connection, so it keeps its kind even when other addresses failed to connect.
+    fn lazy_standalone_error_kind(
+        e: &standalone_client::StandaloneClientConnectionError,
+    ) -> ErrorKind {
+        match e {
+            standalone_client::StandaloneClientConnectionError::NoAddressesProvided => {
+                ErrorKind::InvalidClientConfig
+            }
+            standalone_client::StandaloneClientConnectionError::FailedConnection(errs)
+                if errs
+                    .iter()
+                    .any(|(_, err)| err.kind() == ErrorKind::InvalidClientConfig) =>
+            {
+                ErrorKind::InvalidClientConfig
+            }
+            standalone_client::StandaloneClientConnectionError::FailedConnection(_)
+            | standalone_client::StandaloneClientConnectionError::PrimaryConflictFound(_) => {
+                ErrorKind::AllConnectionsUnavailable
+            }
+        }
     }
 
     /// Internal command execution logic. Borrows the command for the request's
@@ -4935,6 +4947,23 @@ mod tests {
                 .await
                 .unwrap();
         });
+    }
+
+    /// A config error on one address keeps the config kind even when other
+    /// addresses failed to connect.
+    #[test]
+    fn lazy_standalone_error_kind_keeps_a_config_error_among_failed_connections() {
+        use crate::client::standalone_client::StandaloneClientConnectionError;
+        let refused = (redis::ErrorKind::IoError, "refused").into();
+        let bad_key = (redis::ErrorKind::InvalidClientConfig, "bad key").into();
+        let error = StandaloneClientConnectionError::FailedConnection(vec![
+            (Some("a:1".into()), refused),
+            (Some("b:1".into()), bad_key),
+        ]);
+        assert_eq!(
+            super::Client::lazy_standalone_error_kind(&error),
+            redis::ErrorKind::InvalidClientConfig
+        );
     }
 
     use crate::client::types::{
