@@ -18,7 +18,6 @@ import (
 	glide "github.com/valkey-io/valkey-glide/go/v2"
 	"github.com/valkey-io/valkey-glide/go/v2/config"
 	"github.com/valkey-io/valkey-glide/go/v2/constants"
-	"github.com/valkey-io/valkey-glide/go/v2/internal"
 	"github.com/valkey-io/valkey-glide/go/v2/models"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 	"github.com/valkey-io/valkey-glide/go/v2/pipeline"
@@ -546,7 +545,7 @@ func (suite *GlideTestSuite) findReplicaAddrsForKey(
 	t := suite.T()
 	slotResult, err := client.CustomCommand(ctx, []string{"CLUSTER", "KEYSLOT", indexKey})
 	require.NoError(t, err)
-	slot, err := internal.ConvertToInt64(unwrapClusterCustomCommand(slotResult))
+	slot, err := toInt64(unwrapClusterCustomCommand(slotResult))
 	require.NoError(t, err, "unexpected CLUSTER KEYSLOT reply type: %T", unwrapClusterCustomCommand(slotResult))
 
 	shardsResult, err := client.CustomCommand(ctx, []string{"CLUSTER", "SHARDS"})
@@ -561,8 +560,8 @@ func (suite *GlideTestSuite) findReplicaAddrsForKey(
 		slots, _ := shardMap["slots"].([]any)
 		owns := false
 		for i := 0; i+1 < len(slots); i += 2 {
-			lo, loErr := internal.ConvertToInt64(slots[i])
-			hi, hiErr := internal.ConvertToInt64(slots[i+1])
+			lo, loErr := toInt64(slots[i])
+			hi, hiErr := toInt64(slots[i+1])
 			if loErr == nil && hiErr == nil && lo <= slot && slot <= hi {
 				owns = true
 				break
@@ -579,11 +578,28 @@ func (suite *GlideTestSuite) findReplicaAddrsForKey(
 				continue
 			}
 			host, _ := nodeMap["ip"].(string)
-			port, _ := internal.ConvertToInt64(nodeMap["port"])
+			port, _ := toInt64(nodeMap["port"])
 			replicas = append(replicas, hostPort{Host: host, Port: int(port)})
 		}
 	}
 	return replicas
+}
+
+// toInt64 converts an integer reply value to int64. The release-candidate test copies these tests into a
+// separate module, so they cannot import the client's internal package.
+func toInt64(value any) (int64, error) {
+	switch v := value.(type) {
+	case int64:
+		return v, nil
+	case int:
+		return int64(v), nil
+	case float64:
+		return int64(v), nil
+	case string:
+		return strconv.ParseInt(v, 10, 64)
+	default:
+		return 0, fmt.Errorf("cannot convert %T to int64", value)
+	}
 }
 
 func flatToMap(v any) map[string]any {
