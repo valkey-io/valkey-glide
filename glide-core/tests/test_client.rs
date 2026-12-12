@@ -7712,4 +7712,186 @@ pub(crate) mod shared_client_tests {
             }
         });
     }
+
+    #[rstest]
+    #[serial_test::serial]
+    fn test_batch_select_is_recorded_before_error_conversion(#[values(false, true)] atomic: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let key = format!("str-key-{}", generate_random_string(8));
+            let mut pipeline = redis::Pipeline::new();
+            pipeline
+                .cmd("SELECT")
+                .arg(3)
+                .cmd("SET")
+                .arg(&key)
+                .arg("hello")
+                .cmd("LPUSH")
+                .arg(&key)
+                .arg("value");
+
+            let result = if atomic {
+                pipeline.atomic();
+                test_basics
+                    .client
+                    .send_transaction(&pipeline, None, None, true)
+                    .await
+            } else {
+                test_basics
+                    .client
+                    .send_pipeline(&pipeline, None, true, None, Default::default())
+                    .await
+            };
+            let error = result.expect_err("LPUSH on a string must fail");
+            assert!(
+                error.to_string().contains("WRONGTYPE"),
+                "expected a WRONGTYPE error, got: {error}"
+            );
+            assert_eq!(
+                test_basics.client.current_database(),
+                3,
+                "the successful SELECT must be recorded before the later error is raised"
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::reset_then_select(&["RESET", "SELECT 3"], 3, "", "resp=2", false)]
+    #[case::select_then_reset(&["SELECT 3", "RESET"], 0, "", "resp=2", false)]
+    #[case::select_then_rejected_select(
+        &["SELECT 3", "SELECT 999"],
+        3, "before-batch", "resp=3", true
+    )]
+    #[case::reset_then_hello(
+        &["RESET", "HELLO 3 SETNAME after-reset"],
+        0, "after-reset", "resp=3", false
+    )]
+    #[case::client_setname(
+        &["CLIENT SETNAME after-batch"],
+        0, "after-batch", "resp=3", false
+    )]
+    #[case::rejected_client_setname(
+        &["CLIENT SETNAME bad name"],
+        0, "before-batch", "resp=3", true
+    )]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_connection_state_survives_reconnect(
+        #[case] commands: &[&str],
+        #[case] database: u32,
+        #[case] name: &str,
+        #[case] protocol: &str,
+        #[case] rejected_command: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    client_name: Some("before-batch".to_string()),
+                    protocol: ProtocolVersion::RESP3,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut test_basics.client, "7.0.0").await {
+                return;
+            }
+
+            let mut pipeline = redis::Pipeline::new();
+            for command in commands {
+                if let Some(name) = command.strip_prefix("CLIENT SETNAME ") {
+                    pipeline.cmd("CLIENT").arg("SETNAME").arg(name);
+                    continue;
+                }
+                let mut args = command.split_ascii_whitespace();
+                pipeline.cmd(args.next().expect("test command name"));
+                for arg in args {
+                    pipeline.arg(arg);
+                }
+            }
+            let result = test_basics
+                .client
+                .send_pipeline(&pipeline, None, !rejected_command, None, Default::default())
+                .await
+                .expect("the batch should return its replies");
+            if rejected_command {
+                assert!(
+                    matches!(result, Value::Array(values) if matches!(values.last(), Some(Value::ServerError(_)))),
+                    "expected the final batch command to be rejected"
+                );
+            }
+            assert_eq!(test_basics.client.current_database(), database);
+
+            let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            for expected in [
+                format!("db={database}"),
+                format!("name={name}"),
+                protocol.to_string(),
+            ] {
+                assert!(
+                    info.split_ascii_whitespace().any(|field| field == expected),
+                    "expected {expected} after reconnect, got: {info}"
+                );
+            }
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_auth_user_survives_reconnect(
+        #[values(false, true)] use_hello: bool,
+        #[values(false, true)] valid_password: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let mut set_user = redis::cmd("ACL");
+            set_user
+                .arg("SETUSER")
+                .arg("batch-user")
+                .arg("on")
+                .arg(">batch-password")
+                .arg("~*")
+                .arg("+@all");
+            test_basics
+                .client
+                .send_command(&mut set_user, None)
+                .await
+                .expect("create the test ACL user");
+
+            let mut pipeline = redis::Pipeline::new();
+            if use_hello {
+                pipeline.cmd("HELLO").arg(3).arg("AUTH");
+            } else {
+                pipeline.cmd("AUTH");
+            }
+            let password = if valid_password {
+                "batch-password"
+            } else {
+                "wrong-password"
+            };
+            pipeline.arg("batch-user").arg(password);
+            let result = test_basics
+                .client
+                .send_pipeline(&pipeline, None, false, None, Default::default())
+                .await
+                .expect("batch should return the authentication reply");
+            let Value::Array(replies) = result else {
+                panic!("expected a batch reply array");
+            };
+            assert_eq!(replies.len(), 1);
+            assert_eq!(matches!(replies[0], Value::ServerError(_)), !valid_password);
+
+            let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            let user = if valid_password {
+                "user=batch-user"
+            } else {
+                "user=default"
+            };
+            assert!(
+                info.split_ascii_whitespace().any(|field| field == user),
+                "expected {user} after reconnect, got: {info}"
+            );
+        });
+    }
 }
