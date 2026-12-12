@@ -24,23 +24,29 @@ runs:
               echo "ENGINE_VERSION=$ENGINE_VERSION" >> "$GITHUB_ENV"
 
         # TODO: workflow improvements https://github.com/valkey-io/valkey-glide/issues/5211
-        - name: Prepare Valkey sources
+        - name: Resolve engine revision
           id: prepare-sources
           shell: ${{ contains(inputs.target, 'windows') && 'wsl-bash {0}' || 'bash' }}
           env:
               WSLENV: ENGINE_VERSION/u:GITHUB_OUTPUT/p
           run: |
-              echo "Cloning and checking out Valkey $ENGINE_VERSION"
-              if [[ -d valkey ]]; then
-                  echo "Removing existing valkey directory..."
-                  rm -fR valkey
+              rm -rf valkey
+              repo=https://github.com/valkey-io/valkey.git
+              refs=$(git ls-remote "$repo" "refs/heads/$ENGINE_VERSION" "refs/tags/$ENGINE_VERSION" "refs/tags/$ENGINE_VERSION^{}")
+              branch=$(awk -v ref="refs/heads/$ENGINE_VERSION" '$2 == ref {print $1}' <<< "$refs")
+              tag=$(awk -v ref="refs/tags/$ENGINE_VERSION" '$2 == ref {print $1}' <<< "$refs")
+              peeled=$(awk -v ref="refs/tags/$ENGINE_VERSION^{}" '$2 == ref {print $1}' <<< "$refs")
+              if [[ -n "$branch" && -z "$tag" ]]; then
+                  sha=$branch
+              elif [[ -n "$tag" && -z "$branch" ]]; then
+                  sha=${peeled:-$tag}
+              else
+                  # Preserve checkout semantics for ambiguous names and raw revisions.
+                  git clone "$repo" valkey
+                  git -C valkey checkout "$ENGINE_VERSION"
+                  sha=$(git -C valkey rev-parse HEAD)
               fi
-              git clone https://github.com/valkey-io/valkey.git
-              cd valkey/src
-              git checkout $ENGINE_VERSION
-
-              # Use commit SHA to cache Valkey source.
-              echo "SOURCES_SHA=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "SOURCES_SHA=$sha" >> "$GITHUB_OUTPUT"
 
         - name: Identify the runner image
           id: runner-image
@@ -128,7 +134,15 @@ runs:
         - name: Build and install engine
           if: ${{ steps.cache-valkey.outputs.cache-hit != 'true' || steps.install-cached.outputs.usable != 'true' }}
           shell: ${{ contains(inputs.target, 'windows') && 'wsl-bash {0}' || 'bash' }}
+          env:
+              ENGINE_SHA: ${{ steps.prepare-sources.outputs.SOURCES_SHA }}
+              WSLENV: ENGINE_SHA/u
           run: |
+              if [[ ! -d valkey/.git ]]; then
+                  git init valkey
+                  git -C valkey fetch --depth 1 https://github.com/valkey-io/valkey.git "$ENGINE_SHA"
+                  git -C valkey checkout --detach FETCH_HEAD
+              fi
               cd valkey
               MAKE_ARGS=(BUILD_TLS=yes)
 
