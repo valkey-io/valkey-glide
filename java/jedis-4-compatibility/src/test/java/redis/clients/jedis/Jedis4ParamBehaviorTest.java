@@ -3,10 +3,12 @@ package redis.clients.jedis;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -15,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.params.AbstractHSetExParams;
 import redis.clients.jedis.params.BitPosParams;
+import redis.clients.jedis.params.GeoSearchParam;
 import redis.clients.jedis.params.HSetExParams;
 import redis.clients.jedis.params.MigrateParams;
 import redis.clients.jedis.params.SortingParams;
@@ -49,6 +52,22 @@ public class Jedis4ParamBehaviorTest {
         BitPosParams r = new BitPosParams(0, 10);
         assertEquals(Long.valueOf(0L), r.getStart());
         assertEquals(Long.valueOf(10L), r.getEnd());
+    }
+
+    @Test
+    public void geoSearchParam_ignoresNonPositiveCountLikeJedis4() {
+        GeoSearchParam p = GeoSearchParam.fromMember("m").count(0).count(0, true);
+        assertNull(p.getCount());
+        assertFalse(p.isAny());
+    }
+
+    @Test
+    public void geoSearchParam_keepsPositiveCountLikeJedis4() {
+        assertEquals(Integer.valueOf(1), GeoSearchParam.fromMember("m").count(1).getCount());
+
+        GeoSearchParam withAny = GeoSearchParam.fromMember("m").count(1, true);
+        assertEquals(Integer.valueOf(1), withAny.getCount());
+        assertTrue(withAny.isAny());
     }
 
     @Test
