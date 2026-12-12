@@ -68,7 +68,12 @@ const fn fold(hash: u64, size: usize, align: usize) -> u64 {
 /// fingerprints do not show that the private fields of `Bytes` and `BigInt` agree, which is
 /// why [`value_abi_token`] also folds in the versions of those crates and the compiler.
 pub const fn value_abi_fingerprint() -> u64 {
-    let mut hash = VALUE_SOURCE_HASH;
+    fold_layout(VALUE_SOURCE_HASH)
+}
+
+/// Folds the size, alignment and `Option` packing of [`Value`] and of the dependency types
+/// it embeds into `hash`.
+const fn fold_layout(mut hash: u64) -> u64 {
     hash = fold(hash, size_of::<Value>(), align_of::<Value>());
     // `Option<Value>` shows how the enum packs a discriminant, which is the part of a
     // `repr(Rust)` layout a compiler change is most likely to move.
@@ -151,6 +156,13 @@ mod tests {
                 "`{definition}` is not in types.rs"
             );
         }
+    }
+
+    /// Sizes alone miss an edit to `Value` that keeps them, so the fingerprint has to start
+    /// from the folded source.
+    #[test]
+    fn the_fingerprint_folds_in_the_value_source() {
+        assert_ne!(value_abi_fingerprint(), fold_layout(BASIS));
     }
 
     /// The same build inputs report the same token, whichever library asks.
