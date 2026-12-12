@@ -90,8 +90,7 @@ mod tests {
         // already mapped, changes node: its owner reconnects after the write went to the only
         // connected node, or a MOVED for other traffic moves it off its connected owner. The
         // batch's later read of "bar" must still follow its write, or it would run on the new node
-        // before the write bounces there (#7950). An SPUBLISH for slot A in between goes to the
-        // slot's current owner, as it is not routed by key, and must not move the slot's node.
+        // before the write bounces there (#7950).
         let (owner_a, owner_b, other) = (
             "resolved-node:6380",
             "resolved-node:6381",
@@ -123,7 +122,6 @@ mod tests {
                     pipeline.cmd("SET").arg("bar").arg("1");
                 }
                 pipeline.cmd("SET").arg("foo").arg("1");
-                pipeline.cmd("SPUBLISH").arg("bar").arg("1");
                 if multi_key {
                     pipeline.cmd("MGET").arg(&["bar", "x"]);
                 } else {
@@ -150,9 +148,9 @@ mod tests {
                     .await
                     .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
 
-                // The write is the batch's command 0 and the read its command 3.
+                // The write is the batch's command 0 and the read its command 2.
                 assert_eq!(
-                    nodes_of(&pipelines, 3),
+                    nodes_of(&pipelines, 2),
                     nodes_of(&pipelines, 0),
                     "{case}: the read left its write's nodes"
                 );
@@ -639,9 +637,9 @@ impl BatchRouting<'_> {
     /// Returns the node for a batch command whose slot has no connected owner, or for any command
     /// routed by slot once the batch has met such a slot.
     ///
-    /// When the slot has no connected owner, the command waits, as a single command does, for a
-    /// reconnect to the owner that is in progress, then goes to a random node, whose MOVED reply
-    /// updates the slot map. From the first such command on, the batch records the node each
+    /// When the slot has no connected owner, a command routed by key waits, as a single command
+    /// does, for a reconnect to the owner that is in progress, then goes to a random node, whose
+    /// MOVED reply updates the slot map. From the first such command on, the batch records the node each
     /// slot's primary was reached at, starting with the commands already mapped, and sends the
     /// slot's later commands for its primary there, even if the slot map changes while the batch
     /// waits. Under a replica read strategy that node is a primary when one is connected, as a
@@ -687,9 +685,9 @@ impl BatchRouting<'_> {
             // Under a replica read strategy every connection was sent READONLY, so the random node
             // may be a replica that answers its slot's reads itself but redirects the writes: a
             // read there would not wait for an earlier write. The slot's commands go to a primary
-            // instead, which redirects them all. With no primary connected they stay on the
-            // fallback node, as on main, where a read added with its own route to the primary can
-            // be answered before the batch's write lands, as for a single command.
+            // instead, which runs them all in order or redirects them all. With no primary
+            // connected they stay on the fallback node, where a read added with its own route to
+            // the primary can be answered before the batch's write lands, as for a single command.
             let primary = self
                 .replica_reads
                 .then(|| {

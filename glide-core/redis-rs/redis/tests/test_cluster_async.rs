@@ -8490,6 +8490,31 @@ mod cluster_async {
             .into()
     }
 
+    /// Answers SET, MSET, GET and MGET from `values`, whichever node the command reaches.
+    fn answer_from_store(
+        values: &std::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        received_cmd: &[u8],
+    ) -> Result<(), RedisResult<Value>> {
+        let args: Vec<Vec<u8>> =
+            from_owned_redis_value(parse_redis_value(received_cmd).unwrap()).unwrap();
+        let mut values = values.lock().unwrap();
+        let value_of = |key: &Vec<u8>| {
+            values
+                .get(key)
+                .map_or(Value::Nil, |value| Value::BulkString(value.clone().into()))
+        };
+        Err(Ok(match args[0].as_slice() {
+            b"GET" => value_of(&args[1]),
+            b"MGET" => Value::Array(args[1..].iter().map(value_of).collect()),
+            _ => {
+                for pair in args[1..].chunks(2) {
+                    values.insert(pair[0].clone(), pair[1].clone());
+                }
+                Value::Okay
+            }
+        }))
+    }
+
     /// A client that retries once with a 1 ms wait between tries, and reads from replicas when
     /// `read_from_replicas` is set. When `refuse_6380` is set, 6380 refuses every command, so the
     /// client never gets a connection to it. The startup commands get `slots`, and every other
@@ -8623,28 +8648,9 @@ mod cluster_async {
                             format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
                         ));
                     }
-                    // Every node answers SET, MSET, GET and MGET from one shared store; only
-                    // 6379's MOVED for "key1" and 6380's refusal model which node owns a key.
-                    let args: Vec<Vec<u8>> = from_owned_redis_value(
-                        parse_redis_value(received_cmd).unwrap(),
-                    )
-                    .unwrap();
-                    let mut values = values.lock().unwrap();
-                    let value_of = |key: &Vec<u8>| {
-                        values
-                            .get(key)
-                            .map_or(Value::Nil, |value| Value::BulkString(value.clone().into()))
-                    };
-                    Err(Ok(match args[0].as_slice() {
-                        b"GET" => value_of(&args[1]),
-                        b"MGET" => Value::Array(args[1..].iter().map(value_of).collect()),
-                        _ => {
-                            for pair in args[1..].chunks(2) {
-                                values.insert(pair[0].clone(), pair[1].clone());
-                            }
-                            Value::Okay
-                        }
-                    }))
+                    // Every node answers from one shared store; only 6379's MOVED for "key1" and
+                    // 6380's refusal model which node owns a key.
+                    answer_from_store(&values, received_cmd)
                 },
             );
             // "bar" is in slot 5061, which 6379 owns, and "key1" in slot 9189.
@@ -8785,9 +8791,9 @@ mod cluster_async {
     #[serial_test::parallel(otel)]
     fn test_async_cluster_batch_stays_on_its_fallback_node_when_no_primary_is_connected() {
         // Under a replica read strategy, a one-shard cluster whose primary just failed has no
-        // primary connected. The batch's write falls back to the shard's replica, as on main, and
-        // the batch is sent there instead of failing, so it completes once the replica has taken
-        // over, even before the client's slot map says so.
+        // primary connected. The batch's write falls back to the shard's replica, and the batch is
+        // sent there instead of failing, so it completes once the replica has taken over, even
+        // before the client's slot map says so.
         let name =
             "test_async_cluster_batch_stays_on_its_fallback_node_when_no_primary_is_connected";
         let values = std::sync::Mutex::new(HashMap::<Vec<u8>, Vec<u8>>::new());
@@ -8806,20 +8812,7 @@ mod cluster_async {
             }],
             true,
             true,
-            move |received_cmd: &[u8], _| {
-                let args: Vec<Vec<u8>> =
-                    from_owned_redis_value(parse_redis_value(received_cmd).unwrap()).unwrap();
-                let mut values = values.lock().unwrap();
-                Err(Ok(match args[0].as_slice() {
-                    b"GET" => values
-                        .get(&args[1])
-                        .map_or(Value::Nil, |value| Value::BulkString(value.clone().into())),
-                    _ => {
-                        values.insert(args[1].clone(), args[2].clone());
-                        Value::Okay
-                    }
-                }))
-            },
+            move |received_cmd: &[u8], _| answer_from_store(&values, received_cmd),
         );
 
         let mut pipe = redis::pipe();
@@ -12660,8 +12653,8 @@ mod cluster_async {
         let name = "test_async_cluster_multi_slot_empty_slots_guard_no_retry_on_retries_gt_zero";
         // Counts CLUSTER SLOTS the mock sees after startup. A retry of the
         // guard's error would trigger a slot refresh, so this stays at zero
-        // while the error is not retried. The
-        // caller-side `Cmd::watchdog_retry_count` cannot be used here because
+        // while the error is not retried. The caller-side
+        // `Cmd::watchdog_retry_count` cannot be used here because
         // `route_command` clones the `Cmd` and `Cmd::clone` resets the
         // counter.
         let post_startup_cluster_slots = Arc::new(atomic::AtomicUsize::new(0));

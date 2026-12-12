@@ -1198,9 +1198,13 @@ pub(crate) enum Response {
 
 #[derive(Debug)]
 pub(crate) enum OperationTarget {
-    Node { address: String },
+    Node {
+        address: String,
+    },
     FanOut,
     NotFound,
+    /// A cluster scan or a multi-slot command, which already retried its own steps or parts:
+    /// `Request::poll` does not retry it again, and only reconnects when every connection is lost.
     FatalError,
 }
 type OperationResult = Result<Response, (OperationTarget, RedisError)>;
@@ -1812,7 +1816,8 @@ where
             Err((target, err)) => {
                 let request = this.request.as_mut().unwrap();
                 // TODO - would be nice if we didn't need to repeat this code twice, with & without retries.
-                // A fatal error is not retried, but it still reconnects when every connection is lost.
+                // A fatal error is not retried, but it still reconnects when every connection is
+                // lost.
                 if request.retry >= this.retry_params.number_of_retries
                     || (matches!(target, OperationTarget::FatalError)
                         && err.kind() == ErrorKind::AllConnectionsUnavailable)
@@ -7914,6 +7919,24 @@ pub(super) mod refresh_task_resolution_tests {
         }
     }
 
+    /// Starts the multi-node command `cmd` on `core` and polls it once, so that it sends its parts
+    /// to the event loop and waits for them.
+    fn start_fan_out(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        cmd: Arc<Cmd>,
+    ) -> Pin<Box<impl Future<Output = OperationResult>>> {
+        use futures::FutureExt;
+
+        let core = core.clone();
+        let mut command = Box::pin(async move {
+            let (routing, response_policy) = multi_node_routing(&cmd);
+            ClusterConnInner::execute_on_multiple_nodes(&cmd, &routing, core, response_policy, None)
+                .await
+        });
+        assert!((&mut command).now_or_never().is_none());
+        command
+    }
+
     /// The parts a multi-node command sent to the event loop.
     fn sent_parts(
         core: &Arc<InnerCore<RecordingConnection>>,
@@ -7923,7 +7946,6 @@ pub(super) mod refresh_task_resolution_tests {
 
     #[tokio::test]
     async fn multi_slot_parts_are_routed_by_slot_even_to_a_connected_owner() {
-        use futures::FutureExt;
         use InternalSingleNodeRouting::SpecificNode;
 
         // A part routed to its owner's connection would be retried by that address after the
@@ -7932,15 +7954,7 @@ pub(super) mod refresh_task_resolution_tests {
         let core = core_with_two_connected_primaries();
         // Slots 5061 and 12182.
         let cmd = Arc::new(crate::cmd("MGET").arg("bar").arg("foo").clone());
-        let (routing, response_policy) = multi_node_routing(&cmd);
-        let mut command = Box::pin(ClusterConnInner::execute_on_multiple_nodes(
-            &cmd,
-            &routing,
-            core.clone(),
-            response_policy,
-            None,
-        ));
-        assert!((&mut command).now_or_never().is_none());
+        let _command = start_fan_out(&core, cmd);
 
         let mut slots: Vec<_> = sent_parts(&core)
             .into_iter()
@@ -7958,22 +7972,12 @@ pub(super) mod refresh_task_resolution_tests {
 
     #[tokio::test]
     async fn all_primaries_cmd_is_retried_after_its_parts() {
-        use futures::FutureExt;
-
         // Every part fails with no connection for its node. Unlike a multi-slot command's, the
-        // parts of an all-primaries command keep their connection on a retry, so the command is
+        // parts of an all-primaries command stay on their node on a retry, so the command is
         // retried as a whole.
         let core = core_with_two_connected_primaries();
         let cmd = Arc::new(crate::cmd("DBSIZE"));
-        let (routing, response_policy) = multi_node_routing(&cmd);
-        let mut command = Box::pin(ClusterConnInner::execute_on_multiple_nodes(
-            &cmd,
-            &routing,
-            core.clone(),
-            response_policy,
-            None,
-        ));
-        assert!((&mut command).now_or_never().is_none());
+        let command = start_fan_out(&core, cmd);
         for part in sent_parts(&core) {
             let _ = part.sender.send(Err(RedisError::from((
                 ErrorKind::ConnectionNotFoundForRoute,
@@ -7989,8 +7993,6 @@ pub(super) mod refresh_task_resolution_tests {
 
     #[tokio::test]
     async fn multi_slot_parts_hold_the_command_inflight_slot() {
-        use futures::FutureExt;
-
         // A multi-slot command's parts hold its inflight slot, so the slot is not released while a
         // part is still in flight after the caller gave up and the command itself was dropped.
         let core = core_with_two_connected_primaries();
@@ -8000,17 +8002,7 @@ pub(super) mod refresh_task_resolution_tests {
         cmd.arg("bar").arg("foo");
         cmd.set_inflight_tracker(InflightRequestTracker::try_new(slots.clone()).unwrap());
         let cmd = Arc::new(cmd);
-        let (routing, response_policy) = multi_node_routing(&cmd);
-        let mut command = Box::pin(ClusterConnInner::execute_on_multiple_nodes(
-            &cmd,
-            &routing,
-            core.clone(),
-            response_policy,
-            None,
-        ));
-        assert!((&mut command).now_or_never().is_none());
-        drop(command);
-        drop(cmd);
+        drop(start_fan_out(&core, cmd));
         assert_eq!(slots.load(Ordering::SeqCst), 0, "the parts hold the slot");
 
         let parts = sent_parts(&core);
