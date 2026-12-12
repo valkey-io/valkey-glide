@@ -7,6 +7,8 @@ import connection_request.ConnectionRequestOuterClass;
 import glide.api.GlideClient;
 import glide.api.GlideClusterClient;
 import glide.api.models.configuration.AddressResolver;
+import glide.api.models.configuration.AdvancedGlideClientConfiguration;
+import glide.api.models.configuration.AdvancedGlideClusterClientConfiguration;
 import glide.api.models.configuration.BackoffStrategy;
 import glide.api.models.configuration.BaseClientConfiguration;
 import glide.api.models.configuration.ClientCircuitBreakerConfiguration;
@@ -471,6 +473,47 @@ public class ConnectionManagerTest {
                 ConnectionRequestOuterClass.ConnectionRequest.parseFrom(poolBytes(clientConfig));
 
         assertEquals(enabled, request.getSearchCoordinator(), "pooled search_coordinator");
+    }
+
+    /** submissionOrder is sent as set, on the direct and the pooled request. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void submissionOrder_isSentAsSet(boolean ordered) throws Exception {
+        GlideClientConfiguration standalone =
+                GlideClientConfiguration.builder()
+                        .advancedConfiguration(
+                                AdvancedGlideClientConfiguration.builder().submissionOrder(ordered).build())
+                        .build();
+        GlideClusterClientConfiguration cluster =
+                GlideClusterClientConfiguration.builder()
+                        .advancedConfiguration(
+                                AdvancedGlideClusterClientConfiguration.builder().submissionOrder(ordered).build())
+                        .build();
+
+        for (BaseClientConfiguration config : new BaseClientConfiguration[] {standalone, cluster}) {
+            ConnectionRequestOuterClass.ConnectionRequest direct =
+                    ConnectionManager.buildConnectionRequest(config);
+            ConnectionRequestOuterClass.ConnectionRequest pooled =
+                    ConnectionRequestOuterClass.ConnectionRequest.parseFrom(poolBytes(config));
+            for (ConnectionRequestOuterClass.ConnectionRequest request :
+                    new ConnectionRequestOuterClass.ConnectionRequest[] {direct, pooled}) {
+                assertTrue(request.hasSubmissionOrder());
+                assertEquals(ordered, request.getSubmissionOrder());
+            }
+        }
+    }
+
+    @Test
+    void submissionOrder_isOmittedWhenUnset() {
+        GlideClientConfiguration noAdvanced = GlideClientConfiguration.builder().build();
+        GlideClusterClientConfiguration advancedUnset =
+                GlideClusterClientConfiguration.builder()
+                        .advancedConfiguration(AdvancedGlideClusterClientConfiguration.builder().build())
+                        .build();
+
+        assertNull(advancedUnset.getAdvancedConfiguration().getSubmissionOrder());
+        assertFalse(ConnectionManager.buildConnectionRequest(noAdvanced).hasSubmissionOrder());
+        assertFalse(ConnectionManager.buildConnectionRequest(advancedUnset).hasSubmissionOrder());
     }
 
     @Test

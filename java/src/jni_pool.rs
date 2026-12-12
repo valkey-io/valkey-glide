@@ -6,7 +6,10 @@
 //! Background client creation produces entries in the JNI_HANDLE_TABLE
 //! so that commands flow through the existing Java command dispatch path.
 
-use crate::jni_client::{get_handle_table, get_runtime};
+use crate::jni_client::{
+    forget_submission_order, get_handle_table, get_runtime, register_submission_order,
+    submission_order,
+};
 use glide_core::pool::{self, ClientPool, PoolConfig, PoolState};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
@@ -89,7 +92,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolCreat
             let conn_bytes = bytes.clone();
             runtime.spawn(async move {
                 match create_pool_client(&conn_bytes).await {
-                    Ok(client) => {
+                    Ok((client, ordered)) => {
                         let mut pool = pool_clone.lock();
                         if pool.state != PoolState::Running {
                             pool.release_reservation();
@@ -98,6 +101,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolCreat
                         // Slot already reserved above — add_client_reserved does not
                         // increment total_count.
                         let client_id = pool.add_client_reserved(client.clone());
+                        register_submission_order(client_id, ordered);
                         // Also register in JNI handle table for command dispatch
                         get_handle_table().insert(client_id, client.clone());
                         // Register in scope client registry too
@@ -136,6 +140,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolTryAc
     let discarded = pool.drain_discarded_ids();
     for cid in discarded {
         get_handle_table().remove(&cid);
+        forget_submission_order(cid);
         glide_core::scope::unregister_client(cid);
         get_pool_client_map().remove(&cid);
     }
@@ -158,13 +163,14 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolTryAc
         let runtime = get_runtime();
         runtime.spawn(async move {
             match create_pool_client(&bytes).await {
-                Ok(client) => {
+                Ok((client, ordered)) => {
                     let mut pool = pool_clone.lock();
                     if pool.state != PoolState::Running {
                         pool.release_reservation();
                         return;
                     }
                     let client_id = pool.add_client_reserved(client.clone());
+                    register_submission_order(client_id, ordered);
                     get_handle_table().insert(client_id, client.clone());
                     glide_core::scope::register_client(client_id, client);
                     // pool_client_map is populated only when the client is actually
@@ -249,6 +255,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolDestr
     );
     for cid in client_ids {
         handle_table.remove(&cid);
+        forget_submission_order(cid);
         glide_core::scope::unregister_client(cid);
         get_pool_client_map().remove(&cid);
         glide_core::pool::unregister_blocking_flag(cid);
@@ -291,13 +298,16 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolMetri
 
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// Create a GlideClient from connection request bytes.
-async fn create_pool_client(bytes: &[u8]) -> Result<glide_core::client::Client, String> {
+/// Create a GlideClient from connection request bytes, with whether it starts its commands in
+/// submission order.
+async fn create_pool_client(bytes: &[u8]) -> Result<(glide_core::client::Client, bool), String> {
     use protobuf::Message;
     let proto = glide_core::connection_request::ConnectionRequest::parse_from_bytes(bytes)
         .map_err(|e| format!("Protobuf parse error: {}", e))?;
+    let ordered = submission_order(proto.submission_order);
     let req = glide_core::client::ConnectionRequest::from(proto);
-    glide_core::client::Client::new(req, None)
+    let client = glide_core::client::Client::new(req, None)
         .await
-        .map_err(|e| format!("Client creation failed: {}", e))
+        .map_err(|e| format!("Client creation failed: {}", e))?;
+    Ok((client, ordered))
 }
