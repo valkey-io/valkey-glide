@@ -26,6 +26,7 @@ from glide_shared.config import (
     NodeAddress,
     RdmaConfiguration,
     RdmaProvider,
+    ReadFrom,
     ServerCredentials,
     ServiceType,
 )
@@ -167,6 +168,41 @@ class TestClientPool:
                 result = client.get(key)
                 assert result == b"hello" or result == "hello"
                 client.delete([key])
+        finally:
+            pool.close()
+
+    def test_pool_borrowed_client_hscan_returns_every_entry(self):
+        """A cursor is only valid on the node that issued it, so PREFER_REPLICA must
+        not move a scan loop between the 2 replicas of a shard (#7893)."""
+        entries = 1000
+        config = GlideClusterClientConfiguration(
+            addresses=require_cluster_addresses(),
+            request_timeout=5000,
+            read_from=ReadFrom.PREFER_REPLICA,
+        )
+        pool = ClientPool(config, PoolConfig(max_size=2, min_idle=1))
+        _wait_for_pool_ready(pool, 1)
+        key = _make_key(True, "hscan")
+        try:
+            with pool.borrow() as client:
+                # WAIT goes to every primary and returns the minimum. With nothing to
+                # replicate, WAIT 0 0 returns the number of connected replicas.
+                if client.custom_command(["WAIT", "0", "0"]) < 2:
+                    pytest.skip("needs 2 replicas per shard")
+                try:
+                    client.hset(key, {f"f{i}": f"v{i}" for i in range(entries)})
+                    # Wait for the replicas, so the result depends on routing alone.
+                    assert client.custom_command(["WAIT", "2", "5000"]) == 2
+                    seen = set()
+                    cursor = b"0"
+                    for _ in range(entries):
+                        cursor, items = client.hscan(key, cursor, count=10)
+                        seen.update(items[::2])
+                        if cursor == b"0":
+                            break
+                    assert seen == {f"f{i}".encode() for i in range(entries)}
+                finally:
+                    client.delete([key])
         finally:
             pool.close()
 
