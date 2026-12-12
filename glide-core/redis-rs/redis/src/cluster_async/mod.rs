@@ -1203,8 +1203,9 @@ pub(crate) enum OperationTarget {
     },
     FanOut,
     NotFound,
-    /// A cluster scan or a multi-slot command, which already retried its own steps or parts:
-    /// `Request::poll` does not retry it again, and only reconnects when every connection is lost.
+    /// A cluster scan or a multi-slot command, which already retried its own steps or parts, or a
+    /// non-atomic batch whose responses cannot be matched to its commands: `Request::poll` does
+    /// not retry it, and only reconnects when every connection is lost.
     FatalError,
 }
 type OperationResult = Result<Response, (OperationTarget, RedisError)>;

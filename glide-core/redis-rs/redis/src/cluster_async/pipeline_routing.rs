@@ -639,8 +639,8 @@ impl BatchRouting<'_> {
     ///
     /// When the slot has no connected owner, a command routed by key waits, as a single command
     /// does, for a reconnect to the owner that is in progress, then goes to a random node, whose
-    /// MOVED reply updates the slot map. From the first such command on, the batch records the node each
-    /// slot's primary was reached at, starting with the commands already mapped, and sends the
+    /// MOVED reply updates the slot map. From the first such command on, the batch records the node
+    /// each slot's primary was reached at, starting with the commands already mapped, and sends the
     /// slot's later commands for its primary there, even if the slot map changes while the batch
     /// waits. Under a replica read strategy that node is a primary when one is connected, as a
     /// replica answers its slot's reads itself. A slot's primary commands so run on one node in
