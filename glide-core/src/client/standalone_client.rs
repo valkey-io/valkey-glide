@@ -747,33 +747,18 @@ impl StandaloneClient {
                     if errors.is_empty() {
                         // Every node connected and replied, but none reported `role:master`.
                         // Show what each provided node answered so the cause is visible; a
-                        // missing entry means its reply was not text. `nodes` and
+                        // `None` entry means its reply was not text. `nodes` and
                         // `replication_infos` line up for the provided addresses; nodes found by
                         // discovery come after them and have no entry here.
                         let replies = nodes
                             .iter()
                             .zip(&replication_infos)
                             .map(|(node, info)| {
-                                let info = info.as_deref().map_or_else(
-                                    || "<reply is not text>".to_string(),
-                                    |info| {
-                                        // Only the fields that explain the missing primary.
-                                        const FIELDS: [&str; 4] = [
-                                            "role:",
-                                            "master_host:",
-                                            "master_port:",
-                                            "master_link_status:",
-                                        ];
-                                        info.lines()
-                                            .map(str::trim)
-                                            .filter(|line| {
-                                                FIELDS.iter().any(|field| line.starts_with(field))
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    },
-                                );
-                                format!("{}: {info}", node.node_address())
+                                format!(
+                                    "{}: {}",
+                                    node.node_address(),
+                                    describe_replication_info(info.as_deref())
+                                )
                             })
                             .collect::<Vec<_>>()
                             .join("; ");
@@ -1796,6 +1781,25 @@ fn parse_primary_address(replication_info: &str) -> Option<NodeAddress> {
         }),
         _ => None,
     }
+}
+
+/// Describe a node's INFO REPLICATION reply for the "No primary node found" error, keeping
+/// only the fields that explain the missing primary.
+fn describe_replication_info(replication_info: Option<&str>) -> String {
+    const FIELDS: [&str; 4] = [
+        "role:",
+        "master_host:",
+        "master_port:",
+        "master_link_status:",
+    ];
+    let Some(info) = replication_info else {
+        return "<reply is not text>".to_string();
+    };
+    info.lines()
+        .map(str::trim)
+        .filter(|line| FIELDS.iter().any(|field| line.starts_with(field)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Check if replication info indicates a primary node.
