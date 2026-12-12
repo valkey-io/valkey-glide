@@ -100,6 +100,11 @@ def test_borrow_finalizer_can_run_while_cffi_is_locked():
         def glide_pool_lease_client(self, _pool_id, _lease_id, _client_id):
             return 1
 
+        def value_abi_token(self):
+            # Not a real token, so the client stays on the arena and never hands
+            # the fake adapter pointer to the native setter.
+            return 0
+
         @property
         def glide_pool_release_client_ref(self):
             # Exercise CFFI's real lookup without freeing a fake native pointer.
