@@ -247,7 +247,7 @@ jobs:
 
 ### install-protoc
 
-Installs the protobuf compiler (protoc), retrying twice if the GitHub release lookup or download fails.
+Installs the protobuf compiler (protoc) by downloading its release zip from GitHub and checking it against a pinned SHA-256. It makes no GitHub API calls, so it doesn't count against the repository's `GITHUB_TOKEN` rate limit. Supported versions are the ones with checksums in `action.yml` (currently `25.1` and `29.1`); to add one, add the SHA-256 of each platform's zip there.
 
 **Location:** `.github/actions/install-protoc/action.yml`
 
@@ -255,8 +255,8 @@ Installs the protobuf compiler (protoc), retrying twice if the GitHub release lo
 
 | Name | Required | Default | Description |
 |------|----------|---------|-------------|
-| `github-token` | Yes | - | GitHub token for downloading protoc release (typically `${{ secrets.GITHUB_TOKEN }}`) |
-| `version` | No | `25.1` | protoc release to install |
+| `github-token` | No | `""` | Unused; kept so existing callers don't need changes |
+| `version` | No | `25.1` | protoc release to install (must have pinned checksums) |
 
 #### Example Usage
 
@@ -424,7 +424,6 @@ All external GitHub Actions in shared actions are pinned to commit SHAs (not ver
 | `actions/setup-python` | `a26af69be951a213d495a4c3e4e4022e16d87065` | v5.6.0 |
 | `actions/stale` | `28ca1036281a5e5922ead5184a1bbf96e5fc984e` | v9.0.0 |
 | `dtolnay/rust-toolchain` | `d0592fe69e35bc8f12e3dbaf9ad2694d976cb8e3` | 1.80.0 |
-| `arduino/setup-protoc` | `c65c819552d16ad3c9b72d9dfd5ba5237b9c906b` | v3.0.0 |
 | `goto-bus-stop/setup-zig` | `7ab2955eb728f5440978d5824358023be3a2802d` | v2.2.0 |
 | `Vampire/setup-wsl` | `887f39deb6c0976365e546926fe66f41b77d65ff` | v6.0.0 |
 
