@@ -35,8 +35,6 @@ from glide import (
     ReadFrom,
     ServerCredentials,
     ServiceType,
-    SlotKeyRoute,
-    SlotType,
 )
 from glide import client_pool as client_pool_module
 from glide_shared._glide_ffi import _GlideFFI
@@ -208,21 +206,24 @@ class TestAsyncClientPool:
         key = _make_key(True, "hscan")
         try:
             async with pool.borrow() as client:
-                await client.hset(key, {f"f{i}": f"v{i}" for i in range(entries)})
-                # Wait for the replicas, so the result depends on routing alone.
-                acked = await client.custom_command(
-                    ["WAIT", "2", "5000"], route=SlotKeyRoute(SlotType.PRIMARY, key)
-                )
-                assert acked == 2
-                seen = set()
-                cursor = b"0"
-                for _ in range(entries):
-                    cursor, items = await client.hscan(key, cursor, count=10)
-                    seen.update(items[::2])
-                    if cursor == b"0":
-                        break
-                assert seen == {f"f{i}".encode() for i in range(entries)}
-                await client.delete([key])
+                # WAIT goes to every primary and returns the minimum. With nothing to
+                # replicate, WAIT 0 0 returns the number of connected replicas.
+                if await client.custom_command(["WAIT", "0", "0"]) < 2:
+                    pytest.skip("needs 2 replicas per shard")
+                try:
+                    await client.hset(key, {f"f{i}": f"v{i}" for i in range(entries)})
+                    # Wait for the replicas, so the result depends on routing alone.
+                    assert await client.custom_command(["WAIT", "2", "5000"]) == 2
+                    seen = set()
+                    cursor = b"0"
+                    for _ in range(entries):
+                        cursor, items = await client.hscan(key, cursor, count=10)
+                        seen.update(items[::2])
+                        if cursor == b"0":
+                            break
+                    assert seen == {f"f{i}".encode() for i in range(entries)}
+                finally:
+                    await client.delete([key])
         finally:
             pool.close()
 
