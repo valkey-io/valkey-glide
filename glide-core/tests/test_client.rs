@@ -699,6 +699,61 @@ pub(crate) mod shared_client_tests {
         request
     }
 
+    fn password_auth(
+        password: &str,
+    ) -> protobuf::MessageField<glide_core::connection_request::AuthenticationInfo> {
+        protobuf::MessageField::some(glide_core::connection_request::AuthenticationInfo {
+            password: password.into(),
+            ..Default::default()
+        })
+    }
+
+    /// A proxy to `server_port` that holds each connection until `release` sends
+    /// `true`. `accepted` counts the connections it took, `proxied` the ones that
+    /// reached the server, and `open` the ones still open.
+    struct HeldProxy {
+        port: u16,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        proxied: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    async fn held_proxy(server_port: u16) -> HeldProxy {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let proxied = std::sync::Arc::new(AtomicUsize::new(0));
+        let open = std::sync::Arc::new(AtomicUsize::new(0));
+        let (release, released) = tokio::sync::watch::channel(false);
+        let (accepted_c, proxied_c, open_c) = (accepted.clone(), proxied.clone(), open.clone());
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                accepted_c.fetch_add(1, Ordering::SeqCst);
+                let (proxied, open, mut released) =
+                    (proxied_c.clone(), open_c.clone(), released.clone());
+                tokio::spawn(async move {
+                    let _ = released.wait_for(|released| *released).await;
+                    let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server_port))
+                        .await
+                        .unwrap();
+                    open.fetch_add(1, Ordering::SeqCst);
+                    proxied.fetch_add(1, Ordering::SeqCst);
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        HeldProxy {
+            port,
+            accepted,
+            proxied,
+            open,
+            release,
+        }
+    }
+
     /// Polls until `port` accepts connections, at most 10 s, since `RedisServer::new`
     /// returns before the server listens.
     async fn wait_for_server(port: u16) {
@@ -751,7 +806,10 @@ pub(crate) mod shared_client_tests {
 
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_background_connect_reports_the_last_attempt_error() {
+    fn test_background_connect_reports_the_last_attempt_error(
+        // Static discovery creates a client even when every node failed AUTH.
+        #[values(false, true)] static_discovery: bool,
+    ) {
         block_on_all(async {
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             let addr = server.get_client_addr();
@@ -767,11 +825,11 @@ pub(crate) mod shared_client_tests {
             )
             .await;
             let mut request = background_connect_request(port, 5_000);
-            request.authentication_info =
-                protobuf::MessageField::some(glide_core::connection_request::AuthenticationInfo {
-                    password: "wrong-password".into(),
-                    ..Default::default()
-                });
+            request.authentication_info = password_auth("wrong-password");
+            if static_discovery {
+                request.node_discovery_mode =
+                    glide_core::connection_request::NodeDiscoveryMode::Static.into();
+            }
             let client = Client::new(request.into(), None).await.unwrap();
             // Every attempt fails AUTH, so commands keep failing fast. Once one attempt
             // has failed, the error carries the server's reply, WRONGPASS.
@@ -847,59 +905,139 @@ pub(crate) mod shared_client_tests {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_keeps_a_pool_discarded_client_closed() {
         block_on_all(async {
-            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::atomic::Ordering;
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             let redis::ConnectionAddr::Tcp(_, server_port) = server.get_client_addr() else {
                 panic!("expected a TCP server");
             };
             wait_for_server(server_port).await;
-            // A proxy that holds each connection until `release`, so the discard lands
-            // while the attempt is in flight. `proxied` counts connections that reached
-            // the server, `open` the ones still open.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let accepted = std::sync::Arc::new(AtomicUsize::new(0));
-            let proxied = std::sync::Arc::new(AtomicUsize::new(0));
-            let open = std::sync::Arc::new(AtomicUsize::new(0));
-            let (release, released) = tokio::sync::watch::channel(false);
-            let (accepted_c, proxied_c, open_c) = (accepted.clone(), proxied.clone(), open.clone());
-            let _proxy = tokio::spawn(async move {
-                while let Ok((mut inbound, _)) = listener.accept().await {
-                    accepted_c.fetch_add(1, Ordering::SeqCst);
-                    let (proxied, open, mut released) =
-                        (proxied_c.clone(), open_c.clone(), released.clone());
-                    tokio::spawn(async move {
-                        let _ = released.wait_for(|released| *released).await;
-                        let mut outbound =
-                            tokio::net::TcpStream::connect(("127.0.0.1", server_port))
-                                .await
-                                .unwrap();
-                        open.fetch_add(1, Ordering::SeqCst);
-                        proxied.fetch_add(1, Ordering::SeqCst);
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                        open.fetch_sub(1, Ordering::SeqCst);
-                    });
-                }
-            });
+            // The proxy holds the attempt, so the discard lands while it is in flight.
+            let proxy = held_proxy(server_port).await;
 
-            let client = Client::new(background_connect_request(port, 5_000).into(), None)
+            let client = Client::new(background_connect_request(proxy.port, 5_000).into(), None)
                 .await
                 .unwrap();
-            wait_for_accepts(&accepted, 1).await;
+            wait_for_accepts(&proxy.accepted, 1).await;
             client.mark_pool_discarded();
-            release.send(true).unwrap();
+            proxy.release.send(true).unwrap();
 
             // The attempt now reaches the server and succeeds. A discarded client must
             // drop that connection instead of installing it, so the connection closes.
             retry_until_timeout(
                 || async {
-                    let closed =
-                        proxied.load(Ordering::SeqCst) > 0 && open.load(Ordering::SeqCst) == 0;
+                    let closed = proxy.proxied.load(Ordering::SeqCst) > 0
+                        && proxy.open.load(Ordering::SeqCst) == 0;
                     closed.then_some(())
                 },
                 std::time::Duration::from_secs(10),
             )
             .await;
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_uses_a_password_updated_before_it_connects() {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let redis::ConnectionAddr::Tcp(_, server_port) = addr.clone() else {
+                panic!("expected a TCP server");
+            };
+            setup_acl(
+                &addr,
+                &RedisConnectionInfo {
+                    password: Some("new-password".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            // The proxy keeps the server out of reach until the password is updated.
+            let proxy = held_proxy(server_port).await;
+            let mut request = background_connect_request(proxy.port, 5_000);
+            request.authentication_info = password_auth("old-password");
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            wait_for_accepts(&proxy.accepted, 1).await;
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("a store-only update works before the first connect");
+            proxy.release.send(true).unwrap();
+            // The held attempt fails AUTH with the old password, the next one uses
+            // the new password.
+            retry_until_timeout(
+                || {
+                    let mut client = client.clone();
+                    async move { send_get(&mut client, "foo").await.ok() }
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_reconnects_with_a_password_updated_during_the_attempt() {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let redis::ConnectionAddr::Tcp(_, server_port) = addr.clone() else {
+                panic!("expected a TCP server");
+            };
+            wait_for_server(server_port).await;
+            let mut admin = Client::new(
+                create_connection_request(&[addr], &Default::default()).into(),
+                None,
+            )
+            .await
+            .unwrap();
+            // Mid-rotation, the server takes both passwords.
+            admin
+                .send_command(
+                    cmd("ACL")
+                        .arg("SETUSER")
+                        .arg("default")
+                        .arg(">old-password")
+                        .arg(">new-password"),
+                    None,
+                )
+                .await
+                .unwrap();
+            let proxy = held_proxy(server_port).await;
+            let mut request = background_connect_request(proxy.port, 5_000);
+            request.authentication_info = password_auth("old-password");
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            wait_for_accepts(&proxy.accepted, 1).await;
+            // The attempt is held with the old password when the new one is stored.
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .unwrap();
+            proxy.release.send(true).unwrap();
+            let get = || {
+                let mut client = client.clone();
+                async move { send_get(&mut client, "foo").await.ok() }
+            };
+            retry_until_timeout(get, std::time::Duration::from_secs(10)).await;
+
+            // The rotation ends and the connection drops, so the client must
+            // reconnect with the new password.
+            admin
+                .send_command(
+                    cmd("ACL")
+                        .arg("SETUSER")
+                        .arg("default")
+                        .arg("<old-password"),
+                    None,
+                )
+                .await
+                .unwrap();
+            admin
+                .send_command(cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal"), None)
+                .await
+                .unwrap();
+            retry_until_timeout(get, std::time::Duration::from_secs(10)).await;
         });
     }
 
