@@ -23,7 +23,39 @@ const (
 
 type requestRegistryShard struct {
 	mu       sync.Mutex
-	requests map[uintptr]chan payload
+	requests map[uintptr]pendingRequest
+}
+
+// pendingRequest is a registered request: the channel that receives its result, and the lock of the client that sent
+// it, which identifies that client to Close (copies of a baseClient share the lock). owner is nil for requests that no
+// Close has to fail, such as the requests of an isolated scope.
+type pendingRequest struct {
+	resultChannel chan payload
+	owner         *clientLock
+	// pending is owner.pending, kept here so that claiming a request does not read the client's lock.
+	pending *atomic.Int64
+}
+
+// clientLock is a client's lock, shared by every copy of its baseClient.
+type clientLock struct {
+	sync.RWMutex
+	// pending counts the registered, unclaimed requests of a pooled client, and is nil for other clients. A pooled
+	// client is released after every borrow, and release stops scanning the registry once the count is zero, so
+	// returning a client with nothing in flight takes no shard lock. Other clients are closed once, so their
+	// goroutines do not update a shared counter on every command.
+	pending *atomic.Int64
+}
+
+// newPooledClientLock returns the lock of a pooled client, which counts its pending requests.
+func newPooledClientLock() *clientLock {
+	return &clientLock{pending: new(atomic.Int64)}
+}
+
+// countClaim records that a request of a counting client was claimed. The caller holds the request's shard lock.
+func (request pendingRequest) countClaim() {
+	if request.pending != nil {
+		request.pending.Add(-1)
+	}
 }
 
 // requestRegistry maps FFI request IDs to their Go result channels. FFI retains
@@ -43,6 +75,11 @@ func requestRegistryShardFor(requestID uintptr) *requestRegistryShard {
 // channel with capacity one so callbacks and failPendingRequests can deliver while client.mu is held. An unbuffered
 // channel is valid only in tests that claim the request before waiting; production use can block Close indefinitely.
 func registerRequest(resultChannel chan payload) uintptr {
+	return registerOwnedRequest(resultChannel, nil)
+}
+
+// registerOwnedRequest is registerRequest for a request that takeRequestsOwnedBy(owner) claims if it is still pending.
+func registerOwnedRequest(resultChannel chan payload, owner *clientLock) uintptr {
 	for {
 		requestID := uintptr(nextRequestID.Add(1))
 		if requestID == 0 {
@@ -52,10 +89,15 @@ func registerRequest(resultChannel chan payload) uintptr {
 		shard := requestRegistryShardFor(requestID)
 		shard.mu.Lock()
 		if shard.requests == nil {
-			shard.requests = make(map[uintptr]chan payload)
+			shard.requests = make(map[uintptr]pendingRequest)
 		}
 		if _, exists := shard.requests[requestID]; !exists {
-			shard.requests[requestID] = resultChannel
+			request := pendingRequest{resultChannel: resultChannel, owner: owner}
+			if owner != nil && owner.pending != nil {
+				request.pending = owner.pending
+				request.pending.Add(1)
+			}
+			shard.requests[requestID] = request
 			shard.mu.Unlock()
 			return requestID
 		}
@@ -70,11 +112,35 @@ func takeRequest(requestID uintptr) (chan payload, bool) {
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	resultChannel, ok := shard.requests[requestID]
+	request, ok := shard.requests[requestID]
 	if ok {
 		delete(shard.requests, requestID)
+		request.countClaim()
 	}
-	return resultChannel, ok
+	return request.resultChannel, ok
+}
+
+// takeRequestsOwnedBy claims every pending request registered with owner. Close uses it instead of a per-client
+// pending set, so sending a command does not need the client's lock exclusively. The caller holds owner exclusively,
+// so no request of owner is registered meanwhile, and a pending count of zero means none is left in the registry.
+func takeRequestsOwnedBy(owner *clientLock) []chan payload {
+	var claimed []chan payload
+	for i := range requestRegistry {
+		if owner.pending != nil && owner.pending.Load() == 0 {
+			break
+		}
+		shard := &requestRegistry[i]
+		shard.mu.Lock()
+		for requestID, request := range shard.requests {
+			if request.owner == owner {
+				delete(shard.requests, requestID)
+				request.countClaim()
+				claimed = append(claimed, request.resultChannel)
+			}
+		}
+		shard.mu.Unlock()
+	}
+	return claimed
 }
 
 // Registry to track clients by their pointer address
