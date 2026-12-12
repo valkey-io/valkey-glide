@@ -881,6 +881,10 @@ impl Value {
     ///
     /// This function is useful for extracting errors from values that may contain errors.
     pub fn extract_error(self) -> RedisResult<Self> {
+        // A top-level error has nothing to search, so move it out instead of cloning it.
+        if let Value::ServerError(err) = self {
+            return Err(err.into());
+        }
         // Replies rarely hold an error, so look for one by borrowing and return the
         // value untouched when it has none.
         match self.find_error() {
