@@ -61,6 +61,12 @@ jobs:
                   # Pin to 2.23.9 due to hang in 2.24.0 Rust analyzer
                   tools: https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.23.9/codeql-bundle-linux64.tar.gz
 
+            - name: Fetch C/C++ build dependencies
+              if: matrix.language == 'c-cpp'
+              working-directory: glide-core
+              run: |
+                  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+
             # C++ Build
             - name: Build C++ components
               if: matrix.language == 'c-cpp'
