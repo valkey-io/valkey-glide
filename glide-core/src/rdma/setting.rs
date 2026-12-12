@@ -109,7 +109,7 @@ pub enum RdmaUnavailable {
 pub enum IncompatibleSetting {
     /// Compression is enabled.
     Compression,
-    /// `lazy_connect` is set.
+    /// `lazy_connect` or `connect_in_background` is set.
     LazyConnect,
     /// The client is in read-only mode.
     ReadOnly,

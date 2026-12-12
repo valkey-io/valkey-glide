@@ -480,7 +480,9 @@ pub enum ClientWrapper {
     Lazy(Box<LazyClient>),
 }
 
-/// A client wrapper that defers connection until the first command is executed.
+/// A placeholder for a client with no connection: a lazy client connects on its
+/// first command, a `connect_in_background` client in a background task, and a
+/// pool-discarded client never.
 #[derive(Clone)]
 pub struct LazyClient {
     config: ConnectionRequest,
