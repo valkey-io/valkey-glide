@@ -1798,11 +1798,16 @@ fn describe_replication_info(replication_info: Option<&str>) -> String {
     let Some(info) = replication_info else {
         return "<reply is not text>".to_string();
     };
-    info.lines()
+    let fields = info
+        .lines()
         .map(str::trim)
         .filter(|line| FIELDS.iter().any(|field| line.starts_with(field)))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        // For example a Sentinel, which answers INFO REPLICATION with an empty string.
+        return "<reply has no replication fields>".to_string();
+    }
+    fields.join(", ")
 }
 
 /// Check if replication info indicates a primary node.
