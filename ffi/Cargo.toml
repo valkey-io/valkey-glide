@@ -16,6 +16,8 @@ rdma = ["dep:glide-rdma", "glide-core/rdma"]
 # `rdma` plus the `tcp` provider (see `glide_rdma::Provider::Tcp`), for the tests and
 # for development builds of a binding; never a release build.
 rdma-tcp-dev = ["rdma", "glide-core/rdma-tcp-dev"]
+# Every Rust allocation of the library uses mimalloc instead of the system allocator.
+mimalloc = ["dep:mimalloc"]
 
 [lib]
 crate-type = ["staticlib", "rlib", "cdylib"]
@@ -32,6 +34,7 @@ glide-rdma = { path = "../glide-rdma", optional = true }
 bytes = "1"
 dashmap = "~6.2.1"
 libc = "0.2"
+mimalloc = { version = "0.1", optional = true }
 percent-encoding = "2"
 protobuf = { version = "3", features = [] }
 serde_json = "1.0"
