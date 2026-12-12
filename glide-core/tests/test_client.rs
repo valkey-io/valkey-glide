@@ -736,6 +736,51 @@ pub(crate) mod shared_client_tests {
 
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_reports_the_last_attempt_error() {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let redis::ConnectionAddr::Tcp(_, port) = addr.clone() else {
+                panic!("expected a TCP server");
+            };
+            setup_acl(
+                &addr,
+                &redis::RedisConnectionInfo {
+                    password: Some("right-password".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut request = background_connect_request(port, 5_000);
+            request.authentication_info =
+                protobuf::MessageField::some(glide_core::connection_request::AuthenticationInfo {
+                    password: "wrong-password".into(),
+                    ..Default::default()
+                });
+            let client = Client::new(request.into(), None).await.unwrap();
+            // Every attempt fails AUTH, so commands keep failing fast. Once one attempt
+            // has failed, the error carries the server's reply, WRONGPASS.
+            let err = retry_until_timeout(
+                || {
+                    let mut client = client.clone();
+                    async move {
+                        let err = send_get(&mut client, "foo").await.unwrap_err();
+                        err.to_string().contains("WRONGPASS").then_some(err)
+                    }
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            assert_eq!(
+                glide_core::errors::error_type(&err),
+                glide_core::errors::RequestErrorType::Disconnect,
+                "expected a connection error, got: {err}"
+            );
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_retries_until_the_server_answers() {
         block_on_all(async {
             let (port, accepted, listener) = silent_listener().await;
