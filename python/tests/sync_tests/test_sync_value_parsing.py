@@ -2,12 +2,13 @@
 
 from typing import cast
 
+import glide_sync.glide_client as sync_glide_client
 import pytest
-from glide_shared._fast_response import value_abi_token
+from glide_shared._fast_response import parse_value, value_abi_token
 from glide_shared.config import ProtocolVersion
 from glide_sync.glide_client import GlideClusterClient, TGlideClient
 
-from tests.utils.utils import sync_check_if_server_version_lt
+from tests.utils.utils import get_random_string, sync_check_if_server_version_lt
 
 
 @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -15,16 +16,28 @@ from tests.utils.utils import sync_check_if_server_version_lt
 class TestValueParsing:
     """Replies are converted straight from the core's parsed value (``parse_value``)."""
 
-    def test_value_path_is_active(self, glide_sync_client: TGlideClient):
+    def test_value_path_is_active(
+        self, glide_sync_client: TGlideClient, monkeypatch: pytest.MonkeyPatch
+    ):
         """The sync suites pass on both reply paths.
 
         The client opts into value results only when both native libraries report
         the same ``Value`` token, and stays on the arena when they disagree, so the
         suites would keep passing while ``parse_value`` never ran. This is the test
-        that says it did.
+        that says a reply came back as a value.
         """
         assert value_abi_token() == glide_sync_client._lib.value_abi_token()
-        assert glide_sync_client._value_results_enabled
+        parsed = []
+
+        def counting_parse_value(ptr):
+            parsed.append(ptr)
+            return parse_value(ptr)
+
+        monkeypatch.setattr(
+            sync_glide_client, "_fast_parse_value", counting_parse_value
+        )
+        glide_sync_client.get(get_random_string(10))
+        assert parsed
 
     @pytest.mark.parametrize(
         "reply, resp3, resp2",
