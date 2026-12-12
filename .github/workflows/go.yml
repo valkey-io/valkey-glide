@@ -96,6 +96,10 @@ on:
                 description: "(Optional) Test run name"
     workflow_call:
         inputs:
+            ffi-lint-covered:
+                description: "The caller also runs the FFI lint job"
+                type: boolean
+                default: false
             full-matrix:
                 description: "Run the full engine, host, and language version matrix"
                 type: boolean
@@ -278,7 +282,12 @@ jobs:
                       x86_64-unknown-linux-gnu-glide-core
                       x86_64-unknown-linux-gnu
 
+            - name: Install Rust for Go build tools
+              if: inputs.ffi-lint-covered
+              uses: ./.github/actions/install-rust
+
             - name: lint rust
+              if: ${{ !inputs.ffi-lint-covered }}
               uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: ffi
