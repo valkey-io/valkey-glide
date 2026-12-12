@@ -54,12 +54,12 @@ impl InfoList {
         }
     }
 
-    /// # Safety
+    /// The head entry, for libfabric calls that take a non-const `fi_info`.
     ///
-    /// Keep the list and its attributes valid for traversal and `fi_freeinfo`.
-    pub(crate) unsafe fn head_mut(&mut self) -> &mut fi_info {
-        // SAFETY: the owner is exclusively borrowed for the returned reference.
-        unsafe { self.0.as_mut() }
+    /// The pointer is valid only while this list lives. Uses must not conflict
+    /// with borrowed views, and mutations must preserve traversal and `fi_freeinfo`.
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut fi_info {
+        self.0.as_ptr()
     }
 }
 

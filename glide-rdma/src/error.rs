@@ -34,14 +34,14 @@ pub enum RdmaError {
     #[error("the buffer was revoked, so nothing can transfer through it")]
     Revoked,
 
-    /// A libfabric call failed.
+    /// A libfabric operation or a local allocation it needs failed.
     #[error("fabric error in {operation}: {message}{}", errno.map(|e| format!(" (errno {e})")).unwrap_or_default())]
     Fabric {
-        /// The libfabric operation that failed.
+        /// The operation that failed.
         operation: &'static str,
-        /// `fi_strerror` rendering of the failure.
+        /// A description of the failure.
         message: String,
-        /// The raw libfabric error code, where one was returned.
+        /// The negative libfabric error code, or `-ENOMEM` for a local allocation failure.
         errno: Option<i32>,
     },
 

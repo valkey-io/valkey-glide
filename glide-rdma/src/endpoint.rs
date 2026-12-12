@@ -59,14 +59,29 @@ fn validate(config: &FabricConfig) -> Result<(), RdmaError> {
     Ok(())
 }
 
-fn hint_name_allocation_failed(error: &RdmaError) -> bool {
-    matches!(
-        error,
-        RdmaError::Fabric {
-            operation: "strdup",
-            ..
+#[derive(Debug)]
+enum QueryInfoError {
+    HintNameAllocation,
+    Rdma(RdmaError),
+}
+
+impl From<RdmaError> for QueryInfoError {
+    fn from(error: RdmaError) -> Self {
+        Self::Rdma(error)
+    }
+}
+
+impl From<QueryInfoError> for RdmaError {
+    fn from(error: QueryInfoError) -> Self {
+        match error {
+            QueryInfoError::HintNameAllocation => Self::Fabric {
+                operation: "strdup",
+                message: "could not allocate a fabric hint name".into(),
+                errno: Some(-libc::ENOMEM),
+            },
+            QueryInfoError::Rdma(error) => error,
         }
-    )
+    }
 }
 
 /// Build the configured provider's hints and run `fi_getinfo`.
@@ -79,14 +94,14 @@ pub(crate) fn query_info(config: &FabricConfig) -> Result<InfoList, RdmaError> {
         .needs_manual_progress()
         .then_some(fi_threading_FI_THREAD_SAFE);
     let error = match query_info_requiring(config, required) {
-        Err(error) if config.device_memory() && !hint_name_allocation_failed(&error) => error,
-        result => return result,
+        Err(error @ QueryInfoError::Rdma(_)) if config.device_memory() => error,
+        result => return result.map_err(Into::into),
     };
 
     // As with threading, libfabric leaves out a provider that cannot offer FI_HMEM,
     // so ask again without device memory and, if that finds it, say that is why.
     if query_info_requiring(&config.without_device_memory(), required).is_err() {
-        return Err(error);
+        return Err(error.into());
     }
     Err(RdmaError::Configuration(format!(
         "the {} provider does not offer FI_HMEM on this host, so it cannot register \
@@ -98,12 +113,12 @@ pub(crate) fn query_info(config: &FabricConfig) -> Result<InfoList, RdmaError> {
 
 /// `query_info` with the threading model named rather than inferred. Tests use this
 /// to drive the requirement against a provider that will not meet it.
-pub(crate) fn query_info_requiring(
+fn query_info_requiring(
     config: &FabricConfig,
     required: Option<fi_threading>,
-) -> Result<InfoList, RdmaError> {
+) -> Result<InfoList, QueryInfoError> {
     let error = match query_info_with(config, required) {
-        Err(error) if !hint_name_allocation_failed(&error) => error,
+        Err(error @ QueryInfoError::Rdma(_)) => error,
         result => return result,
     };
 
@@ -127,7 +142,8 @@ pub(crate) fn query_info_requiring(
         config.provider().as_str(),
         threading_name(model),
         threading_name(required),
-    )))
+    ))
+    .into())
 }
 
 /// libfabric's name for a threading model, for a message a reader can act on.
@@ -155,7 +171,7 @@ fn threading_name(model: fi_threading) -> &'static str {
 fn query_info_with(
     config: &FabricConfig,
     threading: Option<fi_threading>,
-) -> Result<InfoList, RdmaError> {
+) -> Result<InfoList, QueryInfoError> {
     validate(config)?;
 
     let provider = CString::new(config.provider().as_str())
@@ -176,10 +192,11 @@ fn query_info_with(
 
     let mut info: *mut fi_info = ptr::null_mut();
     let mut hints_list = InfoList::hints()?;
-    // SAFETY: the hints and their attributes are exclusively owned by hints_list.
-    // fi_freeinfo releases any names copied into the hints with strdup.
+    // SAFETY: hints_list owns the hints and attributes through fi_getinfo, with no
+    // borrowed views. Names copied with strdup are free-compatible and owned by
+    // hints_list; fi_freeinfo releases them even on partial allocation failure.
     let code = unsafe {
-        let hints = hints_list.head_mut();
+        let hints = &mut *hints_list.as_mut_ptr();
         let mut caps =
             u64::from(FI_MSG | FI_RMA | FI_READ | FI_WRITE | FI_REMOTE_READ | FI_REMOTE_WRITE);
         // Leaving mr_mode 0 makes efa hand back a variant whose RMA still needs
@@ -203,11 +220,7 @@ fn query_info_with(
             fabric.name = libc::strdup(name.as_ptr());
         }
         if fabric.prov_name.is_null() || (fabric_name.is_some() && fabric.name.is_null()) {
-            return Err(RdmaError::Fabric {
-                operation: "strdup",
-                message: "could not allocate a fabric hint name".into(),
-                errno: None,
-            });
+            return Err(QueryInfoError::HintNameAllocation);
         }
         if config.provider().requires_context2() {
             hints.mode |= FI_CONTEXT2;
@@ -231,10 +244,13 @@ fn query_info_with(
     };
     check(code, "fi_getinfo")?;
     // SAFETY: on success fi_getinfo hands back an owned list, or null.
-    unsafe { InfoList::from_raw(info) }.ok_or_else(|| RdmaError::Fabric {
-        operation: "fi_getinfo",
-        message: "no provider matched".into(),
-        errno: None,
+    unsafe { InfoList::from_raw(info) }.ok_or_else(|| {
+        RdmaError::Fabric {
+            operation: "fi_getinfo",
+            message: "no provider matched".into(),
+            errno: None,
+        }
+        .into()
     })
 }
 
@@ -557,13 +573,13 @@ impl LibfabricEndpoint {
             },
         };
 
-        // SAFETY: `info` stays allocated for as long as `endpoint`. Each `check`ed
-        // call either fills its out-parameter or leaves it null, and Drop closes
-        // whatever was opened.
+        // SAFETY: endpoint.info owns the entry through these calls, with no
+        // borrowed views. Each checked call either fills its out-parameter or
+        // leaves it null, and Drop closes opened handles before freeing the entry.
         unsafe {
-            let info = endpoint.info.head_mut();
+            let info = endpoint.info.as_mut_ptr();
             check(
-                fi_fabric(info.fabric_attr, &mut endpoint.fabric, ptr::null_mut()),
+                fi_fabric((*info).fabric_attr, &mut endpoint.fabric, ptr::null_mut()),
                 "fi_fabric",
             )?;
             check(
@@ -854,7 +870,7 @@ impl Drop for LibfabricEndpoint {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{LibfabricEndpoint, check, query_info, query_info_requiring};
+    use super::{LibfabricEndpoint, QueryInfoError, check, query_info, query_info_requiring};
     use crate::config::{FabricConfig, Provider};
     use crate::error::RdmaError;
     use glide_libfabric_sys::bindgen::{
@@ -977,6 +993,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn query_errors_preserve_their_kind_until_converted() {
+        let allocation = RdmaError::from(QueryInfoError::HintNameAllocation);
+        assert!(matches!(
+            allocation,
+            RdmaError::Fabric {
+                errno: Some(code),
+                ..
+            } if code == -libc::ENOMEM
+        ));
+
+        let original = RdmaError::Fabric {
+            operation: "strdup",
+            message: "an ordinary failure with the same diagnostic label".into(),
+            errno: Some(-libc::EIO),
+        };
+        let wrapped = QueryInfoError::from(original.clone());
+        assert!(matches!(&wrapped, QueryInfoError::Rdma(error) if error == &original));
+        assert_eq!(RdmaError::from(wrapped), original);
+    }
+
+    #[test]
     fn bind_is_rejected_on_efa_direct() {
         let config = FabricConfig::new(Provider::EfaDirect).with_bind("127.0.0.1");
         let error = query_info(&config).unwrap_err();
@@ -1026,7 +1063,7 @@ pub(crate) mod tests {
             Ok(_) => {
                 panic!("expected FI_THREAD_FID to be unsupported; this host offers it");
             }
-            Err(RdmaError::Configuration(message)) => {
+            Err(QueryInfoError::Rdma(RdmaError::Configuration(message))) => {
                 assert!(
                     message.contains("FI_THREAD_FID"),
                     "the message should name what was asked for, got: {message}"
