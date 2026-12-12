@@ -1422,6 +1422,60 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    #[case::replica(
+        Value::BulkString(
+            b"# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\n\
+              master_link_status:down\r\nmaster_last_io_seconds_ago:-1\r\n\
+              master_sync_in_progress:0\r\nmaster_replid:abc\r\n"
+                .to_vec()
+                .into(),
+        ),
+        "role:slave, master_host:10.0.0.1, master_port:6379, master_link_status:down, \
+         master_sync_in_progress:0"
+    )]
+    #[case::not_text(Value::Array(vec![]), "<reply is not text>")]
+    #[case::no_fields(
+        Value::BulkString(Vec::new().into()),
+        "<reply has no replication fields>"
+    )]
+    fn test_no_primary_error_includes_replication_info(
+        #[case] replication_reply: Value,
+        #[case] expected: &str,
+    ) {
+        let mut listeners: Vec<std::net::TcpListener> =
+            (0..2).map(|_| get_listener_on_available_port()).collect();
+        let mut responses = create_replica_response();
+        responses.insert(
+            "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+            replication_reply,
+        );
+        let mocks: Vec<ServerMock> = (0..2)
+            .map(|_| ServerMock::new_with_listener(responses.clone(), listeners.pop().unwrap()))
+            .collect();
+        let addresses = get_mock_addresses(&mocks);
+        let connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        block_on_all(async {
+            let error =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .map_err(ConnectionError::Standalone)
+                    .expect_err("client creation should fail without a primary");
+            let err_msg = error.to_string();
+            assert!(err_msg.contains("No primary node found"), "{err_msg}");
+            for address in &addresses {
+                assert!(
+                    err_msg.contains(&format!("{address}: {expected}")),
+                    "{err_msg}"
+                );
+            }
+            assert!(!err_msg.contains("master_replid"), "{err_msg}");
+        });
+    }
+
+    #[rstest]
     #[case("ACL", &["SETUSER", "foo"])]
     #[case("SELECT", &["1"])]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]

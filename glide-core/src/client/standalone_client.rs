@@ -745,6 +745,23 @@ impl StandaloneClient {
                 None => {
                     let mut errors = addresses_and_errors;
                     if errors.is_empty() {
+                        // Every node connected and replied, but none reported `role:master`.
+                        // Show what each provided node answered so the cause is visible; a
+                        // `None` entry means its reply was not text. `nodes` and
+                        // `replication_infos` line up for the provided addresses; nodes found by
+                        // discovery come after them and have no entry here.
+                        let replies = nodes
+                            .iter()
+                            .zip(&replication_infos)
+                            .map(|(node, info)| {
+                                format!(
+                                    "{}: {}",
+                                    node.node_address(),
+                                    describe_replication_info(info.as_deref())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
                         errors.insert(
                             0,
                             (
@@ -752,6 +769,7 @@ impl StandaloneClient {
                                 RedisError::from((
                                     redis::ErrorKind::ClientError,
                                     "No primary node found",
+                                    format!("INFO REPLICATION replies: {replies}"),
                                 )),
                             ),
                         )
@@ -1763,6 +1781,33 @@ fn parse_primary_address(replication_info: &str) -> Option<NodeAddress> {
         }),
         _ => None,
     }
+}
+
+/// Describe a node's INFO REPLICATION reply for the "No primary node found" error, keeping
+/// only the fields that explain the missing primary.
+fn describe_replication_info(replication_info: Option<&str>) -> String {
+    // `master_sync_in_progress` tells a replica in a full sync, whose link is also down,
+    // apart from one whose primary is gone.
+    const FIELDS: [&str; 5] = [
+        "role:",
+        "master_host:",
+        "master_port:",
+        "master_link_status:",
+        "master_sync_in_progress:",
+    ];
+    let Some(info) = replication_info else {
+        return "<reply is not text>".to_string();
+    };
+    let fields = info
+        .lines()
+        .map(str::trim)
+        .filter(|line| FIELDS.iter().any(|field| line.starts_with(field)))
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        // For example a Sentinel, which answers INFO REPLICATION with an empty string.
+        return "<reply has no replication fields>".to_string();
+    }
+    fields.join(", ")
 }
 
 /// Check if replication info indicates a primary node.
