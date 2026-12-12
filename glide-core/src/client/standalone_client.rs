@@ -756,7 +756,22 @@ impl StandaloneClient {
                             .map(|(node, info)| {
                                 let info = info.as_deref().map_or_else(
                                     || "<reply is not text>".to_string(),
-                                    |info| info.trim().replace("\r\n", ", "),
+                                    |info| {
+                                        // Only the fields that explain the missing primary.
+                                        const FIELDS: [&str; 4] = [
+                                            "role:",
+                                            "master_host:",
+                                            "master_port:",
+                                            "master_link_status:",
+                                        ];
+                                        info.lines()
+                                            .map(str::trim)
+                                            .filter(|line| {
+                                                FIELDS.iter().any(|field| line.starts_with(field))
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    },
                                 );
                                 format!("{}: {info}", node.node_address())
                             })
