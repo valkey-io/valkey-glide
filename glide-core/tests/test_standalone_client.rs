@@ -428,6 +428,70 @@ mod standalone_client_tests {
         );
     }
 
+    const CURSOR_CALLS: u16 = 4;
+    const SCAN_REPLY: &str = "*2\r\n$1\r\n0\r\n*0\r\n";
+    fn cursor_command(name: &str) -> redis::Cmd {
+        let mut command = redis::cmd(name);
+        if name != "SCAN" {
+            command.arg("key");
+        }
+        command.arg("0");
+        command
+    }
+    /// Sends `CURSOR_CALLS` calls of `command` and returns how many each server received.
+    fn send_cursor_calls(
+        servers: &[ServerMock],
+        connection_request: glide_core::connection_request::ConnectionRequest,
+        command: &redis::Cmd,
+    ) -> Vec<u16> {
+        for server in servers {
+            for _ in 0..CURSOR_CALLS {
+                server.add_response(command, SCAN_REPLY.to_string());
+            }
+        }
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            for _ in 0..CURSOR_CALLS {
+                client.send_command(command).await.unwrap();
+            }
+        });
+        servers
+            .iter()
+            .map(|server| server.get_number_of_received_commands())
+            .collect()
+    }
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_cursor_commands_use_primary_with_read_from_strategy(
+        #[values("SCAN", "HSCAN", "SSCAN", "ZSCAN")] name: &str,
+        #[values(ReadFrom::PreferReplica, ReadFrom::AllNodes)] read_from: ReadFrom,
+    ) {
+        let servers = create_primary_mock_with_replicas(2);
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_from = read_from.into();
+        let received = send_cursor_calls(&servers, connection_request, &cursor_command(name));
+        assert_eq!(received, [CURSOR_CALLS, 0, 0]);
+    }
+    // There is no primary in read-only mode, so a scan stays on the first node instead.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_cursor_commands_stay_on_one_node_when_read_only() {
+        let servers: Vec<_> = (0..3).map(|_| create_replica_only_mock()).collect();
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_only = Some(true);
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        let mut received =
+            send_cursor_calls(&servers, connection_request, &cursor_command("HSCAN"));
+        received.sort();
+        assert_eq!(received, [0, 0, CURSOR_CALLS]);
+    }
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]

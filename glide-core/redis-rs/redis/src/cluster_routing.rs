@@ -1124,10 +1124,16 @@ impl RoutingInfo {
 
     fn for_key(cmd: &[u8], key: &[u8]) -> RoutingInfo {
         RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(get_route(
-            is_readonly_cmd(cmd),
+            is_readonly_cmd(cmd) && !is_cursor_cmd(cmd),
             key,
         )))
     }
+}
+
+/// Returns `true` for the scan commands. A cursor is only valid on the node that
+/// issued it, so every call of one scan must reach the same node.
+pub fn is_cursor_cmd(cmd: &[u8]) -> bool {
+    matches!(cmd, b"SCAN" | b"HSCAN" | b"SSCAN" | b"ZSCAN")
 }
 
 /// Returns true if the given `routable` represents a readonly command.
@@ -1943,6 +1949,17 @@ mod tests_routing {
         assert_eq!(slot_addr_of(&rdma_set_with_crc("foo")), SlotAddr::Master);
     }
 
+    #[test]
+    fn test_routing_info_key_scans_are_pinned_to_the_primary() {
+        for name in ["HSCAN", "SSCAN", "ZSCAN"] {
+            let mut scan = cmd(name);
+            scan.arg("foo").arg("0");
+            assert_routes_to_primary_of_key(&scan, "foo");
+        }
+        let mut read = cmd("HGET");
+        read.arg("foo").arg("field");
+        assert_eq!(slot_addr_of(&read), SlotAddr::ReplicaOptional);
+    }
     #[test]
     fn test_rdma_transfers_do_not_fall_back_to_a_random_node() {
         // A random node may be a READONLY replica, which would answer an RDMA read
