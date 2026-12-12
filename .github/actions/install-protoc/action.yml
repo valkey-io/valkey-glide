@@ -70,7 +70,19 @@ runs:
               url="https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${file}"
 
               echo "Downloading $url"
-              curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$zip" "$url"
+              # Some container images (node:lts-alpine) have wget but no curl.
+              if command -v curl > /dev/null; then
+                  curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$zip" "$url"
+              else
+                  for attempt in 1 2 3 4; do
+                      wget -q -O "$zip" "$url" && break
+                      if [[ $attempt == 4 ]]; then
+                          echo "::error::install-protoc: failed to download $url"
+                          exit 1
+                      fi
+                      sleep 5
+                  done
+              fi
 
               # Hash from stdin: given a path with backslashes (RUNNER_TEMP on Windows),
               # sha256sum escapes the file name and prefixes the hash with a backslash.
