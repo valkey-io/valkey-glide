@@ -1786,11 +1786,14 @@ fn parse_primary_address(replication_info: &str) -> Option<NodeAddress> {
 /// Describe a node's INFO REPLICATION reply for the "No primary node found" error, keeping
 /// only the fields that explain the missing primary.
 fn describe_replication_info(replication_info: Option<&str>) -> String {
-    const FIELDS: [&str; 4] = [
+    // `master_sync_in_progress` tells a replica in a full sync, whose link is also down,
+    // apart from one whose primary is gone.
+    const FIELDS: [&str; 5] = [
         "role:",
         "master_host:",
         "master_port:",
         "master_link_status:",
+        "master_sync_in_progress:",
     ];
     let Some(info) = replication_info else {
         return "<reply is not text>".to_string();
