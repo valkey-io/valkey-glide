@@ -733,6 +733,14 @@ fn not_connected_yet(last_error: Option<&str>) -> RedisError {
 /// The most of a failed background attempt's error text kept for commands.
 const MAX_LAST_ERROR_LEN: usize = 512;
 
+/// The password a background connect attempt authenticates with.
+fn background_password(config: &ConnectionRequest) -> Option<String> {
+    config
+        .authentication_info
+        .as_ref()
+        .and_then(|info| info.password.clone())
+}
+
 /// Connect `client` in the background until an attempt succeeds or every clone of
 /// the client is dropped. Between attempts it holds only weak references, so
 /// closing the client stops the retries, and the IAM token refresh, after at most
@@ -1607,41 +1615,56 @@ impl Client {
         }
     }
 
+    /// The placeholder of a client still connecting in the background. A pool
+    /// discard replaces it with a closed one, which this rejects.
+    fn background_placeholder<'a>(&self, wrapper: &'a ClientWrapper) -> Option<&'a LazyClient> {
+        match wrapper {
+            ClientWrapper::Lazy(lazy)
+                if lazy.config.connect_in_background
+                    && !self.pool_discarded.load(Ordering::Acquire) =>
+            {
+                Some(lazy)
+            }
+            _ => None,
+        }
+    }
+
     /// One attempt of the background connect. The connection is built without the
     /// wrapper lock, so commands keep failing at once instead of queueing on it.
     async fn connect_in_background_once(&self) -> RedisResult<()> {
-        // A pool discard replaces the placeholder with a closed one, which this
-        // check rejects, before the attempt and again before the swap.
-        let pending = |wrapper: &ClientWrapper| {
-            matches!(wrapper, ClientWrapper::Lazy(lazy) if lazy.config.connect_in_background)
-                && !self.pool_discarded.load(Ordering::Acquire)
-        };
+        // Checked before the attempt and again before the swap.
         let (config, push_sender) = {
             let guard = self.internal_client.read().await;
-            match &*guard {
-                ClientWrapper::Lazy(lazy) if pending(&guard) => {
-                    (lazy.config.clone(), lazy.push_sender.clone())
-                }
-                _ => return Ok(()),
-            }
+            let Some(lazy) = self.background_placeholder(&guard) else {
+                return Ok(());
+            };
+            (lazy.config.clone(), lazy.push_sender.clone())
         };
-        let wrapper = self.connect_lazy_config(config, push_sender).await?;
+        let password = background_password(&config);
+        let mut wrapper = self.connect_lazy_config(config, push_sender).await?;
         // Read-only and static discovery modes create a standalone client even when
         // every node failed, so check for a live connection before commands stop
         // failing fast.
-        if let ClientWrapper::Standalone(client) = &wrapper
-            && !client.has_connected_node().await
-        {
-            return Err(RedisError::from((
-                ErrorKind::IoError,
-                "No node connected",
-                "every node failed to connect".to_string(),
-            )));
+        if let ClientWrapper::Standalone(client) = &wrapper {
+            client.ensure_connected_node().await?;
         }
         {
             let mut guard = self.internal_client.write().await;
-            if !pending(&guard) {
+            let Some(lazy) = self.background_placeholder(&guard) else {
                 return Ok(());
+            };
+            // A password stored while this attempt ran is the one to reconnect with.
+            let current = background_password(&lazy.config);
+            if current != password {
+                match &mut wrapper {
+                    ClientWrapper::Standalone(client) => {
+                        client.update_connection_password(current).await?;
+                    }
+                    ClientWrapper::Cluster { client, .. } => {
+                        client.update_connection_password(current).await?;
+                    }
+                    ClientWrapper::Lazy(_) => {}
+                }
             }
             *guard = wrapper;
         }
@@ -2992,6 +3015,9 @@ impl Client {
         // Since the password update operation is not a command that go through the regular command pipeline,
         // it is not have the regular timeout handling, as such we need to handle it separately.
         match tokio::time::timeout(timeout, async {
+            if !immediate_auth && self.store_background_connect_password(&password).await {
+                return Ok(Value::Okay);
+            }
             let mut client = self.get_or_initialize_client().await?;
             match client {
                 ClientWrapper::Standalone(ref mut client) => {
@@ -3033,6 +3059,28 @@ impl Client {
             )
             .into()),
         }
+    }
+
+    /// Store `password` for the next background connect attempt, returning whether
+    /// this client is still connecting in the background.
+    async fn store_background_connect_password(&self, password: &Option<String>) -> bool {
+        // A read first, so a connected client never takes the write lock here.
+        let guard = self.internal_client.read().await;
+        if self.background_placeholder(&guard).is_none() {
+            return false;
+        }
+        drop(guard);
+        let mut guard = self.internal_client.write().await;
+        if self.background_placeholder(&guard).is_none() {
+            return false;
+        }
+        if let ClientWrapper::Lazy(lazy) = &mut *guard {
+            lazy.config
+                .authentication_info
+                .get_or_insert_default()
+                .password = password.clone();
+        }
+        true
     }
 
     /// Send AUTH command using IAM token (preferred) or the provided password

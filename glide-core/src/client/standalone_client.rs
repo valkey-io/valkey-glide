@@ -170,6 +170,8 @@ struct DropWrapper {
     /// The TLS certificate material this client connected with, so scoped
     /// connections can inherit it (see [`super::InheritedCertMaterial`]).
     cert_material: super::InheritedCertMaterial,
+    /// The nodes' errors from creation, if any failed to connect.
+    connect_errors: Option<String>,
 }
 
 impl Drop for DropWrapper {
@@ -769,6 +771,12 @@ impl StandaloneClient {
                 ),
             );
         }
+        let connect_errors = (!addresses_and_errors.is_empty()).then(|| {
+            format!(
+                "{:?}",
+                StandaloneClientConnectionError::FailedConnection(addresses_and_errors)
+            )
+        });
         let read_from = if read_only && read_from_option.is_none() {
             // Default to PreferReplica when read_only=true and no ReadFrom specified
             ReadFrom::PreferReplica {
@@ -800,18 +808,26 @@ impl StandaloneClient {
                 read_only,
                 _cert_material_manager: cert_material_manager,
                 cert_material,
+                connect_errors,
             }),
         })
     }
 
-    /// Whether any node has a live connection.
-    pub(super) async fn has_connected_node(&self) -> bool {
+    /// Fails with the nodes' connect errors unless a node has a live connection.
+    pub(super) async fn ensure_connected_node(&self) -> RedisResult<()> {
         for node in self.inner.nodes.iter() {
             if node.try_get_connection().await.is_some() {
-                return true;
+                return Ok(());
             }
         }
-        false
+        Err(RedisError::from((
+            redis::ErrorKind::IoError,
+            "No node connected",
+            self.inner
+                .connect_errors
+                .clone()
+                .unwrap_or_else(|| "every node failed to connect".to_string()),
+        )))
     }
 
     /// The TLS certificate material this client connected with. Read when a
