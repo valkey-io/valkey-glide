@@ -207,6 +207,59 @@ jobs:
                   GLIDE_TEST_UNIX_SOCKET: "1"
               run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat"
 
+            - uses: ./.github/actions/test-benchmark
+              with:
+                  language-flag: -rust
+                  engine-run: ${{ matrix.engine.run }}
+                  target: ${{ matrix.host.TARGET }}
+
+            # A fresh checkout is newer than the restored dep-info, so cargo rebuilds these
+            # crates on every run; only the registry crates are worth saving.
+            - name: Remove the path crates from the cargo cache
+              if: always()
+              working-directory: ./glide-core
+              run: cargo clean -p glide-core -p glide-core-engine -p glide-logger -p glide-telemetry -p glide-rdma -p glide-libfabric-sys
+
+    rdma-and-features:
+        runs-on: ${{ matrix.host.RUNNER }}
+        needs: [get-matrices, approve-self-hosted]
+        if: always() && needs.get-matrices.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped')
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                engine: ${{ fromJson(needs.get-matrices.outputs.engine-matrix-output) }}
+                host: ${{ fromJson(needs.get-matrices.outputs.host-matrix-output) }}
+        env:
+            VALKEY_GLIDE_DNS_TESTS_ENABLED: "1"
+            CARGO_INCREMENTAL: "0"
+
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install shared software dependencies
+              uses: ./.github/actions/install-shared-dependencies
+              with:
+                  os: ${{ matrix.host.OS }}
+                  target: ${{ matrix.host.TARGET }}
+                  engine-version: ${{ matrix.engine.version }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            # Reuse the standard job’s dependencies without publishing a second target cache.
+            - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      glide-core/target
+                  key: ${{ matrix.host.TARGET }}-glide-core-v2-${{ hashFiles('glide-core/Cargo.lock') }}
+                  restore-keys: |
+                      ${{ matrix.host.TARGET }}-glide-core-v2-
+
+            - uses: ./.github/actions/setup-dns-tests
+              with:
+                  os: ${{ matrix.host.OS }}
+
             - name: Install libfabric
               uses: ./.github/actions/install-libfabric
 
@@ -224,19 +277,6 @@ jobs:
               run: |
                   cargo check --locked --benches --all-features
                   cargo check --locked --no-default-features
-
-            - uses: ./.github/actions/test-benchmark
-              with:
-                  language-flag: -rust
-                  engine-run: ${{ matrix.engine.run }}
-                  target: ${{ matrix.host.TARGET }}
-
-            # A fresh checkout is newer than the restored dep-info, so cargo rebuilds these
-            # crates on every run; only the registry crates are worth saving.
-            - name: Remove the path crates from the cargo cache
-              if: always()
-              working-directory: ./glide-core
-              run: cargo clean -p glide-core -p glide-core-engine -p glide-logger -p glide-telemetry -p glide-rdma -p glide-libfabric-sys
 
     # Routing of raw FalkorDB GRAPH.* commands, against real FalkorDB servers.
     # A full-matrix run (nightly or requested) also runs the FalkorDB module on
