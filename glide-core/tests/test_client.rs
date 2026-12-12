@@ -843,6 +843,56 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_subscribes_once_connected() {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let redis::ConnectionAddr::Tcp(_, port) = server.get_client_addr() else {
+                panic!("expected a TCP server");
+            };
+            let mut request = background_connect_request(port, 5_000);
+            let mut channels = glide_core::connection_request::PubSubChannelsOrPatterns::new();
+            channels
+                .channels_or_patterns
+                .push("bg-connect-channel".as_bytes().into());
+            let mut subscriptions = glide_core::connection_request::PubSubSubscriptions::new();
+            subscriptions
+                .channels_or_patterns_by_type
+                .insert(0, channels);
+            request.pubsub_subscriptions = protobuf::MessageField::some(subscriptions);
+            let _subscriber = Client::new(request.into(), None).await.unwrap();
+
+            let observer = Client::new(
+                create_connection_request(&[server.get_client_addr()], &Default::default()).into(),
+                None,
+            )
+            .await
+            .unwrap();
+            // Well before the 3 s periodic reconciliation, so this needs the subscribe
+            // that follows the background connect.
+            retry_until_timeout(
+                || {
+                    let mut observer = observer.clone();
+                    async move {
+                        let reply = observer
+                            .send_command(
+                                redis::cmd("PUBSUB").arg("NUMSUB").arg("bg-connect-channel"),
+                                None,
+                            )
+                            .await
+                            .ok()?;
+                        let counts: HashMap<String, i64> =
+                            redis::from_owned_redis_value(reply).ok()?;
+                        (counts.get("bg-connect-channel") == Some(&1)).then_some(())
+                    }
+                },
+                std::time::Duration::from_millis(1_500),
+            )
+            .await;
+        });
+    }
+
+    #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_authenticate_with_password(#[values(false, true)] use_cluster: bool) {

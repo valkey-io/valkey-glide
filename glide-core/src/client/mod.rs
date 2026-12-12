@@ -31,7 +31,7 @@ use regex::Regex;
 pub use standalone_client::StandaloneClient;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -721,36 +721,17 @@ fn not_connected_yet() -> RedisError {
     ))
 }
 
-/// The backoff between background connect attempts (`connection_retry_strategy`,
-/// already validated) and the bound on each attempt (the eager creation bound).
-fn background_connect_params(request: &ConnectionRequest) -> (RetryStrategy, Duration) {
-    let retry_strategy = request
-        .connection_retry_strategy
-        .as_ref()
-        .and_then(|s| {
-            RetryStrategy::try_new(
-                s.exponent_base,
-                s.factor,
-                s.number_of_retries,
-                s.jitter_percent,
-            )
-            .ok()
-        })
-        .unwrap_or_default();
-    let attempt_timeout = request.get_connection_timeout() + Duration::from_millis(500);
-    (retry_strategy, attempt_timeout)
-}
-
 /// Connect `client` in the background until an attempt succeeds or every clone of
-/// the client is dropped. Between attempts it holds only a weak reference, so
-/// closing the client stops the retries after at most one attempt.
+/// the client is dropped. Between attempts it holds only weak references, so
+/// closing the client stops the retries, and the IAM token refresh, after at most
+/// one attempt.
 fn spawn_background_connect(
     client: &Client,
     retry_strategy: RetryStrategy,
     attempt_timeout: Duration,
 ) {
     let shared = Arc::downgrade(&client.shared);
-    let iam_token_manager = client.iam_token_manager.clone();
+    let iam_token_manager = client.iam_token_manager.as_ref().map(Arc::downgrade);
     let otel_metadata = client.otel_metadata.clone();
     tokio::spawn(async move {
         let mut backoff = retry_strategy.get_infinite_backoff_dur_iterator();
@@ -758,9 +739,15 @@ fn spawn_background_connect(
             let Some(shared) = shared.upgrade() else {
                 return;
             };
+            // Every clone of the client holds the IAM manager, so if it is gone the
+            // client is gone too.
+            let iam_token_manager = match iam_token_manager.as_ref().map(Weak::upgrade) {
+                Some(None) => return,
+                manager => manager.flatten(),
+            };
             let client = Client {
                 shared,
-                iam_token_manager: iam_token_manager.clone(),
+                iam_token_manager,
                 otel_metadata: otel_metadata.clone(),
             };
             let error =
@@ -1619,16 +1606,9 @@ impl Client {
             }
             *guard = wrapper;
         }
-        if let Err(e) = self
-            .pubsub_synchronizer
-            .wait_for_sync(0, None, None, None)
-            .await
-        {
-            log_warn(
-                "background connect",
-                format!("Failed to establish initial subscriptions within timeout: {e:?}"),
-            );
-        }
+        // No command waits for the subscriptions here, so start them without waiting:
+        // a wait would hold the client open and count against the attempt timeout.
+        self.pubsub_synchronizer.trigger_reconciliation();
         Ok(())
     }
 
@@ -3869,20 +3849,25 @@ impl Client {
         if let Some(lib_ver) = request.lib_ver.as_deref() {
             validate_effective_lib_ver(lib_ver).map_err(ConnectionError::Configuration)?;
         }
-        if let Some(strategy) = &request.connection_retry_strategy {
-            RetryStrategy::try_new(
-                strategy.exponent_base,
-                strategy.factor,
-                strategy.number_of_retries,
-                strategy.jitter_percent,
-            )
-            .map_err(|err| {
-                ConnectionError::Configuration(match err.detail() {
-                    Some(detail) => format!("invalid reconnect strategy: {detail}"),
-                    None => err.to_string(),
+        let connection_retry_strategy = request
+            .connection_retry_strategy
+            .as_ref()
+            .map(|strategy| {
+                RetryStrategy::try_new(
+                    strategy.exponent_base,
+                    strategy.factor,
+                    strategy.number_of_retries,
+                    strategy.jitter_percent,
+                )
+                .map_err(|err| {
+                    ConnectionError::Configuration(match err.detail() {
+                        Some(detail) => format!("invalid reconnect strategy: {detail}"),
+                        None => err.to_string(),
+                    })
                 })
-            })?;
-        }
+            })
+            .transpose()?
+            .unwrap_or_default();
         validate_unix_socket_addresses(&request).map_err(ConnectionError::Configuration)?;
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
@@ -4080,10 +4065,8 @@ impl Client {
                 }
             }
 
-            let connect_in_background = request
-                .connect_in_background
-                .then(|| background_connect_params(&request));
-            let is_lazy = request.lazy_connect || connect_in_background.is_some();
+            let connect_in_background = request.connect_in_background;
+            let is_lazy = request.lazy_connect || connect_in_background;
             let internal_client = if is_lazy {
                 ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request,
@@ -4142,8 +4125,13 @@ impl Client {
                 let client_guard = client_arc.read().await;
                 client_guard.clone()
             };
-            if let Some((retry_strategy, attempt_timeout)) = connect_in_background {
-                spawn_background_connect(&client, retry_strategy, attempt_timeout);
+            if connect_in_background {
+                // Each attempt gets the bound an eager creation gets.
+                spawn_background_connect(
+                    &client,
+                    connection_retry_strategy,
+                    client_creation_timeout,
+                );
             }
 
             Ok(client)
@@ -7763,6 +7751,81 @@ mod tests {
             non_iam_client.iam_token_manager().is_none(),
             "iam_token_manager() should return None when IAM is not configured"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_does_not_keep_the_iam_manager_alive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // A server that accepts and never answers, so each attempt runs until its
+        // 700 ms bound. `accepted` shows when an attempt is under way.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_by_server = accepted.clone();
+        let _server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted_by_server.fetch_add(1, Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        let credentials: crate::iam::CredentialsProvider = Arc::new(|| {
+            Ok((
+                "test_access_key".to_string(),
+                "test_secret_key".to_string(),
+                None,
+                None,
+            ))
+        });
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            connect_in_background: true,
+            connection_timeout: Some(200),
+            // 10 s between attempts: a task that kept the manager while it waits
+            // would keep it that long.
+            connection_retry_strategy: Some(crate::client::types::ConnectionRetryStrategy {
+                exponent_base: 2,
+                factor: 5_000,
+                number_of_retries: 1,
+                jitter_percent: Some(0),
+            }),
+            tls_mode: Some(TlsMode::SecureTls),
+            authentication_info: Some(crate::client::types::AuthenticationInfo {
+                username: Some("iam-test-user".to_string()),
+                password: None,
+                iam_config: Some(crate::client::types::IamAuthenticationConfig {
+                    cluster_name: "test-cluster".to_string(),
+                    region: "us-east-1".to_string(),
+                    service_type: crate::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds: None,
+                    credentials_provider: Some(credentials),
+                }),
+            }),
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.unwrap();
+        let manager = Arc::downgrade(client.iam_token_manager().unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while accepted.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "no connect attempt");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Closed mid-attempt: the task ends the attempt and then waits 10 s. The
+        // manager owns the token refresh, so it must go when the attempt ends.
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while manager.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background task kept the IAM manager alive"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Answer every command the way a standalone primary would, well enough for a
