@@ -622,7 +622,7 @@ mod types {
             Value::Array(vec![Value::Okay, err("E1"), err("E2")]),
             Value::Map(vec![(err("E1"), Value::Int(1))]),
             Value::Map(vec![(err("E1"), err("E2"))]),
-            Value::Map(vec![(Value::Int(1), err("E1"))]),
+            Value::Map(vec![(Value::Int(1), err("E1")), (err("E2"), Value::Int(2))]),
             Value::Set(vec![Value::Nil, err("E1")]),
             Value::Push {
                 kind: PushKind::Message,
