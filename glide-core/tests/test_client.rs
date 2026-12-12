@@ -7770,6 +7770,10 @@ pub(crate) mod shared_client_tests {
         &["CLIENT SETNAME after-batch"],
         0, "after-batch", "resp=3", false
     )]
+    #[case::rejected_client_setname(
+        &["CLIENT SETNAME bad name"],
+        0, "before-batch", "resp=3", true
+    )]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_batch_connection_state_survives_reconnect(
@@ -7777,7 +7781,7 @@ pub(crate) mod shared_client_tests {
         #[case] database: u32,
         #[case] name: &str,
         #[case] protocol: &str,
-        #[case] rejected_select: bool,
+        #[case] rejected_command: bool,
     ) {
         block_on_all(async {
             let mut test_basics = setup_test_basics(
@@ -7795,6 +7799,10 @@ pub(crate) mod shared_client_tests {
 
             let mut pipeline = redis::Pipeline::new();
             for command in commands {
+                if let Some(name) = command.strip_prefix("CLIENT SETNAME ") {
+                    pipeline.cmd("CLIENT").arg("SETNAME").arg(name);
+                    continue;
+                }
                 let mut args = command.split_ascii_whitespace();
                 pipeline.cmd(args.next().expect("test command name"));
                 for arg in args {
@@ -7803,13 +7811,13 @@ pub(crate) mod shared_client_tests {
             }
             let result = test_basics
                 .client
-                .send_pipeline(&pipeline, None, !rejected_select, None, Default::default())
+                .send_pipeline(&pipeline, None, !rejected_command, None, Default::default())
                 .await
                 .expect("the batch should return its replies");
-            if rejected_select {
+            if rejected_command {
                 assert!(
                     matches!(result, Value::Array(values) if matches!(values.last(), Some(Value::ServerError(_)))),
-                    "expected the final SELECT to be rejected"
+                    "expected the final batch command to be rejected"
                 );
             }
             assert_eq!(test_basics.client.current_database(), database);
