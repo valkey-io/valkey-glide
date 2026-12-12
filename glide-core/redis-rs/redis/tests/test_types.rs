@@ -630,7 +630,7 @@ mod types {
             },
             Value::Attribute {
                 data: Box::new(err("E1")),
-                attributes: vec![(Value::Int(1), Value::Int(2))],
+                attributes: vec![(err("E2"), Value::Int(2))],
             },
             Value::Attribute {
                 data: Box::new(Value::Int(1)),
