@@ -176,6 +176,8 @@ EXCLUDED_TESTS = {
         "fast_worker",
         # Only the sync client receives replies as the parsed Value.
         "test_pool_borrow_uses_value_path",
+        # The fake library's token in the sync pool finalizer test.
+        "value_abi_token",
         # Module-scoped fixture overrides declared in test_sync_auth.py; the
         # async twins live in the shared async conftest.py, which the scanner
         # skips via filename_prefix="test".
