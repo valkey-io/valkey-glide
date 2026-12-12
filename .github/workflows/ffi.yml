@@ -113,7 +113,8 @@ jobs:
               with:
                   persist-credentials: false
 
-            - uses: ./.github/actions/install-protoc
+            - name: Install protoc
+              uses: ./.github/actions/install-protoc
               with:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
