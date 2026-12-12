@@ -100,6 +100,11 @@ def test_borrow_finalizer_can_run_while_cffi_is_locked():
         def glide_pool_lease_client(self, _pool_id, _lease_id, _client_id):
             return 1
 
+        def value_abi_token(self):
+            # Not a real token, so the client stays on the arena and never hands
+            # the fake adapter pointer to the native setter.
+            return 0
+
         @property
         def glide_pool_release_client_ref(self):
             # Exercise CFFI's real lookup without freeing a fake native pointer.
@@ -167,6 +172,25 @@ class TestClientPool:
                 result = client.get(key)
                 assert result == b"hello" or result == "hello"
                 client.delete([key])
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_pool_borrow_uses_value_path(self, cluster_mode):
+        """A pooled wrapper opts into value results like a client of its own.
+
+        The pool builds its adapters natively, so without an explicit opt-in every
+        borrowed client would stay on the arena path.
+        """
+        config = _get_pool_client_config(cluster_mode)
+        pool = ClientPool(
+            config, PoolConfig(max_size=5, min_idle=1, acquire_timeout_s=10.0)
+        )
+        _wait_for_pool_ready(pool, 1)
+
+        try:
+            with pool.borrow() as client:
+                assert client._value_results_enabled
         finally:
             pool.close()
 

@@ -631,6 +631,9 @@ pub struct CommandResult {
     /// Opaque pointer to the ResponseArena that owns the response tree.
     /// If non-null, freeing this frees all response nodes and strings at once.
     pub arena: *mut ResponseArena,
+    /// A leaked `Box<Value>`, set instead of `response` for sync clients that opted in
+    /// through [`set_sync_value_results`]. The caller converts it itself.
+    pub value: *mut c_void,
 }
 
 // Deallocates a `CommandResult`.
@@ -663,6 +666,9 @@ pub unsafe extern "C" fn free_command_result(command_result_ptr: *mut CommandRes
         } else if !command_result.response.is_null() {
             free_command_response(command_result.response);
         }
+        if !command_result.value.is_null() {
+            drop(Box::from_raw(command_result.value as *mut Value));
+        }
         if !command_result.command_error.is_null() {
             let command_error = Box::from_raw(command_result.command_error);
             if !command_error.command_error_message.is_null() {
@@ -670,6 +676,44 @@ pub unsafe extern "C" fn free_command_result(command_result_ptr: *mut CommandRes
             }
         }
     }
+}
+
+/// Opt a sync client into value results. A reply that goes through the client's request
+/// path with no caller-provided buffer then comes back as `CommandResult.value`, a leaked
+/// `Box<Value>`, instead of a `CommandResponse` tree, for a binding that converts the parsed
+/// value itself. Errors still come back in `command_error`, and the buffer entry points,
+/// `get_cache_metrics` and scoped commands still return `response`, so a caller checks
+/// `value` first and falls back to `response`. Async clients ignore the flag.
+///
+/// # Safety
+///
+/// * `client_ptr` must be a pointer created by [`create_client`] that has not been passed
+///   to [`close_client`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn set_sync_value_results(client_ptr: *const c_void, enabled: bool) {
+    assert!(!client_ptr.is_null());
+    let client_adapter = unsafe {
+        Arc::increment_strong_count(client_ptr);
+        Arc::from_raw(client_ptr as *const ClientAdapter)
+    };
+    client_adapter
+        .value_results
+        .store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Fingerprint of the `Value` this build was made for: its definition and layout, the
+/// resolved versions of the crates whose private layout it embeds, and the compiler that laid
+/// it out. A consumer of `CommandResult.value` must have been built against the same, so it
+/// compares this with its own token before opting in.
+///
+/// The versions come from the build script. `ffi/miri-tests` compiles this file without it,
+/// so a build that has no record reports `unknown` rather than failing to compile.
+#[unsafe(no_mangle)]
+pub extern "C" fn value_abi_token() -> u64 {
+    redis::value_abi::value_abi_token(
+        option_env!("VALUE_ABI_DEPS").unwrap_or("unknown"),
+        option_env!("VALUE_ABI_RUSTC").unwrap_or("unknown"),
+    )
 }
 
 /// Specifies the type of client used to execute commands.
@@ -2080,6 +2124,8 @@ pub struct ClientAdapter {
     /// Set when the client has an address resolver, which then runs on the thread blocked in a
     /// sync command; see [`CallerDispatch`].
     caller_dispatch: Option<Arc<CallerDispatch>>,
+    /// Sync replies carry the parsed `Value` instead of a `CommandResponse` tree.
+    value_results: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for ClientAdapter {
@@ -2216,6 +2262,21 @@ impl ClientAdapter {
             }
             ClientType::SyncClient => {
                 let result = self.block_on_sync(request_future).and_then(|result| result);
+                if response_buf.is_none()
+                    && self
+                        .value_results
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return match result {
+                        Ok(value) => Box::into_raw(Box::new(CommandResult {
+                            response: std::ptr::null_mut(),
+                            command_error: std::ptr::null_mut(),
+                            arena: std::ptr::null_mut(),
+                            value: Box::into_raw(Box::new(value)) as *mut c_void,
+                        })),
+                        Err(err) => create_error_result_with_redis_error(err),
+                    };
+                }
                 Self::handle_result(result, None, None, request_id, response_buf, false)
             }
         }
@@ -2368,6 +2429,7 @@ impl ClientAdapter {
                                 response: root_ptr,
                                 command_error: std::ptr::null_mut(),
                                 arena: _arena_ptr,
+                                value: std::ptr::null_mut(),
                             }));
                         }
                         Err(err) => {
@@ -3304,6 +3366,7 @@ fn create_client_internal(
         core,
         pubsub_callback: pubsub_callback_store.clone(),
         caller_dispatch,
+        value_results: std::sync::atomic::AtomicBool::new(false),
     });
     let client_adapter_ptr = Arc::as_ptr(&client_adapter).addr();
 
@@ -6204,6 +6267,7 @@ fn create_error_result_with_redis_error(err: RedisError) -> *mut CommandResult {
             command_error_type: error_type,
         })),
         arena: std::ptr::null_mut(),
+        value: std::ptr::null_mut(),
     }))
 }
 
@@ -6241,6 +6305,7 @@ fn create_error_result_with_custom_error(
             command_error_type: error_type,
         })),
         arena: std::ptr::null_mut(),
+        value: std::ptr::null_mut(),
     }))
 }
 
@@ -6693,6 +6758,7 @@ pub unsafe extern "C-unwind" fn get_cache_metrics(
                     response: root_ptr,
                     command_error: std::ptr::null_mut(),
                     arena: arena_ptr,
+                    value: std::ptr::null_mut(),
                 })),
                 Err(err) => create_error_result_with_redis_error(err),
             },
