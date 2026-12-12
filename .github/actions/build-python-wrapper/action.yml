@@ -18,6 +18,10 @@ inputs:
     github-token:
         description: "GITHUB_TOKEN, GitHub App installation access token"
         required: true
+    cache-cargo-target:
+        description: Restore and cache the CI Cargo target directory (python/target)
+        required: false
+        default: "false"
     features:
         description: "Comma separated list of Rust features to enable for maturin"
         required: false
@@ -25,6 +29,14 @@ inputs:
 runs:
     using: "composite"
     steps:
+        - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          if: inputs.cache-cargo-target == 'true'
+          with:
+              path: python/target
+              key: ${{ inputs.target }}-python-v2-${{ hashFiles('python/glide-async/Cargo.lock', 'python/glide-shared/Cargo.lock', 'ffi/Cargo.lock') }}
+              restore-keys: |
+                  ${{ inputs.target }}-python-v2-
+
         - name: Install shared software dependencies
           uses: ./.github/actions/install-shared-dependencies
           with:
