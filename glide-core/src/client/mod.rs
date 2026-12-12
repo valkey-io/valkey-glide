@@ -714,7 +714,9 @@ impl std::ops::Deref for Client {
 }
 
 /// The error a command gets while a background-connecting client has no connection
-/// yet. A connection error, so every binding raises its connection error class.
+/// yet. Its kind maps to `Disconnect`, so Node raises `ConnectionError`. Java turns
+/// `Disconnect` into a `ClosingException` that closes the client, so Java needs its
+/// own handling before it exposes this option.
 fn not_connected_yet(last_error: Option<&str>) -> RedisError {
     let mut detail = "the client is still connecting in the background".to_string();
     if let Some(error) = last_error {
@@ -1624,6 +1626,18 @@ impl Client {
             }
         };
         let wrapper = self.connect_lazy_config(config, push_sender).await?;
+        // Read-only and static discovery modes create a standalone client even when
+        // every node failed, so check for a live connection before commands stop
+        // failing fast.
+        if let ClientWrapper::Standalone(client) = &wrapper
+            && !client.has_connected_node().await
+        {
+            return Err(RedisError::from((
+                ErrorKind::IoError,
+                "No node connected",
+                "every node failed to connect".to_string(),
+            )));
+        }
         {
             let mut guard = self.internal_client.write().await;
             if !pending(&guard) {

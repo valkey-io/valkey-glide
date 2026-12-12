@@ -804,6 +804,16 @@ impl StandaloneClient {
         })
     }
 
+    /// Whether any node has a live connection.
+    pub(super) async fn has_connected_node(&self) -> bool {
+        for node in self.inner.nodes.iter() {
+            if node.try_get_connection().await.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The TLS certificate material this client connected with. Read when a
     /// scoped connection inherits the parent's mTLS identity and trust roots.
     pub(super) fn cert_material(&self) -> &super::InheritedCertMaterial {
