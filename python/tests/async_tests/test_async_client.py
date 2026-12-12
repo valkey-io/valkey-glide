@@ -24,7 +24,6 @@ import pytest
 from glide import GlideClient, GlideClusterClient, Script, TGlideClient
 from glide.glide_client import _client_registry
 from glide_shared import ClosingError, RequestError
-from glide_shared import TimeoutError as GlideTimeoutError
 from glide_shared.commands.batch import Batch, ClusterBatch
 from glide_shared.commands.batch_options import ClusterBatchOptions
 from glide_shared.commands.bitmap import (
