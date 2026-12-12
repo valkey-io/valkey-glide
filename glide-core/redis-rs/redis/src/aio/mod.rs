@@ -240,13 +240,7 @@ where
             .await
         {
             Ok(Value::Okay) => {}
-            Err(e) => {
-                return Err(RedisError::from((
-                    ErrorKind::ClientError,
-                    "Failed to enable server-assisted client tracking",
-                    e.to_string(),
-                )));
-            }
+            Err(e) => return Err(tracking_error(e)),
             _ => {
                 return Err(RedisError::from((
                     ErrorKind::ClientError,
@@ -271,6 +265,39 @@ where
     Ok(())
 }
 
+/// Wraps a failed `CLIENT TRACKING ON BCAST`.
+///
+/// A `NOPERM` or `ERR` reply from the server will not change on retry, for
+/// example for an ACL user that may not run `CLIENT TRACKING`, or a server
+/// without tracking. It gets [`ErrorKind::InvalidClientConfig`], so client
+/// creation fails at once. Any other failure keeps [`ErrorKind::ClientError`]
+/// and is retried: a dropped connection, or a reply that can clear, such as
+/// `BUSY` while a script runs. The detail keeps the server's error code and
+/// message.
+fn tracking_error(e: RedisError) -> RedisError {
+    let server_reply = e.is_server_reply();
+    let permanent = server_reply
+        && matches!(
+            e.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ResponseError
+        );
+    let kind = if permanent {
+        ErrorKind::InvalidClientConfig
+    } else {
+        ErrorKind::ClientError
+    };
+    let detail = match (server_reply, e.code(), e.detail()) {
+        (true, Some(code), Some(detail)) => format!("{code} {detail}"),
+        (true, Some(code), None) => code.to_string(),
+        _ => e.to_string(),
+    };
+    RedisError::from((
+        kind,
+        "Failed to enable server-assisted client tracking",
+        detail,
+    ))
+}
+
 mod connection;
 pub use connection::*;
 mod multiplexed_connection;
@@ -283,3 +310,82 @@ pub use connection_manager::*;
 mod runtime;
 use crate::commands::resp3_hello;
 pub(super) use runtime::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ServerError, ServerErrorKind};
+
+    /// Parses a RESP error reply the way it arrives from the server.
+    fn parsed_error(reply: &[u8]) -> RedisError {
+        match crate::parse_redis_value(reply) {
+            Ok(Value::ServerError(e)) => e.into(),
+            other => panic!("expected a server error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tracking_error_noperm_is_permanent_and_keeps_reply() {
+        let reply =
+            b"-NOPERM User notrack has no permissions to run the 'client|tracking' command\r\n";
+        let err = tracking_error(parsed_error(reply));
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(
+            err.detail(),
+            Some("NOPERM User notrack has no permissions to run the 'client|tracking' command")
+        );
+        assert!(err
+            .to_string()
+            .contains("Failed to enable server-assisted client tracking"));
+    }
+
+    #[test]
+    fn tracking_error_err_reply_is_permanent() {
+        let err = tracking_error(parsed_error(b"-ERR unknown subcommand 'TRACKING'\r\n"));
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(err.detail(), Some("ERR unknown subcommand 'TRACKING'"));
+    }
+
+    #[test]
+    fn tracking_error_reply_without_message_keeps_code() {
+        let err = tracking_error(
+            ServerError::KnownError {
+                kind: ServerErrorKind::PermissionDenied,
+                detail: None,
+            }
+            .into(),
+        );
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
+        assert_eq!(err.detail(), Some("NOPERM"));
+    }
+
+    #[test]
+    fn tracking_error_busy_is_transient() {
+        let reply = b"-BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SCRIPT KILL.\r\n";
+        let err = tracking_error(parsed_error(reply));
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert_eq!(
+            err.detail(),
+            Some("BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SCRIPT KILL.")
+        );
+    }
+
+    #[test]
+    fn tracking_error_local_response_error_is_transient() {
+        let err = tracking_error(RedisError::from((
+            ErrorKind::ResponseError,
+            "raised by the client",
+        )));
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(err.detail().unwrap().contains("raised by the client"));
+    }
+
+    #[test]
+    fn tracking_error_io_error_is_transient() {
+        let err = tracking_error(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection closed").into(),
+        );
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(err.detail().unwrap().contains("connection closed"));
+    }
+}
