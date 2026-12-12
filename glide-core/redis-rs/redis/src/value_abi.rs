@@ -64,8 +64,9 @@ const fn fold(hash: u64, size: usize, align: usize) -> u64 {
 /// Fingerprint of the definition of [`Value`] and of the layout of `Value` and the
 /// dependency types it embeds.
 ///
-/// Builds that report different fingerprints define or lay out `Value` differently. Equal
-/// fingerprints do not show that the private fields of `Bytes` and `BigInt` agree, which is
+/// Builds that report the same fingerprint compiled `Value` from the same `types.rs` and
+/// laid it out the same way; any edit to that file, even a comment, changes it. The
+/// fingerprint does not show that the private fields of `Bytes` and `BigInt` agree, which is
 /// why [`value_abi_token`] also folds in the versions of those crates and the compiler.
 pub const fn value_abi_fingerprint() -> u64 {
     fold_layout(VALUE_SOURCE_HASH)
