@@ -127,7 +127,7 @@ impl MultipleNodeRoutingInfo {
     /// with the `Special` response policy or none.
     pub fn allows_partial_results(&self, response_policy: Option<ResponsePolicy>) -> bool {
         matches!(self, Self::AllNodes | Self::AllMasters)
-            && matches!(response_policy, None | Some(ResponsePolicy::Special))
+            && ResponsePolicy::keys_replies_by_node(response_policy)
     }
 }
 
@@ -594,6 +594,12 @@ where
 }
 
 impl ResponsePolicy {
+    /// Whether the reply to a command with `response_policy` sent to several nodes maps each
+    /// node's address to that node's reply, as for the `Special` response policy or none.
+    pub(crate) fn keys_replies_by_node(response_policy: Option<ResponsePolicy>) -> bool {
+        matches!(response_policy, None | Some(ResponsePolicy::Special))
+    }
+
     /// Parse the command for the matching response policy.
     pub fn for_command(cmd: &[u8]) -> Option<ResponsePolicy> {
         match cmd {
@@ -896,6 +902,13 @@ impl RoutingInfo {
     /// Returns true if the `cmd` should be routed to all nodes.
     pub fn is_all_nodes(cmd: &[u8]) -> bool {
         matches!(base_routing(cmd), RouteBy::AllNodes)
+    }
+
+    /// Returns true if `cmd` is routed by a slot it takes as an argument, such as
+    /// CLUSTER COUNTKEYSINSLOT. Any node runs such a command on its own data or config, so a
+    /// node that does not own the slot gives a wrong answer instead of a MOVED error.
+    pub(crate) fn is_slot_argument_command(cmd: &[u8]) -> bool {
+        matches!(base_routing(cmd), RouteBy::SecondArgSlot)
     }
 
     /// Returns true if the `cmd` is a key-based command that triggers MOVED errors.
