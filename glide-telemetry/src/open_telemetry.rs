@@ -59,6 +59,7 @@ pub enum GlideOTELError {
 
 /// Default interval in milliseconds for flushing open telemetry data to the collector.
 pub const DEFAULT_FLUSH_SIGNAL_INTERVAL_MS: u32 = 5000;
+const SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 /// Default trace sampling percentage for sending OpenTelemetry data to the collector.
 pub const DEFAULT_TRACE_SAMPLE_PERCENTAGE: u32 = 1;
@@ -638,7 +639,8 @@ static SCOPE_RELEASE_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = O
 /// shutdown now goes through the owned [`SdkTracerProvider`].
 static TRACER_PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
-// TODO #7704: Keep the `SdkMeterProvider` here too, so `shutdown` can flush pending metrics.
+/// Keeps the meter provider available for explicit shutdown and export.
+static METER_PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
 
 /// Singleton instance of GlideOpenTelemetry. Ensures that telemetry setup happens only once across the application.
 static OTEL: OnceCell<RwLock<GlideOpenTelemetry>> = OnceCell::new();
@@ -961,7 +963,7 @@ impl GlideOpenTelemetry {
             }
         };
 
-        // TODO #7704: Store the provider before handing it to the global, so it can be shut down.
+        let _ = METER_PROVIDER.set(meter_provider.clone());
         global::set_meter_provider(meter_provider);
 
         Ok(())
@@ -1232,15 +1234,59 @@ impl GlideOpenTelemetry {
         GlideSpan::new(name)
     }
 
-    /// Trigger a shutdown procedure flushing all remaining traces
-    // TODO #7704: Also shut down the meter provider, so pending metrics are flushed.
+    fn start_shutdown(
+        signal: &'static str,
+        shutdown: impl FnOnce() -> Result<(), OTelSdkError> + Send + 'static,
+    ) -> std::io::Result<std::sync::mpsc::Receiver<Result<(), OTelSdkError>>> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name(format!("glide-{signal}-shutdown"))
+            .spawn(move || {
+                let _ = send.send(shutdown());
+            })?;
+        Ok(receive)
+    }
+
+    /// Shut down the tracer and meter providers, flushing pending telemetry.
     pub fn shutdown() {
-        if let Some(provider) = TRACER_PROVIDER.get()
-            && let Err(e) = provider.shutdown()
-        {
+        use std::sync::mpsc::RecvTimeoutError;
+
+        // An async exporter may need the same runtime thread that called shutdown.
+        // Start both providers before waiting so they share one deadline.
+        let deadline = std::time::Instant::now() + Duration::from_secs(SHUTDOWN_TIMEOUT_SECS);
+        let traces = TRACER_PROVIDER
+            .get()
+            .map(|provider| Self::start_shutdown("traces", move || provider.shutdown()));
+        let metrics = METER_PROVIDER
+            .get()
+            .map(|provider| Self::start_shutdown("metrics", move || provider.shutdown()));
+
+        for (signal, pending) in [("traces", traces), ("metrics", metrics)] {
+            let Some(pending) = pending else { continue };
+            let error = match pending {
+                Ok(receive) => match receive
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error.to_string(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        log_warn(
+                            "opentelemetry",
+                            format!(
+                                "Shutdown timed out after {SHUTDOWN_TIMEOUT_SECS} s. Pending {signal} may not have been exported."
+                            ),
+                        );
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        "shutdown worker disconnected".to_string()
+                    }
+                },
+                Err(error) => error.to_string(),
+            };
             log_warn(
                 "opentelemetry",
-                format!("Failed to shut down tracer provider: {e}"),
+                format!("Failed to shut down {signal} provider: {error}"),
             );
         }
     }
