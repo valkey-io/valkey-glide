@@ -487,6 +487,8 @@ pub enum ClientWrapper {
 pub struct LazyClient {
     config: ConnectionRequest,
     push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
+    /// The last background attempt's error, reported by commands that fail fast.
+    last_error: Option<String>,
 }
 
 /// Immutable shared state of a [`Client`], held behind a single `Arc` so that
@@ -713,13 +715,21 @@ impl std::ops::Deref for Client {
 
 /// The error a command gets while a background-connecting client has no connection
 /// yet. A connection error, so every binding raises its connection error class.
-fn not_connected_yet() -> RedisError {
+fn not_connected_yet(last_error: Option<&str>) -> RedisError {
+    let mut detail = "the client is still connecting in the background".to_string();
+    if let Some(error) = last_error {
+        detail.push_str("; last attempt: ");
+        detail.push_str(error);
+    }
     RedisError::from((
         ErrorKind::AllConnectionsUnavailable,
         "Not connected yet",
-        "the client is still connecting in the background".to_string(),
+        detail,
     ))
 }
+
+/// The most of a failed background attempt's error text kept for commands.
+const MAX_LAST_ERROR_LEN: usize = 512;
 
 /// Connect `client` in the background until an attempt succeeds or every clone of
 /// the client is dropped. Between attempts it holds only weak references, so
@@ -758,6 +768,7 @@ fn spawn_background_connect(
                     Ok(Err(e)) => e.to_string(),
                     Err(_) => "timed out".to_string(),
                 };
+            client.record_background_connect_error(&error).await;
             drop(client);
             let Some(delay) = backoff.next() else {
                 return;
@@ -1487,7 +1498,7 @@ impl Client {
             match &*guard {
                 // The background task owns the first connect; a command never waits for it.
                 ClientWrapper::Lazy(lazy) if lazy.config.connect_in_background => {
-                    return Err(not_connected_yet());
+                    return Err(not_connected_yet(lazy.last_error.as_deref()));
                 }
                 ClientWrapper::Lazy(_) => {}
                 _ => return Ok(guard.clone()), // ✅ Already initialized, return clone
@@ -1577,6 +1588,20 @@ impl Client {
             })?;
             let _ = self.cert_material.set(client.cert_material().clone());
             Ok(ClientWrapper::Standalone(client))
+        }
+    }
+
+    /// Keep a failed background attempt's error on the placeholder, at most
+    /// [`MAX_LAST_ERROR_LEN`] bytes, so commands can report it.
+    async fn record_background_connect_error(&self, error: &str) {
+        let mut end = error.len().min(MAX_LAST_ERROR_LEN);
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let ClientWrapper::Lazy(lazy) = &mut *self.internal_client.write().await
+            && lazy.config.connect_in_background
+        {
+            lazy.last_error = Some(error[..end].to_string());
         }
     }
 
@@ -3920,6 +3945,7 @@ impl Client {
                 Arc::new(RwLock::new(ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request.clone(),
                     push_sender: push_sender.clone(),
+                    last_error: None,
                 }))));
 
             let initial_subscriptions = request.pubsub_subscriptions.clone();
@@ -4071,6 +4097,7 @@ impl Client {
                 ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request,
                     push_sender,
+                    last_error: None,
                 }))
             } else if request.cluster_mode_enabled {
                 let (client, cert_material_manager, cert_material) = create_cluster_client(
@@ -4442,6 +4469,7 @@ impl Client {
             ClientWrapper::Lazy(Box::new(LazyClient {
                 config: ConnectionRequest::default(),
                 push_sender: None,
+                last_error: None,
             }))
         };
         let internal_client = self.internal_client.clone();
@@ -4973,6 +5001,7 @@ pub fn create_test_glide_client() -> Client {
     let lazy_client = LazyClient {
         config,
         push_sender: None,
+        last_error: None,
     };
 
     // A throwaway runtime just to create the pubsub synchronizer.
@@ -6166,6 +6195,7 @@ mod tests {
         let lazy_client = LazyClient {
             config,
             push_sender: None,
+            last_error: None,
         };
 
         // Create runtime to initialize a stub pubsub synchronizer
