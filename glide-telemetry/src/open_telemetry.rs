@@ -59,6 +59,7 @@ pub enum GlideOTELError {
 
 /// Default interval in milliseconds for flushing open telemetry data to the collector.
 pub const DEFAULT_FLUSH_SIGNAL_INTERVAL_MS: u32 = 5000;
+const SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 /// Default trace sampling percentage for sending OpenTelemetry data to the collector.
 pub const DEFAULT_TRACE_SAMPLE_PERCENTAGE: u32 = 1;
@@ -638,6 +639,7 @@ static SCOPE_RELEASE_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = O
 /// shutdown now goes through the owned [`SdkTracerProvider`].
 static TRACER_PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
+/// Keeps the meter provider available for explicit shutdown and export.
 static METER_PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
 
 /// Singleton instance of GlideOpenTelemetry. Ensures that telemetry setup happens only once across the application.
@@ -1251,7 +1253,7 @@ impl GlideOpenTelemetry {
 
         // An async exporter may need the same runtime thread that called shutdown.
         // Start both providers before waiting so they share one deadline.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(SHUTDOWN_TIMEOUT_SECS);
         let traces = TRACER_PROVIDER
             .get()
             .map(|provider| Self::start_shutdown("traces", move || provider.shutdown()));
@@ -1271,7 +1273,7 @@ impl GlideOpenTelemetry {
                         log_warn(
                             "opentelemetry",
                             format!(
-                                "Shutdown timed out after 5 s. Pending {signal} may not have been exported."
+                                "Shutdown timed out after {SHUTDOWN_TIMEOUT_SECS} s. Pending {signal} may not have been exported."
                             ),
                         );
                         continue;
