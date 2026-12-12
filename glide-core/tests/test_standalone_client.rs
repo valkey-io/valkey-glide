@@ -1427,10 +1427,18 @@ mod standalone_client_tests {
     fn test_no_primary_error_includes_replication_info() {
         let mut listeners: Vec<std::net::TcpListener> =
             (0..2).map(|_| get_listener_on_available_port()).collect();
+        let mut responses = create_replica_response();
+        responses.insert(
+            "*2\r\n$4\r\nINFO\r\n$11\r\nREPLICATION\r\n".to_string(),
+            Value::BulkString(
+                b"# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\n\
+                  master_link_status:down\r\nmaster_replid:abc\r\n"
+                    .to_vec()
+                    .into(),
+            ),
+        );
         let mocks: Vec<ServerMock> = (0..2)
-            .map(|_| {
-                ServerMock::new_with_listener(create_replica_response(), listeners.pop().unwrap())
-            })
+            .map(|_| ServerMock::new_with_listener(responses.clone(), listeners.pop().unwrap()))
             .collect();
         let addresses = get_mock_addresses(&mocks);
         let connection_request =
@@ -1445,10 +1453,14 @@ mod standalone_client_tests {
             assert!(err_msg.contains("No primary node found"), "{err_msg}");
             for address in &addresses {
                 assert!(
-                    err_msg.contains(&format!("{address}: role:slave")),
+                    err_msg.contains(&format!(
+                        "{address}: role:slave, master_host:10.0.0.1, master_port:6379, \
+                         master_link_status:down"
+                    )),
                     "{err_msg}"
                 );
             }
+            assert!(!err_msg.contains("master_replid"), "{err_msg}");
         });
     }
 
