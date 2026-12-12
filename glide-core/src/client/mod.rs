@@ -1533,7 +1533,9 @@ impl Client {
         self.reject_if_pool_discarded()?;
         if let ClientWrapper::Lazy(_) = &*guard {
             // Replace the lazy client with the real client
-            *guard = self.connect_lazy_config(config, push_sender).await?;
+            let (wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
+            let _ = self.cert_material.set(cert_material);
+            *guard = wrapper;
         }
 
         // We must drop the guard so the pubsub synchronizer can acquire it when subscribing
@@ -1557,12 +1559,13 @@ impl Client {
         Ok(guard.clone()) // ✅ Return clone of the now-initialized wrapper
     }
 
-    /// Connect a lazy client's configuration, returning the wrapper that replaces it.
+    /// Connect a lazy client's configuration, returning the wrapper that replaces it
+    /// and the certificate material to keep once it is installed.
     async fn connect_lazy_config(
         &self,
         mut config: ConnectionRequest,
         push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
-    ) -> RedisResult<ClientWrapper> {
+    ) -> RedisResult<(ClientWrapper, InheritedCertMaterial)> {
         config.lazy_connect = false;
         config.connect_in_background = false;
         let iam_manager_ref = self.iam_token_manager.as_ref();
@@ -1575,11 +1578,11 @@ impl Client {
                 None,
             )
             .await?;
-            let _ = self.cert_material.set(cert_material);
-            Ok(ClientWrapper::Cluster {
+            let wrapper = ClientWrapper::Cluster {
                 client,
                 _cert_material_manager: cert_material_manager,
-            })
+            };
+            Ok((wrapper, cert_material))
         } else {
             let client = StandaloneClient::create_client(
                 config,
@@ -1596,8 +1599,8 @@ impl Client {
                     format!("{e:?}"),
                 ))
             })?;
-            let _ = self.cert_material.set(client.cert_material().clone());
-            Ok(ClientWrapper::Standalone(client))
+            let cert_material = client.cert_material().clone();
+            Ok((ClientWrapper::Standalone(client), cert_material))
         }
     }
 
@@ -1641,7 +1644,7 @@ impl Client {
             (lazy.config.clone(), lazy.push_sender.clone())
         };
         let password = background_password(&config);
-        let mut wrapper = self.connect_lazy_config(config, push_sender).await?;
+        let (mut wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
         // Read-only and static discovery modes create a standalone client even when
         // every node failed, so check for a live connection before commands stop
         // failing fast.
@@ -1666,6 +1669,7 @@ impl Client {
                     ClientWrapper::Lazy(_) => {}
                 }
             }
+            let _ = self.cert_material.set(cert_material);
             *guard = wrapper;
         }
         // No command waits for the subscriptions here, so start them without waiting:
@@ -7918,6 +7922,45 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_keeps_no_cert_material_from_a_discarded_attempt() {
+        // Nothing listens on the port, and static discovery still builds a client
+        // for it, which the attempt then discards for having no live node.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            connect_in_background: true,
+            node_discovery_mode: crate::client::NodeDiscoveryMode::Static,
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let err = client
+                .send_command(&mut redis::cmd("PING"), None)
+                .await
+                .unwrap_err();
+            if err.to_string().contains("last attempt") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no failed attempt");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            client.cert_material.get().is_none(),
+            "a discarded attempt left its certificate material on the client"
+        );
     }
 
     /// Answer every command the way a standalone primary would, well enough for a
