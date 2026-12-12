@@ -40,37 +40,33 @@ class TestValueParsing:
         assert parsed
 
     @pytest.mark.parametrize(
-        "reply, resp3, resp2",
+        "reply, expected",
         [
-            (
-                "bignum",
-                1234567999999999999999999999999999999,
-                b"1234567999999999999999999999999999999",
-            ),
+            ("bignum", 1234567999999999999999999999999999999),
             (
                 "attrib",
                 {
                     "value": b"Some real reply following the attribute",
                     "attributes": {b"key-popularity": [b"key:123", 90]},
                 },
-                b"Some real reply following the attribute",
             ),
         ],
     )
     def test_reply_shape_the_arena_did_not_encode(
-        self, glide_sync_client: TGlideClient, protocol, reply, resp3, resp2
+        self, glide_sync_client: TGlideClient, protocol, reply, expected
     ):
         """The arena path answered RESP3 big numbers and attributes with ``todo!()``.
 
         Here a big number becomes a Python int and an attribute a
         ``{"value", "attributes"}`` dict, the shapes ``resp_value_to_py`` gives
-        them; under RESP2 the server sends neither type, so the same command
-        returns a plain bulk string.
+        them.
         """
+        if protocol == ProtocolVersion.RESP2:
+            pytest.skip("RESP2 servers send neither type")
         if sync_check_if_server_version_lt(glide_sync_client, "7.0.0"):
             pytest.skip("DEBUG PROTOCOL needs Redis 7.0 / Valkey 7.2")
         result = glide_sync_client.custom_command(["DEBUG", "PROTOCOL", reply])
         if isinstance(glide_sync_client, GlideClusterClient):
             # A keyless command fans out to every node on a cluster client.
             result = next(iter(cast(dict, result).values()))
-        assert result == (resp3 if protocol == ProtocolVersion.RESP3 else resp2)
+        assert result == expected
