@@ -968,9 +968,10 @@ class TestSyncBatch:
         )
         result = exec_batch(glide_sync_client, batch, raise_on_error=False)
         assert result is not None
+        assert len(result) == 2
         for error in result:
             assert isinstance(error, RequestError)
-            assert not isinstance(error, TimeoutError)
+            assert "IOERR" in str(error)
 
         # Multi-key: empty keys list raises ValueError (standalone Batch only)
         if not cluster_mode:

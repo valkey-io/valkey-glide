@@ -10023,15 +10023,13 @@ class TestCommands:
 
         # Nothing listens on refused_port, so MIGRATE fails at once. A hostname would
         # make the server block on DNS and stall every test sharing it (#6738).
-        with pytest.raises(RequestError) as e:
+        with pytest.raises(RequestError, match="IOERR"):
             await glide_client.migrate("127.0.0.1", refused_port, key, 0, 1000)
-        assert not isinstance(e.value, GlideTimeoutError)
 
-        with pytest.raises(RequestError) as e:
+        with pytest.raises(RequestError, match="IOERR"):
             await glide_client.migrate(
                 "127.0.0.1", refused_port, key, 0, 1000, MigrateOptions(copy=True)
             )
-        assert not isinstance(e.value, GlideTimeoutError)
 
         with pytest.raises(ValueError):
             MigrateOptions(username="user").to_args()
@@ -10043,11 +10041,10 @@ class TestCommands:
             key3 = f"{hash_tag}b"
             await glide_client.set(key2, "value2")
             await glide_client.set(key3, "value3")
-            with pytest.raises(RequestError) as e:
+            with pytest.raises(RequestError, match="IOERR"):
                 await glide_client.migrate(
                     "127.0.0.1", refused_port, [key2, key3], 0, 1000
                 )
-            assert not isinstance(e.value, GlideTimeoutError)
 
             # Multi-key: empty keys list raises ValueError
             with pytest.raises(ValueError):
