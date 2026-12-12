@@ -72,10 +72,12 @@ runs:
               echo "Downloading $url"
               curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o "$zip" "$url"
 
+              # Hash from stdin: given a path with backslashes (RUNNER_TEMP on Windows),
+              # sha256sum escapes the file name and prefixes the hash with a backslash.
               if command -v sha256sum > /dev/null; then
-                  actual=$(sha256sum "$zip" | cut -d' ' -f1)
+                  actual=$(sha256sum < "$zip" | cut -d' ' -f1)
               else
-                  actual=$(shasum -a 256 "$zip" | cut -d' ' -f1)
+                  actual=$(shasum -a 256 < "$zip" | cut -d' ' -f1)
               fi
               if [[ "$actual" != "$sha256" ]]; then
                   echo "::error::install-protoc: SHA-256 mismatch for $file: expected $sha256, got $actual"
