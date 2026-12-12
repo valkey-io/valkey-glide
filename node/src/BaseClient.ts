@@ -1268,8 +1268,9 @@ export interface BaseClientConfiguration {
      * `createClient` returns at once, even when no server is reachable, and the client keeps
      * trying to connect, waiting between attempts as set by `connectionBackoff`, until the first
      * connection is up. Until then every command fails at once with a {@link ConnectionError}
-     * and never waits for the connection. After the first connection, the client behaves as if
-     * `lazyConnect` were `false`. When set, `lazyConnect` has no effect.
+     * and never waits for the connection; once an attempt has failed, the error message includes
+     * the last attempt's error, such as a `WRONGPASS` reply. After the first connection, the
+     * client behaves as if `lazyConnect` were `false`. When set, `lazyConnect` has no effect.
      *
      * @example
      * ```typescript
