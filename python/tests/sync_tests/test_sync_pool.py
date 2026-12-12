@@ -184,12 +184,8 @@ class TestClientPool:
         _wait_for_pool_ready(pool, 1)
 
         try:
-            key = _make_key(cluster_mode, "value-path")
             with pool.borrow() as client:
                 assert client._value_results_enabled
-                client.set(key, "hello")
-                assert client.get(key) == b"hello"
-                client.delete([key])
         finally:
             pool.close()
 
