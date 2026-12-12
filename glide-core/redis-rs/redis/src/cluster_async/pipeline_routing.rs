@@ -165,7 +165,9 @@ mod tests {
         // no connected owner, so from the batch's first command for slot B on, which comes before
         // or after the read, the batch keeps each slot's later commands on one node. The batch's
         // later write of "bar" must still go to its slot's primary; the read's node would answer
-        // it with MOVED.
+        // it with MOVED. Under a read-from-replica strategy the batch swaps a fallback node that is
+        // not a primary for a random connected primary; the batch is mapped many times so that a
+        // swap of the write's own primary is caught.
         let (primary_a, replica_a, owner_b, other) = (
             "resolved-node:6380",
             "resolved-node:6383",
@@ -213,21 +215,22 @@ mod tests {
                 pipeline.cmd("SET").arg("foo").arg("1");
             }
             pipeline.cmd("SET").arg("bar").arg("1");
-            let (pipelines, _) = map_pipeline_to_nodes(&pipeline, core, None)
-                .await
-                .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
-
             let read_index = usize::from(read_after_fallback);
-            assert_ne!(
-                nodes_of(&pipelines, read_index),
-                [primary_a],
-                "{case}: the read's node"
-            );
-            assert_eq!(
-                nodes_of(&pipelines, 2),
-                [primary_a],
-                "{case}: the write's node"
-            );
+            for _ in 0..32 {
+                let (pipelines, _) = map_pipeline_to_nodes(&pipeline, core.clone(), None)
+                    .await
+                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
+                assert_ne!(
+                    nodes_of(&pipelines, read_index),
+                    [primary_a],
+                    "{case}: the read's node"
+                );
+                assert_eq!(
+                    nodes_of(&pipelines, 2),
+                    [primary_a],
+                    "{case}: the write's node"
+                );
+            }
         }
     }
 
