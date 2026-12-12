@@ -4,8 +4,8 @@
 use once_cell::sync::OnceCell;
 use std::{
     path::{Path, PathBuf},
-    sync::RwLock,
     sync::atomic::{AtomicUsize, Ordering},
+    sync::{Mutex, RwLock},
 };
 use tracing::{self, event};
 use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
@@ -35,7 +35,7 @@ type InnerLayered = Layered<reload::Layer<InnerFiltered, Registry>, Registry>;
 // A reloadable layer of subscriber to a rolling file
 type FileReload = Handle<
     Filtered<
-        Layer<InnerLayered, DefaultFields, Format, LazyRollingFileAppender>,
+        Layer<InnerLayered, DefaultFields, Format, OptionalRollingFileAppender>,
         LevelFilter,
         InnerLayered,
     >,
@@ -45,6 +45,7 @@ type FileReload = Handle<
 pub struct Reloads {
     console_reload: RwLock<reload::Handle<InnerFiltered, Registry>>,
     file_reload: RwLock<FileReload>,
+    subscriber_installed: bool,
 }
 
 pub struct InitiateOnce {
@@ -54,6 +55,10 @@ pub struct InitiateOnce {
 pub static INITIATE_ONCE: InitiateOnce = InitiateOnce {
     init_once: OnceCell::new(),
 };
+
+// Serialize configuration attempts so a failed first initialization cannot overwrite a
+// concurrent successful configuration while restoring the fallback console level.
+static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Cheap, cached effective max log verbosity (0=Off,1=Error,2=Warn,3=Info,4=Debug,5=Trace).
 /// Read on every lazy-log macro invocation to short-circuit the (expensive, RwLock-guarded)
@@ -79,42 +84,56 @@ pub fn level_may_be_enabled(level: tracing::Level) -> bool {
 const FILE_DIRECTORY: &str = "glide-logs";
 const ENV_GLIDE_LOG_DIR: &str = "GLIDE_LOG_DIR";
 
-/// Wraps [RollingFileAppender] to defer initialization until logging is required,
-/// allowing [init] to disable file logging on read-only filesystems.
-/// This is needed because [RollingFileAppender] tries to create the log directory on initialization.
-struct LazyRollingFileAppender {
+/// Holds the validated file appender used by the file logging layer. An empty
+/// holder safely discards writes while file logging is disabled.
+struct OptionalRollingFileAppender {
     file_appender: OnceCell<RollingFileAppender>,
-    rotation: Rotation,
-    directory: PathBuf,
-    filename_prefix: PathBuf,
 }
 
-impl LazyRollingFileAppender {
-    fn new(
-        rotation: Rotation,
-        directory: impl AsRef<Path>,
-        filename_prefix: impl AsRef<Path>,
-    ) -> LazyRollingFileAppender {
-        LazyRollingFileAppender {
+impl OptionalRollingFileAppender {
+    fn new() -> OptionalRollingFileAppender {
+        OptionalRollingFileAppender {
             file_appender: OnceCell::new(),
-            rotation,
-            directory: directory.as_ref().to_path_buf(),
-            filename_prefix: filename_prefix.as_ref().to_path_buf(),
+        }
+    }
+
+    fn from_appender(appender: RollingFileAppender) -> OptionalRollingFileAppender {
+        let cell = OnceCell::new();
+        let _ = cell.set(appender);
+        OptionalRollingFileAppender {
+            file_appender: cell,
         }
     }
 }
 
-impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for LazyRollingFileAppender {
-    type Writer = RollingWriter<'a>;
+enum OptionalWriter<'a> {
+    File(RollingWriter<'a>),
+    Discard(std::io::Sink),
+}
+
+impl std::io::Write for OptionalWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(writer) => writer.write(buf),
+            Self::Discard(writer) => writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(writer) => writer.flush(),
+            Self::Discard(writer) => writer.flush(),
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for OptionalRollingFileAppender {
+    type Writer = OptionalWriter<'a>;
     fn make_writer(&'a self) -> Self::Writer {
-        let file_appender = self.file_appender.get_or_init(|| {
-            RollingFileAppender::new(
-                self.rotation.clone(),
-                self.directory.clone(),
-                self.filename_prefix.clone(),
-            )
-        });
-        file_appender.make_writer()
+        match self.file_appender.get() {
+            Some(file_appender) => OptionalWriter::File(file_appender.make_writer()),
+            None => OptionalWriter::Discard(std::io::sink()),
+        }
     }
 }
 
@@ -155,28 +174,125 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
     Some(dirpath)
 }
 
+#[cfg(test)]
+mod optional_appender_tests {
+    use super::*;
+    use std::{
+        fs,
+        io::{ErrorKind, Write},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    use tracing_subscriber::fmt::writer::MakeWriter;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "glide-logger-appender-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.0)
+                && error.kind() != ErrorKind::NotFound
+            {
+                eprintln!(
+                    "failed to remove test directory {}: {error}",
+                    self.0.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn optional_appender_writes_when_configured_and_discards_when_empty() {
+        let dir = TempDir::new();
+        let appender = RollingFileAppender::builder()
+            .rotation(Rotation::HOURLY)
+            .filename_prefix("configured")
+            .build(&dir.0)
+            .unwrap();
+        let configured = OptionalRollingFileAppender::from_appender(appender);
+        configured
+            .make_writer()
+            .write_all(b"configured writer\n")
+            .unwrap();
+        let file = fs::read_dir(&dir.0)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            fs::read_to_string(file)
+                .unwrap()
+                .contains("configured writer")
+        );
+
+        OptionalRollingFileAppender::new()
+            .make_writer()
+            .write_all(b"discarded writer\n")
+            .unwrap();
+    }
+}
+
+fn resolve_log_path(logs_dir: &str, file: &str) -> (PathBuf, String) {
+    if file.chars().last().is_some_and(std::path::is_separator) {
+        let dir = if Path::new(file).is_absolute() {
+            PathBuf::from(file)
+        } else {
+            Path::new(logs_dir).join(file)
+        };
+        return (dir, String::new());
+    }
+    let path = Path::new(file);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let dir = if path.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            Path::new(logs_dir).join(parent)
+        };
+        let prefix = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return (dir, prefix);
+    }
+    (PathBuf::from(logs_dir), file.to_string())
+}
+
 // Initialize the global logger to error level on the first call only
 // In any of the calls to the function, including the first - resetting the existence loggers to the new setting
 // provided by using the global reloadable handle
 // The logger will save only logs of the given level or above.
-pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
+pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Level, String> {
+    let _init_guard = INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let level = minimal_level.unwrap_or(Level::Warn);
     let level_filter = level.to_filter();
+    let mut initialized_subscriber = false;
     let reloads = INITIATE_ONCE.init_once.get_or_init(|| {
+        initialized_subscriber = true;
         let stdout_fmt = tracing_subscriber::fmt::layer()
             .with_ansi(true)
             .with_filter(LevelFilter::OFF);
 
         let (stdout_layer, stdout_reload) = reload::Layer::new(stdout_fmt);
 
-        // Check if the environment variable GLIDE_LOG is set
-        let logs_dir =
-            create_directory_from_env(ENV_GLIDE_LOG_DIR).unwrap_or(FILE_DIRECTORY.to_string());
-        let file_appender = LazyRollingFileAppender::new(
-            Rotation::HOURLY,
-            logs_dir,
-            file_name.unwrap_or("output.log"),
-        );
+        let file_appender = OptionalRollingFileAppender::new();
 
         let file_fmt = tracing_subscriber::fmt::layer()
             .with_writer(file_appender)
@@ -201,16 +317,17 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
         // Use try_init() instead of init() to gracefully handle the case where
         // a tracing subscriber has already been set by the application.
         // This allows applications to control their own logging configuration.
-        tracing_subscriber::registry()
+        let subscriber_installed = tracing_subscriber::registry()
             .with(stdout_layer)
             .with(file_layer)
             .with(targets_filter)
             .try_init()
-            .ok(); // Ignore the error if subscriber already set
+            .is_ok(); // An application-owned subscriber remains in control when already set.
 
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
             file_reload: RwLock::new(file_reload),
+            subscriber_installed,
         };
         reloads
     });
@@ -234,23 +351,59 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
             // Check if the environment variable GLIDE_LOG is set
             let logs_dir =
                 create_directory_from_env(ENV_GLIDE_LOG_DIR).unwrap_or(FILE_DIRECTORY.to_string());
-            let file_appender = LazyRollingFileAppender::new(Rotation::HOURLY, logs_dir, file);
-            let _ = reloads
+            let (dir, prefix) = resolve_log_path(&logs_dir, file);
+            if prefix.is_empty() {
+                restore_console_after_first_init_failure(reloads, initialized_subscriber);
+                return Err(format!(
+                    "Invalid log file path '{file}': missing filename prefix"
+                ));
+            }
+            let appender = match RollingFileAppender::builder()
+                .rotation(Rotation::HOURLY)
+                .filename_prefix(prefix)
+                .build(&dir)
+            {
+                Ok(app) => app,
+                Err(err) => {
+                    restore_console_after_first_init_failure(reloads, initialized_subscriber);
+                    return Err(format!(
+                        "Failed to initialize rolling file appender for '{file}': {err}"
+                    ));
+                }
+            };
+            let file_appender = OptionalRollingFileAppender::from_appender(appender);
+
+            if !reloads.subscriber_installed {
+                // A host-owned subscriber cannot be reconfigured through these reload handles.
+                // Keep the existing behavior: let the host receive events without treating a
+                // valid file path as an initialization failure.
+                set_current_max_verbosity(&level);
+                return Ok(level);
+            }
+
+            reloads
                 .file_reload
                 .write()
                 .expect("error reloading file appender")
                 .modify(|layer| {
                     *layer.filter_mut() = level_filter;
                     *layer.inner_mut().writer_mut() = file_appender;
-                });
-            let _ = reloads
+                })
+                .map_err(|error| format!("Failed to configure file logger: {error}"))?;
+            reloads
                 .console_reload
                 .write()
                 .expect("error reloading stdout")
-                .modify(|layer| *layer.filter_mut() = LevelFilter::OFF);
+                .modify(|layer| *layer.filter_mut() = LevelFilter::OFF)
+                .map_err(|error| format!("Failed to disable console logging: {error}"))?;
         }
     };
     // Publish the effective max verbosity for the cheap lazy-macro gate.
+    set_current_max_verbosity(&level);
+    Ok(level)
+}
+
+fn set_current_max_verbosity(level: &Level) {
     CURRENT_MAX_VERBOSITY.store(
         match level {
             Level::Off => 0,
@@ -262,7 +415,16 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
         },
         Ordering::Relaxed,
     );
-    level
+}
+
+fn restore_console_after_first_init_failure(reloads: &Reloads, initialized_subscriber: bool) {
+    if !initialized_subscriber || !reloads.subscriber_installed {
+        return;
+    }
+    if let Ok(handle) = reloads.console_reload.write() {
+        let _ = handle.modify(|layer| *layer.filter_mut() = LevelFilter::WARN);
+    }
+    CURRENT_MAX_VERBOSITY.store(2, Ordering::Relaxed);
 }
 
 macro_rules! create_log {
@@ -272,7 +434,7 @@ macro_rules! create_log {
             message: Message,
         ) {
             if INITIATE_ONCE.init_once.get().is_none() {
-                init(Some(Level::Warn), None);
+                let _ = init(Some(Level::Warn), None);
             };
             let message_ref = message.as_ref();
             let identifier_ref = log_identifier.as_ref();
