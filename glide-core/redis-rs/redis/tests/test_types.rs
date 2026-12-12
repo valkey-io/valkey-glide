@@ -573,6 +573,102 @@ mod types {
     }
 
     #[test]
+    fn extract_error_returns_a_reply_without_an_error_as_is() {
+        use redis::{PushKind, Value};
+        let entries = vec![(
+            Value::BulkString(b"k".to_vec().into()),
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Set(vec![Value::Okay]),
+                Value::Push {
+                    kind: PushKind::Message,
+                    data: vec![Value::Nil],
+                },
+                Value::Attribute {
+                    data: Box::new(Value::Int(2)),
+                    attributes: vec![(Value::SimpleString("ttl".to_string()), Value::Double(1.5))],
+                },
+            ]),
+        )];
+        let expected = Value::Map(entries.clone());
+        let buffer = entries.as_ptr();
+
+        let Ok(Value::Map(entries)) = Value::Map(entries).extract_error() else {
+            panic!("expected the map back");
+        };
+        // Rebuilding a map allocates a new buffer, so the same buffer means it was not rebuilt.
+        assert_eq!(entries.as_ptr(), buffer);
+        assert_eq!(Value::Map(entries), expected);
+    }
+
+    #[test]
+    fn extract_error_moves_a_top_level_error_out() {
+        use redis::{ServerError, Value};
+        let detail = "value is not an integer".to_string();
+        let buffer = detail.as_ptr();
+
+        let err = Value::ServerError(ServerError::ExtensionError {
+            code: "E1".to_string(),
+            detail: Some(detail),
+        })
+        .extract_error()
+        .unwrap_err();
+        // Cloning the error allocates a new message, so the same buffer means it was moved.
+        assert_eq!(err.detail().map(str::as_ptr), Some(buffer));
+    }
+
+    #[test]
+    fn extract_error_returns_the_first_error() {
+        use redis::{PushKind, RedisError, ServerError, Value};
+        let err = |code: &str| {
+            Value::ServerError(ServerError::ExtensionError {
+                code: code.to_string(),
+                detail: None,
+            })
+        };
+        let first = || {
+            RedisError::from(ServerError::ExtensionError {
+                code: "E1".to_string(),
+                detail: None,
+            })
+        };
+
+        for value in [
+            err("E1"),
+            Value::Array(vec![Value::Okay, err("E1"), err("E2")]),
+            Value::Map(vec![(err("E1"), Value::Int(1))]),
+            Value::Map(vec![(err("E1"), err("E2"))]),
+            Value::Map(vec![(Value::Int(1), err("E1")), (err("E2"), Value::Int(2))]),
+            Value::Set(vec![Value::Nil, err("E1")]),
+            Value::Push {
+                kind: PushKind::Message,
+                data: vec![err("E1"), err("E2")],
+            },
+            Value::Attribute {
+                data: Box::new(err("E1")),
+                attributes: vec![(err("E2"), Value::Int(2))],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(1)),
+                attributes: vec![(err("E1"), Value::Int(2))],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(1)),
+                attributes: vec![(Value::Int(2), err("E1"))],
+            },
+            Value::Array(vec![
+                Value::Array(vec![Value::Map(vec![(
+                    Value::Int(1),
+                    Value::Set(vec![err("E1")]),
+                )])]),
+                err("E2"),
+            ]),
+        ] {
+            assert_eq!(value.clone().extract_error(), Err(first()), "{value:?}");
+        }
+    }
+
+    #[test]
     fn test_expiry_is_single_arg() {
         assert!(Expiry::PERSIST.is_single_arg());
         assert!(!Expiry::EX(1).is_single_arg());
