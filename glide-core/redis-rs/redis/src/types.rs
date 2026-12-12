@@ -900,14 +900,10 @@ impl Value {
             Value::Array(v) | Value::Set(v) | Value::Push { data: v, .. } => {
                 v.iter().find_map(Value::find_error)
             }
-            Value::Map(map) => map
-                .iter()
-                .find_map(|(k, v)| k.find_error().or_else(|| v.find_error())),
-            Value::Attribute { data, attributes } => data.find_error().or_else(|| {
-                attributes
-                    .iter()
-                    .find_map(|(k, v)| k.find_error().or_else(|| v.find_error()))
-            }),
+            Value::Map(map) => Self::find_error_in_pairs(map),
+            Value::Attribute { data, attributes } => data
+                .find_error()
+                .or_else(|| Self::find_error_in_pairs(attributes)),
             Value::BigNumber(_)
             | Value::Boolean(_)
             | Value::BulkString(_)
@@ -918,6 +914,13 @@ impl Value {
             | Value::SimpleString(_)
             | Value::VerbatimString { .. } => None,
         }
+    }
+
+    /// Returns the first `ServerError` in a list of pairs, checking each key before its value.
+    fn find_error_in_pairs(pairs: &[(Self, Self)]) -> Option<&ServerError> {
+        pairs
+            .iter()
+            .find_map(|(k, v)| k.find_error().or_else(|| v.find_error()))
     }
 
     /// Extract an error from vec of Values
