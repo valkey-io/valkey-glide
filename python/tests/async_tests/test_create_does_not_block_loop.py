@@ -30,13 +30,6 @@ MAX_ALLOWED_LOOP_GAP_S = 0.15
 CONNECTION_TIMEOUT_MS = 300
 
 
-def _refused_port() -> int:
-    """A local port with no listener, so connects are refused."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as socket_holder:
-        socket_holder.bind(("127.0.0.1", 0))
-        return socket_holder.getsockname()[1]
-
-
 async def test_create_does_not_block_loop_for_connection_duration():
     gaps = []
 
@@ -165,7 +158,9 @@ async def test_cancelled_create_closes_the_connection_it_created():
 
 
 @pytest.mark.parametrize("provider", [False, True], ids=["direct", "provider"])
-async def test_create_routes_its_id_while_connecting_and_rolls_back(provider):
+async def test_create_routes_its_id_while_connecting_and_rolls_back(
+    provider, refused_port
+):
     """While native creation runs, the id routes to a client that knows its
     loop; a failed create removes the id."""
     before = set(_client_registry.keys())
@@ -186,7 +181,7 @@ async def test_create_routes_its_id_while_connecting_and_rolls_back(provider):
         ),
     )
     config = GlideClientConfiguration(
-        [NodeAddress("127.0.0.1", _refused_port())],
+        [NodeAddress("127.0.0.1", refused_port)],
         # IAM refuses plaintext before it connects.
         use_tls=provider,
         credentials=iam if provider else None,
