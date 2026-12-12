@@ -745,8 +745,9 @@ impl StandaloneClient {
                 None => {
                     let mut errors = addresses_and_errors;
                     if errors.is_empty() {
-                        // Every node connected but none reported `role:master`. Show what each
-                        // provided node answered so the cause is visible. `nodes` and
+                        // Every node connected and replied, but none reported `role:master`.
+                        // Show what each provided node answered so the cause is visible; a
+                        // missing entry means its reply was not text. `nodes` and
                         // `replication_infos` line up for the provided addresses; nodes found by
                         // discovery come after them and have no entry here.
                         let replies = nodes
@@ -754,7 +755,7 @@ impl StandaloneClient {
                             .zip(&replication_infos)
                             .map(|(node, info)| {
                                 let info = info.as_deref().map_or_else(
-                                    || "<no reply>".to_string(),
+                                    || "<reply is not text>".to_string(),
                                     |info| info.trim().replace("\r\n", ", "),
                                 );
                                 format!("{}: {info}", node.node_address())
