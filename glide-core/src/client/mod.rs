@@ -1474,13 +1474,8 @@ impl Client {
                     Some(self.pubsub_synchronizer.clone()),
                 )
                 .await
-                // TODO #7653: Return a connection error, not a request error.
                 .map_err(|e| {
-                    RedisError::from((
-                        ErrorKind::IoError,
-                        "Standalone connect failed",
-                        format!("{e:?}"),
-                    ))
+                    RedisError::from((e.kind(), "Standalone connect failed", format!("{e:?}")))
                 })?;
                 let _ = self.cert_material.set(client.cert_material().clone());
                 ClientWrapper::Standalone(client)

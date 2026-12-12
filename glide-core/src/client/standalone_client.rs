@@ -240,6 +240,26 @@ impl std::fmt::Debug for StandaloneClientConnectionError {
     }
 }
 
+impl StandaloneClientConnectionError {
+    /// The error kind of this failure. A config error is not a failed connection,
+    /// so it keeps its kind even when other addresses failed to connect.
+    pub(crate) fn kind(&self) -> redis::ErrorKind {
+        match self {
+            Self::NoAddressesProvided => redis::ErrorKind::InvalidClientConfig,
+            Self::FailedConnection(errs)
+                if errs
+                    .iter()
+                    .any(|(_, err)| err.kind() == redis::ErrorKind::InvalidClientConfig) =>
+            {
+                redis::ErrorKind::InvalidClientConfig
+            }
+            Self::FailedConnection(_) | Self::PrimaryConflictFound(_) => {
+                redis::ErrorKind::AllConnectionsUnavailable
+            }
+        }
+    }
+}
+
 /// The read-only mode check: errors when `cmd` can write. Callers check the
 /// read-only flag first, so normal clients skip it.
 pub(super) fn reject_write_command(cmd: &[u8]) -> RedisResult<()> {
@@ -1779,6 +1799,27 @@ fn address_is_known(addr: &NodeAddress, existing: &[String], discovered: &[NodeA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A config error on one address keeps the config kind even when other
+    /// addresses failed to connect.
+    #[test]
+    fn connection_error_kind_keeps_a_config_error_among_failed_connections() {
+        let refused = || (redis::ErrorKind::IoError, "refused").into();
+        let bad_key = (redis::ErrorKind::InvalidClientConfig, "bad key").into();
+        let error = StandaloneClientConnectionError::FailedConnection(vec![
+            (Some("a:1".into()), refused()),
+            (Some("b:1".into()), bad_key),
+            (Some("c:1".into()), refused()),
+        ]);
+        assert_eq!(error.kind(), redis::ErrorKind::InvalidClientConfig);
+    }
+
+    /// Two primaries is a failed connection, not a config error.
+    #[test]
+    fn connection_error_kind_reports_a_primary_conflict_as_unavailable() {
+        let error = StandaloneClientConnectionError::PrimaryConflictFound("a:1, b:1".into());
+        assert_eq!(error.kind(), redis::ErrorKind::AllConnectionsUnavailable);
+    }
 
     #[test]
     fn readonly_pipeline_requires_all_commands_to_be_readonly_and_non_atomic() {
