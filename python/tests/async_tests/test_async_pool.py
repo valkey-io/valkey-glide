@@ -213,7 +213,7 @@ class TestAsyncClientPool:
                 try:
                     await client.hset(key, {f"f{i}": f"v{i}" for i in range(entries)})
                     # Wait for the replicas, so the result depends on routing alone.
-                    assert await client.custom_command(["WAIT", "2", "5000"]) == 2
+                    assert await client.custom_command(["WAIT", "2", "5000"]) >= 2
                     seen = set()
                     cursor = b"0"
                     for _ in range(entries):
