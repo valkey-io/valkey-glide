@@ -8726,9 +8726,9 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
     };
     // `0` is the protobuf "unset" value; fall back to the shared default.
     let connection_timeout = if connection_request.connection_timeout == 0 {
-        glide_core::client::DEFAULT_CONNECTION_TIMEOUT
+        Some(glide_core::client::DEFAULT_CONNECTION_TIMEOUT)
     } else {
-        std::time::Duration::from_millis(connection_request.connection_timeout as u64)
+        Some(std::time::Duration::from_millis(connection_request.connection_timeout as u64))
     };
     let redis_conn_info = redis::RedisConnectionInfo {
         db: connection_request.database_id as i64,
