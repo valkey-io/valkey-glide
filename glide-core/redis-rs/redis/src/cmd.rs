@@ -75,6 +75,8 @@ pub struct Cmd {
     /// timeout from internal pipeline cleanup.
     #[cfg(feature = "cluster-async")]
     inflight_tracker: Option<crate::cluster_async::InflightRequestTracker>,
+    #[cfg(feature = "rdma")]
+    pub(crate) cluster_caller: Option<tokio::sync::watch::Sender<()>>,
     /// Inline watchdog phase: 0 = Queued, 1 = Sent. Updated atomically by the
     /// routing layer after connection resolution.
     pub watchdog_phase: AtomicU8,
@@ -100,6 +102,8 @@ impl Clone for Cmd {
             allow_partial_results: self.allow_partial_results,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: self.inflight_tracker.clone(),
+            #[cfg(feature = "rdma")]
+            cluster_caller: None,
             // Reset watchdog fields — each clone is a fresh command attempt
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
             watchdog_retry_count: AtomicU8::new(0),
@@ -566,6 +570,8 @@ impl Cmd {
             allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
+            #[cfg(feature = "rdma")]
+            cluster_caller: None,
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
             watchdog_retry_count: AtomicU8::new(0),
         }
@@ -586,6 +592,8 @@ impl Cmd {
             allow_partial_results: false,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
+            #[cfg(feature = "rdma")]
+            cluster_caller: None,
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
             watchdog_retry_count: AtomicU8::new(0),
         }
@@ -1047,6 +1055,12 @@ impl Cmd {
         self.allow_partial_results
     }
 
+    /// Wait for the caller of a single-node cluster transfer to stop waiting.
+    #[cfg(feature = "rdma")]
+    pub fn cluster_caller_closed(&self) -> Option<impl std::future::Future<Output = ()> + '_> {
+        self.cluster_caller.as_ref().map(|caller| caller.closed())
+    }
+
     /// Attach an inflight slot tracker. The slot is released when the last
     /// clone of this Cmd (or its `Arc<Cmd>`) is dropped.
     #[cfg(feature = "cluster-async")]
@@ -1289,12 +1303,28 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "cluster-async", target_pointer_width = "64"))]
+    #[cfg(all(
+        feature = "cluster-async",
+        not(feature = "rdma"),
+        target_pointer_width = "64"
+    ))]
     fn test_cmd_stays_within_104_bytes() {
         // Every command is cloned into an `Arc`. Past 104 bytes that allocation moves to
         // a larger size class, and 64-task SET/GET throughput drops by about 5%.
         let size = std::mem::size_of::<Cmd>();
         assert!(size <= 104, "Cmd is {size} bytes");
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "cluster-async",
+        feature = "rdma",
+        target_pointer_width = "64"
+    ))]
+    fn test_rdma_cmd_stays_within_112_bytes() {
+        // The optional RDMA caller signal adds one pointer to the default command.
+        let size = std::mem::size_of::<Cmd>();
+        assert!(size <= 112, "Cmd is {size} bytes");
     }
 
     #[test]

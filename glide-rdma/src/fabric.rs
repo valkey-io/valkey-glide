@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::buffer::{HostMemory, RdmaBuffer};
+use crate::buffer::{HostMemory, RdmaBuffer, RdmaRevoker};
 use crate::closer::Closer;
 use crate::config::FabricConfig;
-use crate::endpoint::{LibfabricEndpoint, RegisteredMemory, Registration};
+use crate::endpoint::{LibfabricEndpoint, RegisteredMemory, Registration, RegistrationState};
 use crate::error::RdmaError;
 use crate::memory::{Device, DeviceRuntime, MemoryKind};
 use crate::progress::{ProgressDriver, ProgressGuard};
@@ -50,6 +50,119 @@ struct PeerHandle(u64);
 #[derive(Clone, Debug)]
 pub struct RdmaFabric {
     inner: Arc<FabricInner>,
+}
+
+/// A registration whose revoker can be recorded before memory is pinned.
+#[derive(Debug)]
+pub struct PendingRegistration<'a> {
+    fabric: &'a RdmaFabric,
+    state: Arc<RegistrationState>,
+}
+
+impl PendingRegistration<'_> {
+    /// If revoked before the native registration, it fails with [`RdmaError::Revoked`].
+    /// Otherwise this revokes the registered region.
+    pub fn revoker(&self) -> RdmaRevoker {
+        RdmaRevoker::new(self.state.handle())
+    }
+
+    /// Register host memory as in [`RdmaFabric::register`].
+    pub fn register(
+        self,
+        memory: impl AsMut<[u8]> + Send + 'static,
+    ) -> Result<RdmaBuffer, RdmaError> {
+        self.register_host(HostMemory::new(memory))
+    }
+
+    /// Register caller-owned memory as in [`RdmaFabric::register_raw`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`RdmaFabric::register_raw`].
+    pub unsafe fn register_raw(
+        self,
+        memory: NonNull<[u8]>,
+        owner: impl Send + 'static,
+    ) -> Result<RdmaBuffer, RdmaError> {
+        // SAFETY: the caller upholds `from_raw`'s contract.
+        self.register_host(unsafe { HostMemory::from_raw(memory, owner) })
+    }
+
+    /// Register caller-owned device memory as in [`RdmaFabric::register_device_raw`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`RdmaFabric::register_device_raw`].
+    pub unsafe fn register_device_raw(
+        self,
+        memory: NonNull<[u8]>,
+        runtime: DeviceRuntime,
+        owner: impl Send + 'static,
+    ) -> Result<RdmaBuffer<Device>, RdmaError> {
+        if !self.fabric.inner.device_memory {
+            return Err(RdmaError::Configuration(
+                "this fabric was opened without device memory; enable device memory in \
+                 the RDMA configuration to register it"
+                    .into(),
+            ));
+        }
+        // SAFETY: the caller upholds `from_raw`'s contract except that device memory
+        // is never read or written through `bytes`.
+        let host = unsafe { HostMemory::from_raw(memory, owner) };
+        self.register_memory(host, |endpoint, bytes| {
+            // SAFETY: as for `register_memory`, and `bytes` is memory of `runtime`.
+            unsafe { endpoint.register_remote_device(bytes, runtime) }
+        })
+    }
+
+    /// Register test host memory as device memory, as [`RdmaFabric::register_system_as_device`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`RdmaFabric::register_raw`].
+    #[cfg(any(test, feature = "tcp-dev"))]
+    #[doc(hidden)]
+    pub unsafe fn register_system_as_device(
+        self,
+        memory: NonNull<[u8]>,
+        owner: impl Send + 'static,
+    ) -> Result<RdmaBuffer<Device>, RdmaError> {
+        // SAFETY: the caller upholds the raw registration contract.
+        let host = unsafe { HostMemory::from_raw(memory, owner) };
+        self.register_memory(host, |endpoint, bytes| {
+            // SAFETY: this test allocation is host memory, represented as device memory.
+            unsafe { endpoint.register_remote_device(bytes, DeviceRuntime::SystemForTests) }
+        })
+    }
+
+    fn register_host(self, host: HostMemory) -> Result<RdmaBuffer, RdmaError> {
+        self.register_memory(host, |endpoint, bytes| {
+            // SAFETY: as for `register_memory`.
+            unsafe { endpoint.register_remote(bytes) }
+        })
+    }
+
+    fn register_memory<M: MemoryKind>(
+        self,
+        host: HostMemory,
+        pin: impl FnOnce(&mut LibfabricEndpoint, NonNull<[u8]>) -> Result<RegisteredMemory, RdmaError>,
+    ) -> Result<RdmaBuffer<M>, RdmaError> {
+        if host.len() == 0 {
+            return Err(RdmaError::Configuration("cannot register 0 bytes".into()));
+        }
+        self.fabric.wait_for_closes();
+        // `host` outlives the registration, including a failure to pin it.
+        let registration = self.state.register(self.fabric, || {
+            pin(&mut self.fabric.endpoint(), host.bytes_ptr())
+        })?;
+        let region_ref = self.fabric.region_ref(&registration);
+        Ok(RdmaBuffer::new(
+            registration,
+            region_ref,
+            host,
+            self.fabric.clone(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -106,6 +219,17 @@ impl Drop for RdmaSession {
     }
 }
 
+/// A group rejected the request, or its first member could not open the fabric.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenGroupError {
+    /// The name was empty or the group's existing configuration differed.
+    #[error("fabric configuration error: {0}")]
+    GroupConfiguration(String),
+    /// The error returned by [`RdmaFabric::open`].
+    #[error(transparent)]
+    Fabric(#[from] RdmaError),
+}
+
 impl RdmaFabric {
     /// Open an endpoint for `config`.
     pub fn open(config: &FabricConfig) -> Result<Self, RdmaError> {
@@ -139,7 +263,8 @@ impl RdmaFabric {
 
     /// The fabric of `group`, opened for `config` if nothing holds it, so that
     /// clients naming one group share one endpoint and the memory registered on
-    /// it. Held weakly: the fabric closes once its last holder drops.
+    /// it. Held weakly: the fabric closes once its last holder drops. Groups are per
+    /// process: in a forked child no group holds a fabric until a client of it opens one.
     ///
     /// A fabric that can never close, because one of its regions failed to close,
     /// leaves its group: clients already on it keep it, and the group's next client
@@ -150,19 +275,25 @@ impl RdmaFabric {
     /// When `group` is empty, when it is open with a configuration other than
     /// `config`, or as [`Self::open`].
     pub fn open_in_group(group: &str, config: &FabricConfig) -> Result<Self, RdmaError> {
+        Self::try_open_in_group(group, config).map_err(|err| match err {
+            OpenGroupError::GroupConfiguration(message) => RdmaError::Configuration(message),
+            OpenGroupError::Fabric(err) => err,
+        })
+    }
+
+    /// Like [`Self::open_in_group`], distinguishing a rejected group configuration
+    /// from errors returned by [`Self::open`].
+    pub fn try_open_in_group(group: &str, config: &FabricConfig) -> Result<Self, OpenGroupError> {
         if group.is_empty() {
-            return Err(RdmaError::Configuration(
+            return Err(OpenGroupError::GroupConfiguration(
                 "a fabric group name must not be empty".into(),
             ));
         }
-        type Groups = Vec<(String, FabricConfig, std::sync::Weak<FabricInner>)>;
-        static GROUPS: Mutex<Groups> = Mutex::new(Vec::new());
-
         // Drop any upgraded fabric after releasing `groups`. Its parked memory
         // owners can run caller code that opens a group.
         let existing;
         // Held across the open, so two clients starting together open one fabric.
-        let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut groups = groups().lock().unwrap_or_else(PoisonError::into_inner);
         // Reap dead entries without keeping unrelated fabrics alive.
         groups.retain(|(_, _, fabric)| fabric.strong_count() > 0);
         if let Some(index) = groups.iter().position(|(name, _, _)| name == group) {
@@ -172,7 +303,7 @@ impl RdmaFabric {
                 && !inner.has_abandoned_region.load(Ordering::Relaxed)
             {
                 if open != config {
-                    return Err(RdmaError::Configuration(format!(
+                    return Err(OpenGroupError::GroupConfiguration(format!(
                         "fabric group {group:?} is open with {open}, but a client of it asked for \
                          {config}"
                     )));
@@ -197,6 +328,15 @@ impl RdmaFabric {
         Ok(fabric)
     }
 
+    /// Start a registration that another thread can revoke while it waits for
+    /// the fabric's closing thread.
+    pub fn pending_registration(&self) -> PendingRegistration<'_> {
+        PendingRegistration {
+            fabric: self,
+            state: RegistrationState::pending(),
+        }
+    }
+
     /// Register host memory for the server to RMA against.
     ///
     /// Registration is expensive and pins pages against `RLIMIT_MEMLOCK`, so reuse a
@@ -218,7 +358,7 @@ impl RdmaFabric {
         &self,
         memory: impl AsMut<[u8]> + Send + 'static,
     ) -> Result<RdmaBuffer, RdmaError> {
-        self.register_host(HostMemory::new(memory))
+        self.pending_registration().register(memory)
     }
 
     /// Register memory owned outside Rust, such as memory a C caller allocated,
@@ -248,9 +388,8 @@ impl RdmaFabric {
         memory: NonNull<[u8]>,
         owner: impl Send + 'static,
     ) -> Result<RdmaBuffer, RdmaError> {
-        // SAFETY: the caller upholds `register_raw`'s contract, which is
-        // `from_raw`'s.
-        self.register_host(unsafe { HostMemory::from_raw(memory, owner) })
+        // SAFETY: the caller upholds the same contract.
+        unsafe { self.pending_registration().register_raw(memory, owner) }
     }
 
     /// Register device memory, such as CUDA memory, owned outside Rust, by its
@@ -301,27 +440,11 @@ impl RdmaFabric {
         runtime: DeviceRuntime,
         owner: impl Send + 'static,
     ) -> Result<RdmaBuffer<Device>, RdmaError> {
-        if !self.inner.device_memory {
-            return Err(RdmaError::Configuration(
-                "this fabric was opened without device memory; enable device memory in \
-                 the RDMA configuration to register it"
-                    .into(),
-            ));
+        // SAFETY: the caller upholds the same contract.
+        unsafe {
+            self.pending_registration()
+                .register_device_raw(memory, runtime, owner)
         }
-        // SAFETY: the caller upholds the contract above, which covers `from_raw`'s
-        // except that the memory is never read or written through `bytes`.
-        let memory = unsafe { HostMemory::from_raw(memory, owner) };
-        self.register_memory(memory, |endpoint, bytes| {
-            // SAFETY: as for `register_memory`, and `bytes` is memory of `runtime`.
-            unsafe { endpoint.register_remote_device(bytes, runtime) }
-        })
-    }
-
-    fn register_host(&self, host: HostMemory) -> Result<RdmaBuffer, RdmaError> {
-        self.register_memory(host, |endpoint, bytes| {
-            // SAFETY: as for `register_memory`.
-            unsafe { endpoint.register_remote(bytes) }
-        })
     }
 
     /// Whether the provider opened this fabric with `FI_HMEM`.
@@ -348,38 +471,10 @@ impl RdmaFabric {
         owner: impl Send + 'static,
     ) -> Result<RdmaBuffer<Device>, RdmaError> {
         // SAFETY: the caller upholds `register_raw`'s contract.
-        let memory = unsafe { HostMemory::from_raw(memory, owner) };
-        self.register_memory(memory, |endpoint, bytes| {
-            // SAFETY: as for `register_memory`.
-            unsafe { endpoint.register_remote_device(bytes, DeviceRuntime::SystemForTests) }
-        })
-    }
-
-    /// Register `host` with `register`, which may rely on the bytes staying at one
-    /// address until the region is closed.
-    fn register_memory<M: MemoryKind>(
-        &self,
-        host: HostMemory,
-        register: impl FnOnce(
-            &mut LibfabricEndpoint,
-            NonNull<[u8]>,
-        ) -> Result<RegisteredMemory, RdmaError>,
-    ) -> Result<RdmaBuffer<M>, RdmaError> {
-        if host.len() == 0 {
-            return Err(RdmaError::Configuration("cannot register 0 bytes".into()));
+        unsafe {
+            self.pending_registration()
+                .register_system_as_device(memory, owner)
         }
-        self.wait_for_closes();
-        // `host` keeps the bytes at one address until it is dropped, and the
-        // returned RdmaBuffer drops it only after the region is closed.
-        let registered = register(&mut self.endpoint(), host.bytes_ptr())?;
-        let registration = Registration::new(registered, self.clone());
-        let region_ref = self.region_ref(&registration);
-        Ok(RdmaBuffer::new(
-            registration,
-            region_ref,
-            host,
-            self.clone(),
-        ))
     }
 
     /// Register memory owned outside Rust as a [`RdmaSharedBuffer`].
@@ -651,6 +746,122 @@ impl RdmaFabric {
     }
 }
 
+type Groups = Vec<(String, FabricConfig, std::sync::Weak<FabricInner>)>;
+
+/// The fabric groups of this process, as glide-core's `fork_slot` keeps its globals.
+///
+/// A forked child gets an empty table and leaks the inherited one without dropping
+/// it: the child has none of the threads of the fabrics in it, and its lock may be
+/// held by a thread that did not survive the fork.
+fn groups() -> &'static Mutex<Groups> {
+    struct Table {
+        epoch: u64,
+        groups: Mutex<Groups>,
+    }
+    static TABLE: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
+
+    let epoch = process_epoch();
+    let mut seen = TABLE.load(Ordering::Acquire);
+    loop {
+        // SAFETY: a published table is never freed.
+        if let Some(table) = unsafe { seen.as_ref() }
+            && table.epoch == epoch
+        {
+            return &table.groups;
+        }
+        let fresh = Box::into_raw(Box::new(Table {
+            epoch,
+            groups: Mutex::new(Vec::new()),
+        }));
+        match TABLE.compare_exchange(seen, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            // `seen` is null or inherited, and leaked on purpose.
+            // SAFETY: just published, and never freed.
+            Ok(_) => return unsafe { &(*fresh).groups },
+            Err(current) => {
+                // SAFETY: `fresh` was never published.
+                drop(unsafe { Box::from_raw(fresh) });
+                seen = current;
+            }
+        }
+    }
+}
+
+/// Changes in a forked child, by glide-core's `fork_slot` rule: on Linux a token in a
+/// `MADV_WIPEONFORK` page, which the kernel zeroes in every child, so it holds for a
+/// fork that skips `pthread_atfork` handlers; elsewhere, or where `madvise` fails,
+/// the process id.
+fn process_epoch() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Some(cell) = wipe_on_fork_cell() {
+        let token = cell.load(Ordering::Acquire);
+        if token != 0 {
+            return token;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        let token = (nanos ^ (u64::from(std::process::id()) << 32)) | 1;
+        return match cell.compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => token,
+            Err(winner) => winner,
+        };
+    }
+    // shortcut: a grandchild forked from a child that never opened a group, and given the
+    // pid of the exited grandparent that did, takes its table; upgrade with fork_slot.rs,
+    // which has the same limit, e.g. to a pthread_atfork counter.
+    u64::from(std::process::id())
+}
+
+#[cfg(target_os = "linux")]
+fn wipe_on_fork_cell() -> Option<&'static std::sync::atomic::AtomicU64> {
+    // Null until decided, for good. Dangling stands for "no page": it is never a
+    // page address.
+    static CELL: AtomicPtr<std::sync::atomic::AtomicU64> = AtomicPtr::new(std::ptr::null_mut());
+    let unavailable = NonNull::dangling().as_ptr();
+    let mut cell = CELL.load(Ordering::Acquire);
+    if cell.is_null() {
+        // SAFETY: maps and advises a fresh page of our own; it is unmapped only if
+        // never published.
+        unsafe {
+            let len = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let page = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            // Kernels before 4.14, or a sandbox that denies it, fail here.
+            let ours = if page == libc::MAP_FAILED {
+                unavailable
+            } else if libc::madvise(page, len, libc::MADV_WIPEONFORK) == 0 {
+                // A new anonymous page is all zeros.
+                page.cast()
+            } else {
+                libc::munmap(page, len);
+                unavailable
+            };
+            cell = match CELL.compare_exchange(
+                std::ptr::null_mut(),
+                ours,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => ours,
+                Err(winner) => {
+                    if ours != unavailable {
+                        libc::munmap(ours.cast(), len);
+                    }
+                    winner
+                }
+            };
+        }
+    }
+    // SAFETY: a published page is never unmapped.
+    (cell != unavailable).then(|| unsafe { &*cell })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::RdmaFabric;
@@ -909,6 +1120,23 @@ pub(crate) mod tests {
         assert!(AFTER_GROUP_UNLOCK.take().is_none(), "checked the reopen");
     }
 
+    #[test]
+    fn cancelling_before_the_pin_releases_the_raw_owner_immediately() {
+        let fabric = fabric();
+        let pending = fabric.pending_registration();
+        pending.revoker().revoke().unwrap();
+
+        let mut bytes = vec![0u8; 64];
+        let memory = std::ptr::NonNull::from(bytes.as_mut_slice());
+        let alive = std::sync::Arc::new(());
+        let owner = (bytes, alive.clone());
+        // SAFETY: the owner holds the allocation and no transfer uses it.
+        let error = unsafe { pending.register_raw(memory, owner) }.unwrap_err();
+        assert_eq!(error, RdmaError::Revoked);
+        assert_eq!(std::sync::Arc::strong_count(&alive), 1);
+        assert_eq!(fabric.close_calls(), 0);
+    }
+
     /// A failed close keeps the fabric open for good, so the group must not hand it
     /// to new clients, even before the leak is counted when the buffer drops.
     #[test]
@@ -918,9 +1146,13 @@ pub(crate) mod tests {
         let group = "fabric-test-group-abandoned";
 
         let stuck = RdmaFabric::open_in_group(group, &loopback()).expect("opens");
-        let buffer = stuck.register(vec![0u8; 64]).expect("registers");
+        let pending = stuck.pending_registration();
+        let revoker = pending.revoker();
+        let buffer = pending.register(vec![0u8; 64]).expect("registers");
         stuck.fail_next_closes(1);
-        buffer.revoke().expect_err("the close fails");
+        let error = revoker.revoke().expect_err("the close fails");
+        assert_eq!(buffer.revoke().unwrap_err(), error);
+        assert_eq!(stuck.close_calls(), 1);
         assert_eq!(
             stuck.leaked_bytes(),
             0,
@@ -934,6 +1166,112 @@ pub(crate) mod tests {
         assert!(
             !buffer.is_registered_on(&next),
             "memory on the stuck fabric does not serve the new one"
+        );
+    }
+
+    /// Whether to run the calling test's body: false in the suite, after running the
+    /// test `name` alone in a fresh copy of this binary, so that no other test's
+    /// thread holds a lock inside libfabric when it forks.
+    #[cfg(unix)]
+    fn run_alone(name: &str) -> bool {
+        const ALONE: &str = "GLIDE_RDMA_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .expect("runs the test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name} alone: {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// The child is killed after 10 s, so a hang fails the test instead of the suite.
+    #[cfg(unix)]
+    fn passes_in_forked_child(child: impl FnOnce() -> bool) -> bool {
+        // SAFETY: the child runs only `child`, then exits without unwinding.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe { libc::alarm(10) };
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(child));
+            unsafe { libc::_exit(if matches!(ok, Ok(true)) { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    }
+
+    /// The parent's fabric has no closing or progress thread in a child.
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_opens_its_own_fabric_for_a_group() {
+        if !run_alone("fabric::tests::a_forked_child_opens_its_own_fabric_for_a_group") {
+            return;
+        }
+        let loopback = || FabricConfig::new(Provider::Tcp).with_bind("127.0.0.1");
+        let group = "fabric-test-group-fork";
+        let parent = RdmaFabric::open_in_group(group, &loopback()).expect("opens");
+
+        assert!(
+            passes_in_forked_child(|| {
+                let child = match RdmaFabric::open_in_group(group, &loopback()) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        eprintln!("the child could not open a fabric: {error:?}");
+                        return false;
+                    }
+                };
+                let again = RdmaFabric::open_in_group(group, &loopback()).expect("opens");
+                !child.is(&parent)
+                    && child.local_address() != parent.local_address()
+                    && again.is(&child)
+            }),
+            "the child opens one fabric of its own for the group"
+        );
+        let again = RdmaFabric::open_in_group(group, &loopback()).expect("opens");
+        assert!(again.is(&parent), "the parent keeps its own");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_forked_while_the_group_lock_is_held_does_not_hang() {
+        if !run_alone("fabric::tests::a_child_forked_while_the_group_lock_is_held_does_not_hang") {
+            return;
+        }
+        let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let holder = std::thread::spawn({
+            let (held, release) = (held.clone(), release.clone());
+            move || {
+                let _groups = super::groups()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                held.wait();
+                release.wait();
+            }
+        });
+        held.wait();
+
+        let opened = passes_in_forked_child(|| {
+            RdmaFabric::open_in_group(
+                "fabric-test-group-fork-locked",
+                &FabricConfig::new(Provider::Tcp).with_bind("127.0.0.1"),
+            )
+            .is_ok()
+        });
+        release.wait();
+        holder.join().unwrap();
+        assert!(
+            opened,
+            "the child opens the group without the parent's lock"
         );
     }
 

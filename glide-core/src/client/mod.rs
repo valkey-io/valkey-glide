@@ -988,7 +988,9 @@ fn get_request_timeout_named(
         // region would be revoked and the caller's buffer lost, even if the
         // server was about to answer.
         //
-        // To abort a transfer, revoke its region or call `Client::close_rdma`.
+        // To abort a transfer, revoke its region or call `Client::close_rdma`. A
+        // transfer through a shared region is aborted only by revoking the region,
+        // which aborts every transfer through it.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => Ok(RequestTimeoutOption::NoTimeout),
         _ => Ok(RequestTimeoutOption::ClientConfig),
     }?;
@@ -3493,6 +3495,10 @@ pub enum ConnectionError {
 
 impl From<crate::rdma::RdmaUnavailable> for ConnectionError {
     fn from(reason: crate::rdma::RdmaUnavailable) -> Self {
+        #[cfg(feature = "rdma")]
+        if let crate::rdma::RdmaUnavailable::GroupConfiguration(message) = reason {
+            return Self::Configuration(message);
+        }
         ConnectionError::Rdma(reason)
     }
 }
@@ -3769,6 +3775,13 @@ impl Client {
 
         if let Some(conflict) = request.rdma_conflict() {
             return Err(crate::rdma::RdmaUnavailable::IncompatibleSetting(conflict).into());
+        }
+        #[cfg(feature = "rdma")]
+        if matches!(&request.rdma, crate::rdma::RdmaSetting::Shared { group, .. } if group.is_empty())
+        {
+            return Err(ConnectionError::Configuration(
+                "RdmaConfig.fabric_group must not be empty".to_string(),
+            ));
         }
 
         // Open the fabric before connecting, or fail fast with the root cause.
@@ -6136,9 +6149,8 @@ mod tests {
         std::sync::Arc::new(manager)
     }
 
-    /// Attach an IAM manager to a lazy test client and seed its bookmark to
+    /// Attach an IAM manager to a test client and seed its bookmark to
     /// `seed_generation`, mirroring how real construction seeds `last_iam_generation`.
-    /// Takes the client by value (built outside any runtime — see `borrow_test_runtime`).
     fn attach_iam(
         mut client: Client,
         manager: std::sync::Arc<crate::iam::IAMTokenManager>,
@@ -7912,6 +7924,107 @@ mod tests {
         let sent_name = super::CmdName::of(&sent);
         let reply = client.dispatch(permit, &mut sent, sent_name, None).await;
         assert_eq!(reply, Ok(redis::Value::Okay));
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    async fn shared_rdma_test_client() -> (Client, glide_rdma::RdmaSharedBuffer) {
+        use crate::rdma::{FabricConfig, Provider, RdmaSetting};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_as_a_primary(listener));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            rdma: RdmaSetting::Configured(FabricConfig::new(Provider::Tcp).with_bind("127.0.0.1")),
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.expect("connects");
+        let mut bytes = vec![0u8; 4096];
+        let memory = std::ptr::NonNull::from(bytes.as_mut_slice());
+        // SAFETY: the Vec owns the allocation until the fabric releases it.
+        let region = unsafe { client.register_rdma_shared_region_raw(memory, bytes) }.unwrap();
+        (client, region)
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[tokio::test]
+    async fn revoking_a_shared_region_wakes_get_and_set_waiting_for_admission() {
+        let (client, region) = shared_rdma_test_client().await;
+        let _writer = client.internal_client.write().await;
+        let (mut reader, mut writer) = (client.clone(), client.clone());
+        let get = reader.rdma_get_shared(b"key", &region, 0, 8);
+        let set = writer.rdma_set_shared(b"key", &region, 8, 8, glide_rdma::SetChecksum::Skip);
+        tokio::pin!(get, set);
+        assert!(futures::poll!(&mut get).is_pending());
+        assert!(futures::poll!(&mut set).is_pending());
+
+        region.revoke().unwrap();
+        let (get, set) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
+                .await
+                .expect("revoking ends both waits while admission is still blocked");
+        for error in [get.unwrap_err(), set.unwrap_err()] {
+            assert_eq!(error.kind(), redis::ErrorKind::ClientError);
+            assert!(error.to_string().contains("region was revoked"), "{error}");
+        }
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[tokio::test]
+    async fn an_iam_update_timeout_returns_the_owned_rdma_buffer() {
+        let (client, _) = shared_rdma_test_client().await;
+        let manager = test_iam_manager().await;
+        let mut client = attach_iam(client, manager.clone(), manager.token_generation());
+        manager.refresh_token().await.unwrap();
+        let buffer = client.register_rdma_region(vec![0u8; 8]).unwrap();
+
+        let internal = client.internal_client.clone();
+        let _writer = internal.write().await;
+        tokio::time::pause();
+        let outcome = tokio::time::timeout(
+            client.request_timeout + Duration::from_secs(1),
+            client.rdma_get(b"key", buffer, 0, 8),
+        )
+        .await
+        .expect("the IAM update has its own timeout");
+        let super::RdmaOutcome::Settled { buffer, result } = outcome else {
+            panic!("the failed IAM update must return the buffer before dispatch");
+        };
+        assert!(result.unwrap_err().is_timeout());
+        assert!(!buffer.is_revoked());
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[tokio::test]
+    async fn a_revoked_preflight_preserves_pending_iam_rotations() {
+        let (client, region) = shared_rdma_test_client().await;
+        let manager = test_iam_manager().await;
+        let generation = manager.token_generation();
+        let mut client = attach_iam(client, manager.clone(), generation);
+        let internal = client.internal_client.clone();
+        let writer = internal.write().await;
+        {
+            let get = client.rdma_get_shared(b"key", &region, 0, 8);
+            tokio::pin!(get);
+            assert!(futures::poll!(&mut get).is_pending());
+            assert!(manager.token_changed(), "admission leaves IAM pending");
+            manager.refresh_token().await.unwrap();
+            region.revoke().unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(1), get)
+                .await
+                .expect("revoke cancels the preflight")
+                .unwrap_err();
+            assert!(error.to_string().contains("region was revoked"), "{error}");
+        }
+        assert!(manager.token_changed(), "the newer rotation stays pending");
+        assert!(manager.token_generation() > generation);
+        drop(writer);
+        client.reconcile_iam_before_dispatch().await.unwrap();
+        assert!(!manager.token_changed());
     }
 
     /// A pubsub command the synchronizer answers locally never reaches the

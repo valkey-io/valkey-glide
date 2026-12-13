@@ -42,7 +42,8 @@ pub enum RdmaOutcome<T, M: glide_rdma::MemoryKind = glide_rdma::Host> {
         result: Result<T, redis::RedisError>,
     },
     /// The server may still be using the memory, so no buffer comes back.
-    /// Register the memory again for the next transfer.
+    /// Use a fresh allocation to restart transfers immediately. For externally
+    /// owned memory, wait for the supplied owner to drop before reusing it.
     ///
     /// This happens in two ways:
     ///
@@ -258,7 +259,8 @@ impl Client {
         memory: impl AsMut<[u8]> + Send + 'static,
     ) -> Result<glide_rdma::RdmaBuffer, redis::RedisError> {
         let rdma_fabric = self.require_rdma_fabric()?;
-        self.rdma_regions.register(|| rdma_fabric.register(memory))
+        self.rdma_regions
+            .register(rdma_fabric, |pending| pending.register(memory))
     }
 
     /// Register memory owned outside Rust, such as memory a C caller allocated,
@@ -284,8 +286,9 @@ impl Client {
     ) -> Result<glide_rdma::RdmaBuffer, redis::RedisError> {
         let rdma_fabric = self.require_rdma_fabric()?;
         // SAFETY: the caller upholds `register_raw`'s contract.
-        self.rdma_regions
-            .register(|| unsafe { rdma_fabric.register_raw(memory, owner) })
+        self.rdma_regions.register(rdma_fabric, |pending| unsafe {
+            pending.register_raw(memory, owner)
+        })
     }
 
     /// Register device memory, such as CUDA memory, owned outside Rust, by its
@@ -312,8 +315,9 @@ impl Client {
     ) -> Result<glide_rdma::RdmaBuffer<glide_rdma::Device>, redis::RedisError> {
         let rdma_fabric = self.require_rdma_fabric()?;
         // SAFETY: the caller upholds `register_device_raw`'s contract.
-        self.rdma_regions
-            .register(|| unsafe { rdma_fabric.register_device_raw(memory, runtime, owner) })
+        self.rdma_regions.register(rdma_fabric, |pending| unsafe {
+            pending.register_device_raw(memory, runtime, owner)
+        })
     }
 
     /// [`Self::register_rdma_device_region_raw`] for host memory registered as
@@ -332,8 +336,9 @@ impl Client {
     ) -> Result<glide_rdma::RdmaBuffer<glide_rdma::Device>, redis::RedisError> {
         let rdma_fabric = self.require_rdma_fabric()?;
         // SAFETY: the caller upholds `register_system_as_device`'s contract.
-        self.rdma_regions
-            .register(|| unsafe { rdma_fabric.register_system_as_device(memory, owner) })
+        self.rdma_regions.register(rdma_fabric, |pending| unsafe {
+            pending.register_system_as_device(memory, owner)
+        })
     }
 
     /// Bytes of registered memory this client is holding back because transfers
@@ -346,10 +351,13 @@ impl Client {
     /// connection, or got a reply that was neither a result nor an error; see
     /// [`RdmaOutcome`].
     ///
-    /// If this passes a threshold of your own, create a new client and register your
-    /// memory again. The held memory is freed once this client and all its clones are
-    /// dropped along with every buffer registered through them, unless
-    /// [`Self::rdma_leaked_bytes`] is nonzero.
+    /// This count covers every client on the same fabric. Parked memory is freed
+    /// when the last fabric handle drops, including those held by clients,
+    /// buffers, loans and sessions. If any region failed to close, the fabric
+    /// keeps the parked memory for the life of the process.
+    ///
+    /// To start with a fresh fabric, give new clients another group name. After
+    /// a failed close, new clients of the same group also get a fresh fabric.
     ///
     /// # Errors
     ///
@@ -358,8 +366,9 @@ impl Client {
         Ok(self.require_rdma_fabric()?.parked_bytes())
     }
 
-    /// Bytes of registered memory kept until the process exits, because closing their
-    /// region failed. Only grows.
+    /// Bytes retained for the life of the process because their region failed to
+    /// close. Cleanup counts the allocation when it keeps the memory, which can
+    /// be later than the failed close.
     ///
     /// A failed close needs a device or driver error, so this should stay at zero.
     /// Once it is not, the server might still write into that memory, so it is never
@@ -370,6 +379,10 @@ impl Client {
     /// passed. Until then, a new client can keep transferring with newly registered
     /// memory.
     ///
+    /// Like [`Self::rdma_parked_bytes`], this counts every client on this client's
+    /// fabric. Once a close fails, the fabric leaves its group: a new client
+    /// of the group opens a fresh fabric, which refuses regions from the old one.
+    ///
     /// # Errors
     ///
     /// When the client was created without an RDMA configuration.
@@ -377,11 +390,19 @@ impl Client {
         Ok(self.require_rdma_fabric()?.leaked_bytes())
     }
 
-    /// Cancel every transfer this client has in flight and refuse new ones.
+    /// Cancel every transfer this client has in flight through its own regions,
+    /// and refuse new transfers, shared ones included.
     ///
     /// Revokes every region registered through this client or any clone of it.
     /// The server can then no longer reach that memory. Bytes that landed
     /// before the revoke stay.
+    ///
+    /// Shared regions are not revoked: they belong to the fabric, not this client;
+    /// see [`glide_rdma::RdmaSharedBuffer::revoke`]. So transfers through them
+    /// carry on until the server replies. To cancel one, revoke its region, which
+    /// ends every transfer through it. Nor are buffers that another client of the
+    /// same `fabric_group` registered, even when this client transfers through them:
+    /// closing that client, or revoking them, cancels such a transfer.
     ///
     /// When libfabric cannot close a region, that region stays registered
     /// and a transfer using it keeps waiting for the server's reply. Every other
@@ -621,11 +642,9 @@ impl Client {
         }
     }
 
-    /// The checks that can refuse a transfer before it is sent: no open `MULTI`,
-    /// the IAM reconcile, then [`DispatchPermit::take`]. [`Self::transfer`] runs
-    /// them before it lends the buffer, so failing one hands the buffer
-    /// straight back instead of revoking it. The send then uses the returned permit
-    /// and does not repeat them.
+    /// Check for an open `MULTI`, reconcile IAM, then take a dispatch permit.
+    /// [`Self::transfer`] runs these checks before lending, so a refusal hands
+    /// the owned buffer back. The send uses the returned permit.
     ///
     /// A transfer sent while a `MULTI` is open would be queued, and the server would
     /// answer `+QUEUED` instead of replying to the transfer. [`Self::rdma_transfer`]
@@ -634,41 +653,42 @@ impl Client {
     ///
     /// The rest of [`Self::send_command`] is skipped on purpose: `BLOB.*` is what
     /// `refuse_direct_command` refuses, it does not open or close a transaction, and
-    /// it is not a pubsub command. A check added to `send_command` that a transfer
-    /// also needs must be added here too.
+    /// it is not a pubsub command. Shared windows use [`Self::shared_preflight`].
+    /// Their direct connections read the current IAM token when reconnecting,
+    /// so revoking a window during admission leaves a pending rotation intact.
     async fn rdma_preflight(&mut self) -> Result<DispatchPermit, redis::RedisError> {
+        self.check_rdma_transaction()?;
+        self.reconcile_iam_before_dispatch().await?;
+        DispatchPermit::take(self).await
+    }
+
+    fn check_rdma_transaction(&self) -> Result<(), redis::RedisError> {
         if self.multi_active.load(std::sync::atomic::Ordering::Acquire) {
             return Err(crate::rdma::protocol::configuration_error(
                 "an RDMA transfer cannot run inside an open MULTI; send EXEC or DISCARD first"
                     .to_string(),
             ));
         }
-        self.reconcile_iam_before_dispatch().await?;
-        DispatchPermit::take(self).await
+        Ok(())
     }
 
     /// What cancelled the transfer that lent `loan`, if anything.
     ///
-    /// A closing client wins over a revoked region, since closing is what revoked
-    /// it. While the client is closing, this waits until the close has tried every
-    /// region.
+    /// A close revokes only this client's regions. Wait for it to finish before
+    /// checking whether the transfer's region was actually revoked.
     fn rdma_cancel_cause<M: glide_rdma::MemoryKind>(
         &self,
         loan: &glide_rdma::LentBuffer<M>,
     ) -> impl std::future::Future<Output = Option<crate::rdma::CancelCause>> + '_ {
-        // Both are read before the wait: a `LentBuffer` is not `Sync`, so holding
-        // `loan` across an `.await` would stop the transfer's future being `Send`.
-        let client_closed = self.rdma_regions.is_closed();
-        let region_revoked = loan.is_revoked();
+        let revoker = loan.revoker();
         async move {
-            if client_closed {
+            let cause = if self.rdma_regions.is_closed() {
                 self.rdma_regions.close_finished().await;
-                Some(crate::rdma::CancelCause::ClientClosed)
-            } else if region_revoked {
-                Some(crate::rdma::CancelCause::RegionRevoked)
+                crate::rdma::CancelCause::ClientClosed
             } else {
-                None
-            }
+                crate::rdma::CancelCause::RegionRevoked
+            };
+            revoker.is_released().then_some(cause)
         }
     }
 
@@ -707,5 +727,199 @@ impl Client {
                         .to_string(),
                 )
             })
+    }
+}
+
+/// Transfers through a shared region, which every client on the fabric
+/// (`RdmaConfig.fabric_group`) may use at once, a window each. It belongs to the
+/// fabric, so [`Client::close_rdma`] leaves it alone.
+impl Client {
+    /// Register memory owned outside Rust as a shared region.
+    ///
+    /// # Safety
+    ///
+    /// The same as [`glide_rdma::RdmaFabric::register_shared_raw`].
+    pub unsafe fn register_rdma_shared_region_raw(
+        &self,
+        memory: std::ptr::NonNull<[u8]>,
+        owner: impl Send + 'static,
+    ) -> Result<glide_rdma::RdmaSharedBuffer, redis::RedisError> {
+        let rdma_fabric = self.require_rdma_fabric()?;
+        if self.rdma_regions.is_closed() {
+            return Err(crate::rdma::protocol::cancelled(
+                "the client is closed, so it cannot register memory",
+            ));
+        }
+        // SAFETY: the caller upholds `register_shared_raw`'s contract.
+        unsafe { rdma_fabric.register_shared_raw(memory, owner) }
+            .map_err(crate::rdma::protocol::as_redis_error)
+    }
+
+    /// [`Self::rdma_get`] through a window of a shared region.
+    ///
+    /// The window is handed back when the server replied with a result or an
+    /// error, or when the transfer was never sent, such as when the connection was
+    /// lost before it went out. Any other end revokes the whole region, ending
+    /// every transfer through it, from any thread or client:
+    ///
+    /// - A reply that is neither, such as `+QUEUED` from a `MULTI` a clone opened
+    ///   on the connection, since the server may still run the transfer.
+    /// - A read the server says ran past the window, which may have reached other
+    ///   windows.
+    /// - A connection lost after the transfer may have gone out.
+    /// - Dropping this future once its window is lent.
+    ///
+    /// Dropping a transfer after lending its window queues a revoke on the
+    /// fabric's closing thread. Leave the entire allocation untouched until
+    /// the owner supplied at registration is dropped. The fabric can retain
+    /// the memory after [`glide_rdma::RdmaFabric::wait_for_closes`] returns,
+    /// including for the rest of the process if revocation failed. Register a
+    /// fresh allocation to resume transfers immediately.
+    pub async fn rdma_get_shared(
+        &mut self,
+        key: &[u8],
+        region: &glide_rdma::RdmaSharedBuffer,
+        offset: usize,
+        length: usize,
+    ) -> Result<Option<glide_rdma::ReadReceipt>, redis::RedisError> {
+        let permit = self.shared_preflight(region).await?;
+        let (command, loan) = region
+            .lend_for_get(key, offset, length)
+            .map_err(crate::rdma::protocol::as_redis_error)?;
+        self.shared_transfer(
+            command,
+            loan,
+            permit,
+            crate::rdma::protocol::parse_read_reply,
+        )
+        .await
+    }
+
+    /// [`Self::rdma_set`] through a window of a shared region. Ends as
+    /// [`Self::rdma_get_shared`] does, including when dropped once its window is
+    /// lent.
+    pub async fn rdma_set_shared(
+        &mut self,
+        key: &[u8],
+        region: &glide_rdma::RdmaSharedBuffer,
+        offset: usize,
+        length: usize,
+        checksum: glide_rdma::SetChecksum,
+    ) -> Result<(), redis::RedisError> {
+        let permit = self.shared_preflight(region).await?;
+        let (command, loan) = region
+            .lend_for_set(key, offset, length, checksum)
+            .map_err(crate::rdma::protocol::as_redis_error)?;
+        self.shared_transfer(
+            command,
+            loan,
+            permit,
+            crate::rdma::protocol::parse_write_reply,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// [`Self::rdma_transfer`] for a lent window.
+    async fn shared_transfer(
+        &mut self,
+        command: glide_rdma::RdmaCommand,
+        loan: glide_rdma::LentWindow,
+        permit: DispatchPermit,
+        parse: fn(redis::Value) -> redis::RedisResult<glide_rdma::TransferReply>,
+    ) -> Result<Option<glide_rdma::ReadReceipt>, redis::RedisError> {
+        let mut command = crate::rdma::protocol::redis_command(&command);
+        let cmd_name = super::CmdName::of(&command);
+        let mut permit = permit;
+        permit.attach_slot_to(&mut command);
+        let revoked = loan.revoked();
+        let reply = tokio::select! {
+            // As in `rdma_transfer`: a reply that is ready wins over a revoke.
+            biased;
+            reply = self.dispatch(permit, &mut command, cmd_name, None) => Some(reply),
+            () = revoked => None,
+        };
+        let reclaim = |loan: glide_rdma::LentWindow, reply| {
+            // SAFETY: as in `reclaim_rdma_loan`.
+            unsafe { loan.reclaim(reply) }.map_err(crate::rdma::protocol::as_redis_error)
+        };
+        match reply {
+            Some(Ok(value)) => match parse(value) {
+                Ok(reply) => reclaim(loan, reply),
+                Err(error) => {
+                    let _ = loan.recall();
+                    Err(error)
+                }
+            },
+            Some(Err(error)) if crate::rdma::server_is_done_with(&error) => {
+                // As in `reclaim_rdma_loan`.
+                debug_assert!(
+                    !crate::rdma::looks_built_locally(&error),
+                    "handing back a window after a client error: {error}"
+                );
+                reclaim(loan, glide_rdma::TransferReply::Failed).and(Err(error))
+            }
+            Some(Err(error)) if crate::rdma::never_sent(&error) => {
+                // Unlike `rdma_transfer`, which recalls it: a recall here would end
+                // every transfer through the region, not just this one.
+                // SAFETY: `never_sent` says no attempt of this command is running.
+                unsafe { loan.cancel_unsent() };
+                Err(error)
+            }
+            Some(Err(error)) => {
+                let cause = self.shared_cancel_cause(&loan);
+                let _ = loan.recall();
+                Err(crate::rdma::cancelled_if(Err(error), cause).expect_err("stays an error"))
+            }
+            None => {
+                let cause = self.shared_cancel_cause(&loan);
+                let _ = loan.recall();
+                Err(crate::rdma::cancellation(
+                    cause.unwrap_or(crate::rdma::CancelCause::RegionRevoked),
+                ))
+            }
+        }
+    }
+
+    /// Only a revoke cancels a shared transfer: closing the client leaves the region.
+    fn shared_cancel_cause(
+        &self,
+        loan: &glide_rdma::LentWindow,
+    ) -> Option<crate::rdma::CancelCause> {
+        loan.is_revoked()
+            .then_some(crate::rdma::CancelCause::RegionRevoked)
+    }
+
+    async fn shared_preflight(
+        &mut self,
+        region: &glide_rdma::RdmaSharedBuffer,
+    ) -> Result<DispatchPermit, redis::RedisError> {
+        let rdma_fabric = self.require_rdma_fabric()?;
+        if !region.is_registered_on(rdma_fabric) {
+            return Err(crate::rdma::protocol::configuration_error(
+                "region is registered on a different fabric; give every client that \
+                 uses it the same `fabric_group`. If its fabric had a close failure, \
+                 register a fresh allocation on the new fabric (see `rdma_leaked_bytes`)"
+                    .to_string(),
+            ));
+        }
+        if self.rdma_regions.is_closed() {
+            return Err(crate::rdma::protocol::cancelled(
+                "the client is closed, so it cannot start a transfer",
+            ));
+        }
+        if region.is_revoked() {
+            return Err(crate::rdma::protocol::cancelled(
+                "the region was revoked, so nothing can transfer through it",
+            ));
+        }
+        tokio::select! {
+            biased;
+            () = region.revoked() => Err(crate::rdma::cancellation(crate::rdma::CancelCause::RegionRevoked)),
+            permit = async {
+                self.check_rdma_transaction()?;
+                DispatchPermit::take(self).await
+            } => permit,
+        }
     }
 }

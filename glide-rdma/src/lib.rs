@@ -45,7 +45,7 @@ pub use command::{RdmaCommand, ReadReceipt, SetChecksum, TransferReply, hello, n
 pub use config::{FabricConfig, Provider};
 pub use error::RdmaError;
 #[cfg(feature = "libfabric")]
-pub use fabric::{RdmaFabric, RdmaSession};
+pub use fabric::{OpenGroupError, PendingRegistration, RdmaFabric, RdmaSession};
 #[cfg(feature = "libfabric")]
 pub use libfabric_dl::{ensure_loaded, header_api_version};
 #[cfg(feature = "libfabric")]

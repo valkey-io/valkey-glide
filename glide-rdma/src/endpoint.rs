@@ -386,7 +386,7 @@ pub(crate) struct Registration {
 }
 
 #[derive(Debug)]
-struct RegistrationState {
+pub(crate) struct RegistrationState {
     /// The region while open, then what became of it.
     region: Mutex<RegionState>,
     /// Becomes `true` when the region is revoked for transfers waiting on it.
@@ -395,6 +395,7 @@ struct RegistrationState {
 
 #[derive(Debug)]
 enum RegionState {
+    Pending,
     Open(OpenRegion),
     Closed,
     /// `fi_close` failed with `code`. efa frees the handle even then, so it is never
@@ -420,9 +421,52 @@ unsafe impl Send for RegistrationState {}
 unsafe impl Sync for RegistrationState {}
 
 impl RegistrationState {
+    pub(crate) fn pending() -> Arc<Self> {
+        Arc::new(Self {
+            region: Mutex::new(RegionState::Pending),
+            revoked: watch::channel(false).0,
+        })
+    }
+
+    pub(crate) fn handle(self: &Arc<Self>) -> RevokeHandle {
+        RevokeHandle(Arc::downgrade(self))
+    }
+
+    pub(crate) fn register(
+        self: Arc<Self>,
+        fabric: &RdmaFabric,
+        pin: impl FnOnce() -> Result<RegisteredMemory, RdmaError>,
+    ) -> Result<Registration, RdmaError> {
+        let mut region = self.region.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*region, RegionState::Pending) {
+            return Err(RdmaError::Revoked);
+        }
+        let registered = pin()?;
+        // SAFETY: the lock keeps this freshly registered MR open until its key is read.
+        let remote_key = unsafe { fi_mr_key(registered.region) };
+        *region = match NonNull::new(registered.region) {
+            Some(memory_region) => RegionState::Open(OpenRegion {
+                memory_region,
+                fabric: fabric.clone(),
+            }),
+            None => RegionState::Closed,
+        };
+        drop(region);
+        Ok(Registration {
+            state: self,
+            remote_key,
+            address: registered.address,
+        })
+    }
+
     fn revoke(&self) -> Result<(), RdmaError> {
         let mut region = self.region.lock().unwrap_or_else(PoisonError::into_inner);
         match &*region {
+            RegionState::Pending => {
+                *region = RegionState::Closed;
+                self.revoked.send_replace(true);
+                return Ok(());
+            }
             RegionState::Closed => return Ok(()),
             RegionState::Abandoned { code, .. } => return check(*code, "fi_close"),
             RegionState::Open(_) => {}
@@ -451,25 +495,6 @@ impl RegistrationState {
 }
 
 impl Registration {
-    pub(crate) fn new(registered: RegisteredMemory, fabric: RdmaFabric) -> Self {
-        let (revoked, _) = watch::channel(false);
-        Self {
-            // SAFETY: a region returned by a successful fi_mr_reg.
-            remote_key: unsafe { fi_mr_key(registered.region) },
-            address: registered.address,
-            state: Arc::new(RegistrationState {
-                region: Mutex::new(match NonNull::new(registered.region) {
-                    Some(memory_region) => RegionState::Open(OpenRegion {
-                        memory_region,
-                        fabric,
-                    }),
-                    None => RegionState::Closed,
-                }),
-                revoked,
-            }),
-        }
-    }
-
     /// The key a peer presents to reach this region.
     pub(crate) fn remote_key(&self) -> u64 {
         self.remote_key
@@ -500,7 +525,7 @@ impl Registration {
             .unwrap_or_else(PoisonError::into_inner);
         match &*region {
             RegionState::Open(_) => Ok(()),
-            RegionState::Closed => Err(RdmaError::Revoked),
+            RegionState::Pending | RegionState::Closed => Err(RdmaError::Revoked),
             RegionState::Abandoned { code, .. } => check(*code, "fi_close"),
         }
     }
@@ -523,7 +548,7 @@ impl Registration {
 
     /// A handle that closes the region from elsewhere without keeping it alive.
     pub(crate) fn handle(&self) -> RevokeHandle {
-        RevokeHandle(Arc::downgrade(&self.state))
+        self.state.handle()
     }
 }
 
