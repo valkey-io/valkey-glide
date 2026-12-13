@@ -144,7 +144,7 @@ impl MonitorClient {
         redis_connection_info: RedisConnectionInfo,
         tls_mode: TlsMode,
         on_line: MonitorLineCallback,
-        connection_timeout: Option<Duration> = None,
+        connection_timeout: Option<Duration>,
     ) -> RedisResult<Self> {
         Self::validate(address, &redis_connection_info, tls_mode)?;
 
