@@ -7975,6 +7975,190 @@ mod tests {
 
     #[cfg(feature = "rdma-tcp-dev")]
     #[tokio::test]
+    async fn shared_transfers_recheck_multi_after_admission_waits() {
+        let (mut client, region) = shared_rdma_test_client().await;
+        let internal = client.internal_client.clone();
+        let guard = internal.write().await;
+        let (mut reader, mut writer) = (client.clone(), client.clone());
+        let get = reader.rdma_get_shared(b"key", &region, 0, 8);
+        let set = writer.rdma_set_shared(b"key", &region, 8, 8, glide_rdma::SetChecksum::Skip);
+        tokio::pin!(get, set);
+        assert!(futures::poll!(&mut get).is_pending());
+        assert!(futures::poll!(&mut set).is_pending());
+
+        drop(guard);
+        client
+            .send_command(&mut redis::cmd("MULTI"), None)
+            .await
+            .unwrap();
+        let (get, set) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
+                .await
+                .expect("admission resumes once the wrapper lock is released");
+        for error in [get.unwrap_err(), set.unwrap_err()] {
+            assert_eq!(
+                error.kind(),
+                redis::ErrorKind::InvalidClientConfig,
+                "{error}"
+            );
+            assert!(error.to_string().contains("open MULTI"), "{error}");
+        }
+        assert!(!region.is_closed(), "neither window was lent");
+        assert_eq!(
+            client.available_inflight_count(),
+            client.inflight_requests_limit
+        );
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[rstest::rstest]
+    #[case::admission(false)]
+    #[case::iam_reconcile(true)]
+    #[tokio::test]
+    async fn owned_transfers_recheck_multi_after_admission_waits(#[case] reconcile_iam: bool) {
+        let (mut transactor, _) = shared_rdma_test_client().await;
+        let multi_permit = super::DispatchPermit::take(&transactor).await.unwrap();
+        let mut reader = transactor.clone();
+        if reconcile_iam {
+            let manager = test_iam_manager().await;
+            reader = attach_iam(reader, manager.clone(), manager.token_generation());
+            manager.refresh_token().await.unwrap();
+        }
+        let mut writer = reader.clone();
+        let get_buffer = reader.register_rdma_region(vec![7u8; 8]).unwrap();
+        let set_buffer = writer.register_rdma_region(vec![7u8; 8]).unwrap();
+        let internal = transactor.internal_client.clone();
+        let guard = internal.write().await;
+        let get = reader.rdma_get(b"key", get_buffer, 0, 8);
+        let set = writer.rdma_set(b"key", set_buffer, 0, 8, glide_rdma::SetChecksum::Skip);
+        tokio::pin!(get, set);
+        assert!(futures::poll!(&mut get).is_pending());
+        assert!(futures::poll!(&mut set).is_pending());
+
+        let mut multi = redis::cmd("MULTI");
+        transactor.track_transaction_state(b"MULTI");
+        let name = super::CmdName::of(&multi);
+        transactor
+            .dispatch(multi_permit, &mut multi, name, None)
+            .await
+            .unwrap();
+        drop(guard);
+        let (get, set) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
+                .await
+                .expect("admission resumes once the wrapper lock is released");
+        let super::RdmaOutcome::Settled {
+            buffer: get_buffer,
+            result: get,
+        } = get
+        else {
+            panic!("GET must return its untouched buffer");
+        };
+        let super::RdmaOutcome::Settled {
+            buffer: set_buffer,
+            result: set,
+        } = set
+        else {
+            panic!("SET must return its untouched buffer");
+        };
+        for error in [get.unwrap_err(), set.unwrap_err()] {
+            assert_eq!(
+                error.kind(),
+                redis::ErrorKind::InvalidClientConfig,
+                "{error}"
+            );
+            assert!(error.to_string().contains("open MULTI"), "{error}");
+        }
+        for buffer in [get_buffer, set_buffer] {
+            assert!(!buffer.is_revoked(), "the buffer was never lent");
+            assert_eq!(buffer.as_host(), &[7u8; 8]);
+        }
+        assert_eq!(
+            transactor.available_inflight_count(),
+            transactor.inflight_requests_limit
+        );
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[tokio::test]
+    async fn shared_transfers_recheck_close_after_admission_waits() {
+        let (client, region) = shared_rdma_test_client().await;
+        let guard = client.internal_client.write().await;
+        let (mut reader, mut writer) = (client.clone(), client.clone());
+        let get = reader.rdma_get_shared(b"key", &region, 0, 8);
+        let set = writer.rdma_set_shared(b"key", &region, 8, 8, glide_rdma::SetChecksum::Skip);
+        tokio::pin!(get, set);
+        assert!(futures::poll!(&mut get).is_pending());
+        assert!(futures::poll!(&mut set).is_pending());
+
+        client.close_rdma().unwrap();
+        drop(guard);
+        let (get, set) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
+                .await
+                .expect("admission resumes once the wrapper lock is released");
+        for error in [get.unwrap_err(), set.unwrap_err()] {
+            assert_eq!(error.kind(), redis::ErrorKind::ClientError, "{error}");
+            assert!(error.to_string().contains("client is closed"), "{error}");
+        }
+        assert!(!region.is_closed(), "neither window was lent");
+        assert_eq!(
+            client.available_inflight_count(),
+            client.inflight_requests_limit
+        );
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[tokio::test]
+    async fn owned_transfers_recheck_close_after_admission_waits() {
+        let (client, _) = shared_rdma_test_client().await;
+        let fabric = client.rdma_fabric.as_ref().unwrap().get();
+        let get_buffer = fabric.register(vec![7u8; 8]).unwrap();
+        let set_buffer = fabric.register(vec![7u8; 8]).unwrap();
+        let guard = client.internal_client.write().await;
+        let (mut reader, mut writer) = (client.clone(), client.clone());
+        let get = reader.rdma_get(b"key", get_buffer, 0, 8);
+        let set = writer.rdma_set(b"key", set_buffer, 0, 8, glide_rdma::SetChecksum::Skip);
+        tokio::pin!(get, set);
+        assert!(futures::poll!(&mut get).is_pending());
+        assert!(futures::poll!(&mut set).is_pending());
+
+        client.close_rdma().unwrap();
+        drop(guard);
+        let (get, set) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
+                .await
+                .expect("admission resumes once the wrapper lock is released");
+        let super::RdmaOutcome::Settled {
+            buffer: get_buffer,
+            result: get,
+        } = get
+        else {
+            panic!("GET must return its untouched buffer");
+        };
+        let super::RdmaOutcome::Settled {
+            buffer: set_buffer,
+            result: set,
+        } = set
+        else {
+            panic!("SET must return its untouched buffer");
+        };
+        for error in [get.unwrap_err(), set.unwrap_err()] {
+            assert_eq!(error.kind(), redis::ErrorKind::ClientError, "{error}");
+            assert!(error.to_string().contains("client is closed"), "{error}");
+        }
+        for buffer in [get_buffer, set_buffer] {
+            assert!(!buffer.is_revoked(), "the buffer was never lent");
+            assert_eq!(buffer.as_host(), &[7u8; 8]);
+        }
+        assert_eq!(
+            client.available_inflight_count(),
+            client.inflight_requests_limit
+        );
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[tokio::test]
     async fn an_iam_update_timeout_returns_the_owned_rdma_buffer() {
         let (client, _) = shared_rdma_test_client().await;
         let manager = test_iam_manager().await;

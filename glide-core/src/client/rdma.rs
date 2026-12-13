@@ -541,6 +541,9 @@ impl Client {
         let permit = match self.rdma_preflight().await {
             Ok(permit) => permit,
             Err(error) => {
+                if self.rdma_regions.is_closed() {
+                    self.rdma_regions.close_finished().await;
+                }
                 return RdmaOutcome::Settled {
                     buffer,
                     result: Err(error),
@@ -578,7 +581,7 @@ impl Client {
     /// A reply `parse` rejects is recalled because the server may have queued the
     /// transfer rather than run it, as it does inside a `MULTI` (`+QUEUED`).
     /// [`Self::rdma_preflight`] refuses an open `MULTI`, but cannot catch one that
-    /// a clone opens on the same connection while this transfer waits to be sent.
+    /// a clone opens after admission while this transfer waits to be sent.
     ///
     /// A reply proves the server is done only with the attempt it answers. That
     /// is enough, because the cluster client sends a transfer again only when the
@@ -659,7 +662,10 @@ impl Client {
     async fn rdma_preflight(&mut self) -> Result<DispatchPermit, redis::RedisError> {
         self.check_rdma_transaction()?;
         self.reconcile_iam_before_dispatch().await?;
-        DispatchPermit::take(self).await
+        let permit = DispatchPermit::take(self).await?;
+        self.check_rdma_transaction()?;
+        self.check_rdma_open()?;
+        Ok(permit)
     }
 
     fn check_rdma_transaction(&self) -> Result<(), redis::RedisError> {
@@ -667,6 +673,15 @@ impl Client {
             return Err(crate::rdma::protocol::configuration_error(
                 "an RDMA transfer cannot run inside an open MULTI; send EXEC or DISCARD first"
                     .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_rdma_open(&self) -> Result<(), redis::RedisError> {
+        if self.rdma_regions.is_closed() {
+            return Err(crate::rdma::protocol::cancelled(
+                "the client is closed, so it cannot start a transfer",
             ));
         }
         Ok(())
@@ -703,11 +718,7 @@ impl Client {
                 "buffer is registered on a different fabric".to_string(),
             ));
         }
-        if self.rdma_regions.is_closed() {
-            return Err(crate::rdma::protocol::cancelled(
-                "the client is closed, so it cannot start a transfer",
-            ));
-        }
+        self.check_rdma_open()?;
         if buffer.is_revoked() {
             return Err(crate::rdma::protocol::cancelled(
                 "the region was revoked, so nothing can transfer through it",
@@ -903,11 +914,7 @@ impl Client {
                     .to_string(),
             ));
         }
-        if self.rdma_regions.is_closed() {
-            return Err(crate::rdma::protocol::cancelled(
-                "the client is closed, so it cannot start a transfer",
-            ));
-        }
+        self.check_rdma_open()?;
         if region.is_revoked() {
             return Err(crate::rdma::protocol::cancelled(
                 "the region was revoked, so nothing can transfer through it",
@@ -918,7 +925,10 @@ impl Client {
             () = region.revoked() => Err(crate::rdma::cancellation(crate::rdma::CancelCause::RegionRevoked)),
             permit = async {
                 self.check_rdma_transaction()?;
-                DispatchPermit::take(self).await
+                let permit = DispatchPermit::take(self).await?;
+                self.check_rdma_transaction()?;
+                self.check_rdma_open()?;
+                Ok(permit)
             } => permit,
         }
     }

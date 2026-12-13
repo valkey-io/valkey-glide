@@ -790,7 +790,7 @@ fn groups() -> &'static Mutex<Groups> {
 /// `MADV_WIPEONFORK` page, which the kernel zeroes in every child, so it holds for a
 /// fork that skips `pthread_atfork` handlers; elsewhere, or where `madvise` fails,
 /// the process id.
-fn process_epoch() -> u64 {
+pub(crate) fn process_epoch() -> u64 {
     #[cfg(target_os = "linux")]
     if let Some(cell) = wipe_on_fork_cell() {
         let token = cell.load(Ordering::Acquire);

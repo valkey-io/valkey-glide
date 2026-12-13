@@ -328,6 +328,10 @@ pub(crate) struct ConnectionsContainer<Connection> {
 
 impl<Connection> Drop for ConnectionsContainer<Connection> {
     fn drop(&mut self) {
+        #[cfg(feature = "rdma")]
+        if let Some(notify) = self.connection_added.get() {
+            notify.notify_waiters();
+        }
         let count = count_connections!(&self.connection_map);
         Telemetry::decr_total_connections(count);
     }

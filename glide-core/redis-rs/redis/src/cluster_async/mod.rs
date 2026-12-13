@@ -4131,7 +4131,44 @@ where
         let (receivers, requests): (Vec<_>, Vec<_>);
         {
             #[cfg(feature = "rdma")]
-            let connections_container = core.connections_for_request().await;
+            let connections_container = match fan_out_deadline.filter(|_| partial_results) {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline.into(), core.connections_for_request())
+                        .await
+                    {
+                        Ok(connections) => connections,
+                        Err(_) => {
+                            let connections = core.conn_lock.read();
+                            let (connected, unconnected) = connections
+                                .connections_and_unconnected_nodes(matches!(
+                                    routing,
+                                    MultipleNodeRoutingInfo::AllMasters
+                                ));
+                            let entries: Vec<_> = connected
+                                .into_iter()
+                                .map(|(address, _)| address)
+                                .chain(unconnected)
+                                .map(|address| {
+                                    (
+                                        Value::BulkString(address.into_bytes().into()),
+                                        Value::ServerError(ServerError::from_error_keeping_kind(
+                                            io::Error::from(io::ErrorKind::TimedOut).into(),
+                                        )),
+                                    )
+                                })
+                                .collect();
+                            if entries.is_empty() {
+                                return Err((
+                                    OperationTarget::FanOut,
+                                    io::Error::from(io::ErrorKind::TimedOut).into(),
+                                ));
+                            }
+                            return Ok(Response::Single(Value::Map(entries)));
+                        }
+                    }
+                }
+                None => core.connections_for_request().await,
+            };
             #[cfg(not(feature = "rdma"))]
             let connections_container = core.conn_lock.read();
             if connections_container.is_empty() {
@@ -9486,6 +9523,196 @@ pub(super) mod refresh_task_resolution_tests {
             fanout.now_or_never(),
             Some(Ok(Response::Single(Value::Okay)))
         ));
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn topology_replacement_wakes_connection_waiters_with_an_adopted_refresh() {
+        let address = "127.0.0.1:6390";
+        let peer = "127.0.0.1:6391";
+        let core = core_with_single_node_slot_map(address);
+        let identity = insert_in_progress_refresh(&core, address, false);
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .get_mut(address)
+            .unwrap()
+            .abandoned_handshake = true;
+
+        let (subscribed, subscription) = oneshot::channel();
+        let waiting = tokio::spawn({
+            let core = core.clone();
+            async move {
+                let mut lookup = Box::pin(ClusterConnInner::get_connection(
+                    InternalSingleNodeRouting::Random,
+                    core,
+                    None,
+                ));
+                assert!(futures::poll!(lookup.as_mut()).is_pending());
+                subscribed.send(()).unwrap();
+                lookup.await
+            }
+        });
+        subscription.await.unwrap();
+
+        {
+            let mut connections = core.conn_lock.write();
+            let reconnecting =
+                std::mem::take(&mut connections.refresh_conn_state.refresh_address_in_progress);
+            let slot_map = SlotMap::new(
+                vec![Slot::new(0, 16383, address.into(), vec![peer.into()])],
+                HashMap::new(),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+            );
+            let new_connections = ConnectionsMap(DashMap::new());
+            new_connections.0.insert(peer.into(), recording_node(6391));
+            connections.container = ConnectionsContainer::new(
+                slot_map,
+                new_connections,
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                1,
+            );
+            connections.adopt_reconnect_tasks(reconnecting);
+        }
+
+        let (found, _) = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("publishing a peer must wake the outgoing container's waiters")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found, peer);
+        assert!(refresh_is_same_generation(&core, address, &identity));
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn partial_fanout_deadline_bounds_empty_map_reconnect_wait() {
+        let address = "127.0.0.1:6390";
+        let replica = "127.0.0.1:6391";
+        for (routing, with_topology) in [
+            (MultipleNodeRoutingInfo::AllNodes, true),
+            (MultipleNodeRoutingInfo::AllMasters, true),
+            (MultipleNodeRoutingInfo::AllNodes, false),
+        ] {
+            let core = core_with_single_node_slot_map(address);
+            core.conn_lock.write().slot_map = SlotMap::new(
+                vec![Slot::new(0, 16383, address.into(), vec![replica.into()])],
+                HashMap::new(),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+            );
+            if !with_topology {
+                core.conn_lock.write().slot_map = SlotMap::default();
+            }
+            let identity = insert_in_progress_refresh(&core, address, false);
+            core.conn_lock
+                .write()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .get_mut(address)
+                .unwrap()
+                .abandoned_handshake = true;
+            let mut cmd = crate::cmd("INFO");
+            cmd.set_allow_partial_results(true);
+            let primaries_only = matches!(routing, MultipleNodeRoutingInfo::AllMasters);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            let mut fanout = Box::pin(ClusterConnInner::try_cmd_request(
+                Arc::new(cmd),
+                InternalRoutingInfo::MultiNode((routing, Some(ResponsePolicy::Special))),
+                Some(deadline.into_std()),
+                core.clone(),
+            ));
+            assert!(futures::poll!(fanout.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(101)).await;
+
+            let result = fanout
+                .now_or_never()
+                .expect("the fan-out must stop waiting for a connection at its deadline");
+            if !with_topology {
+                assert!(result.unwrap_err().1.is_timeout());
+                continue;
+            }
+            let Response::Single(Value::Map(entries)) = result.unwrap() else {
+                panic!("expected address-keyed partial results");
+            };
+            let mut addresses = Vec::new();
+            for (key, value) in entries {
+                let Value::BulkString(key) = key else {
+                    panic!("expected an address")
+                };
+                addresses.push(String::from_utf8(key.to_vec()).unwrap());
+                let Value::ServerError(error) = value else {
+                    panic!("expected a timeout")
+                };
+                let error: RedisError = error.into();
+                assert!(error.is_timeout(), "{error:?}");
+                assert!(error.is_io_error(), "{error:?}");
+            }
+            addresses.sort();
+            assert_eq!(
+                addresses,
+                if primaries_only {
+                    vec![address]
+                } else {
+                    vec![address, replica]
+                }
+            );
+            assert!(core.pending_requests_rx.lock().unwrap().try_recv().is_err());
+            assert!(refresh_is_same_generation(&core, address, &identity));
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn fanout_without_a_partial_deadline_keeps_waiting_for_a_connection() {
+        let address = "127.0.0.1:6390";
+        for (partial_results, policy, with_deadline) in [
+            (true, Some(ResponsePolicy::Special), false),
+            (false, None, true),
+            (true, Some(ResponsePolicy::AllSucceeded), true),
+        ] {
+            let core = core_with_single_node_slot_map(address);
+            insert_in_progress_refresh(&core, address, false);
+            core.conn_lock
+                .write()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .get_mut(address)
+                .unwrap()
+                .abandoned_handshake = true;
+            let mut cmd = crate::cmd("INFO");
+            cmd.set_allow_partial_results(partial_results);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            let mut fanout = Box::pin(ClusterConnInner::try_cmd_request(
+                Arc::new(cmd),
+                InternalRoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, policy)),
+                with_deadline.then(|| deadline.into_std()),
+                core.clone(),
+            ));
+            assert!(futures::poll!(fanout.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_millis(101)).await;
+            assert!(futures::poll!(fanout.as_mut()).is_pending());
+
+            complete_refresh(&core, address, 6390);
+            assert!(futures::poll!(fanout.as_mut()).is_pending());
+            let dispatched = core.pending_requests_rx.lock().unwrap().try_recv().unwrap();
+            dispatched
+                .sender
+                .send(Ok(Response::Single(Value::Okay)))
+                .unwrap();
+            let result = fanout.now_or_never().unwrap().unwrap();
+            if partial_results && policy != Some(ResponsePolicy::AllSucceeded) {
+                assert!(
+                    matches!(result, Response::Single(Value::Map(entries)) if entries.len() == 1)
+                );
+            } else if policy == Some(ResponsePolicy::AllSucceeded) {
+                assert!(matches!(result, Response::Single(Value::Okay)));
+            } else {
+                assert!(
+                    matches!(result, Response::Single(Value::Map(entries)) if entries.len() == 1)
+                );
+            }
+        }
     }
 
     #[tokio::test]
