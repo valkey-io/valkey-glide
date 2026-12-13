@@ -33,10 +33,13 @@ form itself is specified in `glide-core/src/graph/value.rs`.
 - `expected`: the decoded value every binding must produce:
   - `columns`: the column names.
   - `rows`: plain JSON values. A number with a decimal point or an exponent is
-    a double, any other number an integer. A non-finite double is
+    a double, any other number an integer, so read the number's text: a parser
+    that turns every number into a float (JavaScript's `JSON.parse`) loses
+    both that and integers past 2^53. A non-finite double is
     `{"double": "inf"}` (or `"-inf"`, `"nan"`); no case has a map that looks
     like that. Maps compare without order (`tagged` pins the order).
-  - `statistics` (optional): only the fields listed are checked.
+  - `statistics` (optional): only the keys listed are checked, by their names
+    in the tagged form's statistics map.
 
 The statistics in `server_reply` and `tagged` change on every call, so the
 server test compares replies without them.
@@ -60,4 +63,6 @@ server test compares replies without them.
 - When the server test reports "the server's reply changed", capture the new
   reply: run the case's `query` with `--compact` under RESP2 (for example
   `redis-cli -p <port> GRAPH.QUERY g "<query>" --compact`), write it into
-  `server_reply` as typed JSON, then bless.
+  `server_reply` as typed JSON, then bless. A server on x86-64 prints the NaN
+  of `0.0/0.0` as `-nan`; the fixtures hold `"nan"`, and the server test
+  compares the two as equal.

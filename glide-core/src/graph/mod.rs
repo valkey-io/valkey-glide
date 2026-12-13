@@ -6,7 +6,7 @@
 //! [`Cmd::set_typed_graph_call`]. `RequestType::get_command` marks the graph
 //! request types; a caller that builds its own `Cmd` marks it the same way
 //! (see [`typed_command`]). `Client::send_command` sends a marked command
-//! through [`prepare`] and decodes the reply. Raw `GRAPH.*` custom commands
+//! through `prepare` and decodes the reply. Raw `GRAPH.*` custom commands
 //! are never marked, so they go out unchanged and keep their raw replies.
 //!
 //! `Client::send_command` returns [`GraphReply::into_value`], the versioned
@@ -15,8 +15,8 @@
 //!
 //! # Limits
 //!
-//! - Typed calls can't be batched or sent on a scoped connection yet; raw
-//!   `GRAPH.*` commands can.
+//! - Typed calls can't be batched, sent on a scoped connection or sent while
+//!   a raw `MULTI` is open yet; raw `GRAPH.*` commands can.
 //! - The reply parser caps a reply at 100 nested RESP levels. A compact list
 //!   or map takes two, so a value nested about 49 levels deep exceeds it.
 //! - The bindings path decodes the reply into [`GraphValue`]s and then builds
@@ -36,9 +36,9 @@ pub use decode::decode_query_reply;
 pub use value::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphStatistics, GraphValue};
 
 /// A command named `name`, marked as a typed graph call. `name` must be
-/// `GRAPH.QUERY` or `GRAPH.RO_QUERY`, and the caller adds exactly two
+/// `GRAPH.QUERY` or `GRAPH.RO_QUERY`, uppercase, and the caller adds exactly two
 /// arguments, the graph name and the query; anything else fails in
-/// [`prepare`] with a `ClientError`, before anything is sent.
+/// `prepare` with a `ClientError`, before anything is sent.
 pub fn typed_command(name: &str) -> Cmd {
     let mut cmd = cmd(name);
     cmd.set_typed_graph_call(true);
@@ -61,7 +61,9 @@ fn argument_error(detail: impl Into<String>) -> RedisError {
 /// node: a multi-node route would merge the nodes' replies into a form that
 /// isn't a query reply.
 pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> RedisResult<()> {
-    if !matches!(cmd.arg_idx(0), Some(b"GRAPH.QUERY" | b"GRAPH.RO_QUERY")) {
+    if !cmd.is_typed_graph_call()
+        || !matches!(cmd.arg_idx(0), Some(b"GRAPH.QUERY" | b"GRAPH.RO_QUERY"))
+    {
         return Err(argument_error("not a typed graph command"));
     }
     if matches!(routing, Some(RoutingInfo::MultiNode(_))) {
@@ -69,11 +71,14 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> RedisResu
             "a graph query goes to one node; route it to a single node",
         ));
     }
-    // FalkorDB cuts a graph name at its first NUL byte (FalkorDB/FalkorDB#4138),
-    // so the query would run on another graph, in a slot this name doesn't
-    // hash to. Raw `GRAPH.*` commands are sent as given.
-    if cmd.arg_idx(1).is_some_and(|name| name.contains(&0)) {
-        return Err(argument_error("a graph name can't contain a NUL byte"));
+    // FalkorDB cuts the graph name (FalkorDB/FalkorDB#4138) and the query at
+    // their first NUL byte: the query would run on another graph, in a slot
+    // this name doesn't hash to, or only its part before the NUL would run.
+    // Raw `GRAPH.*` commands are sent as given.
+    for (idx, what) in [(1, "graph name"), (2, "query")] {
+        if cmd.arg_idx(idx).is_some_and(|arg| arg.contains(&0)) {
+            return Err(argument_error(format!("a {what} can't contain a NUL byte")));
+        }
     }
     let args = cmd.args_iter().len() - 1;
     // Already prepared: a caller sending the same `Cmd` again.
@@ -89,29 +94,19 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> RedisResu
     Ok(())
 }
 
-/// Fails a batch that holds a typed graph call, before anything is sent: the
-/// batch paths skip the graph hook, so the command would go out without
-/// `--compact` and its reply would reach the binding undecoded. Raw `GRAPH.*`
-/// commands in batches are unaffected. Called for each command of a batch.
-pub(crate) fn refuse_typed_in_batch(cmd: &Cmd) -> RedisResult<()> {
+/// Fails a typed graph call bound for `place`, before anything is sent:
+/// batches, scoped connections and an open raw `MULTI` skip the graph hook or
+/// queue the command, so it would go out without `--compact`, or its reply
+/// would come back later, from `EXEC`, undecoded. Raw `GRAPH.*` commands go
+/// there as before.
+pub(crate) fn refuse_typed(cmd: &Cmd, place: &str) -> RedisResult<()> {
     if cmd.is_typed_graph_call() {
         return Err(RedisError::from((
             ErrorKind::ClientError,
-            "Typed graph commands can't be batched yet; send raw GRAPH.* commands in a batch instead",
-        )));
-    }
-    Ok(())
-}
-
-/// Fails a typed graph call sent on a scoped connection, which skips the
-/// graph hook as a batch does. The bindings' scope paths build their `Cmd`
-/// from a command name, which never carries the flag; this covers a Rust
-/// caller passing a marked `Cmd`.
-pub(crate) fn refuse_typed_on_connection(cmd: &Cmd) -> RedisResult<()> {
-    if cmd.is_typed_graph_call() {
-        return Err(RedisError::from((
-            ErrorKind::ClientError,
-            "Typed graph commands can't be sent on a scoped connection yet; send raw GRAPH.* commands there instead",
+            "Unsupported typed graph command",
+            format!(
+                "a typed graph command can't be sent {place} yet; send a raw GRAPH.* command there instead"
+            ),
         )));
     }
     Ok(())
@@ -216,38 +211,40 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_holding_a_typed_call_is_refused_and_raw_graph_commands_pass() {
-        let mut raw = cmd("GRAPH.QUERY");
-        raw.arg("g").arg("RETURN 1");
-        assert!(refuse_typed_in_batch(&raw).is_ok());
-
-        let mut query = typed_command("GRAPH.QUERY");
-        query.arg("g").arg("RETURN 1");
-        assert_eq!(
-            refuse_typed_in_batch(&query).unwrap_err().kind(),
-            ErrorKind::ClientError
-        );
+    fn prepare_rejects_a_command_that_is_not_a_typed_graph_query() {
+        // Another graph command, an unmarked query, a lowercase name.
+        for mut cmd in [
+            typed_command("GRAPH.DELETE"),
+            cmd("GRAPH.QUERY"),
+            typed_command("graph.query"),
+        ] {
+            cmd.arg("g").arg("RETURN 1");
+            assert_eq!(
+                prepare(&mut cmd, None).unwrap_err().kind(),
+                ErrorKind::ClientError
+            );
+        }
     }
 
     #[test]
-    fn prepare_rejects_a_command_that_is_not_a_graph_query() {
-        let mut cmd = typed_command("GRAPH.DELETE");
-        cmd.arg("g").arg("x");
-        assert_eq!(
-            prepare(&mut cmd, None).unwrap_err().kind(),
-            ErrorKind::ClientError
-        );
-    }
-
-    #[test]
-    fn prepare_rejects_a_graph_name_with_a_nul_byte() {
+    fn prepare_rejects_a_nul_byte_in_the_graph_name_or_the_query() {
+        let cases: [(&[u8], &[u8], &str); 2] = [
+            (b"victim\0x", b"RETURN 1", "graph name"),
+            (b"g", b"MATCH (n) RETURN n\0 CREATE (:N)", "query"),
+        ];
         for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY"] {
-            let mut cmd = typed_command(name);
-            cmd.arg(b"victim\0x".as_slice()).arg("RETURN 1");
-            let err = prepare(&mut cmd, None).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ClientError);
-            assert!(err.to_string().contains("NUL"), "{err}");
-            assert_eq!(args(&cmd).len(), 3, "nothing is appended");
+            for (graph, query, what) in cases {
+                let mut cmd = typed_command(name);
+                cmd.arg(graph).arg(query);
+                let err = prepare(&mut cmd, None).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ClientError);
+                assert!(
+                    err.to_string()
+                        .contains(&format!("a {what} can't contain a NUL")),
+                    "{err}"
+                );
+                assert_eq!(args(&cmd).len(), 3, "nothing is appended");
+            }
         }
     }
 
@@ -279,11 +276,15 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_call_is_refused_on_a_scoped_connection() {
+    fn a_typed_call_is_refused_where_the_hook_does_not_run() {
         let mut raw = cmd("GRAPH.QUERY");
         raw.arg("g").arg("RETURN 1");
-        assert!(refuse_typed_on_connection(&raw).is_ok());
-        let err = refuse_typed_on_connection(&typed_command("GRAPH.QUERY")).unwrap_err();
+        assert!(refuse_typed(&raw, "in a batch").is_ok());
+        let err = refuse_typed(&typed_command("GRAPH.QUERY"), "in a batch").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(
+            err.to_string().contains("can't be sent in a batch"),
+            "{err}"
+        );
     }
 }

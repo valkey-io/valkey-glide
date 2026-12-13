@@ -48,6 +48,14 @@
       "query": "RETURN 1.0/0.0 AS pos, -1.0/0.0 AS neg, 0.0/0.0 AS nan",
       "server_reply": {"array":[{"array":[{"array":[{"int":1},{"bulk":"pos"}]},{"array":[{"int":1},{"bulk":"neg"}]},{"array":[{"int":1},{"bulk":"nan"}]}]},{"array":[{"array":[{"array":[{"int":5},{"bulk":"inf"}]},{"array":[{"int":5},{"bulk":"-inf"}]},{"array":[{"int":5},{"bulk":"nan"}]}]}]},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.049833 milliseconds"},{"bulk":"Graph version: 1"}]}]},
       "tagged": {"array":[{"int":1},{"array":[{"bulk":"pos"},{"bulk":"neg"},{"bulk":"nan"}]},{"array":[{"array":[{"array":[{"int":5},{"double":"inf"}]},{"array":[{"int":5},{"double":"-inf"}]},{"array":[{"int":5},{"double":"nan"}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.049833}],[{"bulk":"lines"},{"array":[{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 0.049833 milliseconds"},{"bulk":"Graph version: 1"}]}]]}]}
+    },
+    {
+      "command": "GRAPH.QUERY",
+      "expected": {"columns":[],"rows":[],"statistics":{"cached_execution":false,"internal_execution_time":4.160292,"labels_added":2,"nodes_created":2,"nodes_deleted":0,"properties_set":1,"relationships_created":1}},
+      "name": "write_counters",
+      "query": "CREATE (:A {x: 1})-[:R]->(:B)",
+      "server_reply": {"array":[{"array":[{"bulk":"Labels added: 2"},{"bulk":"Nodes created: 2"},{"bulk":"Properties set: 1"},{"bulk":"Relationships created: 1"},{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 4.160292 milliseconds"},{"bulk":"Graph version: 1"}]}]},
+      "tagged": {"array":[{"int":1},{"array":[]},{"array":[]},{"map":[[{"bulk":"labels_added"},{"int":2}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":2}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":1}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":1}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":4.160292}],[{"bulk":"lines"},{"array":[{"bulk":"Labels added: 2"},{"bulk":"Nodes created: 2"},{"bulk":"Properties set: 1"},{"bulk":"Relationships created: 1"},{"bulk":"Cached execution: 0"},{"bulk":"Query internal execution time: 4.160292 milliseconds"},{"bulk":"Graph version: 1"}]}]]}]}
     }
   ],
   "decode_errors": [
@@ -78,6 +86,16 @@
       "error": "unknown graph value tag 99",
       "name": "unknown_tag_in_a_list",
       "tagged": {"array":[{"int":1},{"array":[{"bulk":"v"}]},{"array":[{"array":[{"array":[{"int":6},{"array":[{"array":[{"int":99},{"nil":null}]}]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.0}],[{"bulk":"lines"},{"array":[]}]]}]}
+    },
+    {
+      "error": "unknown graph value tag 8",
+      "name": "reserved_tag",
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"v"}]},{"array":[{"array":[{"array":[{"int":8},{"array":[{"int":0},{"array":[]},{"array":[]}]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.0}],[{"bulk":"lines"},{"array":[]}]]}]}
+    },
+    {
+      "error": "unknown graph value tag 99",
+      "name": "unknown_tag_in_a_map",
+      "tagged": {"array":[{"int":1},{"array":[{"bulk":"v"}]},{"array":[{"array":[{"array":[{"int":10},{"map":[[{"bulk":"k"},{"array":[{"int":99},{"nil":null}]}]]}]}]}]},{"map":[[{"bulk":"labels_added"},{"int":0}],[{"bulk":"labels_removed"},{"int":0}],[{"bulk":"nodes_created"},{"int":0}],[{"bulk":"nodes_deleted"},{"int":0}],[{"bulk":"properties_set"},{"int":0}],[{"bulk":"properties_removed"},{"int":0}],[{"bulk":"relationships_created"},{"int":0}],[{"bulk":"relationships_deleted"},{"int":0}],[{"bulk":"indices_created"},{"int":0}],[{"bulk":"indices_deleted"},{"int":0}],[{"bulk":"cached_execution"},{"bool":false}],[{"bulk":"internal_execution_time"},{"double":0.0}],[{"bulk":"lines"},{"array":[]}]]}]}
     }
   ]
 }

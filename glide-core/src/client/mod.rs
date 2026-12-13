@@ -1689,7 +1689,8 @@ impl Client {
     ///
     /// - `ClientError`, before anything is sent: `cmd` isn't marked, isn't a
     ///   `GRAPH.QUERY` or `GRAPH.RO_QUERY` with exactly a graph name and a query,
-    ///   has a graph name with a NUL byte, or `routing` names several nodes.
+    ///   has a NUL byte in its graph name or query, `routing` names several
+    ///   nodes, or a raw `MULTI` is open on the client.
     /// - A server error (a Cypher error, or `GRAPH.RO_QUERY` given a write),
     ///   unchanged, as for any command.
     /// - `TypeError` when the reply doesn't decode, for example a value type
@@ -1703,12 +1704,6 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
         self.admit(cmd).await?;
-        if !cmd.is_typed_graph_call() {
-            return Err(RedisError::from((
-                ErrorKind::ClientError,
-                "send_graph_command takes a typed graph command",
-            )));
-        }
         self.send_graph_command_ungated(cmd, routing).await
     }
 
@@ -1720,6 +1715,11 @@ impl Client {
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
+        // The server would only queue the query, and `EXEC` would return its
+        // reply undecoded.
+        if self.multi_active.load(Ordering::Acquire) {
+            crate::graph::refuse_typed(cmd, "while a raw MULTI is open")?;
+        }
         crate::graph::prepare(cmd, routing.as_ref())?;
         let cmd_name = CmdName::of(cmd);
         let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
@@ -2157,7 +2157,7 @@ impl Client {
         defer_reauth: bool,
     ) -> RedisResult<Value> {
         // This path skips the graph hook, so a typed graph call can't go here.
-        crate::graph::refuse_typed_on_connection(cmd)?;
+        crate::graph::refuse_typed(cmd, "on a scoped connection")?;
         // Re-authenticate when the credential rotated (generation advanced since
         // this connection last applied one). `defer_reauth` skips it where AUTH
         // can't run — an open transaction (queued, corrupting the EXEC reply) or
@@ -2600,7 +2600,7 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
-                crate::graph::refuse_typed_in_batch(cmd)?;
+                crate::graph::refuse_typed(cmd, "in a batch")?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -2715,7 +2715,7 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
-                crate::graph::refuse_typed_in_batch(cmd)?;
+                crate::graph::refuse_typed(cmd, "in a batch")?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;

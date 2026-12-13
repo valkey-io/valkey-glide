@@ -95,6 +95,23 @@ fn value_to_json(v: &Value) -> Json {
     }
 }
 
+/// `json` with every "-nan" string replaced by "nan". glibc prints the NaN that
+/// x86-64 computes for 0.0/0.0 as "-nan" (its sign bit is set), and ARM's as
+/// "nan"; the fixtures hold "nan". Both decode to NaN.
+fn without_nan_sign(json: Json) -> Json {
+    match json {
+        Json::String(s) if s == "-nan" => json!("nan"),
+        Json::Array(items) => items.into_iter().map(without_nan_sign).collect(),
+        Json::Object(fields) => Json::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k, without_nan_sign(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// A double as fixture JSON: a number, or "inf", "-inf" or "nan", which JSON
 /// numbers can't hold.
 fn double_json(d: f64) -> Json {
@@ -140,26 +157,27 @@ fn check_expected(name: &str, decoded: &GraphReply, expected: &Json) {
         .map(|row| Json::Array(row.iter().map(graph_to_json).collect()))
         .collect();
     assert_eq!(Json::Array(rows), expected["rows"], "{name}: rows");
+    // Each listed statistics key, through the tagged form's map.
     if let Some(stats) = expected.get("statistics") {
-        let s = &decoded.statistics;
-        assert_eq!(
-            json!(s.cached_execution()),
-            stats["cached_execution"],
-            "{name}"
-        );
-        assert_eq!(
-            json!(s.internal_execution_time()),
-            stats["internal_execution_time"],
-            "{name}"
-        );
-        assert_eq!(json!(s.nodes_created()), stats["nodes_created"], "{name}");
+        let tagged = value_to_json(&decoded.clone().into_value());
+        let map = tagged["array"][3]["map"]
+            .as_array()
+            .expect("statistics map");
+        for (key, want) in stats.as_object().expect("statistics object") {
+            let entry = map
+                .iter()
+                .find(|entry| entry[0] == json!({ "bulk": key }))
+                .unwrap_or_else(|| panic!("{name}: no statistics key {key}"));
+            let got = entry[1].as_object().and_then(|v| v.values().next());
+            assert_eq!(got, Some(want), "{name}: statistics {key}");
+        }
     }
 }
 
 /// The reply without its last element, the statistics, which change per call.
-fn without_statistics(tagged_or_raw: &Json, statistics_at: usize) -> Json {
+fn without_statistics(tagged_or_raw: &Json) -> Json {
     let mut parts = tagged_or_raw["array"].as_array().expect("array").clone();
-    parts.remove(statistics_at);
+    parts.pop();
     Json::Array(parts)
 }
 
@@ -306,30 +324,32 @@ mod graph_query {
             .collect()
     }
 
-    async fn connect(servers: Servers, protocol: i64) -> Client {
+    async fn connect(servers: Servers, protocol: ProtocolVersion) -> Client {
         connect_with(servers, protocol, None, false).await
     }
 
-    async fn connect_with(
-        servers: Servers,
-        protocol: i64,
-        read_from: Option<ReadFrom>,
-        read_only: bool,
-    ) -> Client {
-        let configuration = TestConfiguration {
+    fn configuration(servers: Servers, protocol: ProtocolVersion) -> TestConfiguration {
+        TestConfiguration {
             cluster_mode: if servers == Servers::Cluster {
                 ClusterMode::Enabled
             } else {
                 ClusterMode::Disabled
             },
-            protocol: if protocol == 2 {
-                ProtocolVersion::RESP2
-            } else {
-                ProtocolVersion::RESP3
-            },
+            protocol,
             request_timeout: Some(5_000),
-            read_from,
             ..Default::default()
+        }
+    }
+
+    async fn connect_with(
+        servers: Servers,
+        protocol: ProtocolVersion,
+        read_from: Option<ReadFrom>,
+        read_only: bool,
+    ) -> Client {
+        let configuration = TestConfiguration {
+            read_from,
+            ..configuration(servers, protocol)
         };
         let mut request = create_connection_request(&addresses(servers), &configuration);
         if read_only {
@@ -360,6 +380,46 @@ mod graph_query {
         client.send_command(&mut cmd, None).await
     }
 
+    /// Sends a typed call of `request` on `graph`.
+    async fn run(
+        client: &mut Client,
+        request: RequestType,
+        graph: &str,
+        query: &str,
+    ) -> RedisResult<Value> {
+        send(client, typed(request, graph, query)).await
+    }
+
+    /// The rows of a tagged reply.
+    fn rows(reply: Value) -> Value {
+        let Value::Array(mut parts) = reply else {
+            panic!("a tagged reply, got {reply:?}");
+        };
+        parts.swap_remove(2)
+    }
+
+    /// The rows of a tagged reply holding the one integer `n`.
+    fn one_integer(n: i64) -> Value {
+        Value::Array(vec![Value::Array(vec![Value::Array(vec![
+            Value::Int(3),
+            Value::Int(n),
+        ])])])
+    }
+
+    /// Creates `graph` with one `:A` node, and waits until a replica has it.
+    async fn seed(client: &mut Client, graph: &str) {
+        run(client, RequestType::GraphQuery, graph, "CREATE (:A)")
+            .await
+            .unwrap();
+        let replicas = send(client, raw(&["WAIT", "1", "1000"])).await.unwrap();
+        assert!(
+            matches!(replicas, Value::Int(n) if n >= 1),
+            "WAIT: {replicas:?}"
+        );
+    }
+
+    const COUNT_A: &str = "MATCH (a:A) RETURN count(a)";
+
     fn graph_name(test: &str) -> String {
         format!("r1a-{test}-{}", generate_random_string(8))
     }
@@ -377,7 +437,7 @@ mod graph_query {
     #[timeout(TEST_TIMEOUT)]
     fn test_fixtures_match_the_server(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-        #[values(2, 3)] protocol: i64,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
     ) {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
@@ -394,11 +454,10 @@ mod graph_query {
                 let raw_reply = send(&mut client, raw(&[command, &graph, query, "--compact"]))
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
-                let raw_json = value_to_json(&raw_reply);
-                let last = raw_json["array"].as_array().unwrap().len() - 1;
+                let raw_json = without_nan_sign(value_to_json(&raw_reply));
                 assert_eq!(
-                    without_statistics(&raw_json, last),
-                    without_statistics(&case["server_reply"], last),
+                    without_statistics(&raw_json),
+                    without_statistics(&case["server_reply"]),
                     "{name}: the server's reply changed; recapture the fixture"
                 );
 
@@ -411,8 +470,8 @@ mod graph_query {
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(
-                    without_statistics(&value_to_json(&tagged), 3),
-                    without_statistics(&case["tagged"], 3),
+                    without_statistics(&value_to_json(&tagged)),
+                    without_statistics(&case["tagged"]),
                     "{name}: tagged form"
                 );
             }
@@ -426,7 +485,7 @@ mod graph_query {
     #[timeout(TEST_TIMEOUT)]
     fn test_send_graph_command_returns_the_decoded_reply(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-        #[values(2, 3)] protocol: i64,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
     ) {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
@@ -468,7 +527,7 @@ mod graph_query {
     #[timeout(TEST_TIMEOUT)]
     fn test_a_raw_graph_query_keeps_its_raw_reply(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-        #[values(2, 3)] protocol: i64,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
     ) {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
@@ -509,55 +568,37 @@ mod graph_query {
     #[timeout(TEST_TIMEOUT)]
     fn test_server_errors_fail_only_their_call(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-        #[values(2, 3)] protocol: i64,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
     ) {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
             let graph = graph_name("errors");
-            let ok = |reply: Value| {
-                let Value::Array(parts) = reply else {
-                    panic!("a tagged reply");
-                };
-                parts[2].clone()
-            };
-            let one = Value::Array(vec![Value::Array(vec![Value::Array(vec![
-                Value::Int(3),
-                Value::Int(1),
-            ])])]);
-
             // RO_QUERY on a graph that doesn't exist: the server's error.
-            let err = send(
-                &mut client,
-                typed(RequestType::GraphRoQuery, &graph, "RETURN 1"),
-            )
-            .await
-            .unwrap_err();
+            let err = run(&mut client, RequestType::GraphRoQuery, &graph, "RETURN 1")
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains("empty key"), "{err}");
 
             // A run-time error is the whole reply.
-            let err = send(
-                &mut client,
-                typed(RequestType::GraphQuery, &graph, "RETURN 1/0"),
-            )
-            .await
-            .unwrap_err();
+            let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1/0")
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains("by zero"), "{err}");
 
             // RO_QUERY rejects a write.
-            let err = send(
-                &mut client,
-                typed(RequestType::GraphRoQuery, &graph, "CREATE ()"),
-            )
-            .await
-            .unwrap_err();
+            let err = run(&mut client, RequestType::GraphRoQuery, &graph, "CREATE ()")
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains("read-only"), "{err}");
 
             // A node can't be decoded before R2a: a decode error naming the
             // position and the tag, and saying the query ran. The write ran, and
             // the connection stays usable.
-            let err = send(
+            let err = run(
                 &mut client,
-                typed(RequestType::GraphQuery, &graph, "CREATE (n:N) RETURN n"),
+                RequestType::GraphQuery,
+                &graph,
+                "CREATE (n:N) RETURN n",
             )
             .await
             .unwrap_err();
@@ -566,13 +607,10 @@ mod graph_query {
             assert!(err.to_string().contains("node (tag 8)"), "{err}");
             assert!(err.to_string().contains("ran on the server"), "{err}");
 
-            let reply = send(
-                &mut client,
-                typed(RequestType::GraphRoQuery, &graph, "RETURN 1"),
-            )
-            .await
-            .unwrap();
-            assert_eq!(ok(reply), one);
+            let reply = run(&mut client, RequestType::GraphRoQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1));
             delete(&mut client, &graph).await;
         });
     }
@@ -583,7 +621,7 @@ mod graph_query {
     #[timeout(TEST_TIMEOUT)]
     fn test_a_batch_with_a_typed_call_is_refused_before_sending(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-        #[values(2, 3)] protocol: i64,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
         #[values(false, true)] atomic: bool,
     ) {
         block_on_all(async {
@@ -609,7 +647,10 @@ mod graph_query {
             }
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ClientError);
-            assert!(err.to_string().contains("can't be batched"), "{err}");
+            assert!(
+                err.to_string().contains("can't be sent in a batch"),
+                "{err}"
+            );
             // Nothing was sent.
             assert_eq!(
                 send(&mut client, raw(&["GET", &key])).await.unwrap(),
@@ -634,7 +675,7 @@ mod graph_query {
             // The raw compact reply, statistics aside: header [[1, "1"]] and
             // one row [[3, 1]].
             assert_eq!(
-                without_statistics(&value_to_json(&replies[0]), 2),
+                without_statistics(&value_to_json(&replies[0])),
                 json!([
                     { "array": [{ "array": [{ "int": 1 }, { "bulk": "1" }] }] },
                     { "array": [{ "array": [{ "array": [{ "int": 3 }, { "int": 1 }] }] }] }
@@ -644,12 +685,16 @@ mod graph_query {
         });
     }
 
-    /// Sends `args` straight to one node, over a connection of its own.
-    fn send_to(addr: &ConnectionAddr, args: &[&str]) -> Value {
+    fn node(addr: &ConnectionAddr) -> redis::Client {
         let ConnectionAddr::Tcp(host, port) = addr else {
             panic!("a TCP address");
         };
-        let node = redis::Client::open(format!("redis://{host}:{port}/")).unwrap();
+        redis::Client::open(format!("redis://{host}:{port}/")).unwrap()
+    }
+
+    /// Sends `args` straight to one node, over a connection of its own.
+    fn send_to(addr: &ConnectionAddr, args: &[&str]) -> Value {
+        let node = node(addr);
         let mut connection = node.get_connection(None).unwrap();
         raw(args).query(&mut connection).unwrap()
     }
@@ -710,34 +755,19 @@ mod graph_query {
     #[timeout(TEST_TIMEOUT)]
     fn test_typed_ro_query_follows_read_from(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-        #[values(2, 3)] protocol: i64,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
     ) {
         block_on_all(async {
             let mut writer = connect(servers, protocol).await;
             let graph = graph_name("read-from");
-            send(
-                &mut writer,
-                typed(RequestType::GraphQuery, &graph, "CREATE (:A)"),
-            )
-            .await
-            .unwrap();
-            send(&mut writer, raw(&["WAIT", "1", "1000"]))
-                .await
-                .unwrap();
+            seed(&mut writer, &graph).await;
             for (read_from, expected) in [(None, (5, 0)), (Some(ReadFrom::PreferReplica), (0, 5))] {
                 let mut reader = connect_with(servers, protocol, read_from, false).await;
                 reset_stats(servers);
                 for _ in 0..5 {
-                    send(
-                        &mut reader,
-                        typed(
-                            RequestType::GraphRoQuery,
-                            &graph,
-                            "MATCH (a:A) RETURN count(a)",
-                        ),
-                    )
-                    .await
-                    .unwrap();
+                    run(&mut reader, RequestType::GraphRoQuery, &graph, COUNT_A)
+                        .await
+                        .unwrap();
                 }
                 assert_eq!(
                     calls_by_role(servers, "graph.RO_QUERY"),
@@ -746,16 +776,9 @@ mod graph_query {
                 );
                 // A typed QUERY can write, so it stays on the primary.
                 for _ in 0..5 {
-                    send(
-                        &mut reader,
-                        typed(
-                            RequestType::GraphQuery,
-                            &graph,
-                            "MATCH (a:A) RETURN count(a)",
-                        ),
-                    )
-                    .await
-                    .unwrap();
+                    run(&mut reader, RequestType::GraphQuery, &graph, COUNT_A)
+                        .await
+                        .unwrap();
                 }
                 assert_eq!(
                     calls_by_role(servers, "graph.QUERY"),
@@ -773,39 +796,23 @@ mod graph_query {
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
-    fn test_typed_calls_on_a_read_only_client(#[values(2, 3)] protocol: i64) {
+    fn test_typed_calls_on_a_read_only_client(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
         block_on_all(async {
             let servers = Servers::Standalone;
             let mut writer = connect(servers, protocol).await;
             let graph = graph_name("read-only");
-            send(
-                &mut writer,
-                typed(RequestType::GraphQuery, &graph, "CREATE (:A)"),
-            )
-            .await
-            .unwrap();
-            send(&mut writer, raw(&["WAIT", "1", "1000"]))
-                .await
-                .unwrap();
+            seed(&mut writer, &graph).await;
 
             let mut reader = connect_with(servers, protocol, None, true).await;
-            send(
-                &mut reader,
-                typed(
-                    RequestType::GraphRoQuery,
-                    &graph,
-                    "MATCH (a:A) RETURN count(a)",
-                ),
-            )
-            .await
-            .unwrap();
+            run(&mut reader, RequestType::GraphRoQuery, &graph, COUNT_A)
+                .await
+                .unwrap();
             reset_stats(servers);
-            let err = send(
-                &mut reader,
-                typed(RequestType::GraphQuery, &graph, "CREATE (:A)"),
-            )
-            .await
-            .unwrap_err();
+            let err = run(&mut reader, RequestType::GraphQuery, &graph, "CREATE (:A)")
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ReadOnly, "{err}");
             assert_eq!(calls_by_role(servers, "graph.QUERY"), (0, 0));
             delete(&mut writer, &graph).await;
@@ -821,21 +828,15 @@ mod graph_query {
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
-    fn test_typed_calls_follow_an_explicit_route(#[values(2, 3)] protocol: i64) {
+    fn test_typed_calls_follow_an_explicit_route(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
         block_on_all(async {
             let servers = Servers::Cluster;
             let mut client =
                 connect_with(servers, protocol, Some(ReadFrom::PreferReplica), false).await;
             let graph = graph_name("route");
-            send(
-                &mut client,
-                typed(RequestType::GraphQuery, &graph, "CREATE (:A)"),
-            )
-            .await
-            .unwrap();
-            send(&mut client, raw(&["WAIT", "1", "1000"]))
-                .await
-                .unwrap();
+            seed(&mut client, &graph).await;
 
             let slot = redis::cluster_topology::get_slot(graph.as_bytes());
             let to_replica = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
@@ -843,25 +844,12 @@ mod graph_query {
             ));
             reset_stats(servers);
             for _ in 0..3 {
-                let mut cmd = typed(
-                    RequestType::GraphRoQuery,
-                    &graph,
-                    "MATCH (a:A) RETURN count(a)",
-                );
+                let mut cmd = typed(RequestType::GraphRoQuery, &graph, COUNT_A);
                 let reply = client
                     .send_command(&mut cmd, Some(to_replica.clone()))
                     .await
                     .unwrap();
-                let Value::Array(parts) = reply else {
-                    panic!("a tagged reply");
-                };
-                assert_eq!(
-                    parts[2],
-                    Value::Array(vec![Value::Array(vec![Value::Array(vec![
-                        Value::Int(3),
-                        Value::Int(1)
-                    ])])])
-                );
+                assert_eq!(rows(reply), one_integer(1));
             }
             assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (0, 3));
 
@@ -882,26 +870,24 @@ mod graph_query {
     }
 
     /// A typed call with the wrong arguments, or with a NUL byte in its graph
-    /// name, fails with a `ClientError` and never reaches a server. FalkorDB
-    /// cuts a graph name at its first NUL (FalkorDB/FalkorDB#4138), so
-    /// `victim\0x` would otherwise run on, and here replace, graph `victim`.
+    /// name or query, fails with a `ClientError` and never reaches a server.
+    /// FalkorDB cuts both at their first NUL, so `victim\0x` would otherwise
+    /// run on, and here replace, graph `victim` (FalkorDB/FalkorDB#4138), and
+    /// only the part of a query before its NUL would run.
     #[rstest]
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
     fn test_invalid_typed_calls_fail_before_sending(
         #[values(Servers::Standalone, Servers::Cluster)] servers: Servers,
-        #[values(2, 3)] protocol: i64,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
     ) {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
             let victim = graph_name("victim");
-            send(
-                &mut client,
-                typed(RequestType::GraphQuery, &victim, "CREATE (:A)"),
-            )
-            .await
-            .unwrap();
+            run(&mut client, RequestType::GraphQuery, &victim, "CREATE (:A)")
+                .await
+                .unwrap();
             reset_stats(servers);
 
             let with_args = |request: RequestType, args: &[&[u8]]| {
@@ -917,6 +903,10 @@ mod graph_query {
                     with_args(request, &[victim.as_bytes()]),
                     with_args(request, &[victim.as_bytes(), b"RETURN 1", b"TIMEOUT"]),
                     with_args(request, &[nul_name.as_bytes(), b"MATCH (n) DELETE n"]),
+                    with_args(
+                        request,
+                        &[victim.as_bytes(), b"RETURN 1\0 MATCH (n) DELETE n"],
+                    ),
                 ] {
                     let err = send(&mut client, cmd).await.unwrap_err();
                     assert_eq!(err.kind(), ErrorKind::ClientError, "{request:?}: {err}");
@@ -925,27 +915,10 @@ mod graph_query {
             assert_eq!(calls_by_role(servers, "graph.QUERY"), (0, 0));
             assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (0, 0));
 
-            let reply = send(
-                &mut client,
-                typed(
-                    RequestType::GraphRoQuery,
-                    &victim,
-                    "MATCH (a:A) RETURN count(a)",
-                ),
-            )
-            .await
-            .unwrap();
-            let Value::Array(parts) = reply else {
-                panic!("a tagged reply");
-            };
-            assert_eq!(
-                parts[2],
-                Value::Array(vec![Value::Array(vec![Value::Array(vec![
-                    Value::Int(3),
-                    Value::Int(1)
-                ])])]),
-                "graph {victim} is untouched"
-            );
+            let reply = run(&mut client, RequestType::GraphRoQuery, &victim, COUNT_A)
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1), "graph {victim} is untouched");
             delete(&mut client, &victim).await;
         });
     }
@@ -956,15 +929,13 @@ mod graph_query {
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
-    fn test_a_typed_call_is_refused_on_a_scoped_connection(#[values(2, 3)] protocol: i64) {
+    fn test_a_typed_call_is_refused_on_a_scoped_connection(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
         block_on_all(async {
             let servers = Servers::Standalone;
-            let client = connect(servers, protocol).await;
-            let ConnectionAddr::Tcp(host, port) = &addresses(servers)[0] else {
-                panic!("a TCP address");
-            };
-            let mut connection = redis::Client::open(format!("redis://{host}:{port}/"))
-                .unwrap()
+            let mut client = connect(servers, protocol).await;
+            let mut connection = node(&addresses(servers)[0])
                 .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                 .await
                 .unwrap();
@@ -995,7 +966,70 @@ mod graph_query {
                 .await
                 .unwrap();
             assert_eq!(calls_by_role(servers, "graph.QUERY"), (1, 0));
-            let mut client = client;
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A typed call is refused while a raw `MULTI` is open: the server would
+    /// only queue it, and `EXEC` would return its reply undecoded. Nothing is
+    /// queued.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_call_is_refused_inside_a_raw_multi(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(Servers::Standalone, protocol).await;
+            let graph = graph_name("multi");
+            assert_eq!(
+                send(&mut client, raw(&["MULTI"])).await.unwrap(),
+                Value::Okay
+            );
+            let err = run(&mut client, RequestType::GraphQuery, &graph, "CREATE (:A)")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            assert!(err.to_string().contains("raw MULTI"), "{err}");
+            assert_eq!(
+                send(&mut client, raw(&["EXEC"])).await.unwrap(),
+                Value::Array(vec![]),
+                "nothing was queued"
+            );
+            // Once the transaction is closed, typed calls work again.
+            let reply = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A typed call has the client's request timeout, like any command.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_call_times_out_like_any_command(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let servers = Servers::Standalone;
+            let configuration = TestConfiguration {
+                request_timeout: Some(300),
+                ..configuration(servers, protocol)
+            };
+            let request = create_connection_request(&addresses(servers), &configuration);
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            let graph = graph_name("timeout");
+            let primary = &addresses(servers)[0];
+            send_to(primary, &["CLIENT", "PAUSE", "2000", "ALL"]);
+            let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap_err();
+            send_to(primary, &["CLIENT", "UNPAUSE"]);
+            assert!(err.is_timeout(), "{err}");
             delete(&mut client, &graph).await;
         });
     }

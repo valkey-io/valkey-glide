@@ -6,7 +6,8 @@
 //!
 //! For a typed graph call, `Client::send_command` returns this `Value`, which
 //! every binding decodes the same way (the shared fixtures in
-//! `glide-core/tests/graph_fixtures/` pin it):
+//! `glide-core/tests/graph_fixtures/` pin it). It is the same for RESP2 and
+//! RESP3 clients: booleans, doubles and maps are always those `Value` types.
 //!
 //! ```text
 //! [version, columns, rows, statistics]
@@ -14,19 +15,22 @@
 //!
 //! - `version`: an integer, [`GRAPH_REPLY_FORMAT_VERSION`]. A binding fails a
 //!   reply whose version it doesn't know.
-//! - `columns`: an array of bulk strings, the column names in `RETURN` order.
+//! - `columns`: an array of bulk strings (valid UTF-8), the column names in
+//!   `RETURN` order. Empty, as are `rows`, for a query without `RETURN`.
 //! - `rows`: an array of rows; a row is an array of cells, one per column.
 //! - `statistics`: a map, keyed by bulk strings:
 //!   - `labels_added`, `labels_removed`, `nodes_created`, `nodes_deleted`,
 //!     `properties_set`, `properties_removed`, `relationships_created`,
-//!     `relationships_deleted`, `indices_created`, `indices_deleted`: integers,
-//!     0 when the server didn't report the counter;
-//!   - `cached_execution`: a boolean;
-//!   - `internal_execution_time`: a double, in milliseconds;
+//!     `relationships_deleted`, `indices_created`, `indices_deleted`:
+//!     non-negative integers (saturating at `i64::MAX`), 0 when the server
+//!     didn't report the counter;
+//!   - `cached_execution`: a boolean, false when not reported;
+//!   - `internal_execution_time`: a double, in milliseconds, 0.0 when not
+//!     reported;
 //!   - `lines`: an array of bulk strings, every statistics line as the server
 //!     sent it (invalid UTF-8 replaced with U+FFFD).
 //!
-//!   A binding ignores statistics keys it doesn't know.
+//!   Every key is always present. A binding ignores keys it doesn't know.
 //!
 //! A cell is an array `[tag, payload]`:
 //!
@@ -34,20 +38,27 @@
 //! |---|---|---|
 //! | 1 | null | nil |
 //! | 2 | string | bulk string, valid UTF-8 |
-//! | 3 | integer | integer (64-bit) |
+//! | 3 | integer | integer (signed 64-bit) |
 //! | 4 | boolean | boolean |
-//! | 5 | double | double; may be infinite or NaN |
+//! | 5 | double | double; may be infinite or NaN (of either sign) |
 //! | 6 | list | array of cells |
-//! | 10 | map | map of bulk-string keys (unique) to cells, in the server's key order |
+//! | 10 | map | map of bulk-string keys (valid UTF-8, unique) to cells, in the server's key order |
 //!
 //! Tags 7–9 and 11–16 are reserved for the types later versions add (edge,
 //! node, path, point, vector, temporal values); a binding fails a reply with a
 //! tag it doesn't know.
 //!
+//! A failed call never returns this form: a server error, a `ClientError`, or
+//! a `TypeError` for a reply that doesn't decode (the query has run by then)
+//! is the command's error.
+//!
 //! The tags are GLIDE's contract with the bindings; their numbers happen to
 //! equal FalkorDB's compact-reply tags. [`GRAPH_REPLY_FORMAT_VERSION`] changes
 //! only when an existing tag's payload, a statistics key's type or the outer
-//! layout changes meaning. Adding a tag or a statistics key needs no change.
+//! layout changes meaning. Adding a tag or a statistics key needs no change:
+//! a binding already fails a tag it doesn't know and ignores an unknown key,
+//! and a binding ships with the core that sends the new tag. The fixtures'
+//! `tagged_errors` give the errors a binding raises.
 
 use bytes::Bytes;
 use redis::Value;
@@ -114,74 +125,10 @@ pub struct GraphReply {
     pub statistics: GraphStatistics,
 }
 
-/// The counters FalkorDB reports as `Name: value` statistics lines. A
-/// counter's discriminant is its index in [`GraphStatistics`]'s array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Counter {
-    LabelsAdded,
-    LabelsRemoved,
-    NodesCreated,
-    NodesDeleted,
-    PropertiesSet,
-    PropertiesRemoved,
-    RelationshipsCreated,
-    RelationshipsDeleted,
-    IndicesCreated,
-    IndicesDeleted,
-}
-
-impl Counter {
-    /// Every counter, in discriminant order.
-    const ALL: [Counter; 10] = [
-        Counter::LabelsAdded,
-        Counter::LabelsRemoved,
-        Counter::NodesCreated,
-        Counter::NodesDeleted,
-        Counter::PropertiesSet,
-        Counter::PropertiesRemoved,
-        Counter::RelationshipsCreated,
-        Counter::RelationshipsDeleted,
-        Counter::IndicesCreated,
-        Counter::IndicesDeleted,
-    ];
-
-    /// The name in the server's statistics line.
-    fn line_name(self) -> &'static str {
-        match self {
-            Counter::LabelsAdded => "Labels added",
-            Counter::LabelsRemoved => "Labels removed",
-            Counter::NodesCreated => "Nodes created",
-            Counter::NodesDeleted => "Nodes deleted",
-            Counter::PropertiesSet => "Properties set",
-            Counter::PropertiesRemoved => "Properties removed",
-            Counter::RelationshipsCreated => "Relationships created",
-            Counter::RelationshipsDeleted => "Relationships deleted",
-            Counter::IndicesCreated => "Indices created",
-            Counter::IndicesDeleted => "Indices deleted",
-        }
-    }
-
-    /// The key in the tagged form's statistics map.
-    fn key(self) -> &'static str {
-        match self {
-            Counter::LabelsAdded => "labels_added",
-            Counter::LabelsRemoved => "labels_removed",
-            Counter::NodesCreated => "nodes_created",
-            Counter::NodesDeleted => "nodes_deleted",
-            Counter::PropertiesSet => "properties_set",
-            Counter::PropertiesRemoved => "properties_removed",
-            Counter::RelationshipsCreated => "relationships_created",
-            Counter::RelationshipsDeleted => "relationships_deleted",
-            Counter::IndicesCreated => "indices_created",
-            Counter::IndicesDeleted => "indices_deleted",
-        }
-    }
-}
-
 /// Query statistics: every line the server sent, plus the known counters.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GraphStatistics {
-    counters: [u64; Counter::ALL.len()],
+    counters: [u64; COUNTERS.len()],
     cached_execution: bool,
     internal_execution_time: f64,
     lines: Vec<String>,
@@ -197,9 +144,9 @@ impl GraphStatistics {
             let Some((name, value)) = line.split_once(": ") else {
                 continue;
             };
-            if let Some(&counter) = Counter::ALL.iter().find(|c| c.line_name() == name) {
+            if let Some(i) = COUNTERS.iter().position(|&(line, _)| line == name) {
                 if let Ok(v) = value.parse() {
-                    stats.counters[counter as usize] = v;
+                    stats.counters[i] = v;
                 }
             } else if name == "Cached execution" {
                 stats.cached_execution = value == "1";
@@ -214,49 +161,6 @@ impl GraphStatistics {
         stats
     }
 
-    fn count(&self, counter: Counter) -> u64 {
-        self.counters[counter as usize]
-    }
-    /// `Labels added`, or 0 when the server didn't send the line.
-    pub fn labels_added(&self) -> u64 {
-        self.count(Counter::LabelsAdded)
-    }
-    /// `Labels removed`, or 0.
-    pub fn labels_removed(&self) -> u64 {
-        self.count(Counter::LabelsRemoved)
-    }
-    /// `Nodes created`, or 0.
-    pub fn nodes_created(&self) -> u64 {
-        self.count(Counter::NodesCreated)
-    }
-    /// `Nodes deleted`, or 0.
-    pub fn nodes_deleted(&self) -> u64 {
-        self.count(Counter::NodesDeleted)
-    }
-    /// `Properties set`, or 0.
-    pub fn properties_set(&self) -> u64 {
-        self.count(Counter::PropertiesSet)
-    }
-    /// `Properties removed`, or 0.
-    pub fn properties_removed(&self) -> u64 {
-        self.count(Counter::PropertiesRemoved)
-    }
-    /// `Relationships created`, or 0.
-    pub fn relationships_created(&self) -> u64 {
-        self.count(Counter::RelationshipsCreated)
-    }
-    /// `Relationships deleted`, or 0.
-    pub fn relationships_deleted(&self) -> u64 {
-        self.count(Counter::RelationshipsDeleted)
-    }
-    /// `Indices created`, or 0.
-    pub fn indices_created(&self) -> u64 {
-        self.count(Counter::IndicesCreated)
-    }
-    /// `Indices deleted`, or 0.
-    pub fn indices_deleted(&self) -> u64 {
-        self.count(Counter::IndicesDeleted)
-    }
     /// Whether the server reused a cached execution plan.
     pub fn cached_execution(&self) -> bool {
         self.cached_execution
@@ -272,9 +176,8 @@ impl GraphStatistics {
     }
 
     fn into_value(self) -> Value {
-        let mut map = Vec::with_capacity(Counter::ALL.len() + 3);
-        for (counter, count) in Counter::ALL.iter().zip(self.counters) {
-            let key = counter.key();
+        let mut map = Vec::with_capacity(COUNTERS.len() + 3);
+        for (&(_, key), count) in COUNTERS.iter().zip(self.counters) {
             // Saturates: the server sends far smaller counts.
             map.push((
                 bulk(key),
@@ -291,19 +194,54 @@ impl GraphStatistics {
         ));
         map.push((
             bulk("lines"),
-            Value::Array(
-                self.lines
-                    .into_iter()
-                    .map(|l| Value::BulkString(l.into_bytes().into()))
-                    .collect(),
-            ),
+            Value::Array(self.lines.into_iter().map(owned_bulk).collect()),
         ));
         Value::Map(map)
     }
 }
 
+/// Declares the counters FalkorDB reports as `Name: value` statistics lines:
+/// each one's getter on [`GraphStatistics`], whose name is also its key in the
+/// tagged form, and its name in the server's line.
+macro_rules! counters {
+    ($($variant:ident $getter:ident $line:literal,)*) => {
+        /// A counter's index in [`GraphStatistics`]'s array and in [`COUNTERS`].
+        #[derive(Clone, Copy)]
+        enum Counter { $($variant),* }
+
+        /// Each counter's statistics-line name and tagged-form key.
+        const COUNTERS: &[(&str, &str)] = &[$(($line, stringify!($getter))),*];
+
+        impl GraphStatistics {
+            $(
+                #[doc = concat!("`", $line, "`, or 0 when the server didn't send the line.")]
+                pub fn $getter(&self) -> u64 {
+                    self.counters[Counter::$variant as usize]
+                }
+            )*
+        }
+    };
+}
+
+counters! {
+    LabelsAdded labels_added "Labels added",
+    LabelsRemoved labels_removed "Labels removed",
+    NodesCreated nodes_created "Nodes created",
+    NodesDeleted nodes_deleted "Nodes deleted",
+    PropertiesSet properties_set "Properties set",
+    PropertiesRemoved properties_removed "Properties removed",
+    RelationshipsCreated relationships_created "Relationships created",
+    RelationshipsDeleted relationships_deleted "Relationships deleted",
+    IndicesCreated indices_created "Indices created",
+    IndicesDeleted indices_deleted "Indices deleted",
+}
+
 fn bulk(s: &'static str) -> Value {
     Value::BulkString(Bytes::from_static(s.as_bytes()))
+}
+
+fn owned_bulk(s: String) -> Value {
+    Value::BulkString(s.into_bytes().into())
 }
 
 impl GraphValue {
@@ -324,7 +262,7 @@ impl GraphValue {
                 Value::Map(
                     entries
                         .into_iter()
-                        .map(|(k, v)| (Value::BulkString(k.into_bytes().into()), v.into_value()))
+                        .map(|(k, v)| (owned_bulk(k), v.into_value()))
                         .collect(),
                 ),
             ),
@@ -340,12 +278,7 @@ impl GraphReply {
     pub fn into_value(self) -> Value {
         Value::Array(vec![
             Value::Int(GRAPH_REPLY_FORMAT_VERSION),
-            Value::Array(
-                self.columns
-                    .into_iter()
-                    .map(|c| Value::BulkString(c.into_bytes().into()))
-                    .collect(),
-            ),
+            Value::Array(self.columns.into_iter().map(owned_bulk).collect()),
             Value::Array(
                 self.rows
                     .into_iter()
@@ -451,44 +384,24 @@ mod tests {
     }
 
     #[test]
-    fn counters_are_listed_in_discriminant_order() {
-        for (i, counter) in Counter::ALL.iter().enumerate() {
-            assert_eq!(*counter as usize, i, "{counter:?}");
-        }
-    }
-
-    #[test]
     fn every_counter_reads_its_own_line_and_key() {
-        let lines: Vec<String> = Counter::ALL
+        let lines: Vec<String> = COUNTERS
             .iter()
             .enumerate()
-            .map(|(i, c)| format!("{}: {}", c.line_name(), 100 + i))
+            .map(|(i, (line, _))| format!("{line}: {}", 100 + i))
             .chain(["No separator here".to_string()])
             .collect();
         let stats = GraphStatistics::from_lines(lines);
-        let getters: [(Counter, u64); 10] = [
-            (Counter::LabelsAdded, stats.labels_added()),
-            (Counter::LabelsRemoved, stats.labels_removed()),
-            (Counter::NodesCreated, stats.nodes_created()),
-            (Counter::NodesDeleted, stats.nodes_deleted()),
-            (Counter::PropertiesSet, stats.properties_set()),
-            (Counter::PropertiesRemoved, stats.properties_removed()),
-            (Counter::RelationshipsCreated, stats.relationships_created()),
-            (Counter::RelationshipsDeleted, stats.relationships_deleted()),
-            (Counter::IndicesCreated, stats.indices_created()),
-            (Counter::IndicesDeleted, stats.indices_deleted()),
-        ];
-        for (counter, got) in getters {
-            assert_eq!(got, 100 + counter as u64, "{counter:?}");
-        }
-        assert_eq!(stats.lines().len(), Counter::ALL.len() + 1);
+        assert_eq!(stats.labels_added(), 100);
+        assert_eq!(stats.indices_deleted(), 109);
+        assert_eq!(stats.lines().len(), COUNTERS.len() + 1);
         let Value::Map(map) = stats.into_value() else {
             panic!("statistics are a map");
         };
-        for counter in Counter::ALL {
+        for (i, &(_, key)) in COUNTERS.iter().enumerate() {
             assert!(
-                map.contains(&(bulk(counter.key()), Value::Int(100 + counter as i64))),
-                "{counter:?}"
+                map.contains(&(bulk(key), Value::Int(100 + i as i64))),
+                "{key}"
             );
         }
     }
