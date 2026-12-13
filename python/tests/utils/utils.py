@@ -2582,6 +2582,11 @@ def get_standalone_address() -> NodeAddress:
     """Get the standalone server address from conftest (CI) or fallback to localhost.
 
     Use in tests that run both with conftest (CI) and without (--noconftest local).
+    When conftest ran without a standalone server (``--cluster-endpoints`` alone),
+    the test is skipped instead of reaching ``localhost:6379``.
+
+    Call from inside a test body or fixture; at module scope ``pytest.skip``
+    raises rather than skips.
     """
     import pytest
 
@@ -2590,6 +2595,8 @@ def get_standalone_address() -> NodeAddress:
         addr = cluster.nodes_addr[0]
         return NodeAddress(addr.host, addr.port, unix_socket_path=addr.unix_socket_path)
     except (AttributeError, IndexError):
+        if hasattr(pytest, "valkey_cluster"):
+            pytest.skip("No standalone endpoints available")
         return NodeAddress("localhost", 6379)
 
 

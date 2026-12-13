@@ -190,26 +190,43 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsRepliesWhenAPrimaryI
 	var timeoutErr *glide.TimeoutError
 	assert.ErrorAs(t, err, &timeoutErr)
 
-	result, err := client.InfoWithPartialResults(ctx, options.ClusterInfoOptions{})
+	replies, err := client.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
-	require.True(t, result.IsMultiValue())
-	replies := result.MultiValue()
 	assert.Len(t, replies, len(primaries))
-	assert.IsType(t, &glide.TimeoutError{}, replies[primaries[0]])
+	assert.ErrorAs(t, replies[primaries[0]].Err, &timeoutErr)
+	assert.Empty(t, replies[primaries[0]].Reply)
 	for _, address := range primaries[1:] {
-		assert.Contains(t, replies[address], "# Server")
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
 	}
 }
 
-func (suite *GlideTestSuite) TestInfoWithPartialResultsReturnsTheReplyOfASingleNode() {
-	t := suite.T()
-	result, err := suite.defaultClusterClient().InfoWithPartialResults(
+func (suite *GlideTestSuite) TestInfoWithPartialResultsRejectsAnOutOfRangeRoute() {
+	_, err := suite.defaultClusterClient().InfoWithPartialResults(
 		context.Background(),
-		options.ClusterInfoOptions{RouteOption: &options.RouteOption{Route: config.RandomRoute}},
+		options.InfoOptions{},
+		config.SimpleMultiNodeRoute(config.RandomRoute),
+	)
+	assert.ErrorContains(suite.T(), err, "multi-node route")
+}
+
+func (suite *GlideTestSuite) TestInfoWithPartialResultsQueriesAllNodes() {
+	t := suite.T()
+	ctx := context.Background()
+	client := suite.defaultClusterClient()
+	nodes, err := client.InfoWithOptions(
+		ctx,
+		options.ClusterInfoOptions{RouteOption: &options.RouteOption{Route: config.AllNodes}},
 	)
 	require.NoError(t, err)
-	assert.True(t, result.IsSingleValue())
-	assert.Contains(t, result.SingleValue(), "# Server")
+
+	replies, err := client.InfoWithPartialResults(ctx, options.InfoOptions{}, config.AllNodes)
+	require.NoError(t, err)
+	assert.Len(t, replies, len(nodes.MultiValue()))
+	for address := range nodes.MultiValue() {
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
+	}
 }
 
 func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeniedPrimary() {
@@ -245,16 +262,17 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsKeepsTheErrorReplyOfADeni
 	_, plainErr := denied.Info(ctx)
 	require.Error(t, plainErr)
 
-	result, err := denied.InfoWithPartialResults(ctx, options.ClusterInfoOptions{})
+	replies, err := denied.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
-	replies := result.MultiValue()
 	assert.Len(t, replies, len(primaries))
-	nodeErr, ok := replies[primaries[0]].(error)
-	require.True(t, ok, "%v", replies[primaries[0]])
+	nodeErr := replies[primaries[0]].Err
+	require.Error(t, nodeErr)
 	assert.IsType(t, plainErr, nodeErr)
 	assert.Equal(t, plainErr.Error(), nodeErr.Error())
+	assert.Empty(t, replies[primaries[0]].Reply)
 	for _, address := range primaries[1:] {
-		assert.Contains(t, replies[address], "# Server")
+		assert.NoError(t, replies[address].Err)
+		assert.Contains(t, replies[address].Reply, "# Server")
 	}
 }
 
@@ -290,9 +308,11 @@ func (suite *GlideTestSuite) TestInfoWithPartialResultsReturnsADisconnectErrorFo
 	_, err = admin.CustomCommandWithRoute(ctx, []string{"CLIENT", "KILL", "USER", username}, route)
 	require.NoError(t, err)
 
-	result, err := cutOff.InfoWithPartialResults(ctx, options.ClusterInfoOptions{})
+	replies, err := cutOff.InfoWithPartialResults(ctx, options.InfoOptions{}, nil)
 	require.NoError(t, err)
-	assert.IsType(t, &glide.DisconnectError{}, result.MultiValue()[primaries[0]])
+	var disconnectErr *glide.DisconnectError
+	assert.ErrorAs(t, replies[primaries[0]].Err, &disconnectErr)
+	assert.Empty(t, replies[primaries[0]].Reply)
 }
 
 func (suite *GlideTestSuite) TestClusterRegisterCustomClientInfoTag() {
@@ -2448,7 +2468,7 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	} else {
 		_, err = client.FunctionKill(context.Background())
 	}
-	assert.Error(suite.T(), err)
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
 
 	// Load the lib
@@ -2465,16 +2485,22 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	require.NoError(suite.T(), err)
 	defer testClient.Close()
 
-	// Channel to signal when function is killed
-	killed := make(chan bool)
+	// Valkey holds the FUNCTION KILL reply until busy-reply-threshold (5 s by default),
+	// so the kill client needs a request timeout above it too.
+	killClient, err := suite.clusterClient(testConfig)
+	require.NoError(suite.T(), err)
+	defer killClient.Close()
 
-	// Start a goroutine to kill the function
+	// Start a goroutine to kill the function; read its last kill result only after killDone closes.
 	checkInterval := 100 * time.Millisecond
 	if withRoute {
 		checkInterval = 500 * time.Millisecond
 	}
+	var killResult string
+	var killErr error
+	killDone := make(chan struct{})
 	go func() {
-		defer close(killed)
+		defer close(killDone)
 		timeout := time.After(4 * time.Second)
 		killTicker := time.NewTicker(checkInterval)
 		defer killTicker.Stop()
@@ -2482,15 +2508,14 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 		for {
 			select {
 			case <-timeout:
-				killed <- false
 				return
 			case <-killTicker.C:
 				if withRoute {
-					result, err = client.FunctionKillWithRoute(context.Background(), route)
+					killResult, killErr = killClient.FunctionKillWithRoute(context.Background(), route)
 				} else {
-					result, err = client.FunctionKill(context.Background())
+					killResult, killErr = killClient.FunctionKill(context.Background())
 				}
-				if err == nil {
+				if killErr == nil {
 					// successful kill
 					return
 				}
@@ -2504,8 +2529,11 @@ func (suite *GlideTestSuite) testFunctionKillNoWrite(withRoute bool) {
 	} else {
 		_, err = testClient.FCall(context.Background(), funcName)
 	}
-	assert.Error(suite.T(), err)
+	<-killDone
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "script killed"))
+	assert.NoError(suite.T(), killErr)
+	assert.Equal(suite.T(), "OK", killResult)
 
 	// Wait for function kill to return not busy
 	notBusyTimeout := time.After(2 * time.Second)
@@ -3222,43 +3250,53 @@ func (suite *GlideTestSuite) TestClusterScanInvalidCursorError() {
 }
 
 func (suite *GlideTestSuite) TestClusterScanWithAllowNonCoveredSlots() {
-	client := suite.defaultClusterClient()
-	t := suite.T()
+	// Deleting slots changes the topology, so the test uses a cluster of its own.
+	output, err := startDedicatedValkeyServer(suite, true)
+	suite.Require().NoError(err)
+	defer stopDedicatedValkeyServer(suite, extractClusterFolder(suite, output))
+	client, err := glide.NewClusterClient(plaintextClusterClientConfigFor(extractAddresses(suite, output)...))
+	suite.Require().NoError(err)
+	defer client.Close()
+	ctx := context.Background()
 
-	// Ensure clean start
-	_, err := client.FlushAllWithOptions(
-		context.Background(),
-		options.FlushClusterOptions{RouteOption: &options.RouteOption{Route: config.AllPrimaries}},
-	)
-	assert.NoError(t, err)
-
-	// Create keys
-	keysToSet := make(map[string]string)
+	keys := make(map[string]string)
+	expected := []string{}
 	for i := 0; i < 50; i++ {
-		key := "key-" + string(rune(i))
-		keysToSet[key] = "value"
+		key := fmt.Sprintf("key-%d", i)
+		keys[key] = "value"
+		expected = append(expected, key)
 	}
-	_, err = client.MSet(context.Background(), keysToSet)
-	assert.NoError(t, err)
+	_, err = client.MSet(ctx, keys)
+	suite.Require().NoError(err)
+	// DELSLOTSRANGE needs Redis 7.0, so delete slots 1 to 100 with DELSLOTS.
+	delSlots := []string{"CLUSTER", "DELSLOTS"}
+	for slot := 1; slot <= 100; slot++ {
+		delSlots = append(delSlots, fmt.Sprint(slot))
+	}
+	_, err = client.CustomCommandWithRoute(ctx, delSlots, config.AllNodes)
+	suite.Require().NoError(err)
 
-	// Scan with AllowNonCoveredSlots=true
-	cursor := models.NewClusterScanCursor()
-	opts := options.NewClusterScanOptions().
-		SetCount(10).
-		SetAllowNonCoveredSlots(true)
-
-	allKeys := []string{}
-	for !cursor.IsFinished() {
-		result, err := client.ScanWithOptions(context.Background(), cursor, *opts)
-		if !assert.NoError(t, err) {
-			break
+	scanAll := func(allowNonCoveredSlots bool) ([]string, error) {
+		cursor := models.NewClusterScanCursor()
+		opts := options.NewClusterScanOptions().SetCount(10).SetAllowNonCoveredSlots(allowNonCoveredSlots)
+		scanned := []string{}
+		for !cursor.IsFinished() {
+			result, err := client.ScanWithOptions(ctx, cursor, *opts)
+			if err != nil {
+				return scanned, err
+			}
+			scanned = append(scanned, result.Keys...)
+			cursor = result.Cursor
 		}
-		allKeys = append(allKeys, result.Keys...)
-		cursor = result.Cursor
+		return scanned, nil
 	}
 
-	// Should have scanned all keys
-	assert.GreaterOrEqual(t, len(allKeys), 50, "Should have scanned at least 50 keys")
+	_, err = scanAll(false)
+	suite.ErrorContains(err, "Could not find an address covering a slot")
+
+	scanned, err := scanAll(true)
+	suite.Require().NoError(err)
+	suite.ElementsMatch(expected, scanned)
 }
 
 func (suite *GlideTestSuite) TestClusterScanEarlyTerminationMemoryLeak() {

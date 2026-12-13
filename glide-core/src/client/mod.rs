@@ -824,9 +824,13 @@ fn get_timeout_from_cmd_arg(
     }
 }
 
-/// Returns true for commands with user-specified blocking timeouts that
-/// should be excluded from latency tracking (they distort p99).
-/// Also used by the pool abandon monitor to skip clients executing blocking commands.
+/// Returns true for commands that can legitimately run long on the server: commands
+/// with a blocking timeout, such as `BLPOP` or `XREAD BLOCK`, the FalkorDB graph
+/// commands the server flags `blocking`, and RDMA transfers (which must not be cut
+/// short). They are excluded from latency tracking (they distort p99), and the pool
+/// abandon monitor skips clients executing them. If one fails with an I/O error,
+/// timeout or dropped connection, its pooled client is discarded rather than
+/// reused, and its scoped connection is treated as poisoned.
 pub fn is_blocking_command(cmd: &Cmd) -> bool {
     let command = cmd.command().unwrap_or_default();
     is_blocking_cmd_named(cmd, &command)
@@ -873,6 +877,14 @@ fn is_blocking_upper_name(upper_name: &[u8]) -> bool {
         // A transfer cut short ends without the server's reply, which revokes its
         // region and loses the caller's buffer.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => true,
+        // FalkorDB flags these `blocking`: it runs them on its own worker threads,
+        // and a query, or a `GRAPH.MEMORY USAGE` walk of a large graph, can
+        // legitimately run far longer than an ordinary command.
+        // Being here keeps them out of latency tracking and stops the pool
+        // abandon monitor and the scope watchdog from cutting them short. The
+        // request timeout from `get_request_timeout` still applies.
+        b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE"
+        | b"GRAPH.MEMORY" | b"GRAPH.RECORD" => true,
         _ => false,
     }
 }
@@ -2511,6 +2523,13 @@ impl Client {
     ) -> redis::RedisFuture<'a, Value> {
         Box::pin(async move {
             self.reject_if_pool_discarded()?;
+            // An atomic batch runs on one node, so its commands can't have their own routes
+            if pipeline.has_command_routes() {
+                return Err(RedisError::from((
+                    ErrorKind::ClientError,
+                    "per-command routes are not supported in atomic batches",
+                )));
+            }
             crate::rdma::refuse_direct_in_batch(pipeline)?;
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
@@ -2617,6 +2636,14 @@ impl Client {
     ) -> redis::RedisFuture<'a, Value> {
         Box::pin(async move {
             self.reject_if_pool_discarded()?;
+            // A batch-level route sends every command to one node, which per-command routes
+            // would contradict
+            if routing.is_some() && pipeline.has_command_routes() {
+                return Err(RedisError::from((
+                    ErrorKind::ClientError,
+                    "a batch can't have both a batch-level route and per-command routes",
+                )));
+            }
             crate::rdma::refuse_direct_in_batch(pipeline)?;
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
@@ -2630,7 +2657,7 @@ impl Client {
             // earlier (as a command or in a batch) and not yet closed must queue this
             // batch, so it also pins this batch to the primary.
             let multi_open = self.multi_active.load(Ordering::Acquire);
-            for cmd in pipeline.cmd_iter() {
+            for (index, cmd) in pipeline.cmd_iter().enumerate() {
                 self.track_transaction_state(name_bytes(&CmdName::of(cmd)));
                 self.track_unresettable(cmd);
                 // A batch may split across nodes, so its WATCH target is unknown,
@@ -2640,12 +2667,11 @@ impl Client {
                     && self.is_pool_managed.load(Ordering::Acquire)
                     && Self::is_watch(cmd)
                 {
-                    let maybe_replica = matches!(
-                        routing,
-                        Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
-                    ) || Self::classify_watch(cmd, routing.as_ref())
-                        == WatchTarget::MaybeReplica;
-                    if maybe_replica {
+                    if Self::batch_watch_maybe_replica(
+                        cmd,
+                        pipeline.command_route(index),
+                        routing.as_ref(),
+                    ) {
                         self.unresettable.store(true, Ordering::Release);
                     } else {
                         self.watch_routes
@@ -4369,6 +4395,22 @@ impl Client {
     fn is_watch(cmd: &Cmd) -> bool {
         cmd.arg_idx(0)
             .is_some_and(|name| name.eq_ignore_ascii_case(b"WATCH"))
+    }
+
+    /// Whether a WATCH in a non-atomic batch may reach a replica. A WATCH with its own
+    /// route goes to that route's node; otherwise the batch-level route applies. Unlike a
+    /// single command, a `Random` route is not narrowed to a primary.
+    fn batch_watch_maybe_replica(
+        cmd: &Cmd,
+        command_route: Option<&SingleNodeRoutingInfo>,
+        routing: Option<&RoutingInfo>,
+    ) -> bool {
+        let command_routing = command_route.cloned().map(RoutingInfo::SingleNode);
+        let watch_routing = command_routing.as_ref().or(routing);
+        matches!(
+            watch_routing,
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
+        ) || Self::classify_watch(cmd, watch_routing) == WatchTarget::MaybeReplica
     }
 
     /// Where a WATCH will land, from the routing the cluster client would use for it.
@@ -6501,6 +6543,46 @@ mod tests {
         }
     }
 
+    /// A WATCH's own route in a batch decides its target over the batch-level route (#7697).
+    #[test]
+    fn batch_watch_uses_the_command_route() {
+        use redis::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
+        let watch = redis::cmd("WATCH").arg("k").clone();
+        let random = SingleNodeRoutingInfo::Random;
+        let by_address = SingleNodeRoutingInfo::ByAddress {
+            host: "127.0.0.1".to_string(),
+            port: 6379,
+        };
+        let primary = SingleNodeRoutingInfo::SpecificNode(Route::new(1, SlotAddr::Master));
+        let batch_random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+
+        // No routes: the WATCH's key decides, and a key goes to its primary
+        assert!(!Client::batch_watch_maybe_replica(&watch, None, None));
+        // A Random or ByAddress command route may reach a replica
+        assert!(Client::batch_watch_maybe_replica(
+            &watch,
+            Some(&random),
+            None
+        ));
+        assert!(Client::batch_watch_maybe_replica(
+            &watch,
+            Some(&by_address),
+            None
+        ));
+        // A primary slot route is a primary, even when the batch-level route is Random
+        assert!(!Client::batch_watch_maybe_replica(
+            &watch,
+            Some(&primary),
+            Some(&batch_random)
+        ));
+        // Without a command route, the batch-level route applies
+        assert!(Client::batch_watch_maybe_replica(
+            &watch,
+            None,
+            Some(&batch_random)
+        ));
+    }
+
     /// Repeated WATCHes on a slot keep one entry; a slot seen under a new owner, or
     /// an unknown target, falls back to every primary.
     #[test]
@@ -6811,10 +6893,9 @@ mod tests {
         tokio::runtime::Runtime,
         Client,
     ) {
-        use crate::pool::scope_pool_tests::{TestServer, wait_for_server_ready};
-        let server = TestServer::start();
+        use crate::pool::scope_pool_tests::TestServer;
         let rt = borrow_test_runtime();
-        rt.block_on(wait_for_server_ready(server.port));
+        let server = rt.block_on(TestServer::start());
         let request = ConnectionRequest {
             read_only: true,
             addresses: vec![NodeAddress {
@@ -7319,6 +7400,75 @@ mod tests {
             cmd.arg(name);
             assert!(!is_blocking_command(&cmd), "{name}");
             assert!(!is_blocking_command_name(name.as_bytes(), &[]), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_server_flagged_graph_commands_count_as_blocking() {
+        // FalkorDB 6.2 flags exactly these six graph commands `blocking`
+        // (checked with COMMAND INFO on 6.2.0 and 6.2.1;
+        // `test_graph_blocking_list_matches_server_flags` checks it on a server).
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "GRAPH.EXPLAIN",
+            "GRAPH.PROFILE",
+            "GRAPH.MEMORY",
+            "GRAPH.RECORD",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g").arg("RETURN 1");
+            assert!(is_blocking_command(&cmd), "{name}");
+            assert!(
+                is_blocking_command_name(name.as_bytes(), &[]),
+                "{name} by name"
+            );
+            assert!(
+                is_blocking_command_name(name.to_ascii_lowercase().as_bytes(), &[]),
+                "{name} lowercased"
+            );
+        }
+
+        // The other graph commands aren't flagged `blocking` by the server.
+        for name in [
+            "GRAPH.COPY",
+            "GRAPH.DELETE",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.LIST",
+            "GRAPH.CONFIG",
+            "GRAPH.UDF",
+            "GRAPH.INFO",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g");
+            assert!(!is_blocking_command(&cmd), "{name}");
+            assert!(!is_blocking_command_name(name.as_bytes(), &[]), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_graph_query_timeout_is_unchanged_by_blocking() {
+        // Being on the blocking list must not drop the request timeout: every
+        // blocking graph command still gets the client's configured timeout.
+        let default_timeout = Duration::from_millis(250);
+        for args in [
+            &["GRAPH.QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.RO_QUERY", "g", "RETURN 1"],
+            &["GRAPH.EXPLAIN", "g", "RETURN 1"],
+            &["GRAPH.PROFILE", "g", "RETURN 1"],
+            &["GRAPH.MEMORY", "USAGE", "g"],
+            &["GRAPH.RECORD", "g", "RETURN 1"],
+        ] {
+            let mut cmd = Cmd::new();
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            assert_eq!(
+                get_request_timeout(&cmd, default_timeout).unwrap(),
+                Some(default_timeout),
+                "{}",
+                args[0]
+            );
         }
     }
 

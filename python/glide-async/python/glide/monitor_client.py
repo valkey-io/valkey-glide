@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import threading
+import weakref
 from typing import Any, Callable, List, Optional
 
 import anyio
@@ -12,6 +14,7 @@ from glide_shared.commands.core_options import MonitorMsg
 from glide_shared.config import GlideClientConfiguration
 from glide_shared.connection_request import _create_async_connection_request
 from glide_shared.exceptions import ConfigurationError, get_connection_error_class
+from glide_shared.ffi_helpers import _close_dropped_monitor
 
 
 class _MonitorNativeCreate:
@@ -126,6 +129,7 @@ class MonitorClient:
         self._lib = GlideFFI.lib
         self._core_client = self._ffi.NULL
         self._callback_ref = None
+        self._finalizer: Optional[weakref.finalize] = None
         self._is_closed = False
         self._stop_lock = threading.Lock()
         self._user_callback: Optional[Callable[[MonitorMsg], None]] = None
@@ -193,7 +197,9 @@ class MonitorClient:
                       messages are queued for get_monitor_message().
 
         Returns:
-            A MonitorClient instance.
+            A MonitorClient instance. Keep a reference to it, or use it in an
+            async with block, for as long as you want messages: a client that
+            is garbage-collected without stop() is closed.
         """
         if not isinstance(config, GlideClientConfiguration):
             raise TypeError(
@@ -216,6 +222,10 @@ class MonitorClient:
 
         conn_req = _create_async_connection_request(config)
         conn_req_bytes = conn_req.SerializeToString()
+        # The callback must not keep the client alive, or a client dropped
+        # without close() would be freed with its callback by the cycle
+        # collector while the core still calls it.
+        instance_ref = weakref.ref(instance)
 
         @instance._ffi.callback("MonitorCallback")
         def _monitor_callback(
@@ -229,15 +239,18 @@ class MonitorClient:
             args_json_ptr,
             args_json_len,
         ):
+            monitor = instance_ref()
+            if monitor is None:
+                return
             try:
                 client_addr = bytes(
-                    instance._ffi.buffer(client_addr_ptr, client_addr_len)
+                    monitor._ffi.buffer(client_addr_ptr, client_addr_len)
                 ).decode("utf-8", errors="replace")
-                command = bytes(instance._ffi.buffer(command_ptr, command_len)).decode(
+                command = bytes(monitor._ffi.buffer(command_ptr, command_len)).decode(
                     "utf-8", errors="replace"
                 )
                 args_json_str = bytes(
-                    instance._ffi.buffer(args_json_ptr, args_json_len)
+                    monitor._ffi.buffer(args_json_ptr, args_json_len)
                 ).decode("utf-8", errors="replace")
                 try:
                     args: List[str] = (
@@ -252,10 +265,10 @@ class MonitorClient:
                     command=command,
                     args=args,
                 )
-                if instance._user_callback is not None:
-                    instance._user_callback(msg)
+                if monitor._user_callback is not None:
+                    monitor._user_callback(msg)
                 else:
-                    instance._enqueue_message(msg)
+                    monitor._enqueue_message(msg)
             except Exception:
                 pass  # Suppress to avoid crashing the FFI layer
 
@@ -277,6 +290,15 @@ class MonitorClient:
             instance._callback_ref = None
             state._abandon()
             raise
+        instance._finalizer = weakref.finalize(
+            instance,
+            _close_dropped_monitor,
+            instance._lib,
+            instance._core_client,
+            _monitor_callback,
+            os.getpid(),
+        )
+        instance._finalizer.atexit = False  # type: ignore[misc]
         return instance
 
     async def get_monitor_message(self) -> MonitorMsg:
@@ -309,6 +331,8 @@ class MonitorClient:
             self._is_closed = True
             core_client, self._core_client = self._core_client, self._ffi.NULL
         if core_client != self._ffi.NULL:
+            if self._finalizer is not None:
+                self._finalizer.detach()
             self._lib.close_monitor_client(core_client)
         if not self._is_asyncio and self._trio_send is not None:
             await self._trio_send.aclose()

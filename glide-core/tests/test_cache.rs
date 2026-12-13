@@ -1798,46 +1798,53 @@ pub(crate) mod test_cache {
         #[values(false, true)] use_cluster: bool,
     ) {
         block_on_all(async move {
-            let mut test_basics = setup_test_basics(
-                use_cluster,
-                TestConfiguration {
-                    shared_server: false,
-                    protocol: ProtocolVersion::RESP3,
-                    client_side_cache: Some(ClientSideCache {
-                        cache_id: "nil_invalidation_test".to_string().into(),
-                        max_cache_kb: 1024,
-                        entry_ttl_ms: 0,
-                        eviction_policy: None,
-                        enable_metrics: true,
-                        server_assisted: true,
-                        ..Default::default()
-                    }),
+            let cached_configuration = TestConfiguration {
+                shared_server: false,
+                protocol: ProtocolVersion::RESP3,
+                client_side_cache: Some(ClientSideCache {
+                    cache_id: format!("nil_invalidation_test_{use_cluster}").into(),
+                    max_cache_kb: 1024,
+                    entry_ttl_ms: 0,
+                    eviction_policy: None,
+                    enable_metrics: true,
+                    server_assisted: true,
                     ..Default::default()
-                },
-            )
-            .await;
+                }),
+                ..Default::default()
+            };
+
+            // Seed the key before the tracked client exists. Glide does not enable NOLOOP,
+            // and in BCAST mode any write to a tracked key (from any client) sends an
+            // invalidation to every tracking client. Writing first means no invalidation
+            // for the key can reach the tracked client. The cluster has no replicas, so
+            // no replica replays the write as a late invalidation. The tracked client is
+            // created directly because in standalone mode `setup_test_basics` also builds
+            // and drops an extra client on the same cache, and a dropped tracking
+            // connection flushes the cache.
+            let backing = if use_cluster {
+                BackingServer::Cluster(Some(RedisCluster::new(false, &None, Some(3), Some(0))))
+            } else {
+                BackingServer::Standalone(Some(RedisServer::new(standalone_server_type(false))))
+            };
+            let mut writer = create_client(&backing, TestConfiguration::default()).await;
 
             let key = generate_random_string(10);
-
             let mut set_cmd = redis::Cmd::new();
             set_cmd.arg("SET").arg(&key).arg("value");
-            test_basics
-                .client
-                .send_command(&mut set_cmd, None)
-                .await
-                .unwrap();
+            writer.send_command(&mut set_cmd, None).await.unwrap();
+
+            let mut cached_client = create_client(&backing, cached_configuration).await;
 
             // Populate cache
             let mut get_cmd = redis::Cmd::new();
             get_cmd.arg("GET").arg(&key);
-            test_basics
-                .client
+            cached_client
                 .send_command(&mut get_cmd, None)
                 .await
                 .unwrap();
 
             // Verify cache has the entry
-            let entry_count_before = test_basics.client.cache_entry_count().unwrap();
+            let entry_count_before = cached_client.cache_entry_count().unwrap();
             assert_eq!(
                 entry_count_before,
                 Value::Int(1),
@@ -1847,17 +1854,19 @@ pub(crate) mod test_cache {
             // FLUSHDB triggers a nil invalidation push in BCAST mode, flushing the entire cache
             let mut flushdb = redis::Cmd::new();
             flushdb.arg("FLUSHDB");
-            let _ = test_basics.client.send_command(&mut flushdb, None).await;
-
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cached_client
+                .send_command(&mut flushdb, None)
+                .await
+                .unwrap();
 
             // Cache should be empty after nil invalidation (triggered by FLUSHDB)
-            let entry_count_after = test_basics.client.cache_entry_count().unwrap();
-            assert_eq!(
-                entry_count_after,
-                Value::Int(0),
-                "cache should be empty after nil invalidation"
-            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while cached_client.cache_entry_count().unwrap() != Value::Int(0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cache should be empty after nil invalidation");
         });
     }
 
