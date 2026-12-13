@@ -1812,20 +1812,6 @@ mod tests {
         request
     }
 
-    /// `depth` nested `agg` aggregates around `:0`, each holding one element.
-    fn nested_reply(agg: u8, depth: usize) -> Vec<u8> {
-        let mut reply = Vec::new();
-        for _ in 0..depth {
-            reply.push(agg);
-            reply.extend_from_slice(b"1\r\n");
-        }
-        reply.extend_from_slice(b":0\r\n");
-        if agg == b'%' {
-            reply.extend_from_slice(&b":0\r\n".repeat(depth));
-        }
-        reply
-    }
-
     /// A reply nested past the parser's depth limit fails only its own
     /// request: the request after it gets its own reply, and the connection
     /// stays open. A reply exactly at the limit decodes.
@@ -1839,9 +1825,9 @@ mod tests {
             let next = send_get(&connection, &mut server, "next", false).await;
             let at_limit = send_get(&connection, &mut server, "at_limit", false).await;
 
-            let mut replies = nested_reply(agg, limit + 1);
+            let mut replies = crate::parser::complete_nested(agg, limit + 1);
             replies.extend_from_slice(b"+OK\r\n");
-            replies.extend_from_slice(&nested_reply(agg, limit));
+            replies.extend_from_slice(&crate::parser::complete_nested(agg, limit));
             server.write_all(&replies).await.unwrap();
 
             let err = deep.await.unwrap().unwrap_err();
@@ -1871,7 +1857,8 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (connection, mut server, driver) = connection_over_bytes().await;
         let fenced = send_get(&connection, &mut server, "deep", true).await;
-        let mut replies = nested_reply(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        let mut replies =
+            crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
         replies.extend_from_slice(b"+PONG\r\n");
         server.write_all(&replies).await.unwrap();
         let err = fenced.await.unwrap().unwrap_err();

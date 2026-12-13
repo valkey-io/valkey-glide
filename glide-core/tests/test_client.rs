@@ -275,7 +275,8 @@ pub(crate) mod shared_client_tests {
                 );
                 let err = deep.expect_err("a reply 101 levels deep must fail");
                 assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
-                assert!(get.is_ok(), "{get:?}");
+                // The counter, as it stood before or after this round's INCR.
+                assert!(matches!(get, Ok(Value::BulkString(_))), "{get:?}");
                 assert_eq!(counter(&mut client, &key).await, round, "sent once");
             }
 
@@ -294,8 +295,9 @@ pub(crate) mod shared_client_tests {
     /// In a batch, a too-deep reply fails the whole batch, though the batch's
     /// other commands ran, even with `raise_on_error` off; in a cluster, every
     /// command of the batch sent to that node gets the error. A batch with
-    /// `retry_connection_error` isn't sent again. A transaction's `EXEC` reply adds one level, so a script
-    /// reply 100 deep fails inside one, after the transaction committed.
+    /// `retry_connection_error` isn't sent again. A transaction's `EXEC` reply
+    /// adds one level, so a script reply 100 deep fails inside one, after the
+    /// transaction committed.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]

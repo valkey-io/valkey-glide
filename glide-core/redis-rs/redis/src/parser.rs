@@ -34,7 +34,8 @@ pub(crate) const MAX_RECURSE_DEPTH: usize = 100;
 
 /// The deepest nesting the codec scans past [`MAX_RECURSE_DEPTH`] to find
 /// where a too-deep reply ends. Deeper still, the connection fails: this bounds
-/// the scan's stack (8 bytes a level, 512 KiB here) against a hostile server.
+/// the scan's stack (8 bytes a level, at most about 1 MiB once the vector has
+/// doubled) against a hostile server.
 const MAX_SKIPPED_DEPTH: usize = 64 * 1024;
 
 fn err_parser(line: &str) -> ServerError {
@@ -439,13 +440,10 @@ mod zero_copy {
     impl ScanState {
         pub(super) fn reset(&mut self) {
             self.pos = 0;
+            self.stack.clear();
             // Only a too-deep frame grows the stack past this; give its
             // memory back rather than keep it for the connection's life.
-            if self.stack.capacity() > MAX_RECURSE_DEPTH + 1 {
-                self.stack = Vec::with_capacity(MAX_RECURSE_DEPTH + 1);
-            } else {
-                self.stack.clear();
-            }
+            self.stack.shrink_to(MAX_RECURSE_DEPTH + 1);
             self.stack.push(1);
             self.too_deep = false;
         }
@@ -569,8 +567,8 @@ mod zero_copy {
             return Err(parse_error("unexpected end of frame".to_string()));
         }
         let b = buf[*pos];
-        // Defensive: the codec drops a frame the scan marked too deep before
-        // parsing it, so this only guards other callers.
+        // Unreachable from the codec, which drops a frame the scan marked too
+        // deep before parsing it; kept as a backstop against deep recursion.
         if matches!(b, b'*' | b'%' | b'|' | b'~' | b'>') && depth > MAX_RECURSE_DEPTH {
             return Err(parse_error("Maximum recursion depth exceeded".to_string()));
         }
@@ -1081,6 +1079,24 @@ impl Parser {
 pub fn parse_redis_value(bytes: &[u8]) -> RedisResult<Value> {
     let mut parser = Parser::new();
     parser.parse_value(bytes)
+}
+
+/// A complete frame of `depth` nested `agg` aggregates around `:0`. Each level
+/// holds one element: an array, set or push its one item, a map one entry, an
+/// attribute one entry and its data. Its first `4 * depth` bytes are the
+/// aggregates' headers.
+#[cfg(all(test, feature = "aio"))]
+pub(crate) fn complete_nested(agg: u8, depth: usize) -> Vec<u8> {
+    let mut out = b"\x001\r\n".repeat(depth);
+    out.iter_mut().step_by(4).for_each(|b| *b = agg);
+    out.extend_from_slice(b":0\r\n");
+    let rest_of_each_level: &[u8] = match agg {
+        b'%' => b":0\r\n",
+        b'|' => b":0\r\n:0\r\n",
+        _ => b"",
+    };
+    out.extend_from_slice(&rest_of_each_level.repeat(depth));
+    out
 }
 
 #[cfg(test)]
@@ -1871,9 +1887,8 @@ mod tests {
     /// declaring a count of 1, followed by a single terminal integer. The
     /// recursion guard triggers on reading each aggregate's type byte based on
     /// the current depth alone (before the aggregate's contents are parsed), so
-    /// this header stream is sufficient to exercise the sync parser's guard
-    /// (`parse_redis_value`) for every aggregate type regardless of its element
-    /// framing. The codec needs a complete frame: see `complete_nested`.
+    /// this header stream is sufficient to exercise the guard for every
+    /// aggregate type regardless of its element framing.
     fn nested_aggregate_headers(agg: u8, depth: usize) -> Vec<u8> {
         let mut out = Vec::new();
         for _ in 0..depth {
@@ -1924,28 +1939,6 @@ mod tests {
         }
     }
 
-    /// A complete frame of `depth` nested `agg` aggregates around `:0`. Each
-    /// level holds one element: an array or set its one item, a map one
-    /// entry, an attribute one entry and its data.
-    #[cfg(feature = "aio")]
-    fn complete_nested(agg: u8, depth: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        for _ in 0..depth {
-            out.push(agg);
-            out.extend_from_slice(b"1\r\n");
-        }
-        out.extend_from_slice(b":0\r\n");
-        let rest_of_each_level: &[u8] = match agg {
-            b'%' => b":0\r\n",
-            b'|' => b":0\r\n:0\r\n",
-            _ => b"",
-        };
-        for _ in 0..depth {
-            out.extend_from_slice(rest_of_each_level);
-        }
-        out
-    }
-
     /// A reply nested deeper than `MAX_RECURSE_DEPTH` fails only itself: the
     /// codec consumes its whole frame and returns the error as that frame's
     /// item, so the connection stays in sync and the next reply decodes.
@@ -1953,9 +1946,18 @@ mod tests {
     #[test]
     fn test_codec_too_deep_reply_fails_only_its_own_frame() {
         use tokio_util::codec::Decoder;
-        for agg in *b"*%~" {
+        // `>` marks a push nested in a reply, not a frame that is a push.
+        for agg in *b"*%~>" {
+            let frame = match agg {
+                b'>' => [
+                    b"*1\r\n".as_slice(),
+                    &complete_nested(agg, MAX_RECURSE_DEPTH),
+                ]
+                .concat(),
+                _ => complete_nested(agg, MAX_RECURSE_DEPTH + 1),
+            };
             let mut codec = ValueCodec::default();
-            let mut bytes = bytes::BytesMut::from(&complete_nested(agg, MAX_RECURSE_DEPTH + 1)[..]);
+            let mut bytes = bytes::BytesMut::from(&frame[..]);
             bytes.extend_from_slice(b"+OK\r\n");
             let err = match codec.decode(&mut bytes) {
                 Ok(Some(Err(err))) => err,
@@ -2023,19 +2025,34 @@ mod tests {
     #[test]
     fn test_codec_too_deep_push_or_attribute_fails_the_connection() {
         use tokio_util::codec::Decoder;
-        for agg in *b">|" {
-            for input in [
-                complete_nested(agg, MAX_RECURSE_DEPTH + 1),
-                // Only the headers: the rest of the frame hasn't arrived.
-                nested_aggregate_headers(agg, MAX_RECURSE_DEPTH + 1)[..(MAX_RECURSE_DEPTH + 1) * 4]
-                    .to_vec(),
-            ] {
+        let depth = MAX_RECURSE_DEPTH + 1;
+        let entry = b":0\r\n:0\r\n";
+        // Each frame with the length of its headers, up to the too-deep one. The
+        // frame's first byte decides, not the aggregate that is too deep: in
+        // the last frame an array is, inside an attribute.
+        for (name, frame, headers) in [
+            ("push", complete_nested(b'>', depth), depth * 4),
+            ("attribute", complete_nested(b'|', depth), depth * 4),
+            (
+                "array in an attribute",
+                [
+                    b"|1\r\n".as_slice(),
+                    entry,
+                    &complete_nested(b'*', depth - 1),
+                ]
+                .concat(),
+                depth * 4 + entry.len(),
+            ),
+        ] {
+            // Also with only the headers: the scan fails before the rest of
+            // the frame arrives.
+            for len in [frame.len(), headers] {
                 let mut codec = ValueCodec::default();
-                let mut bytes = bytes::BytesMut::from(&input[..]);
+                let mut bytes = bytes::BytesMut::from(&frame[..len]);
                 let err = codec
                     .decode(&mut bytes)
                     .expect_err("expected a connection error");
-                assert_eq!(err.kind(), ErrorKind::ParseError, "{:?}", agg as char);
+                assert_eq!(err.kind(), ErrorKind::ParseError, "{name}, {len} bytes");
                 assert!(
                     format!("{err:?}").contains("Maximum recursion depth exceeded"),
                     "{err:?}"
@@ -2058,15 +2075,17 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ParseError);
     }
 
-    /// The scan's stack grows with a too-deep frame; the codec gives that
-    /// memory back once the frame is dropped.
+    /// A frame exactly `MAX_SKIPPED_DEPTH` deep still fails only itself. The
+    /// scan's stack grows with it, and the codec gives that memory back once
+    /// the frame is dropped.
     #[cfg(feature = "aio")]
     #[test]
     fn test_codec_releases_the_stack_of_a_too_deep_frame() {
         use tokio_util::codec::Decoder;
         let mut codec = ValueCodec::default();
-        let mut bytes = bytes::BytesMut::from(&complete_nested(b'*', 10_000)[..]);
+        let mut bytes = bytes::BytesMut::from(&complete_nested(b'*', MAX_SKIPPED_DEPTH)[..]);
         assert!(matches!(codec.decode(&mut bytes), Ok(Some(Err(_)))));
+        assert!(bytes.is_empty());
         assert!(
             codec.scan_stack_capacity() <= MAX_RECURSE_DEPTH + 1,
             "stack capacity {}",
