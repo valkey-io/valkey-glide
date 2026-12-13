@@ -63,8 +63,8 @@ mod test_monitor {
             &node_addr,
             monitor_conn_info(),
             TlsMode::NoTls,
-            std::time::Duration::from_secs(30),
             on_line,
+            std::time::Duration::from_secs(30),
         )
         .await
         .expect("MonitorClient::new failed");
@@ -136,8 +136,8 @@ mod test_monitor {
             &node_addr,
             monitor_conn_info(),
             TlsMode::NoTls,
-            std::time::Duration::from_secs(30),
             on_line,
+            std::time::Duration::from_secs(30),
         )
         .await
         .expect("MonitorClient::new failed");
@@ -179,8 +179,8 @@ mod test_monitor {
             &node_addr,
             monitor_conn_info(),
             TlsMode::NoTls,
-            std::time::Duration::from_secs(30),
             on_line,
+            std::time::Duration::from_secs(30),
         )
         .await
         .expect("MonitorClient::new failed");

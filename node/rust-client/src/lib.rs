@@ -3370,8 +3370,8 @@ pub fn create_monitor_client<'a>(
             &address,
             redis_conn_info,
             tls_mode,
-            connection_timeout,
             on_line,
+            connection_timeout,
         )
         .await
         {

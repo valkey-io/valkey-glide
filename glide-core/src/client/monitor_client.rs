@@ -143,8 +143,8 @@ impl MonitorClient {
         address: &NodeAddress,
         redis_connection_info: RedisConnectionInfo,
         tls_mode: TlsMode,
-        connection_timeout: Duration,
         on_line: MonitorLineCallback,
+        connection_timeout: Option<Duration> = None,
     ) -> RedisResult<Self> {
         Self::validate(address, &redis_connection_info, tls_mode)?;
 
@@ -287,7 +287,6 @@ mod tests {
             &address,
             redis_connection_info,
             TlsMode::NoTls,
-            Duration::from_secs(2),
             Arc::new(|_| {}),
         )
         .await
@@ -316,7 +315,6 @@ mod tests {
             &address,
             redis_connection_info,
             TlsMode::NoTls,
-            Duration::from_secs(2),
             Arc::new(|_| {}),
         )
         .await
