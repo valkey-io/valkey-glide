@@ -556,8 +556,13 @@ where
         RefreshConnectionType::AllConnections => (true, true),
     };
     let check = |conn, timeout, conn_type| async move {
-        match check_connection(&mut conn.await, timeout).await {
-            Ok(_) => false,
+        let mut conn: C = conn.await;
+        if conn.is_closed() {
+            return true;
+        }
+        match check_connection(&mut conn, timeout).await {
+            // A PONG already in flight can arrive while the socket is being killed.
+            Ok(()) => conn.is_closed(),
             Err(err) => {
                 warn!(
                     "The {} connection for node {} is unhealthy. Error: {:?}",

@@ -241,6 +241,10 @@ pub(crate) struct RefreshTaskState {
     pub status: RefreshTaskStatus,
     // Whether the task holds the existing connection and may keep it if it passes a health check.
     pub may_keep_existing_conn: bool,
+    #[cfg(feature = "rdma")]
+    pub abandoned_handshake: bool,
+    #[cfg(feature = "rdma")]
+    pub recheck_connections: bool,
 }
 
 impl RefreshTaskState {
@@ -257,6 +261,10 @@ impl RefreshTaskState {
             handle,
             status: RefreshTaskStatus::with_notifier(notifier),
             may_keep_existing_conn,
+            #[cfg(feature = "rdma")]
+            abandoned_handshake: false,
+            #[cfg(feature = "rdma")]
+            recheck_connections: false,
         }
     }
 
@@ -310,6 +318,8 @@ impl RefreshConnectionStates {
 
 pub(crate) struct ConnectionsContainer<Connection> {
     connection_map: DashMap<String, ClusterNode<Connection>>,
+    #[cfg(feature = "rdma")]
+    pub(super) connection_added: std::sync::OnceLock<Arc<Notify>>,
     pub(crate) slot_map: SlotMap,
     read_from_replica_strategy: ReadFromReplicaStrategy,
     topology_hash: TopologyHash,
@@ -327,6 +337,8 @@ impl<Connection> Default for ConnectionsContainer<Connection> {
     fn default() -> Self {
         Self {
             connection_map: Default::default(),
+            #[cfg(feature = "rdma")]
+            connection_added: Default::default(),
             slot_map: Default::default(),
             read_from_replica_strategy: ReadFromReplicaStrategy::AlwaysFromPrimary,
             topology_hash: 0,
@@ -355,6 +367,8 @@ where
 
         Self {
             connection_map,
+            #[cfg(feature = "rdma")]
+            connection_added: Default::default(),
             slot_map,
             read_from_replica_strategy,
             topology_hash,
@@ -380,6 +394,8 @@ where
     ) {
         let conn_count_before = count_connections!(&self.connection_map);
         self.connection_map.extend(other_connection_map.0);
+        #[cfg(feature = "rdma")]
+        self.notify_connection_added();
         let conn_count_after = count_connections!(&self.connection_map);
         // Update the number of connections by the difference
         Telemetry::incr_total_connections(conn_count_after.saturating_sub(conn_count_before));
@@ -866,6 +882,13 @@ where
         })
     }
 
+    #[cfg(feature = "rdma")]
+    fn notify_connection_added(&self) {
+        if let Some(notify) = self.connection_added.get() {
+            notify.notify_waiters();
+        }
+    }
+
     pub(crate) fn replace_or_add_connection_for_address(
         &self,
         address: impl Into<String>,
@@ -881,6 +904,8 @@ where
             // the old connection
             Telemetry::decr_total_connections(old_conn.connections_count());
         };
+        #[cfg(feature = "rdma")]
+        self.notify_connection_added();
         address
     }
 
@@ -1064,6 +1089,8 @@ mod tests {
         ConnectionsContainer {
             slot_map,
             connection_map,
+            #[cfg(feature = "rdma")]
+            connection_added: Default::default(),
             read_from_replica_strategy: strategy
                 .unwrap_or(ReadFromReplicaStrategy::AZAffinity("use-1a".to_string())),
             topology_hash: 0,
@@ -1123,6 +1150,8 @@ mod tests {
         ConnectionsContainer {
             slot_map,
             connection_map,
+            #[cfg(feature = "rdma")]
+            connection_added: Default::default(),
             read_from_replica_strategy: strategy,
             topology_hash: 0,
             refresh_conn_state: Default::default(),

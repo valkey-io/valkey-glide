@@ -19,6 +19,11 @@ pub enum RdmaSetting {
     /// RDMA was requested and the configuration is usable.
     #[cfg(feature = "rdma")]
     Configured(FabricConfig),
+    /// As [`Self::Configured`], sharing one fabric with the process's other
+    /// clients of `group`. See [`crate::client::Client::rdma_parked_bytes`] for
+    /// the lifetime of memory parked on that fabric.
+    #[cfg(feature = "rdma")]
+    Shared { group: String, config: FabricConfig },
 }
 
 /// The reason a requested RDMA configuration cannot be honored.
@@ -98,6 +103,11 @@ pub enum RdmaUnavailable {
     #[error("RDMA cannot be combined with {0}")]
     IncompatibleSetting(IncompatibleSetting),
 
+    /// The requested group name or configuration was rejected.
+    #[cfg(feature = "rdma")]
+    #[error("fabric configuration error: {0}")]
+    GroupConfiguration(String),
+
     /// The fabric refused the configuration.
     #[cfg(feature = "rdma")]
     #[error("{0}")]
@@ -171,6 +181,11 @@ impl RdmaSetting {
                     config.provider()
                 )
             }
+            #[cfg(feature = "rdma")]
+            RdmaSetting::Shared { group, config } => format!(
+                "{}, fabric group: {group}",
+                RdmaSetting::Configured(config.clone()).log_summary()
+            ),
         }
     }
 }
@@ -195,6 +210,30 @@ mod tests {
         assert_eq!(
             RdmaSetting::Configured(config.with_device_memory()).log_summary(),
             "\nRDMA: EfaDirect, device memory"
+        );
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn a_configured_setting_logs_its_fabric_and_any_group() {
+        use glide_rdma::Provider;
+        // efa-direct, as `rdma` alone has no tcp provider; nothing is opened here.
+        let config = || {
+            FabricConfig::new(Provider::EfaDirect)
+                .with_interface("lo")
+                .with_bind("127.0.0.1")
+        };
+        assert_eq!(
+            RdmaSetting::Configured(config()).log_summary(),
+            "\nRDMA: EfaDirect, interface: lo, bind: 127.0.0.1"
+        );
+        let shared = RdmaSetting::Shared {
+            group: "workers".to_string(),
+            config: config(),
+        };
+        assert_eq!(
+            shared.log_summary(),
+            "\nRDMA: EfaDirect, interface: lo, bind: 127.0.0.1, fabric group: workers"
         );
     }
 

@@ -29,7 +29,7 @@ mod setting;
 pub(crate) use guard::{refuse_direct, refuse_direct_command, refuse_direct_in_batch};
 #[cfg(feature = "rdma")]
 pub(crate) use handshake::{
-    handshake_refused, handshake_unsettled, looks_built_locally, malformed_handshake,
+    handshake_refused, handshake_unsettled, looks_built_locally, malformed_handshake, never_sent,
     server_is_done_with, session_not_opened,
 };
 #[cfg(feature = "rdma")]
@@ -74,13 +74,23 @@ pub enum Fabric {}
 /// `Ok(None)` means RDMA was not requested. Without the `rdma` feature a request
 /// can only have been rejected, so this never opens anything there. The returned
 /// fabric must be retained for the client's lifetime: dropping it tears down the
-/// endpoint the server RMAs into.
+/// endpoint the server RMAs into. A fabric of a group is torn down once its last
+/// holder, from any client of the group, drops it.
 pub fn open(setting: &RdmaSetting) -> Result<Option<Fabric>, RdmaUnavailable> {
     match setting {
         RdmaSetting::Absent => Ok(None),
         RdmaSetting::Rejected(reason) => Err(reason.clone()),
         #[cfg(feature = "rdma")]
         RdmaSetting::Configured(config) => Ok(Some(Fabric(glide_rdma::RdmaFabric::open(config)?))),
+        #[cfg(feature = "rdma")]
+        RdmaSetting::Shared { group, config } => Ok(Some(Fabric(
+            glide_rdma::RdmaFabric::try_open_in_group(group, config).map_err(|err| match err {
+                glide_rdma::OpenGroupError::GroupConfiguration(message) => {
+                    RdmaUnavailable::GroupConfiguration(message)
+                }
+                glide_rdma::OpenGroupError::Fabric(err) => RdmaUnavailable::Fabric(err),
+            })?,
+        ))),
     }
 }
 
@@ -100,5 +110,19 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("built from source"), "{message}");
         assert!(message.contains("`rdma` feature"), "{message}");
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[test]
+    fn a_shared_setting_opens_its_groups_fabric() {
+        let address =
+            |fabric: &Option<Fabric>| fabric.as_ref().unwrap().get().local_address().to_vec();
+        let shared = RdmaSetting::Shared {
+            // Unique to this test, as groups are process-wide.
+            group: "core-test-group".to_string(),
+            config: FabricConfig::new(Provider::Tcp).with_bind("127.0.0.1"),
+        };
+        let first = open(&shared).expect("opens");
+        assert_eq!(address(&first), address(&open(&shared).expect("opens")));
     }
 }

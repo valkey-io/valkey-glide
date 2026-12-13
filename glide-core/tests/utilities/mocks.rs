@@ -345,7 +345,7 @@ impl ServerMock {
         self.accepted_connections.load(Ordering::Acquire)
     }
 
-    fn new_with_listener_and_setinfo_response(
+    pub(crate) fn new_with_listener_and_setinfo_response(
         constant_responses: HashMap<String, Value>,
         listener: TcpListener,
         setinfo_response: SetInfoResponse,

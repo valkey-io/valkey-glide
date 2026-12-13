@@ -28,6 +28,26 @@ pub(crate) fn server_is_done_with(error: &redis::RedisError) -> bool {
     error.is_server_reply()
 }
 
+/// Whether a transfer that failed with `error` never reached a server that runs
+/// it, by this attempt or an earlier one, so no server is using its memory.
+///
+/// A handshake failure is marked before the transfer reaches the connection.
+/// A `FatalSendError` also proves the transfer was never sent:
+///
+/// - The connection builds one only before the command reaches its writer, when
+///   it cannot get a place in the pipeline.
+/// - A cluster client sends a command again after a `FatalSendError`, or after a
+///   reply that refused it without running it, such as `MOVED`. It does not send
+///   a transfer again after an error that leaves unclear whether the command went
+///   out: a `FatalReceiveError` ends the request, and an immediate retry is turned
+///   off for commands that lend memory.
+///
+/// So if the last attempt failed with `FatalSendError`, no attempt is running.
+/// A standalone client never sends a command again.
+pub(crate) fn never_sent(error: &redis::RedisError) -> bool {
+    error.is_command_not_sent() || error.kind() == redis::ErrorKind::FatalSendError
+}
+
 /// Whether `error` looks like an `ExtensionError` this client built, rather than
 /// one parsed from a server reply.
 ///
@@ -221,6 +241,39 @@ mod tests {
         ] {
             assert!(!server_is_done_with(&local), "{local}");
         }
+    }
+
+    /// A send that failed before the command reached the writer proves nothing
+    /// went out. A lost connection after that does not.
+    #[test]
+    fn only_a_send_error_says_the_transfer_was_never_sent() {
+        assert!(never_sent(&redis::RedisError::from((
+            redis::ErrorKind::FatalSendError,
+            "the pipeline writer task has terminated",
+        ))));
+        assert!(never_sent(&handshake_unsettled("10.0.0.1:6379")));
+        for sent in [
+            redis::RedisError::from((redis::ErrorKind::FatalReceiveError, "connection closed")),
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            server_error("ERR not accepting sessions"),
+        ] {
+            assert!(!never_sent(&sent), "{sent}");
+        }
+    }
+
+    #[test]
+    fn marking_a_handshake_error_keeps_its_transport_details() {
+        let error = redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let message = error.to_string();
+        let error = error.with_command_not_sent();
+
+        assert!(never_sent(&error));
+        assert!(!server_is_done_with(&error));
+        assert!(error.is_io_error());
+        assert!(error.is_connection_dropped());
+        assert!(error.is_unrecoverable_error());
+        assert_eq!(error.to_string(), message);
     }
 
     /// An error code the server sent is upper case. The client's own
