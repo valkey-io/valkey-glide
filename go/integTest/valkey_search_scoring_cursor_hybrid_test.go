@@ -18,8 +18,6 @@ import (
 	glide "github.com/valkey-io/valkey-glide/go/v2"
 	"github.com/valkey-io/valkey-glide/go/v2/config"
 	"github.com/valkey-io/valkey-glide/go/v2/constants"
-	"github.com/valkey-io/valkey-glide/go/v2/internal"
-	"github.com/valkey-io/valkey-glide/go/v2/models"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 	"github.com/valkey-io/valkey-glide/go/v2/pipeline"
 	"github.com/valkey-io/valkey-glide/go/v2/servermodules/glideft"
@@ -523,47 +521,24 @@ type hostPort struct {
 	Port int
 }
 
-func unwrapClusterCustomCommand(result models.ClusterValue[any]) any {
-	if !result.IsMultiValue() {
-		return result.SingleValue()
-	}
-	multi := result.MultiValue()
-	if len(multi) == 1 {
-		for _, v := range multi {
-			return v
-		}
-	}
-	unwrapped := make(map[string]any, len(multi))
-	for k, v := range multi {
-		unwrapped[k] = v
-	}
-	return unwrapped
-}
-
 func (suite *GlideTestSuite) findReplicaAddrsForKey(
 	ctx context.Context, client *glide.ClusterClient, indexKey string,
 ) []hostPort {
 	t := suite.T()
-	slotResult, err := client.CustomCommand(ctx, []string{"CLUSTER", "KEYSLOT", indexKey})
+	slot, err := client.ClusterKeySlot(ctx, indexKey)
 	require.NoError(t, err)
-	slot, err := internal.ConvertToInt64(unwrapClusterCustomCommand(slotResult))
-	require.NoError(t, err, "unexpected CLUSTER KEYSLOT reply type: %T", unwrapClusterCustomCommand(slotResult))
 
-	shardsResult, err := client.CustomCommand(ctx, []string{"CLUSTER", "SHARDS"})
+	shards, err := client.ClusterShards(ctx)
 	require.NoError(t, err)
-	shards := unwrapClusterCustomCommand(shardsResult)
 
 	var replicas []hostPort
-	shardsArr, ok := shards.([]any)
-	require.True(t, ok, "unexpected CLUSTER SHARDS reply type: %T", shards)
-	for _, rawShard := range shardsArr {
-		shardMap := flatToMap(rawShard)
+	for _, shardMap := range shards {
 		slots, _ := shardMap["slots"].([]any)
 		owns := false
 		for i := 0; i+1 < len(slots); i += 2 {
-			lo, loErr := internal.ConvertToInt64(slots[i])
-			hi, hiErr := internal.ConvertToInt64(slots[i+1])
-			if loErr == nil && hiErr == nil && lo <= slot && slot <= hi {
+			lo, loOk := slots[i].(int64)
+			hi, hiOk := slots[i+1].(int64)
+			if loOk && hiOk && lo <= slot && slot <= hi {
 				owns = true
 				break
 			}
@@ -579,7 +554,7 @@ func (suite *GlideTestSuite) findReplicaAddrsForKey(
 				continue
 			}
 			host, _ := nodeMap["ip"].(string)
-			port, _ := internal.ConvertToInt64(nodeMap["port"])
+			port, _ := nodeMap["port"].(int64)
 			replicas = append(replicas, hostPort{Host: host, Port: int(port)})
 		}
 	}
