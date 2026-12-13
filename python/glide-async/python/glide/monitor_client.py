@@ -16,89 +16,7 @@ from glide_shared.connection_request import _create_async_connection_request
 from glide_shared.exceptions import ConfigurationError, get_connection_error_class
 from glide_shared.ffi_helpers import _close_dropped_monitor, _unclosed_monitor_callbacks
 
-
-class _MonitorNativeCreate:
-    """Own the native monitor create result until the async caller adopts it.
-
-    ``create_monitor_client`` blocks for the whole connection attempt, so it runs
-    on a worker thread. If that worker finishes after its caller was cancelled,
-    it closes the monitor client it produced itself instead of leaking it.
-    """
-
-    def __init__(self, ffi, lib, monitor_callback) -> None:
-        self.ffi = ffi
-        self.lib = lib
-        # Held for as long as this state object (or a cleanup thread using it) lives,
-        # so the native layer cannot call a callback Python has collected.
-        self._monitor_callback = monitor_callback
-        self.lock = threading.Lock()
-        self.abandoned = False
-        self.core_client = None
-        self.error: Optional[Exception] = None
-
-    def _run(self, conn_req_bytes) -> None:
-        try:
-            response = self.lib.create_monitor_client(
-                conn_req_bytes, len(conn_req_bytes), self._monitor_callback
-            )
-        except Exception as cffi_error:  # pragma: no cover - cffi boundary failure
-            self._store(None, cffi_error)
-            return
-        if response == self.ffi.NULL:
-            self._store(
-                None, RuntimeError("Failed to create monitor client: null response")
-            )
-            return
-        if response.connection_error_message != self.ffi.NULL:
-            message = self.ffi.string(response.connection_error_message).decode()
-            error_class = get_connection_error_class(
-                response.connection_error_type, default=RuntimeError
-            )
-            core_client = None
-            error: Optional[Exception] = error_class(
-                f"Failed to create monitor client: {message}"
-            )
-        else:
-            core_client = response.conn_ptr
-            error = None
-        self.lib.free_connection_response(response)
-        self._store(core_client, error)
-
-    def _store(self, core_client, error: Optional[Exception]) -> None:
-        with self.lock:
-            if self.abandoned:
-                close_client = core_client
-            else:
-                self.core_client = core_client
-                self.error = error
-                close_client = None
-        if close_client is not None:
-            self.lib.close_monitor_client(close_client)
-
-    def _adopt(self):
-        with self.lock:
-            if self.error is not None:
-                raise self.error
-            core_client, self.core_client = self.core_client, None
-        if core_client is None or core_client == self.ffi.NULL:
-            raise RuntimeError("Failed to create monitor client: no client")
-        return core_client
-
-    def _abandon(self) -> None:
-        """Give up ownership after cancellation."""
-        with self.lock:
-            self.abandoned = True
-            core_client, self.core_client = self.core_client, None
-        if core_client is not None and core_client != self.ffi.NULL:
-            try:
-                threading.Thread(
-                    target=_close_dropped_monitor,
-                    args=(self.lib, core_client, self._monitor_callback),
-                    name="glide-monitor-create-cleanup",
-                    daemon=True,
-                ).start()
-            except RuntimeError:  # pragma: no cover - thread creation failed
-                _unclosed_monitor_callbacks.append(self._monitor_callback)
+from .glide_client import _NativeCreate
 
 
 class MonitorClient:
@@ -266,7 +184,7 @@ class MonitorClient:
         # The FFI call blocks for the whole monitor handshake, so keep it off the
         # event-loop thread. The callback/queue are already installed above because
         # it can fire as soon as the core connection starts.
-        state = _MonitorNativeCreate(instance._ffi, instance._lib, _monitor_callback)
+        state = _NativeCreate(instance._ffi, instance._lib, _monitor_callback)
         try:
             await anyio.to_thread.run_sync(
                 state._run, conn_req_bytes, abandon_on_cancel=True
