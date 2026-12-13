@@ -8729,7 +8729,7 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         Some(glide_core::client::DEFAULT_CONNECTION_TIMEOUT)
     } else {
         Some(std::time::Duration::from_millis(
-            connection_request.connection_timeout as u64
+            connection_request.connection_timeout as u64,
         ))
     };
     let redis_conn_info = redis::RedisConnectionInfo {
