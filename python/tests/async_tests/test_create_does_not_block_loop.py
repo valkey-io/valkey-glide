@@ -38,7 +38,15 @@ def _refused_port() -> int:
         return socket_holder.getsockname()[1]
 
 
-async def test_create_does_not_block_loop_for_connection_duration():
+# parametrize it over the create function and the expected error and drop this one.
+@pytest.mark.parametrize(
+    "acreate_fn, expected_errors",
+    [
+        (GlideClient.create, (GlideClosingError, GlideConnectionError)),
+        (MonitorClient.create, (RuntimeError,)),
+    ],
+)
+async def test_create_does_not_block_loop_for_connection_duration(acreate_fn, expected_errors):
     gaps = []
 
     async def heartbeat() -> None:
@@ -65,8 +73,8 @@ async def test_create_does_not_block_loop_for_connection_duration():
             while len(gaps) < 3:
                 await anyio.sleep(HEARTBEAT_INTERVAL_S)
             started = time.perf_counter()
-            with pytest.raises((GlideClosingError, GlideConnectionError)):
-                await GlideClient.create(config)
+            with pytest.raises(expected_errors):
+                await acreate_fn(config)
             duration = time.perf_counter() - started
             # On trio, cancelling now would drop the gap that spans the attempt.
             ticks = len(gaps)
@@ -231,47 +239,3 @@ async def test_monitor_create_times_out_against_silent_server():
     assert (
         duration < 1.5
     ), f"create() took {duration:.1f} s instead of its 300 ms timeout"
-
-
-async def test_monitor_create_does_not_block_loop():
-    """While the monitor handshake is in flight, other coroutines keep running."""
-    gaps = []
-
-    async def heartbeat() -> None:
-        last = time.perf_counter()
-        while True:
-            await anyio.sleep(HEARTBEAT_INTERVAL_S)
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
-
-    received = threading.Event()
-    release = threading.Event()
-    created = {}
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        server = threading.Thread(
-            target=lambda: _serve_handshake(listener, received, release), daemon=True
-        )
-        server.start()
-        config = _monitor_config(listener.getsockname()[1], 10_000)
-
-        async def _create() -> None:
-            created["monitor"] = await MonitorClient.create(config)
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(heartbeat)
-            tg.start_soon(_create)
-            got_hello = await anyio.to_thread.run_sync(received.wait, 5)
-            assert got_hello, "fake server never got MONITOR"
-            # The handshake is held; the loop must keep ticking while create waits.
-            await anyio.sleep(0.3)
-            release.set()
-            with anyio.fail_after(5):
-                while "monitor" not in created:
-                    await anyio.sleep(0.01)
-            tg.cancel_scope.cancel()
-        await created["monitor"].stop()
-        server.join(15)
-    assert (
-        max(gaps) < MAX_ALLOWED_LOOP_GAP_S
-    ), f"event loop stalled for {max(gaps) * 1000:.0f} ms during create()"
