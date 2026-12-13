@@ -14,7 +14,7 @@ from glide_shared.commands.core_options import MonitorMsg
 from glide_shared.config import GlideClientConfiguration
 from glide_shared.connection_request import _create_async_connection_request
 from glide_shared.exceptions import ConfigurationError, get_connection_error_class
-from glide_shared.ffi_helpers import _close_dropped_monitor
+from glide_shared.ffi_helpers import _close_dropped_monitor, _unclosed_monitor_callbacks
 
 
 class _MonitorNativeCreate:
@@ -85,30 +85,20 @@ class _MonitorNativeCreate:
         return core_client
 
     def _abandon(self) -> None:
-        """Give up ownership after cancellation.
-
-        The native close blocks until the monitor task exits, so it runs on a
-        background thread: doing it here would stall the cancelled event loop.
-        """
+        """Give up ownership after cancellation."""
         with self.lock:
             self.abandoned = True
             core_client, self.core_client = self.core_client, None
         if core_client is not None and core_client != self.ffi.NULL:
             try:
                 threading.Thread(
-                    target=self._close_native,
-                    args=(core_client,),
+                    target=_close_dropped_monitor,
+                    args=(self.lib, core_client, self._monitor_callback),
                     name="glide-monitor-create-cleanup",
                     daemon=True,
                 ).start()
-            except Exception:  # pragma: no cover - thread creation failed
-                # Never mask the caller's cancellation with a thread error; leaking
-                # is worse than a one-off blocking close.
-                self._close_native(core_client)
-
-    def _close_native(self, core_client) -> None:
-        # Bound method keeps this state (and the callback) alive until close returns.
-        self.lib.close_monitor_client(core_client)
+            except RuntimeError:  # pragma: no cover - thread creation failed
+                _unclosed_monitor_callbacks.append(self._monitor_callback)
 
 
 class MonitorClient:
@@ -290,15 +280,16 @@ class MonitorClient:
             instance._callback_ref = None
             state._abandon()
             raise
-        instance._finalizer = weakref.finalize(
-            instance,
-            _close_dropped_monitor,
-            instance._lib,
-            instance._core_client,
-            _monitor_callback,
-            os.getpid(),
-        )
-        instance._finalizer.atexit = False  # type: ignore[misc]
+        else:
+            instance._finalizer = weakref.finalize(
+                instance,
+                _close_dropped_monitor,
+                instance._lib,
+                instance._core_client,
+                _monitor_callback,
+                os.getpid(),
+            )
+            instance._finalizer.atexit = False  # type: ignore[misc]
         return instance
 
     async def get_monitor_message(self) -> MonitorMsg:
