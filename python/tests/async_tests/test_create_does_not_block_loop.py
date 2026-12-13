@@ -121,7 +121,8 @@ def _serve_handshake(
                 conn.sendall(b"+OK\r\n")
 
 
-async def test_cancelled_create_closes_the_connection_it_created():
+@pytest.mark.parametrize("acreate_fn", [GlideClient.create, MonitorClient.create])
+async def test_cancelled_create_closes_the_connection_it_created(acreate_fn):
     """The server answers only after the create is cancelled, so the worker
     connects after the caller left; that connection must still be closed."""
     received = threading.Event()
@@ -132,7 +133,7 @@ async def test_cancelled_create_closes_the_connection_it_created():
 
     async def _run_create(config: GlideClientConfiguration) -> None:
         with scope:
-            await GlideClient.create(config)
+            await acreate_fn(config)
             raise AssertionError("create completed before cancellation")
         assert scope.cancelled_caught
         cancelled.set()
@@ -274,40 +275,3 @@ async def test_monitor_create_does_not_block_loop():
     assert (
         max(gaps) < MAX_ALLOWED_LOOP_GAP_S
     ), f"event loop stalled for {max(gaps) * 1000:.0f} ms during create()"
-
-
-async def test_cancelled_monitor_create_closes_the_connection_it_created():
-    """A create cancelled before the worker finishes must not leak its connection."""
-    received = threading.Event()
-    release = threading.Event()
-    closed = []
-    scope = anyio.CancelScope()
-    cancelled = anyio.Event()
-
-    async def _run_create(config: GlideClientConfiguration) -> None:
-        with scope:
-            await MonitorClient.create(config)
-            raise AssertionError("create completed before cancellation")
-        assert scope.cancelled_caught
-        cancelled.set()
-
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        server = threading.Thread(
-            target=lambda: closed.append(_serve_handshake(listener, received, release)),
-            daemon=True,
-        )
-        server.start()
-        # Long enough that only the cancel ends the create.
-        config = _monitor_config(listener.getsockname()[1], 10_000)
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(_run_create, config)
-            got_hello = await anyio.to_thread.run_sync(received.wait, 5)
-            assert got_hello, "fake server never got MONITOR"
-            scope.cancel()
-            with anyio.fail_after(5):
-                await cancelled.wait()
-            release.set()
-            await anyio.to_thread.run_sync(server.join, 15)
-    assert closed == [
-        True
-    ], "the cancelled create() leaked its connection: the server saw no EOF"
