@@ -170,25 +170,35 @@ impl MonitorClient {
         let client = redis::Client::open(conn_info)?;
         // Bound the handshake: a server that accepts the TCP connection but never
         // replies must not keep `new` (and its caller) blocked past `connection_timeout`.
-        let monitor = tokio::time::timeout(connection_timeout, async {
-            // `get_async_monitor` is the only available API for a dedicated non-pooled
-            // monitor connection. The deprecation warning originates from its internal
-            // use of `get_async_connection`, not from the method itself being removed.
-            #[allow(deprecated)]
-            let mut monitor = client.get_async_monitor().await?;
-            monitor.monitor().await?;
-            Ok::<_, RedisError>(monitor)
-        })
-        .await
-        .map_err(|_| {
-            RedisError::from(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "Monitor connection timed out: the monitor handshake did not complete within {} ms",
-                    connection_timeout.as_millis()
-                ),
-            ))
-        })??;
+        let monitor = match connection_timeout {
+            Some(timeout) => {
+                tokio::time::timeout(timeout, async {
+                    // `get_async_monitor` is the only available API for a dedicated non-pooled
+                    // monitor connection. The deprecation warning originates from its internal
+                    // use of `get_async_connection`, not from the method itself being removed.
+                    #[allow(deprecated)]
+                    let mut monitor = client.get_async_monitor().await?;
+                    monitor.monitor().await?;
+                    Ok::<_, RedisError>(monitor)
+                })
+                .await
+                .map_err(|_| {
+                    RedisError::from(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "Monitor connection timed out: the monitor handshake did not complete within {} ms",
+                            timeout.as_millis()
+                        ),
+                    ))
+                })??
+            }
+            None => {
+                #[allow(deprecated)]
+                let mut monitor = client.get_async_monitor().await?;
+                monitor.monitor().await?;
+                monitor
+            }
+        };
 
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
