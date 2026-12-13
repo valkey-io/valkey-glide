@@ -38,6 +38,7 @@
 use crate::error::RdmaError;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where to look for libfabric, in order.
 ///
@@ -139,6 +140,24 @@ struct LoadFailure {
 }
 
 static LIBFABRIC: OnceLock<Result<Resolved, LoadFailure>> = OnceLock::new();
+static INITIALIZING_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn load_result(
+    init: impl FnOnce() -> Result<Resolved, LoadFailure>,
+) -> Option<&'static Result<Resolved, LoadFailure>> {
+    if let Some(result) = LIBFABRIC.get() {
+        return Some(result);
+    }
+    let epoch = crate::fabric::process_epoch();
+    // Publish the owner before OnceLock can enter its initializing state.
+    if INITIALIZING_EPOCH
+        .compare_exchange(0, epoch, Ordering::AcqRel, Ordering::Acquire)
+        .is_err_and(|owner| owner != epoch)
+    {
+        return None;
+    }
+    Some(LIBFABRIC.get_or_init(init))
+}
 
 /// The loader's description of the most recent failure, if it left one.
 fn last_error() -> String {
@@ -224,24 +243,32 @@ fn load() -> Result<Resolved, LoadFailure> {
 
 /// The resolved symbol table, or nothing if libfabric could not be loaded.
 fn resolved() -> Option<&'static Resolved> {
-    LIBFABRIC.get_or_init(load).as_ref().ok()
+    load_result(load)?.as_ref().ok()
 }
 
 /// Loads libfabric and checks that it is new enough to match these bindings.
 ///
 /// Call this before setting up a fabric, so that a host without libfabric
 /// reports it as an ordinary error rather than by crashing somewhere further in.
-/// Repeat calls are cheap; the work happens once.
+/// Repeat calls are cheap; the work happens once. A child forked before the
+/// parent's load completes receives an error instead of waiting for a thread
+/// that does not exist in the child. A completed result is reused after a fork.
 ///
 /// # Errors
 ///
 /// Returns [`RdmaError::LibfabricUnavailable`] if no candidate could be loaded
-/// at a compatible version, naming each one tried and why it was passed over.
+/// at a compatible version, naming each one tried and why it was passed over,
+/// or if the parent had not finished loading when this process forked.
 pub fn ensure_loaded() -> Result<(), RdmaError> {
-    match LIBFABRIC.get_or_init(load) {
-        Ok(_) => Ok(()),
-        Err(failure) => Err(RdmaError::LibfabricUnavailable {
+    match load_result(load) {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(failure)) => Err(RdmaError::LibfabricUnavailable {
             detail: failure.attempts.join("; "),
+        }),
+        None => Err(RdmaError::LibfabricUnavailable {
+            detail: "libfabric initialization was in progress when this process forked; \
+                     call ensure_loaded() before forking or exec a new process"
+                .into(),
         }),
     }
 }
@@ -485,6 +512,76 @@ mod tests {
         FI_ENODATA, HEADER_API_VERSION, SYMBOLS, ensure_loaded, header_api_version,
         version_complaint,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn an_incomplete_parent_load_fails_in_the_child() {
+        const ALONE: &str = "GLIDE_RDMA_LOADER_FORK_TEST";
+        if std::env::var_os(ALONE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "libfabric_dl::tests::an_incomplete_parent_load_fails_in_the_child",
+                    "--test-threads=1",
+                ])
+                .env(ALONE, "1")
+                .output()
+                .expect("runs alone with a fresh loader");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        fn child_reports(expected: &str) -> bool {
+            // SAFETY: the child only checks the loader, then exits without unwinding.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                unsafe { libc::alarm(2) };
+                let correct = matches!(
+                    super::ensure_loaded(),
+                    Err(super::RdmaError::LibfabricUnavailable { detail })
+                        if detail.contains(expected)
+                ) && super::glide_fi_version() == 0;
+                unsafe { libc::_exit(if correct { 0 } else { 1 }) };
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+        }
+
+        assert!(super::LIBFABRIC.get().is_none());
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let loader = std::thread::spawn({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                super::load_result(|| {
+                    entered.wait();
+                    release.wait();
+                    Err(super::LoadFailure {
+                        attempts: vec!["completed parent load".into()],
+                    })
+                });
+            }
+        });
+        entered.wait();
+        let rejected = child_reports("initialization was in progress");
+        let concurrent = std::thread::spawn(|| {
+            super::load_result(|| panic!("the first load must be reused"));
+        });
+        release.wait();
+        loader.join().unwrap();
+        concurrent.join().unwrap();
+        assert!(rejected, "the child returns an error without waiting");
+        assert!(child_reports("completed parent load"));
+    }
 
     #[test]
     fn names_and_positions_agree() {

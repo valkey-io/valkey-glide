@@ -46,7 +46,11 @@ pub const PHASE_SENT: u8 = 1;
 pub struct Cmd {
     data: Vec<u8>,
     args: Vec<StoredArg>,
+    #[cfg(not(feature = "rdma"))]
     cursor: Option<u64>,
+    // Keep the RDMA caller signal within the command's existing allocation size.
+    #[cfg(feature = "rdma")]
+    cursor: Option<Box<u64>>,
     // If it's true command's response won't be read from socket. Useful for Pub/Sub.
     no_response: bool,
     /// The span associated with this command
@@ -92,7 +96,10 @@ impl Clone for Cmd {
         Self {
             data: self.data.clone(),
             args: self.args.clone(),
+            #[cfg(not(feature = "rdma"))]
             cursor: self.cursor,
+            #[cfg(feature = "rdma")]
+            cursor: self.cursor.clone(),
             no_response: self.no_response,
             span: self.span.clone(),
             is_fenced: self.is_fenced,
@@ -191,7 +198,7 @@ impl<'a, T: FromRedisValue + 'a> AsyncIterInner<'a, T> {
                 return Some(v);
             };
             {
-                let cursor = self.cmd.cursor?;
+                let cursor = self.cmd.cursor()?;
                 if cursor == 0 {
                     return None;
                 }
@@ -200,7 +207,7 @@ impl<'a, T: FromRedisValue + 'a> AsyncIterInner<'a, T> {
             let rv = self.con.req_packed_command(&self.cmd).await.ok()?;
             let (cur, batch): (u64, Vec<T>) = from_owned_redis_value(rv).ok()?;
 
-            self.cmd.cursor = Some(cur);
+            self.cmd.set_cursor(cur);
             self.batch = batch.into_iter();
         }
     }
@@ -301,7 +308,7 @@ where
 
 pub(crate) fn cmd_len(cmd: &impl Borrow<Cmd>) -> usize {
     let cmd_ref: &Cmd = cmd.borrow();
-    args_len(cmd_ref.args_iter(), cmd_ref.cursor.unwrap_or(0))
+    args_len(cmd_ref.args_iter(), cmd_ref.cursor().unwrap_or(0))
         + if cmd_ref.asking {
             ASKING_COMMAND.len()
         } else {
@@ -671,9 +678,33 @@ impl Cmd {
     #[inline]
     pub fn cursor_arg(&mut self, cursor: u64) -> &mut Cmd {
         assert!(!self.in_scan_mode());
-        self.cursor = Some(cursor);
+        self.set_cursor(cursor);
         self.args.push(StoredArg::Cursor);
         self
+    }
+
+    #[inline]
+    fn cursor(&self) -> Option<u64> {
+        #[cfg(feature = "rdma")]
+        {
+            self.cursor.as_deref().copied()
+        }
+        #[cfg(not(feature = "rdma"))]
+        {
+            self.cursor
+        }
+    }
+
+    #[inline]
+    fn set_cursor(&mut self, cursor: u64) {
+        #[cfg(feature = "rdma")]
+        {
+            **self.cursor.get_or_insert_with(|| Box::new(cursor)) = cursor;
+        }
+        #[cfg(not(feature = "rdma"))]
+        {
+            self.cursor = Some(cursor);
+        }
     }
 
     /// Returns the packed command as a byte vector.
@@ -744,7 +775,7 @@ impl Cmd {
                     scratch.extend_from_slice(b"\r\n");
                 }
                 StoredArg::Cursor => {
-                    let cursor = int_buf.format(self.cursor.unwrap_or(0));
+                    let cursor = int_buf.format(self.cursor().unwrap_or(0));
                     let mut len_buf = ::itoa::Buffer::new();
                     scratch.push(b'$');
                     scratch.extend_from_slice(len_buf.format(cursor.len()).as_bytes());
@@ -778,7 +809,7 @@ impl Cmd {
         write_command_to_vec(
             cmd,
             self.args_iter(),
-            self.cursor.unwrap_or(0),
+            self.cursor().unwrap_or(0),
             self.is_fenced,
         )
     }
@@ -790,7 +821,7 @@ impl Cmd {
         write_command(
             cmd,
             self.args_iter(),
-            self.cursor.unwrap_or(0),
+            self.cursor().unwrap_or(0),
             self.is_fenced,
         )
         .unwrap()
@@ -899,7 +930,7 @@ impl Cmd {
         if cursor == 0 {
             self.cursor = None;
         } else {
-            self.cursor = Some(cursor);
+            self.set_cursor(cursor);
         }
 
         Ok(AsyncIter {
@@ -1195,6 +1226,32 @@ mod tests {
     }
 
     #[test]
+    fn test_cursor_updates_and_clones_preserve_scan_arguments() {
+        let mut scan = crate::cmd("SCAN");
+        scan.cursor_arg(7).arg("COUNT").arg(10);
+        let mut cloned = scan.clone();
+        cloned.set_cursor(11);
+
+        assert_eq!(scan.cursor(), Some(7));
+        assert_eq!(cloned.cursor(), Some(11));
+        assert_eq!(
+            cloned.get_packed_command(),
+            scan.get_packed_command_with_cursor(11).unwrap()
+        );
+        assert_eq!(
+            cloned.get_packed_segments().to_contiguous(),
+            cloned.get_packed_command()
+        );
+        #[cfg(feature = "rdma")]
+        {
+            let address = cloned.cursor.as_deref().unwrap() as *const u64;
+            cloned.set_cursor(12);
+            assert_eq!(address, cloned.cursor.as_deref().unwrap() as *const u64);
+            assert!(crate::cmd("GET").cursor.is_none());
+        }
+    }
+
+    #[test]
     fn test_cmd_arg_idx_is_constant_time() {
         let mut cmd = Cmd::new();
         for i in 0..50_000 {
@@ -1303,28 +1360,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(
-        feature = "cluster-async",
-        not(feature = "rdma"),
-        target_pointer_width = "64"
-    ))]
+    #[cfg(all(feature = "cluster-async", target_pointer_width = "64"))]
     fn test_cmd_stays_within_104_bytes() {
         // Every command is cloned into an `Arc`. Past 104 bytes that allocation moves to
         // a larger size class, and 64-task SET/GET throughput drops by about 5%.
         let size = std::mem::size_of::<Cmd>();
         assert!(size <= 104, "Cmd is {size} bytes");
-    }
-
-    #[test]
-    #[cfg(all(
-        feature = "cluster-async",
-        feature = "rdma",
-        target_pointer_width = "64"
-    ))]
-    fn test_rdma_cmd_stays_within_112_bytes() {
-        // The optional RDMA caller signal adds one pointer to the default command.
-        let size = std::mem::size_of::<Cmd>();
-        assert!(size <= 112, "Cmd is {size} bytes");
     }
 
     #[test]
