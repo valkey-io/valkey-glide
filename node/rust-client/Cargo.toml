@@ -34,7 +34,7 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.7", features = ["disable_initial_exec_tls"] }
+tikv-jemallocator = { version = "0.8", features = ["disable_initial_exec_tls"] }
 
 [build-dependencies]
 napi-build = "2"
