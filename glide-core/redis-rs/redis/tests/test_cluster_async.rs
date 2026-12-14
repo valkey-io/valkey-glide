@@ -6591,19 +6591,10 @@ mod cluster_async {
         assert_eq!(result.kind(), ErrorKind::IoError);
     }
 
-    #[test]
-    #[serial_test::parallel(otel)]
-    fn test_async_cluster_handle_missing_slots_in_split_multi_shard_command() {
-        // Like a single-key command, the sub-commands for slots that no node owns reach a node
-        // and return its error. Like a server, the mock answers CLUSTERDOWN for those keys.
-        let name = "test_async_cluster_handle_missing_slots_in_split_multi_shard_command";
-        let mut cmd = cmd("MGET");
-        cmd.arg("foo").arg("bar").arg("baz");
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            ..
-        } = MockEnv::with_client_builder(
+    /// A client whose slot map leaves the slots of "bar" and "baz" to no node. Like a server, the
+    /// mock answers CLUSTERDOWN for those keys, and every other key with the port it reached.
+    fn env_with_missing_slots(name: &'static str) -> MockEnv {
+        MockEnv::with_client_builder(
             // The mock never owns the slots for `bar`/`baz`, so the first attempt already
             // yields the final error; retries would only add minutes of exponential backoff.
             ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
@@ -6625,10 +6616,46 @@ mod cluster_async {
                     format!("{port}").into_bytes().into(),
                 )])))
             },
-        );
+        )
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_handle_missing_slots_in_split_multi_shard_command() {
+        // Like a single-key command, the sub-commands for slots that no node owns reach a node
+        // and return its error.
+        let name = "test_async_cluster_handle_missing_slots_in_split_multi_shard_command";
+        let mut cmd = cmd("MGET");
+        cmd.arg("foo").arg("bar").arg("baz");
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = env_with_missing_slots(name);
 
         let result = runtime
             .block_on(cmd.query_async::<_, Vec<String>>(&mut connection))
+            .unwrap_err();
+        assert_eq!(result.kind(), ErrorKind::ClusterDown, "{result:?}");
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_handle_missing_slots_in_split_multi_shard_command_in_pipeline() {
+        // In a batch too, the parts of a multi-key command for slots that no node owns reach a
+        // node and return its error.
+        let name =
+            "test_async_cluster_handle_missing_slots_in_split_multi_shard_command_in_pipeline";
+        let mut pipe = redis::pipe();
+        pipe.cmd("MGET").arg("foo").arg("bar").arg("baz");
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = env_with_missing_slots(name);
+
+        let result = runtime
+            .block_on(pipe.query_async::<_, (Vec<String>,)>(&mut connection))
             .unwrap_err();
         assert_eq!(result.kind(), ErrorKind::ClusterDown, "{result:?}");
     }
@@ -8628,6 +8655,44 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node() {
+        // In a batch, a key command for a slot no node owns goes to a random node, and later
+        // commands for the slot follow it. An RDMA transfer for that slot must still fail, as it
+        // does on its own, so nothing of the batch is sent.
+        let name = "test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node";
+        let sent = Arc::new(AtomicU32::new(0));
+        let sent_clone = sent.clone();
+        let mut slots = three_shards();
+        // The keyslot of "foo" is 12182 and it isn't covered by any node.
+        slots.pop();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, slots, false, false, move |_, _| {
+            sent_clone.fetch_add(1, Ordering::Relaxed);
+            Err(Ok(Value::Nil))
+        });
+
+        for transfer in ["BLOB.RDMA_GET", "BLOB.RDMA_SET"] {
+            let mut batch = redis::pipe();
+            batch.cmd("GET").arg("foo");
+            batch.cmd(transfer).arg("foo").arg("1").arg("2").arg("3");
+            let err = runtime
+                .block_on(batch.query_async::<_, Value>(&mut connection))
+                .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::ConnectionNotFoundForRoute,
+                "{transfer}: {err:?}"
+            );
+        }
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_route_to_random_on_key_based_cmd() {
         // This test verifies that key-based commands get routed to a random node
         // when no connection is found for the given route. The command should
@@ -8695,19 +8760,49 @@ mod cluster_async {
             .into()
     }
 
-    /// A client that retries once with a 1 ms wait between tries. When `refuse_6380` is set, 6380
-    /// refuses every command, so the client never gets a connection to it. The startup commands
-    /// get `slots`, and every other command goes to `handler`.
+    /// Answers SET, MSET, GET and MGET from `values`, whichever node the command reaches.
+    fn answer_from_store(
+        values: &std::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        received_cmd: &[u8],
+    ) -> Result<(), RedisResult<Value>> {
+        let args: Vec<Vec<u8>> =
+            from_owned_redis_value(parse_redis_value(received_cmd).unwrap()).unwrap();
+        let mut values = values.lock().unwrap();
+        let value_of = |key: &Vec<u8>| {
+            values
+                .get(key)
+                .map_or(Value::Nil, |value| Value::BulkString(value.clone().into()))
+        };
+        Err(Ok(match args[0].as_slice() {
+            b"GET" => value_of(&args[1]),
+            b"MGET" => Value::Array(args[1..].iter().map(value_of).collect()),
+            _ => {
+                for pair in args[1..].chunks(2) {
+                    values.insert(pair[0].clone(), pair[1].clone());
+                }
+                Value::Okay
+            }
+        }))
+    }
+
+    /// A client that retries once with a 1 ms wait between tries, and reads from replicas when
+    /// `read_from_replicas` is set. When `refuse_6380` is set, 6380 refuses every command, so the
+    /// client never gets a connection to it. The startup commands get `slots`, and every other
+    /// command goes to `handler`.
     fn env_with_slots(
         name: &'static str,
         slots: Vec<MockSlotRange>,
         refuse_6380: bool,
+        read_from_replicas: bool,
         handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
     ) -> MockEnv {
-        let builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
+        let mut builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
             .retries(1)
             .min_retry_wait(1)
             .max_retry_wait(2);
+        if read_from_replicas {
+            builder = builder.read_from_replicas();
+        }
         MockEnv::with_client_builder(builder, name, move |received_cmd: &[u8], port| {
             if refuse_6380 && port == 6380 {
                 return Err(Err(std::io::Error::from(
@@ -8727,36 +8822,137 @@ mod cluster_async {
         // command, as the owner of the slot of "key1", which moved to 6381. Like a single-key
         // command, the MGET part for that slot must go to a connected node and follow its MOVED
         // reply instead of failing. 6381 owns no slot at startup, so 6379 is the only node the
-        // part can go to.
-        let name = "test_async_cluster_route_to_random_on_multi_slot_cmd";
-        let mut slots = three_shards();
-        slots[2].primary_port = 6379;
-        // Slots 5061, 9189 and 12182.
-        let keys = ["bar", "key1", "foo"];
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            handler: _handler,
-            ..
-        } = env_with_slots(name, slots, true, move |received_cmd: &[u8], port| {
-            if port == 6379 && contains_slice(received_cmd, b"key1") {
-                return Err(parse_redis_value(
-                    format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
-                ));
-            }
-            // Each key's value is its name.
-            Err(Ok(Value::Array(
-                keys.iter()
-                    .filter(|key| contains_slice(received_cmd, key.as_bytes()))
-                    .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
-                    .collect(),
-            )))
-        });
+        // part can go to. Each variant gets its own client, since a followed MOVED fixes the slot
+        // for later requests.
+        for (name, in_pipeline) in [
+            (
+                "test_async_cluster_route_to_random_on_multi_slot_cmd",
+                false,
+            ),
+            (
+                "test_async_cluster_route_to_random_on_multi_slot_cmd_in_pipeline",
+                true,
+            ),
+        ] {
+            let mut slots = three_shards();
+            slots[2].primary_port = 6379;
+            // Slots 5061, 9189 and 12182.
+            let keys = ["bar", "key1", "foo"];
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(
+                name,
+                slots,
+                true,
+                false,
+                move |received_cmd: &[u8], port| {
+                    if port == 6379 && contains_slice(received_cmd, b"key1") {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                        ));
+                    }
+                    // Each key's value is its name.
+                    Err(Ok(Value::Array(
+                        keys.iter()
+                            .filter(|key| contains_slice(received_cmd, key.as_bytes()))
+                            .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
+                            .collect(),
+                    )))
+                },
+            );
+            let mut mget = cmd("MGET");
+            mget.arg(&keys[..]);
 
-        let values: Vec<String> = runtime
-            .block_on(cmd("MGET").arg(&keys[..]).query_async(&mut connection))
-            .unwrap();
-        assert_eq!(values, keys);
+            let values: Vec<String> = runtime
+                .block_on(async {
+                    if in_pipeline {
+                        let mut pipe = redis::pipe();
+                        pipe.add_command(mget);
+                        let (values,): (Vec<String>,) = pipe.query_async(&mut connection).await?;
+                        Ok::<_, RedisError>(values)
+                    } else {
+                        mget.query_async(&mut connection).await
+                    }
+                })
+                .unwrap_or_else(|err| panic!("in_pipeline: {in_pipeline}: {err:?}"));
+            assert_eq!(values, keys, "in_pipeline: {in_pipeline}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_read_sees_its_write_when_slot_owner_has_no_connection() {
+        // As after a scale-in (#7950): the slot map lists 6380, which refuses every command, as
+        // the owner of the slot of "key1", which moved to 6381; 6379 redirects "key1" there. Every
+        // command of one batch for that slot goes to the same random node, so a read never runs
+        // on 6381 before an earlier write of the batch that 6379 bounced. Each write is followed
+        // by a read, often enough that independent random nodes would reorder one of the pairs.
+        const PAIRS: usize = 50;
+        for (name, multi_key) in [
+            (
+                "test_async_cluster_batch_read_sees_its_write_when_slot_owner_has_no_connection",
+                false,
+            ),
+            (
+                "test_async_cluster_batch_multi_key_read_sees_its_write_when_slot_owner_has_no_connection",
+                true,
+            ),
+        ] {
+            let values = std::sync::Mutex::new(HashMap::<Vec<u8>, Vec<u8>>::new());
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(
+                name,
+                three_shards(),
+                true,
+                false,
+                move |received_cmd: &[u8], port| {
+                    if port == 6379 && contains_slice(received_cmd, b"key1") {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                        ));
+                    }
+                    // Every node answers from one shared store; only 6379's MOVED for "key1" and
+                    // 6380's refusal model which node owns a key.
+                    answer_from_store(&values, received_cmd)
+                },
+            );
+            // "bar" is in slot 5061, which 6379 owns, and "key1" in slot 9189.
+            let mut pipe = redis::pipe();
+            let mut expected = Vec::new();
+            for pair in 0..PAIRS {
+                let value = format!("v{pair}");
+                if multi_key {
+                    pipe.cmd("MSET")
+                        .arg(&["key1", &value, "bar", &value])
+                        .ignore();
+                    pipe.cmd("MGET").arg(&["key1", "bar"]);
+                    expected.push(vec![Some(value.clone()), Some(value)]);
+                } else {
+                    pipe.cmd("SET").arg("key1").arg(&value).ignore();
+                    pipe.cmd("GET").arg("key1");
+                    expected.push(vec![Some(value)]);
+                }
+            }
+
+            let reads: Vec<Value> = runtime
+                .block_on(pipe.query_async(&mut connection))
+                .unwrap_or_else(|err| panic!("multi_key: {multi_key}: {err:?}"));
+            let reads: Vec<Vec<Option<String>>> = reads
+                .into_iter()
+                .map(|read| match read {
+                    Value::Array(_) => from_owned_redis_value(read).unwrap(),
+                    read => vec![from_owned_redis_value(read).unwrap()],
+                })
+                .collect();
+            assert_eq!(reads, expected, "multi_key: {multi_key}");
+        }
     }
 
     #[test]
@@ -8791,6 +8987,7 @@ mod cluster_async {
                 name,
                 three_shards(),
                 owner_down,
+                false,
                 move |received_cmd: &[u8], _| {
                     if contains_slice(received_cmd, b"key1") {
                         let attempt = attempts_clone.fetch_add(1, Ordering::Relaxed);
@@ -8858,6 +9055,42 @@ mod cluster_async {
             [(6379, 6380), (6381, 6382)]
                 .map(|(primary, replier)| (format!("{name}:{primary}"), Value::Int(replier)))
         );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_stays_on_its_fallback_node_when_no_primary_is_connected() {
+        // Under a replica read strategy, a one-shard cluster whose primary just failed has no
+        // primary connected. The batch's write falls back to the shard's replica, and the batch is
+        // sent there instead of failing, so it completes once the replica has taken over, even
+        // before the client's slot map says so.
+        let name =
+            "test_async_cluster_batch_stays_on_its_fallback_node_when_no_primary_is_connected";
+        let values = std::sync::Mutex::new(HashMap::<Vec<u8>, Vec<u8>>::new());
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(
+            name,
+            // 6380 is the primary.
+            vec![MockSlotRange {
+                primary_port: 6380,
+                replica_ports: vec![6379],
+                slot_range: (0..16383),
+            }],
+            true,
+            true,
+            move |received_cmd: &[u8], _| answer_from_store(&values, received_cmd),
+        );
+
+        let mut pipe = redis::pipe();
+        pipe.cmd("SET").arg("foo").arg("1").ignore();
+        pipe.cmd("GET").arg("foo");
+        let (value,): (Option<String>,) =
+            runtime.block_on(pipe.query_async(&mut connection)).unwrap();
+        assert_eq!(value.as_deref(), Some("1"));
     }
 
     #[test]
