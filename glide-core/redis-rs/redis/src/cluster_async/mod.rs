@@ -9016,7 +9016,7 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     /// A core whose slot map is `slots`, read with `strategy`, with no connection installed.
-    fn core_with_slots(
+    pub(crate) fn core_with_slots(
         slots: Vec<Slot>,
         strategy: ReadFromReplicaStrategy,
     ) -> Arc<InnerCore<RecordingConnection>> {
