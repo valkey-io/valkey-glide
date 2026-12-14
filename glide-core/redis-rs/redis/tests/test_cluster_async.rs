@@ -12543,6 +12543,41 @@ mod cluster_async {
         assert_eq!(value, Value::BulkString(b"new".to_vec().into()));
     }
 
+    /// A fast-path attempt that times out is not retried, and the event loop's copy of the
+    /// command reads as sent, as it does when the event loop sends the attempt. The watchdog
+    /// then reads a timeout that races the connection's response timer as sent.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_copy_of_a_timed_out_fast_path_attempt_reads_sent() {
+        let name = "test_async_cluster_event_loop_copy_of_a_timed_out_fast_path_attempt_reads_sent";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |received_cmd: &[u8], _port| {
+            respond_startup(name, received_cmd)?;
+            Err(Err(
+                std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+            ))
+        });
+        let mut get = cmd("GET");
+        get.arg("key");
+        let fast_path_route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+            Route::new(get_slot(b"key"), SlotAddr::Master),
+        ));
+        let lock = OnceLock::new();
+
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(&get, fast_path_route, &lock))
+            .expect_err("the mock times out the command");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT
+        );
+    }
+
     mod mtls_test {
         use crate::support::mtls_test::create_cluster_client_from_cluster;
         use redis::ConnectionInfo;

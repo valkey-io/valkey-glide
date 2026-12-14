@@ -371,8 +371,9 @@ where
     /// Same as [`Self::route_command`]. If the event loop routes `cmd` (the fast path doesn't
     /// apply, or its attempt fails), the copy of it that the event loop routes is stored in
     /// `event_loop_cmd` before the event loop gets it, so the caller can read that copy's watchdog
-    /// fields while the request runs. A lock that already holds a copy keeps it, and the event
-    /// loop still routes `cmd`.
+    /// fields while the request runs. A copy that carries a failed fast-path attempt reads as
+    /// sent until the event loop keeps it for a retry. A lock that already holds a copy keeps it,
+    /// and the event loop still routes `cmd`.
     pub async fn route_command_with_event_loop_copy(
         &mut self,
         cmd: &Cmd,
@@ -387,6 +388,14 @@ where
             Err(first_attempt_error) => first_attempt_error,
         };
         let cmd = Arc::new(cmd.clone());
+        if first_attempt_error.is_some() {
+            // The clone starts Queued, but its first attempt was sent on the fast path: mark it
+            // Sent, as `try_cmd_request` marks an attempt the event loop sends, so a failure that
+            // is not retried reads as sent. The event loop sets it back to Queued if it keeps the
+            // request for a retry.
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, Ordering::Release);
+        }
         let _ = event_loop_cmd.set(cmd.clone());
         self.route_on_event_loop(cmd, routing, None, first_attempt_error)
             .await
@@ -473,7 +482,9 @@ where
                         // The request now waits for the event loop, which may hold it until a
                         // recovery ends and then retry it on its own clone of the command: mark
                         // the caller's command Queued again, as it is for every event-loop
-                        // request, so a timeout while it waits is not reported as Sent.
+                        // request, so a timeout while it waits is not reported as Sent. The clone
+                        // that `route_command_with_event_loop_copy` makes next is marked Sent
+                        // instead, as an attempt the event loop sent would be.
                         cmd.watchdog_phase
                             .store(crate::cmd::PHASE_QUEUED, Ordering::Release);
                         first_attempt_error = Some((address.into(), err));
