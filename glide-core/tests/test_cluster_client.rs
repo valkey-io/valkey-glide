@@ -1094,8 +1094,8 @@ mod cluster_client_tests {
     /// fire first; the command still reads sent while its error goes back.
     #[rstest]
     // On macOS the watchdog thread wakes a few ms late, so the connection's
-    // response timer always fires first for a single-node command and no line
-    // reads sent. The multi-slot case goes through the event loop and runs there.
+    // response timer always ends a single-node command first and the watchdog
+    // logs no line. The multi-slot case goes through the event loop and runs there.
     #[cfg_attr(
         target_os = "macos",
         ignore = "macOS: the watchdog thread wakes late, so the response timer always fires first"

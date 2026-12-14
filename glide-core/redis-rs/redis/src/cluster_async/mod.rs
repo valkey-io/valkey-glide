@@ -472,11 +472,11 @@ where
                     Ok(value) => return Ok(value),
                     Err(err) => {
                         // The request now waits for the event loop, which may hold it until a
-                        // recovery ends and then retry it on its own clone of the command: mark
-                        // the caller's command Queued again, as it is for every event-loop
-                        // request, so a timeout while it waits is not reported as Sent. The
-                        // command `route_on_event_loop` hands over is marked Sent instead, as an
-                        // attempt the event loop sent would be.
+                        // recovery ends and then retry it on its own clone of the command. Mark
+                        // the caller's command Queued again, as the caller's command reads for
+                        // any request the event loop routes on a clone. The command
+                        // `route_on_event_loop` hands over, which is what the watchdog reads, is
+                        // marked Sent instead, as an attempt the event loop sent would be.
                         cmd.watchdog_phase
                             .store(crate::cmd::PHASE_QUEUED, Ordering::Release);
                         first_attempt_error = Some((address.into(), err));

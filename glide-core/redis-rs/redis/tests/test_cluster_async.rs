@@ -10450,7 +10450,8 @@ mod cluster_async {
                     let polled = futures::poll!(&mut get);
                     assert!(polled.is_pending());
                     // The request now waits for the event loop, which holds it until the refresh
-                    // ends: for the watchdog it is Queued again, as an event-loop request is.
+                    // ends: the caller's command is Queued again, as it is for a request the event
+                    // loop routes on a clone.
                     assert_eq!(
                         get_cmd.watchdog_phase.load(Ordering::Acquire),
                         redis::PHASE_QUEUED,
