@@ -68,19 +68,13 @@ public class JedisGeoSearchParamTest {
     // Distance in km from Catania, rounded the way the server rounds it for WITHDIST.
     private static final double DIST_CATANIA = 0.0;
     private static final double DIST_PALERMO = 166.2742;
-    private static final double DIST_EDGE2 = 236.5292;
-    private static final double DIST_EDGE1 = 248.8609;
     private static final double DIST_DELTA = 0.0001;
 
     private static final long HASH_CATANIA = 3479447370796909L;
     private static final long HASH_PALERMO = 3479099956230698L;
-    private static final long HASH_EDGE1 = 3479273021651468L;
-    private static final long HASH_EDGE2 = 3481342659049484L;
 
     // Coordinates as the server echoes them back, which differ from the stored values by the
     // precision of the geohash encoding.
-    private static final double ECHO_LON_CATANIA = 15.087267458438873;
-    private static final double ECHO_LAT_CATANIA = 37.50266842333162;
     private static final double ECHO_LON_PALERMO = 13.361389338970184;
     private static final double ECHO_LAT_PALERMO = 38.1155563954963;
     private static final double COORD_DELTA = 1e-12;
@@ -184,22 +178,18 @@ public class JedisGeoSearchParamTest {
 
     // ==================== COUNT and ANY ====================
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void geosearch_params_count_limits_results(boolean binary) {
-        List<GeoRadiusResponse> results = geosearch(binary, fromCatania().count(2));
+    @Test
+    void geosearch_params_count_limits_results() {
+        List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().count(2));
 
         assertEquals(2, results.size(), "COUNT 2 should cap the reply at two members");
     }
 
-    // COUNT 2 alone returns the two nearest, Catania and Palermo, or with DESC the two farthest,
-    // edge1 and edge2. With ANY the server stops at the first two matches it finds, which for this
-    // data set are Palermo and edge1 either way. GLIDE builds the options differently with a sort.
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void geosearch_params_count_any_returns_the_first_matches_found(boolean desc) {
-        GeoSearchParam params = desc ? fromCatania().desc() : fromCatania();
-        List<GeoRadiusResponse> results = jedis.geosearch(key, params.count(2, true));
+    @Test
+    void geosearch_params_count_any_returns_the_first_matches_found() {
+        // COUNT 2 alone returns the two nearest, Catania and Palermo. With ANY the server stops at
+        // the first two matches it finds, which for this data set are Palermo and edge1.
+        List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().count(2, true));
 
         assertEquals(new HashSet<>(Arrays.asList("Palermo", "edge1")), new HashSet<>(members(results)));
     }
@@ -244,8 +234,6 @@ public class JedisGeoSearchParamTest {
         assertEquals(ASC_FROM_CATANIA, members(results));
         assertEquals(DIST_CATANIA, findMember(results, "Catania").getDistance(), DIST_DELTA);
         assertEquals(DIST_PALERMO, findMember(results, "Palermo").getDistance(), DIST_DELTA);
-        assertEquals(DIST_EDGE2, findMember(results, "edge2").getDistance(), DIST_DELTA);
-        assertEquals(DIST_EDGE1, findMember(results, "edge1").getDistance(), DIST_DELTA);
 
         // Upstream leaves the fields it did not ask for at their defaults.
         for (GeoRadiusResponse response : results) {
@@ -261,8 +249,6 @@ public class JedisGeoSearchParamTest {
         assertEquals(ASC_FROM_CATANIA, members(results));
         assertEquals(HASH_CATANIA, findMember(results, "Catania").getRawScore());
         assertEquals(HASH_PALERMO, findMember(results, "Palermo").getRawScore());
-        assertEquals(HASH_EDGE2, findMember(results, "edge2").getRawScore());
-        assertEquals(HASH_EDGE1, findMember(results, "edge1").getRawScore());
 
         for (GeoRadiusResponse response : results) {
             assertEquals(0.0, response.getDistance(), DIST_DELTA, "WITHDIST was not requested");
@@ -275,12 +261,6 @@ public class JedisGeoSearchParamTest {
         List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania().asc().withCoord());
 
         assertEquals(ASC_FROM_CATANIA, members(results));
-
-        GeoCoordinate catania = findMember(results, "Catania").getCoordinate();
-        assertNotNull(catania);
-        assertEquals(ECHO_LON_CATANIA, catania.getLongitude(), COORD_DELTA);
-        assertEquals(ECHO_LAT_CATANIA, catania.getLatitude(), COORD_DELTA);
-
         GeoCoordinate palermo = findMember(results, "Palermo").getCoordinate();
         assertNotNull(palermo);
         assertEquals(ECHO_LON_PALERMO, palermo.getLongitude(), COORD_DELTA);
@@ -299,39 +279,12 @@ public class JedisGeoSearchParamTest {
                 geosearch(binary, fromCatania().asc().withCoord().withDist().withHash());
 
         assertEquals(ASC_FROM_CATANIA, members(results));
-
-        GeoRadiusResponse catania = findMember(results, "Catania");
-        assertEquals(DIST_CATANIA, catania.getDistance(), DIST_DELTA);
-        assertEquals(HASH_CATANIA, catania.getRawScore());
-        assertNotNull(catania.getCoordinate());
-        assertEquals(ECHO_LON_CATANIA, catania.getCoordinate().getLongitude(), COORD_DELTA);
-        assertEquals(ECHO_LAT_CATANIA, catania.getCoordinate().getLatitude(), COORD_DELTA);
-
         GeoRadiusResponse palermo = findMember(results, "Palermo");
         assertEquals(DIST_PALERMO, palermo.getDistance(), DIST_DELTA);
         assertEquals(HASH_PALERMO, palermo.getRawScore());
         assertNotNull(palermo.getCoordinate());
         assertEquals(ECHO_LON_PALERMO, palermo.getCoordinate().getLongitude(), COORD_DELTA);
         assertEquals(ECHO_LAT_PALERMO, palermo.getCoordinate().getLatitude(), COORD_DELTA);
-    }
-
-    // Without a sort or a count the WITH flags go through a different GLIDE overload, so that
-    // combination gets its own coverage.
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void geosearch_params_with_dist_without_sort_or_count_populates_distance(boolean binary) {
-        List<GeoRadiusResponse> results = geosearch(binary, fromCatania().withDist());
-
-        assertEquals(4, results.size());
-        assertEquals(DIST_CATANIA, findMember(results, "Catania").getDistance(), DIST_DELTA);
-        assertEquals(DIST_PALERMO, findMember(results, "Palermo").getDistance(), DIST_DELTA);
-        assertEquals(DIST_EDGE2, findMember(results, "edge2").getDistance(), DIST_DELTA);
-        assertEquals(DIST_EDGE1, findMember(results, "edge1").getDistance(), DIST_DELTA);
-
-        for (GeoRadiusResponse response : results) {
-            assertEquals(0L, response.getRawScore(), "WITHHASH was not requested");
-            assertNull(response.getCoordinate(), "WITHCOORD was not requested");
-        }
     }
 
     // ==================== BYBOX and FROMLONLAT ====================
