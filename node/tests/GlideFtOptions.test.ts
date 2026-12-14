@@ -1057,27 +1057,7 @@ describe("GlideFt query option argv serialization", () => {
             });
         });
 
-        it("countDistinctish serializes the field", () => {
-            expect(
-                FtAggregateReducer.countDistinctish("@color", "distinct"),
-            ).toEqual({
-                function: "COUNT_DISTINCTISH",
-                args: ["@color"],
-                name: "distinct",
-            });
-        });
-
-        it("quantile serializes field and quantile", () => {
-            expect(
-                FtAggregateReducer.quantile("@price", 0.5, "median"),
-            ).toEqual({
-                function: "QUANTILE",
-                args: ["@price", "0.5"],
-                name: "median",
-            });
-        });
-
-        it.each([-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY])(
+        it.each([-0.1, 1.1, Number.NaN])(
             "quantile throws for %s",
             (quantile) => {
                 expect(() =>

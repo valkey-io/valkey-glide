@@ -347,7 +347,7 @@ export interface FtAggregateReducer {
 }
 
 /**
- * Typed factories for the reducer functions valkey-search added, built on top of the
+ * Typed factories for the reducer functions valkey-search 1.3.0 added, built on top of the
  * generic {@link FtAggregateReducer} shape. `toList`, `firstValue` and `randomSample` match
  * Python's `FtAggregateReducer.to_list`/`first_value`/`random_sample` classmethods.
  */
@@ -441,7 +441,9 @@ export const FtAggregateReducer = {
 
     /**
      * Creates a QUANTILE reducer, which returns the value of `field` at the given quantile
-     * across the records in a group.
+     * across the records in a group. `0` gives the smallest value and `1` the largest. The
+     * server returns an approximation, not the exact value: the rank may be off by up to 1% of
+     * the group size, and for groups over 500 values the result can depend on record order.
      *
      * @param field - The numeric property to compute the quantile of.
      * @param quantile - The quantile to compute, between `0` and `1` inclusive.

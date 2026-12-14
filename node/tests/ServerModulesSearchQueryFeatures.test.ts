@@ -38,6 +38,7 @@ import {
     getRandomKey,
     getServerVersion,
     parseEndpoints,
+    waitFor,
 } from "./TestUtilities";
 
 const TIMEOUT = 50000;
@@ -481,7 +482,7 @@ describe("GlideFt", () => {
                     }
                 });
 
-                it("typed reducer factories: COUNT_DISTINCTISH and QUANTILE", async () => {
+                it("typed reducer factories: COUNT_DISTINCTISH", async () => {
                     if (!capability) return;
 
                     client = await GlideClusterClient.createClient(
@@ -520,37 +521,13 @@ describe("GlideFt", () => {
                             });
                         }
 
-                        await sleep();
-
-                        const reducersSupported = await client
-                            .customCommand([
-                                "FT.AGGREGATE",
-                                indexName,
-                                "*",
-                                "GROUPBY",
-                                "1",
-                                "@category",
-                                "REDUCE",
-                                "COUNT_DISTINCTISH",
-                                "1",
-                                "@price",
-                            ])
-                            .then(
-                                () => true,
-                                (e: Error) => {
-                                    if (
-                                        /reducer function .* not found/.test(
-                                            e.message,
-                                        )
-                                    ) {
-                                        return false;
-                                    }
-
-                                    throw e;
-                                },
-                            );
-
-                        if (!reducersSupported) return;
+                        await waitFor(
+                            async () =>
+                                (
+                                    await GlideFt.search(client, indexName, "*")
+                                )[0] === prices.length,
+                            "documents were not indexed",
+                        );
 
                         const result = await GlideFt.aggregate(
                             client,
@@ -566,6 +543,77 @@ describe("GlideFt", () => {
                                                 "@price",
                                                 "distinct_prices",
                                             ),
+                                        ],
+                                    },
+                                ],
+                            },
+                        );
+                        expect(result.length).toBe(1);
+                        expect(
+                            Number(readRowField(result[0], "distinct_prices")),
+                        ).toBe(4);
+                    } finally {
+                        await client.customCommand(["FT.DROPINDEX", indexName]);
+                    }
+                });
+
+                it("typed reducer factories: QUANTILE at 0 and 1", async () => {
+                    if (!capability) return;
+
+                    client = await GlideClusterClient.createClient(
+                        getClientConfigurationOption(
+                            cluster.getAddresses(),
+                            protocol,
+                        ),
+                    );
+                    const prefix = "{" + getRandomKey() + "}:";
+                    const indexName = prefix + "distinct_quantile_idx";
+                    const categoryField: TextField = {
+                        type: "TEXT",
+                        name: "category",
+                    };
+                    const priceField: NumericField = {
+                        type: "NUMERIC",
+                        name: "price",
+                    };
+                    await GlideFt.create(
+                        client,
+                        indexName,
+                        [categoryField, priceField],
+                        {
+                            dataType: "HASH",
+                            prefixes: [prefix],
+                        },
+                    );
+
+                    try {
+                        const prices = ["10", "10", "20", "30", "40"];
+
+                        for (const [i, price] of prices.entries()) {
+                            await client.hset(prefix + i, {
+                                category: "a",
+                                price,
+                            });
+                        }
+
+                        await waitFor(
+                            async () =>
+                                (
+                                    await GlideFt.search(client, indexName, "*")
+                                )[0] === prices.length,
+                            "documents were not indexed",
+                        );
+
+                        const result = await GlideFt.aggregate(
+                            client,
+                            indexName,
+                            "*",
+                            {
+                                clauses: [
+                                    {
+                                        type: "GROUPBY",
+                                        properties: ["@category"],
+                                        reducers: [
                                             FtAggregateReducer.quantile(
                                                 "@price",
                                                 1,
@@ -582,19 +630,12 @@ describe("GlideFt", () => {
                             },
                         );
                         expect(result.length).toBe(1);
-                        const flat = result[0] as unknown as {
-                            key: GlideString;
-                            value: unknown;
-                        }[];
-                        const asMap = new Map(
-                            flat.map((e) => [
-                                e.key.toString(),
-                                (e.value as GlideString).toString(),
-                            ]),
-                        );
-                        expect(Number(asMap.get("distinct_prices"))).toBe(4);
-                        expect(Number(asMap.get("max_price"))).toBe(40);
-                        expect(Number(asMap.get("min_price"))).toBe(10);
+                        expect(
+                            Number(readRowField(result[0], "max_price")),
+                        ).toBe(40);
+                        expect(
+                            Number(readRowField(result[0], "min_price")),
+                        ).toBe(10);
                     } finally {
                         await client.customCommand(["FT.DROPINDEX", indexName]);
                     }
