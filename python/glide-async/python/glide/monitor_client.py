@@ -7,13 +7,16 @@ import threading
 import weakref
 from typing import Any, Callable, List, Optional
 
+import anyio
 import sniffio
 from glide_shared._glide_ffi import GlideFFI
 from glide_shared.commands.core_options import MonitorMsg
 from glide_shared.config import GlideClientConfiguration
 from glide_shared.connection_request import _create_async_connection_request
 from glide_shared.exceptions import ConfigurationError, get_connection_error_class
-from glide_shared.ffi_helpers import _close_dropped_monitor
+from glide_shared.ffi_helpers import _close_dropped_monitor, _unclosed_monitor_callbacks
+
+from .glide_client import _NativeCreate
 
 
 class MonitorClient:
@@ -178,31 +181,33 @@ class MonitorClient:
                 pass  # Suppress to avoid crashing the FFI layer
 
         instance._callback_ref = _monitor_callback
-        client_response = instance._lib.create_monitor_client(
-            conn_req_bytes, len(conn_req_bytes), _monitor_callback
-        )
-        if client_response == instance._ffi.NULL:
-            raise RuntimeError("Failed to create monitor client: null response")
-        if client_response.connection_error_message != instance._ffi.NULL:
-            error = instance._ffi.string(
-                client_response.connection_error_message
-            ).decode()
-            error_class = get_connection_error_class(
-                client_response.connection_error_type, default=RuntimeError
+        # The FFI call blocks for the whole monitor handshake, so keep it off the
+        # event-loop thread. The callback/queue are already installed above because
+        # it can fire as soon as the core connection starts.
+        state = _NativeCreate(instance._ffi, instance._lib, _monitor_callback)
+        try:
+            await anyio.to_thread.run_sync(
+                state._run, conn_req_bytes, abandon_on_cancel=True
             )
-            instance._lib.free_connection_response(client_response)
-            raise error_class(f"Failed to create monitor client: {error}")
-        instance._core_client = client_response.conn_ptr
-        instance._lib.free_connection_response(client_response)
-        instance._finalizer = weakref.finalize(
-            instance,
-            _close_dropped_monitor,
-            instance._lib,
-            instance._core_client,
-            _monitor_callback,
-            os.getpid(),
-        )
-        instance._finalizer.atexit = False  # type: ignore[misc]
+            instance._core_client = state._adopt()
+        except BaseException:
+            # The instance is never returned; close its native client and stop the
+            # callback from queueing into a queue nobody will read. The state object
+            # keeps the callback itself alive until the native close finishes.
+            instance._is_closed = True
+            instance._callback_ref = None
+            state._abandon()
+            raise
+        else:
+            instance._finalizer = weakref.finalize(
+                instance,
+                _close_dropped_monitor,
+                instance._lib,
+                instance._core_client,
+                _monitor_callback,
+                os.getpid(),
+            )
+            instance._finalizer.atexit = False  # type: ignore[misc]
         return instance
 
     async def get_monitor_message(self) -> MonitorMsg:

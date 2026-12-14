@@ -1,6 +1,6 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-pub use glide_core::client::{GlideRt, get_or_init_runtime};
+pub use glide_core::client::{DEFAULT_CONNECTION_TIMEOUT, GlideRt, get_or_init_runtime};
 
 /// Mirrors glide_core::client::NodeAddress (internal type, not protobuf).
 pub struct NodeAddress {
@@ -189,6 +189,7 @@ impl MonitorClient {
         _address: &NodeAddress,
         _redis_connection_info: redis::RedisConnectionInfo,
         _tls_mode: TlsMode,
+        _connection_timeout: std::time::Duration,
         _on_line: MonitorLineCallback,
     ) -> redis::RedisResult<Self> {
         Ok(MonitorClient)

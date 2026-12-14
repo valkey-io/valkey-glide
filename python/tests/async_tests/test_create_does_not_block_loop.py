@@ -7,6 +7,7 @@ from typing import Tuple
 
 import anyio
 import pytest
+from glide import MonitorClient
 from glide.glide_client import GlideClient, _client_registry
 from glide_shared.config import (
     AdvancedGlideClientConfiguration,
@@ -37,7 +38,15 @@ def _refused_port() -> int:
         return socket_holder.getsockname()[1]
 
 
-async def test_create_does_not_block_loop_for_connection_duration():
+# parametrize it over the create function and the expected error and drop this one.
+@pytest.mark.parametrize(
+    "acreate_fn, expected_errors",
+    [
+        (GlideClient.create, (GlideClosingError, GlideConnectionError)),
+        (MonitorClient.create, (RuntimeError,)),
+    ],
+)
+async def test_create_does_not_block_loop_for_connection_duration(acreate_fn, expected_errors):
     gaps = []
 
     async def heartbeat() -> None:
@@ -64,8 +73,8 @@ async def test_create_does_not_block_loop_for_connection_duration():
             while len(gaps) < 3:
                 await anyio.sleep(HEARTBEAT_INTERVAL_S)
             started = time.perf_counter()
-            with pytest.raises((GlideClosingError, GlideConnectionError)):
-                await GlideClient.create(config)
+            with pytest.raises(expected_errors):
+                await acreate_fn(config)
             duration = time.perf_counter() - started
             # On trio, cancelling now would drop the gap that spans the attempt.
             ticks = len(gaps)
@@ -120,7 +129,8 @@ def _serve_handshake(
                 conn.sendall(b"+OK\r\n")
 
 
-async def test_cancelled_create_closes_the_connection_it_created():
+@pytest.mark.parametrize("acreate_fn", [GlideClient.create, MonitorClient.create])
+async def test_cancelled_create_closes_the_connection_it_created(acreate_fn):
     """The server answers only after the create is cancelled, so the worker
     connects after the caller left; that connection must still be closed."""
     received = threading.Event()
@@ -131,7 +141,7 @@ async def test_cancelled_create_closes_the_connection_it_created():
 
     async def _run_create(config: GlideClientConfiguration) -> None:
         with scope:
-            await GlideClient.create(config)
+            await acreate_fn(config)
             raise AssertionError("create completed before cancellation")
         assert scope.cancelled_caught
         cancelled.set()
@@ -203,3 +213,29 @@ async def test_create_routes_its_id_while_connecting_and_rolls_back(provider):
     assert has_loop, "a routable client must know its event loop"
     leftover = set(seen[0]) & set(_client_registry.keys())
     assert not leftover, "failed create left its id"
+
+
+def _monitor_config(port: int, connection_timeout_ms: int) -> GlideClientConfiguration:
+    return GlideClientConfiguration(
+        addresses=[NodeAddress("127.0.0.1", port)],
+        advanced_config=AdvancedGlideClientConfiguration(
+            connection_timeout=connection_timeout_ms
+        ),
+    )
+
+
+async def test_monitor_create_times_out_against_silent_server():
+    """A server that accepts TCP but never replies must not hang create()."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        started = time.perf_counter()
+        with pytest.raises(RuntimeError, match="timed out"):
+            await MonitorClient.create(
+                _monitor_config(listener.getsockname()[1], CONNECTION_TIMEOUT_MS)
+            )
+        duration = time.perf_counter() - started
+    assert (
+        duration >= CONNECTION_TIMEOUT_MS / 1000 * 0.8
+    ), f"create failed after {duration * 1000:.0f} ms, before its connection timeout"
+    assert (
+        duration < 1.5
+    ), f"create() took {duration:.1f} s instead of its 300 ms timeout"
