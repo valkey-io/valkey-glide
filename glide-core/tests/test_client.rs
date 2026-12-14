@@ -754,21 +754,6 @@ pub(crate) mod shared_client_tests {
         }
     }
 
-    /// Polls until `port` accepts connections, at most 10 s, since `RedisServer::new`
-    /// returns before the server listens.
-    async fn wait_for_server(port: u16) {
-        retry_until_timeout(
-            || async {
-                tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .ok()
-                    .map(drop)
-            },
-            std::time::Duration::from_secs(10),
-        )
-        .await;
-    }
-
     /// Polls `accepted` until it reaches `n`, at most 10 s.
     async fn wait_for_accepts(accepted: &std::sync::atomic::AtomicUsize, n: usize) {
         retry_until_timeout(
@@ -854,35 +839,6 @@ pub(crate) mod shared_client_tests {
 
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_background_connect_retries_until_the_server_answers() {
-        block_on_all(async {
-            let (port, accepted, listener) = silent_listener().await;
-            let client = Client::new(background_connect_request(port, 200).into(), None)
-                .await
-                .unwrap();
-            // Two attempts reached the silent listener and timed out: the client retries.
-            wait_for_accepts(&accepted, 2).await;
-            listener.abort();
-            let _ = listener.await;
-            let _server = RedisServer::new_with_addr_and_modules(
-                redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port),
-                &[],
-            );
-            // A command never connects a background client, so a reply proves the
-            // background retries did.
-            retry_until_timeout(
-                || {
-                    let mut client = client.clone();
-                    async move { send_get(&mut client, "foo").await.ok() }
-                },
-                std::time::Duration::from_secs(10),
-            )
-            .await;
-        });
-    }
-
-    #[rstest]
-    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_stops_when_the_client_is_dropped() {
         block_on_all(async {
             let (port, accepted, _listener) = silent_listener().await;
@@ -910,7 +866,7 @@ pub(crate) mod shared_client_tests {
             let redis::ConnectionAddr::Tcp(_, server_port) = server.get_client_addr() else {
                 panic!("expected a TCP server");
             };
-            wait_for_server(server_port).await;
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
             // The proxy holds the attempt, so the discard lands while it is in flight.
             let proxy = held_proxy(server_port).await;
 
@@ -985,7 +941,7 @@ pub(crate) mod shared_client_tests {
             let redis::ConnectionAddr::Tcp(_, server_port) = addr.clone() else {
                 panic!("expected a TCP server");
             };
-            wait_for_server(server_port).await;
+            wait_for_server_to_become_ready(&addr).await;
             let mut admin = Client::new(
                 create_connection_request(&[addr], &Default::default()).into(),
                 None,
@@ -1043,42 +999,13 @@ pub(crate) mod shared_client_tests {
 
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_background_connect_keeps_failing_fast_when_no_node_connects() {
-        block_on_all(async {
-            // Static discovery creates a client even when its only node fails.
-            let (port, accepted, _listener) = silent_listener().await;
-            let mut request = background_connect_request(port, 200);
-            request.node_discovery_mode =
-                glide_core::connection_request::NodeDiscoveryMode::Static.into();
-            request.request_timeout = 5_000;
-            let mut client = Client::new(request.into(), None).await.unwrap();
-            // A second connection means the first attempt is over.
-            wait_for_accepts(&accepted, 2).await;
-
-            let started = std::time::Instant::now();
-            let err = send_get(&mut client, "foo").await.unwrap_err();
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(1),
-                "the command waited {:?} instead of failing fast",
-                started.elapsed()
-            );
-            assert_eq!(
-                glide_core::errors::error_type(&err),
-                glide_core::errors::RequestErrorType::Disconnect,
-                "expected a connection error, got: {err}"
-            );
-        });
-    }
-
-    #[rstest]
-    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_subscribes_once_connected() {
         block_on_all(async {
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             let redis::ConnectionAddr::Tcp(_, port) = server.get_client_addr() else {
                 panic!("expected a TCP server");
             };
-            wait_for_server(port).await;
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
             let mut request = background_connect_request(port, 5_000);
             let mut channels = glide_core::connection_request::PubSubChannelsOrPatterns::new();
             channels

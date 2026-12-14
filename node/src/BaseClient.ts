@@ -1265,24 +1265,11 @@ export interface BaseClientConfiguration {
      * - **Default**: `false`.
      *
      * @remarks
-     * `createClient` returns at once, even when no server is reachable, and the client keeps
-     * trying to connect, waiting between attempts as set by `connectionBackoff`, until the first
-     * connection is up. Until then every command fails at once with a {@link ConnectionError}
-     * and never waits for the connection; once an attempt has failed, the error message includes
-     * the last attempt's error, such as a `WRONGPASS` reply. Meanwhile, `updateConnectionPassword`
-     * with `immediateAuth` set to `false` stores the password for the next attempt. After the
-     * first connection, the client behaves as if `lazyConnect` were `false`. When set,
-     * `lazyConnect` has no effect.
-     *
-     * @example
-     * ```typescript
-     * const client = await GlideClusterClient.createClient({
-     *   addresses: [{ host: "localhost", port: 6379 }],
-     *   connectInBackground: true,
-     * });
-     * // Fails at once with a ConnectionError if the client is not connected yet.
-     * await client.get("key");
-     * ```
+     * `createClient` returns at once and the client retries, as set by `connectionBackoff`,
+     * until the first connection is up. Until then every command fails at once with a
+     * {@link ConnectionError} that includes the last attempt's error, such as `WRONGPASS`, and
+     * `updateConnectionPassword` with `immediateAuth` `false` stores the password for the next
+     * attempt. When set, `lazyConnect` has no effect.
      */
     connectInBackground?: boolean;
 

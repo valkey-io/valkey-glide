@@ -42,9 +42,7 @@ pub struct ConnectionRequest {
     pub inflight_requests_limit: Option<u32>,
     pub recovery_requests_queue_size: Option<u32>,
     pub lazy_connect: bool,
-    /// Return from `Client::new` at once and connect in the background, retrying with
-    /// `connection_retry_strategy` until the first connection is up. Until then every
-    /// command fails at once with a connection error. Takes precedence over `lazy_connect`.
+    /// Connect in the background; commands fail at once until connected.
     pub connect_in_background: bool,
     pub refresh_topology_from_initial_nodes: bool,
     pub root_certs: Vec<Vec<u8>>,

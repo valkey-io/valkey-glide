@@ -2438,8 +2438,7 @@ describe("GlideClient", () => {
     it(
         "connectInBackground fails commands at once while not connected",
         async () => {
-            // Accepts connections and never answers, so a command that waited for
-            // the connect would wait the whole 5 s connection timeout.
+            // A server that never answers: waiting for the connect would take 5 s.
             const held: Socket[] = [];
             const server = createServer((socket) => held.push(socket));
             await new Promise<void>((resolve) =>
