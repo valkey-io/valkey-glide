@@ -14293,106 +14293,113 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
     /**
      * Returns the members of a sorted set populated with geospatial information using GEOADD, which
-     * are within the borders of the area specified by the {@code AbstractGeoSearchParam<?>}. Every
-     * option the parameters carry is applied, and withCoord, withDist and withHash populate the
-     * matching fields on each returned {@link GeoRadiusResponse}.
+     * are within the borders of the area specified by the {@code AbstractGeoSearchParam<?>}.
      *
      * @param key the key of the sorted set
      * @param params the search parameters
      * @return a list of members within the specified area
-     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
-     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
+     * @throws JedisDataException if a Jedis 5 {@code GeoSearchParam} sets a COUNT of zero or less
      * @see <a href="https://valkey.io/commands/geosearch/">valkey.io</a> for details.
      */
     public List<GeoRadiusResponse> geosearch(String key, AbstractGeoSearchParam<?> params) {
-        return executeCommandWithGlide("GEOSEARCH", () -> runGeosearch(key, params));
-    }
+        return executeCommandWithGlide(
+                "GEOSEARCH",
+                () -> {
+                    GeoUnit glideUnit = convertToGlideGeoUnit(params.getUnit());
 
-    /** Runs GEOSEARCH with every option the caller set on the search parameters. */
-    private List<GeoRadiusResponse> runGeosearch(String key, AbstractGeoSearchParam<?> params)
-            throws InterruptedException, ExecutionException {
-        GeoSearchOrigin.SearchOrigin origin = toGlideSearchOrigin(params);
-        GeoSearchShape shape = toGlideSearchShape(params);
-        GeoSearchOptions withOptions = toGlideGeoSearchOptions(params);
-        GeoSearchResultOptions resultOptions = toGlideGeoSearchResultOptions(params);
+                    // Determine origin
+                    GeoSearchOrigin.SearchOrigin origin;
+                    if (params.getFromMember() != null) {
+                        origin = new GeoSearchOrigin.MemberOrigin(params.getFromMember());
+                    } else if (params.getFromCoordinate() != null) {
+                        GeoCoordinate coord = params.getFromCoordinate();
+                        origin =
+                                new GeoSearchOrigin.CoordOrigin(
+                                        new GeospatialData(coord.getLongitude(), coord.getLatitude()));
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
+                    }
 
-        if (withOptions != null) {
-            Object[] rows;
-            if (resultOptions == null) {
-                rows = glideClient.geosearch(key, origin, shape, withOptions).get();
-            } else {
-                rows = glideClient.geosearch(key, origin, shape, withOptions, resultOptions).get();
-            }
-            return toEnrichedGeoRadiusResponses(rows, params);
-        }
+                    // Determine shape
+                    GeoSearchShape shape;
+                    if (params.getRadius() != null) {
+                        shape = new GeoSearchShape(params.getRadius(), glideUnit);
+                    } else if (params.getWidth() != null && params.getHeight() != null) {
+                        shape = new GeoSearchShape(params.getWidth(), params.getHeight(), glideUnit);
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either radius or width/height");
+                    }
 
-        String[] result;
-        if (resultOptions == null) {
-            result = glideClient.geosearch(key, origin, shape).get();
-        } else {
-            result = glideClient.geosearch(key, origin, shape, resultOptions).get();
-        }
-        if (result == null) {
-            return Collections.emptyList();
-        }
-        List<GeoRadiusResponse> responses = new ArrayList<>();
-        for (String member : result) {
-            responses.add(new GeoRadiusResponse(member.getBytes(StandardCharsets.UTF_8)));
-        }
-        return responses;
+                    Object[] rows =
+                            glideClient
+                                    .geosearch(
+                                            key,
+                                            origin,
+                                            shape,
+                                            toGlideGeoSearchOptions(params),
+                                            toGlideGeoSearchResultOptions(params))
+                                    .get();
+                    return toGeoRadiusResponses(rows, params);
+                });
     }
 
     /**
      * Returns the members of a sorted set populated with geospatial information using GEOADD, which
      * are within the borders of the area specified by the {@code AbstractGeoSearchParam<?>} (binary
-     * version). Every option the parameters carry is applied, and withCoord, withDist and withHash
-     * populate the matching fields on each returned {@link GeoRadiusResponse}.
+     * version).
      *
      * @param key the key of the sorted set
      * @param params the search parameters
      * @return a list of members within the specified area
-     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
-     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
+     * @throws JedisDataException if a Jedis 5 {@code GeoSearchParam} sets a COUNT of zero or less
      * @see <a href="https://valkey.io/commands/geosearch/">valkey.io</a> for details.
      */
     public List<GeoRadiusResponse> geosearch(final byte[] key, AbstractGeoSearchParam<?> params) {
-        return executeCommandWithGlide("GEOSEARCH", () -> runGeosearchBinary(key, params));
-    }
+        return executeCommandWithGlide(
+                "GEOSEARCH",
+                () -> {
+                    GeoUnit glideUnit = convertToGlideGeoUnit(params.getUnit());
 
-    /** Binary counterpart of {@link #runGeosearch(String, AbstractGeoSearchParam)}. */
-    private List<GeoRadiusResponse> runGeosearchBinary(
-            final byte[] key, AbstractGeoSearchParam<?> params)
-            throws InterruptedException, ExecutionException {
-        GlideString binaryKey = GlideString.of(key);
-        GeoSearchOrigin.SearchOrigin origin = toGlideSearchOriginBinary(params);
-        GeoSearchShape shape = toGlideSearchShape(params);
-        GeoSearchOptions withOptions = toGlideGeoSearchOptions(params);
-        GeoSearchResultOptions resultOptions = toGlideGeoSearchResultOptions(params);
+                    // Determine origin
+                    GeoSearchOrigin.SearchOrigin origin;
+                    if (params.getFromMember() != null) {
+                        origin =
+                                new GeoSearchOrigin.MemberOriginBinary(
+                                        GlideString.of(params.getFromMember().getBytes(StandardCharsets.UTF_8)));
+                    } else if (params.getFromCoordinate() != null) {
+                        GeoCoordinate coord = params.getFromCoordinate();
+                        origin =
+                                new GeoSearchOrigin.CoordOrigin(
+                                        new GeospatialData(coord.getLongitude(), coord.getLatitude()));
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
+                    }
 
-        if (withOptions != null) {
-            Object[] rows;
-            if (resultOptions == null) {
-                rows = glideClient.geosearch(binaryKey, origin, shape, withOptions).get();
-            } else {
-                rows = glideClient.geosearch(binaryKey, origin, shape, withOptions, resultOptions).get();
-            }
-            return toEnrichedGeoRadiusResponses(rows, params);
-        }
+                    // Determine shape
+                    GeoSearchShape shape;
+                    if (params.getRadius() != null) {
+                        shape = new GeoSearchShape(params.getRadius(), glideUnit);
+                    } else if (params.getWidth() != null && params.getHeight() != null) {
+                        shape = new GeoSearchShape(params.getWidth(), params.getHeight(), glideUnit);
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either radius or width/height");
+                    }
 
-        GlideString[] result;
-        if (resultOptions == null) {
-            result = glideClient.geosearch(binaryKey, origin, shape).get();
-        } else {
-            result = glideClient.geosearch(binaryKey, origin, shape, resultOptions).get();
-        }
-        if (result == null) {
-            return Collections.emptyList();
-        }
-        List<GeoRadiusResponse> responses = new ArrayList<>();
-        for (GlideString member : result) {
-            responses.add(new GeoRadiusResponse(member.getBytes()));
-        }
-        return responses;
+                    Object[] rows =
+                            glideClient
+                                    .geosearch(
+                                            GlideString.of(key),
+                                            origin,
+                                            shape,
+                                            toGlideGeoSearchOptions(params),
+                                            toGlideGeoSearchResultOptions(params))
+                                    .get();
+                    return toGeoRadiusResponses(rows, params);
+                });
     }
 
     /**
@@ -14647,183 +14654,224 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
     /**
      * Searches for members in a sorted set representing geospatial data using a {@code
-     * AbstractGeoSearchParam<?>} and stores the result in a destination key. The sort order and the
-     * count are applied; withCoord, withDist and withHash are not sent, because GEOSEARCHSTORE
-     * rejects them.
+     * AbstractGeoSearchParam<?>} and stores the result in a destination key. withCoord, withDist and
+     * withHash are not sent, because GEOSEARCHSTORE rejects them.
      *
      * @param dest the destination key to store the result
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
-     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
+     * @throws JedisDataException if a Jedis 5 {@code GeoSearchParam} sets a COUNT of zero or less
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStore(String dest, String src, AbstractGeoSearchParam<?> params) {
         return executeCommandWithGlide(
-                "GEOSEARCHSTORE", () -> runGeosearchStore(dest, src, params, false));
+                "GEOSEARCHSTORE",
+                () -> {
+                    GeoUnit glideUnit = convertToGlideGeoUnit(params.getUnit());
+
+                    // Determine origin
+                    GeoSearchOrigin.SearchOrigin origin;
+                    if (params.getFromMember() != null) {
+                        origin = new GeoSearchOrigin.MemberOrigin(params.getFromMember());
+                    } else if (params.getFromCoordinate() != null) {
+                        GeoCoordinate coord = params.getFromCoordinate();
+                        origin =
+                                new GeoSearchOrigin.CoordOrigin(
+                                        new GeospatialData(coord.getLongitude(), coord.getLatitude()));
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
+                    }
+
+                    // Determine shape
+                    GeoSearchShape shape;
+                    if (params.getRadius() != null) {
+                        shape = new GeoSearchShape(params.getRadius(), glideUnit);
+                    } else if (params.getWidth() != null && params.getHeight() != null) {
+                        shape = new GeoSearchShape(params.getWidth(), params.getHeight(), glideUnit);
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either radius or width/height");
+                    }
+
+                    return glideClient
+                            .geosearchstore(dest, src, origin, shape, toGlideGeoSearchResultOptions(params))
+                            .get();
+                });
     }
 
     /**
      * Searches for members in a sorted set representing geospatial data using a {@code
-     * AbstractGeoSearchParam<?>} and stores the result in a destination key (binary version). The
-     * sort order and the count are applied; withCoord, withDist and withHash are not sent, because
-     * GEOSEARCHSTORE rejects them.
+     * AbstractGeoSearchParam<?>} and stores the result in a destination key (binary version).
+     * withCoord, withDist and withHash are not sent, because GEOSEARCHSTORE rejects them.
      *
      * @param dest the destination key to store the result
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
-     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
+     * @throws JedisDataException if a Jedis 5 {@code GeoSearchParam} sets a COUNT of zero or less
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStore(
             final byte[] dest, final byte[] src, AbstractGeoSearchParam<?> params) {
         return executeCommandWithGlide(
-                "GEOSEARCHSTORE", () -> runGeosearchStoreBinary(dest, src, params, false));
+                "GEOSEARCHSTORE",
+                () -> {
+                    GeoUnit glideUnit = convertToGlideGeoUnit(params.getUnit());
+
+                    // Determine origin
+                    GeoSearchOrigin.SearchOrigin origin;
+                    if (params.getFromMember() != null) {
+                        origin =
+                                new GeoSearchOrigin.MemberOriginBinary(
+                                        GlideString.of(params.getFromMember().getBytes(StandardCharsets.UTF_8)));
+                    } else if (params.getFromCoordinate() != null) {
+                        GeoCoordinate coord = params.getFromCoordinate();
+                        origin =
+                                new GeoSearchOrigin.CoordOrigin(
+                                        new GeospatialData(coord.getLongitude(), coord.getLatitude()));
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
+                    }
+
+                    // Determine shape
+                    GeoSearchShape shape;
+                    if (params.getRadius() != null) {
+                        shape = new GeoSearchShape(params.getRadius(), glideUnit);
+                    } else if (params.getWidth() != null && params.getHeight() != null) {
+                        shape = new GeoSearchShape(params.getWidth(), params.getHeight(), glideUnit);
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either radius or width/height");
+                    }
+
+                    return glideClient
+                            .geosearchstore(
+                                    GlideString.of(dest),
+                                    GlideString.of(src),
+                                    origin,
+                                    shape,
+                                    toGlideGeoSearchResultOptions(params))
+                            .get();
+                });
     }
 
     /**
      * Searches for members in a sorted set representing geospatial data using a {@code
-     * AbstractGeoSearchParam<?>} and stores the result with distances in a destination key. The sort
-     * order and the count are applied; withCoord, withDist and withHash are not sent, because
-     * GEOSEARCHSTORE rejects them.
+     * AbstractGeoSearchParam<?>} and stores the result with distances in a destination key.
+     * withCoord, withDist and withHash are not sent, because GEOSEARCHSTORE rejects them.
      *
      * @param dest the destination key to store the result
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
-     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
+     * @throws JedisDataException if a Jedis 5 {@code GeoSearchParam} sets a COUNT of zero or less
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStoreStoreDist(String dest, String src, AbstractGeoSearchParam<?> params) {
         return executeCommandWithGlide(
-                "GEOSEARCHSTORE", () -> runGeosearchStore(dest, src, params, true));
+                "GEOSEARCHSTORE",
+                () -> {
+                    GeoUnit glideUnit = convertToGlideGeoUnit(params.getUnit());
+
+                    // Determine origin
+                    GeoSearchOrigin.SearchOrigin origin;
+                    if (params.getFromMember() != null) {
+                        origin = new GeoSearchOrigin.MemberOrigin(params.getFromMember());
+                    } else if (params.getFromCoordinate() != null) {
+                        GeoCoordinate coord = params.getFromCoordinate();
+                        origin =
+                                new GeoSearchOrigin.CoordOrigin(
+                                        new GeospatialData(coord.getLongitude(), coord.getLatitude()));
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
+                    }
+
+                    // Determine shape
+                    GeoSearchShape shape;
+                    if (params.getRadius() != null) {
+                        shape = new GeoSearchShape(params.getRadius(), glideUnit);
+                    } else if (params.getWidth() != null && params.getHeight() != null) {
+                        shape = new GeoSearchShape(params.getWidth(), params.getHeight(), glideUnit);
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either radius or width/height");
+                    }
+
+                    // Use geosearchstore with STOREDIST option
+                    GeoSearchStoreOptions options = GeoSearchStoreOptions.builder().storeDist(true).build();
+                    return glideClient
+                            .geosearchstore(
+                                    dest, src, origin, shape, options, toGlideGeoSearchResultOptions(params))
+                            .get();
+                });
     }
 
     /**
      * Searches for members in a sorted set representing geospatial data using a {@code
      * AbstractGeoSearchParam<?>} and stores the result with distances in a destination key (binary
-     * version). The sort order and the count are applied; withCoord, withDist and withHash are not
-     * sent, because GEOSEARCHSTORE rejects them.
+     * version). withCoord, withDist and withHash are not sent, because GEOSEARCHSTORE rejects them.
      *
      * @param dest the destination key to store the result
      * @param src the source key of the sorted set
      * @param params the search parameters
      * @return the number of elements in the resulting sorted set
-     * @throws JedisDataException if the parameters set a COUNT of zero or less. The Jedis 4 {@code
-     *     GeoSearchParam} ignores such a count, so this only applies to the Jedis 5 layer.
+     * @throws JedisDataException if a Jedis 5 {@code GeoSearchParam} sets a COUNT of zero or less
      * @see <a href="https://valkey.io/commands/geosearchstore/">valkey.io</a> for details.
      */
     public long geosearchStoreStoreDist(
             final byte[] dest, final byte[] src, AbstractGeoSearchParam<?> params) {
         return executeCommandWithGlide(
-                "GEOSEARCHSTORE", () -> runGeosearchStoreBinary(dest, src, params, true));
+                "GEOSEARCHSTORE",
+                () -> {
+                    GeoUnit glideUnit = convertToGlideGeoUnit(params.getUnit());
+
+                    // Determine origin
+                    GeoSearchOrigin.SearchOrigin origin;
+                    if (params.getFromMember() != null) {
+                        origin =
+                                new GeoSearchOrigin.MemberOriginBinary(
+                                        GlideString.of(params.getFromMember().getBytes(StandardCharsets.UTF_8)));
+                    } else if (params.getFromCoordinate() != null) {
+                        GeoCoordinate coord = params.getFromCoordinate();
+                        origin =
+                                new GeoSearchOrigin.CoordOrigin(
+                                        new GeospatialData(coord.getLongitude(), coord.getLatitude()));
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
+                    }
+
+                    // Determine shape
+                    GeoSearchShape shape;
+                    if (params.getRadius() != null) {
+                        shape = new GeoSearchShape(params.getRadius(), glideUnit);
+                    } else if (params.getWidth() != null && params.getHeight() != null) {
+                        shape = new GeoSearchShape(params.getWidth(), params.getHeight(), glideUnit);
+                    } else {
+                        throw new IllegalArgumentException(
+                                "AbstractGeoSearchParam<?> must specify either radius or width/height");
+                    }
+
+                    // Use geosearchstore with STOREDIST option
+                    GeoSearchStoreOptions options = GeoSearchStoreOptions.builder().storeDist(true).build();
+                    return glideClient
+                            .geosearchstore(
+                                    GlideString.of(dest),
+                                    GlideString.of(src),
+                                    origin,
+                                    shape,
+                                    options,
+                                    toGlideGeoSearchResultOptions(params))
+                            .get();
+                });
     }
 
-    /**
-     * Runs GEOSEARCHSTORE for the given search parameters. GEOSEARCHSTORE rejects WITHCOORD, WITHDIST
-     * and WITHHASH, so only the origin, the shape, the sort order, the count, ANY and STOREDIST are
-     * sent.
-     *
-     * @param dest the destination key to store the result
-     * @param src the source key of the sorted set
-     * @param params the search parameters
-     * @param storeDist whether to store the distance from the center instead of the geohash
-     * @return the number of elements in the resulting sorted set
-     */
-    private long runGeosearchStore(
-            String dest, String src, AbstractGeoSearchParam<?> params, boolean storeDist)
-            throws InterruptedException, ExecutionException {
-        GeoSearchOrigin.SearchOrigin origin = toGlideSearchOrigin(params);
-        GeoSearchShape shape = toGlideSearchShape(params);
-        GeoSearchResultOptions resultOptions = toGlideGeoSearchResultOptions(params);
-        GeoSearchStoreOptions storeOptions =
-                GeoSearchStoreOptions.builder().storeDist(storeDist).build();
-
-        if (resultOptions == null) {
-            return glideClient.geosearchstore(dest, src, origin, shape, storeOptions).get();
-        }
-        return glideClient.geosearchstore(dest, src, origin, shape, storeOptions, resultOptions).get();
-    }
-
-    /**
-     * Binary counterpart of {@link #runGeosearchStore(String, String, AbstractGeoSearchParam,
-     * boolean)}.
-     */
-    private long runGeosearchStoreBinary(
-            final byte[] dest, final byte[] src, AbstractGeoSearchParam<?> params, boolean storeDist)
-            throws InterruptedException, ExecutionException {
-        GlideString binaryDest = GlideString.of(dest);
-        GlideString binarySrc = GlideString.of(src);
-        GeoSearchOrigin.SearchOrigin origin = toGlideSearchOriginBinary(params);
-        GeoSearchShape shape = toGlideSearchShape(params);
-        GeoSearchResultOptions resultOptions = toGlideGeoSearchResultOptions(params);
-        GeoSearchStoreOptions storeOptions =
-                GeoSearchStoreOptions.builder().storeDist(storeDist).build();
-
-        if (resultOptions == null) {
-            return glideClient.geosearchstore(binaryDest, binarySrc, origin, shape, storeOptions).get();
-        }
-        return glideClient
-                .geosearchstore(binaryDest, binarySrc, origin, shape, storeOptions, resultOptions)
-                .get();
-    }
-
-    /** Builds the GLIDE search origin for the String form of a Jedis geo search. */
-    private static GeoSearchOrigin.SearchOrigin toGlideSearchOrigin(
-            AbstractGeoSearchParam<?> params) {
-        if (params.getFromMember() != null) {
-            return new GeoSearchOrigin.MemberOrigin(params.getFromMember());
-        }
-        if (params.getFromCoordinate() != null) {
-            GeoCoordinate coord = params.getFromCoordinate();
-            return new GeoSearchOrigin.CoordOrigin(
-                    new GeospatialData(coord.getLongitude(), coord.getLatitude()));
-        }
-        throw new IllegalArgumentException(
-                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
-    }
-
-    /** Builds the GLIDE search origin for the binary form of a Jedis geo search. */
-    private static GeoSearchOrigin.SearchOrigin toGlideSearchOriginBinary(
-            AbstractGeoSearchParam<?> params) {
-        if (params.getFromMember() != null) {
-            return new GeoSearchOrigin.MemberOriginBinary(
-                    GlideString.of(params.getFromMember().getBytes(StandardCharsets.UTF_8)));
-        }
-        if (params.getFromCoordinate() != null) {
-            GeoCoordinate coord = params.getFromCoordinate();
-            return new GeoSearchOrigin.CoordOrigin(
-                    new GeospatialData(coord.getLongitude(), coord.getLatitude()));
-        }
-        throw new IllegalArgumentException(
-                "AbstractGeoSearchParam<?> must specify either fromMember or fromCoordinate");
-    }
-
-    /** Builds the GLIDE search shape from the radius or the box the caller set. */
-    private static GeoSearchShape toGlideSearchShape(AbstractGeoSearchParam<?> params) {
-        GeoUnit glideUnit = convertToGlideGeoUnit(params.getUnit());
-        if (params.getRadius() != null) {
-            return new GeoSearchShape(params.getRadius(), glideUnit);
-        }
-        if (params.getWidth() != null && params.getHeight() != null) {
-            return new GeoSearchShape(params.getWidth(), params.getHeight(), glideUnit);
-        }
-        throw new IllegalArgumentException(
-                "AbstractGeoSearchParam<?> must specify either radius or width/height");
-    }
-
-    /**
-     * Maps withCoord, withDist and withHash onto GLIDE's options. Returns null when the caller asked
-     * for none of them, which is the signal to use the plain member-only overload.
-     */
+    /** Maps withCoord, withDist and withHash onto GLIDE's options. */
     private static GeoSearchOptions toGlideGeoSearchOptions(AbstractGeoSearchParam<?> params) {
-        if (!params.isWithCoord() && !params.isWithDist() && !params.isWithHash()) {
-            return null;
-        }
         return GeoSearchOptions.builder()
                 .withCoord(params.isWithCoord())
                 .withDist(params.isWithDist())
@@ -14832,21 +14880,14 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Maps the sort order, the count and the any flag onto GLIDE's options. Returns null when the
-     * caller set none of them. Like upstream Jedis, ANY is only sent alongside COUNT.
+     * Maps the sort order, the count and the any flag onto GLIDE's options. Like upstream Jedis, ANY
+     * is only sent alongside COUNT.
      */
     private static GeoSearchResultOptions toGlideGeoSearchResultOptions(
             AbstractGeoSearchParam<?> params) {
         Boolean ascending = params.getAscending();
+        SortOrder sortOrder = ascending == null ? null : ascending ? SortOrder.ASC : SortOrder.DESC;
         Integer count = params.getCount();
-        SortOrder sortOrder = null;
-        if (ascending != null) {
-            sortOrder = ascending ? SortOrder.ASC : SortOrder.DESC;
-        }
-
-        if (sortOrder == null && count == null) {
-            return null;
-        }
         if (count == null) {
             return new GeoSearchResultOptions(sortOrder);
         }
@@ -14855,29 +14896,29 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         if (count <= 0) {
             throw new JedisDataException("ERR COUNT must be > 0");
         }
-        return sortOrder == null
-                ? new GeoSearchResultOptions(count, params.isAny())
-                : new GeoSearchResultOptions(sortOrder, count, params.isAny());
+        return new GeoSearchResultOptions(sortOrder, count, params.isAny());
     }
 
     /**
-     * Converts a GEOSEARCH reply carrying WITHCOORD, WITHDIST or WITHHASH data into Jedis responses.
-     * Each row is the member followed by the requested extras, which the server always orders
-     * distance, geohash, coordinates. Fields the caller did not request keep the same defaults
-     * upstream Jedis gives them.
+     * Converts a GEOSEARCH reply into Jedis responses. A row is a bare member, or with WITHCOORD,
+     * WITHDIST or WITHHASH the member followed by the requested extras, which the server always
+     * orders distance, geohash, coordinates. Fields the caller did not request keep upstream's
+     * defaults.
      */
-    private static List<GeoRadiusResponse> toEnrichedGeoRadiusResponses(
+    private static List<GeoRadiusResponse> toGeoRadiusResponses(
             Object[] rows, AbstractGeoSearchParam<?> params) {
         if (rows == null) {
             return Collections.emptyList();
         }
-
         List<GeoRadiusResponse> responses = new ArrayList<>();
         for (Object row : rows) {
+            if (!(row instanceof Object[])) {
+                responses.add(new GeoRadiusResponse(toMemberBytes(row)));
+                continue;
+            }
             Object[] entry = (Object[]) row;
             GeoRadiusResponse response = new GeoRadiusResponse(toMemberBytes(entry[0]));
             Object[] extras = (Object[]) entry[1];
-
             int next = 0;
             if (params.isWithDist()) {
                 response.setDistance(((Number) extras[next++]).doubleValue());
@@ -14887,9 +14928,9 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             if (params.isWithCoord()) {
                 Object[] coord = (Object[]) extras[next];
-                double longitude = ((Number) coord[0]).doubleValue();
-                double latitude = ((Number) coord[1]).doubleValue();
-                response.setCoordinate(new GeoCoordinate(longitude, latitude));
+                response.setCoordinate(
+                        new GeoCoordinate(
+                                ((Number) coord[0]).doubleValue(), ((Number) coord[1]).doubleValue()));
             }
             responses.add(response);
         }
