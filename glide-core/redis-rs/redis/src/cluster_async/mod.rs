@@ -2307,16 +2307,11 @@ where
         params: &ClusterParams,
         glide_connection_options: GlideConnectionOptions,
     ) -> RedisResult<ConnectionMap<C>> {
-        let mut initial_nodes = if let Some(resolver) = params.address_resolver.as_deref() {
-            // One routing key per prepared host. Let the transport race that
-            // host's DNS answers instead of waiting for every socket to connect.
-            prepare_initial_seeds(initial_nodes, Some(resolver))
-                .into_iter()
-                .map(|address| (address, None))
-                .collect()
-        } else {
-            Self::try_to_expand_initial_nodes(initial_nodes, None).await
-        };
+        // Let every DNS answer attempt full connection setup. A socket that accepts
+        // TCP or TLS may still fail authentication or another setup command.
+        let mut initial_nodes =
+            Self::try_to_expand_initial_nodes(initial_nodes, params.address_resolver.as_deref())
+                .await;
         let mut seen = HashSet::new();
         initial_nodes.retain(|candidate| seen.insert(candidate.clone()));
         let connections =
@@ -6909,6 +6904,7 @@ pub(super) mod refresh_task_resolution_tests {
     #[derive(Clone, Debug)]
     pub(crate) struct RecordingConnection {
         port: u16,
+        socket_addr: Option<SocketAddr>,
         slot_query_probe: Option<SlotQueryProbe>,
     }
 
@@ -6917,6 +6913,9 @@ pub(super) mod refresh_task_resolution_tests {
         count: Arc<AtomicUsize>,
         fail: bool,
     }
+
+    const INITIAL_DNS_TEST_PORT: u16 = 6384;
+    static INITIAL_DNS_SETUP_FAILURE: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 
     #[tokio::test]
     async fn initial_connection_key_is_prepared_for_circular_moved() {
@@ -6976,12 +6975,24 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[tokio::test]
-    async fn initial_connection_map_key_uses_resolved_hostname_when_resolver_is_configured() {
+    async fn initial_connection_preserves_hostname_and_tries_other_dns_answers() {
         let resolver_calls = Arc::new(AtomicUsize::new(0));
         let resolver = Arc::new(CountingHostnameResolver(resolver_calls.clone()));
         let mut params = ClusterParams::default_for_test(None);
         params.address_resolver = Some(resolver);
-        let initial = "redis://localhost:6379".into_connection_info().unwrap();
+        let hostname = format!("localhost:{INITIAL_DNS_TEST_PORT}");
+        let initial = format!("redis://{hostname}")
+            .into_connection_info()
+            .unwrap();
+        let candidates: Vec<_> = get_socket_addrs("localhost", INITIAL_DNS_TEST_PORT)
+            .await
+            .unwrap()
+            .collect();
+        // Some environments resolve localhost to only one address. Still check that
+        // setup is pinned to that socket there; exercise fallback when both are available.
+        if candidates.iter().any(|socket| *socket != candidates[0]) {
+            INITIAL_DNS_SETUP_FAILURE.set(candidates[0]).unwrap();
+        }
 
         let connection_map = ClusterConnInner::<RecordingConnection>::create_initial_connections(
             &[initial],
@@ -6991,12 +7002,16 @@ pub(super) mod refresh_task_resolution_tests {
         .await
         .expect("initial connection should succeed");
 
-        let keys: Vec<_> = connection_map
-            .0
-            .iter()
-            .map(|node| node.key().clone())
-            .collect();
-        assert_eq!(keys, vec!["localhost:6379"]);
+        assert_eq!(connection_map.0.len(), 1);
+        let node = connection_map.0.get(&hostname).unwrap().clone();
+        let user = node.user_connection.conn.await;
+        let management = node.management_connection.unwrap().conn.await;
+        let socket = user
+            .socket_addr
+            .expect("startup must pin full setup to a DNS answer");
+        assert!(candidates.contains(&socket));
+        assert_ne!(INITIAL_DNS_SETUP_FAILURE.get(), Some(&socket));
+        assert_eq!(management.socket_addr, Some(socket));
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -7047,7 +7062,7 @@ pub(super) mod refresh_task_resolution_tests {
             info: T,
             _response_timeout: Duration,
             _connection_timeout: Duration,
-            _socket_addr: Option<SocketAddr>,
+            socket_addr: Option<SocketAddr>,
             _glide_connection_options: GlideConnectionOptions,
         ) -> RedisFuture<'a, (Self, Option<IpAddr>)>
         where
@@ -7059,6 +7074,14 @@ pub(super) mod refresh_task_resolution_tests {
                     ConnectionAddr::Tcp(_, port) | ConnectionAddr::TcpTls { port, .. } => port,
                     ConnectionAddr::Unix(_) => unreachable!("cluster test uses TCP addresses"),
                 };
+
+                if port == INITIAL_DNS_TEST_PORT
+                    && INITIAL_DNS_SETUP_FAILURE
+                        .get()
+                        .is_some_and(|failed| Some(*failed) == socket_addr)
+                {
+                    return Err((ErrorKind::AuthenticationFailed, "Mock setup failed").into());
+                }
 
                 if port == 6381 {
                     POISON_CONNECT_STARTED.notify_one();
@@ -7072,6 +7095,7 @@ pub(super) mod refresh_task_resolution_tests {
                 Ok((
                     Self {
                         port,
+                        socket_addr,
                         slot_query_probe: None,
                     },
                     None,
@@ -7282,6 +7306,7 @@ pub(super) mod refresh_task_resolution_tests {
             conn: async move {
                 RecordingConnection {
                     port,
+                    socket_addr: None,
                     slot_query_probe,
                 }
             }

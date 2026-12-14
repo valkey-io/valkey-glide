@@ -54,6 +54,10 @@ mod cluster_client_tests {
                 let target = self.target.lock().unwrap();
                 self.seed_calls.fetch_add(1, Ordering::SeqCst);
                 (target.host.clone(), target.port)
+            } else if host == "localhost" {
+                // The cluster advertises its IP, so this prepared seed hostname
+                // should never go through the resolver a second time.
+                (host.to_owned(), 0)
             } else {
                 (host.to_owned(), port)
             }
@@ -147,10 +151,13 @@ mod cluster_client_tests {
             let tls_paths = tls.then(|| build_tls_file_paths(&tempdir));
             let (_cluster_a, request_a, observer_a) =
                 seed_refresh_cluster(tls_paths.as_ref(), 1).await;
-            let (_cluster_b, request_b, observer_b) =
+            let (_cluster_b, mut request_b, observer_b) =
                 seed_refresh_cluster(tls_paths.as_ref(), 1).await;
             let mut observers = [observer_a, observer_b];
-            let (mut client, resolver) = seed_refresh_client(request_a.clone(), true).await;
+            let mut bootstrap_request = request_a.clone();
+            bootstrap_request.addresses[0].host = "localhost".into();
+            request_b.addresses[0].host = "localhost".into();
+            let (mut client, resolver) = seed_refresh_client(bootstrap_request, true).await;
             seed_refresh_set(&mut observers[0], SEED_REFRESH_MARKER, "A").await;
             seed_refresh_set(&mut observers[1], SEED_REFRESH_MARKER, "B").await;
             assert_eq!(
