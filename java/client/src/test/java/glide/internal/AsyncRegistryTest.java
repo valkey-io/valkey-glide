@@ -127,7 +127,8 @@ public class AsyncRegistryTest {
 
         // Future should be completed exceptionally
         assertTrue(f.isCompletedExceptionally());
-        assertFailsWith(ClosingException.class, f, "Client is shutting down, cannot register new requests");
+        assertFailsWith(
+                ClosingException.class, f, "Client is shutting down, cannot register new requests");
 
         // Should not be added to active futures
         assertEquals(0, AsyncRegistry.getActiveFutureCount());
