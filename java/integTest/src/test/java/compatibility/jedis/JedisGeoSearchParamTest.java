@@ -305,7 +305,7 @@ public class JedisGeoSearchParamTest {
     void geosearch_params_without_options_returns_members_only() {
         List<GeoRadiusResponse> results = jedis.geosearch(key, fromCatania());
 
-        assertEquals(4, results.size());
+        assertEquals(Arrays.asList("Palermo", "edge1", "Catania", "edge2"), members(results));
         for (GeoRadiusResponse response : results) {
             assertEquals(0.0, response.getDistance(), DIST_DELTA);
             assertEquals(0L, response.getRawScore());
