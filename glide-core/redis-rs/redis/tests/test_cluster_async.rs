@@ -12543,26 +12543,33 @@ mod cluster_async {
         assert_eq!(value, Value::BulkString(b"new".to_vec().into()));
     }
 
-    /// A fast-path attempt that times out is not retried, and the command the event loop then
-    /// holds reads as sent, as it does when the event loop sends the attempt: the copy that
+    /// The command the event loop holds reads as sent only when it carries a fast-path attempt.
+    /// A timed-out fast-path attempt is not retried, and the command then reads as sent, as it
+    /// does when the event loop sends the attempt: the copy that
     /// `route_command_with_event_loop_copy` makes, and the caller's `Arc` that
     /// `route_command_with_fan_out_deadline` hands over. The watchdog reads this phase when a
-    /// timeout races the connection's response timer.
+    /// timeout races the connection's response timer. A command the event loop routes with no
+    /// fast-path attempt reads as queued until it is sent.
     #[test]
     #[serial_test::parallel(otel)]
-    fn test_async_cluster_event_loop_command_after_a_fast_path_attempt_reads_sent() {
-        let name = "test_async_cluster_event_loop_command_after_a_fast_path_attempt_reads_sent";
+    fn test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt() {
+        let name =
+            "test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt";
         let MockEnv {
             runtime,
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = MockEnv::new(name, move |received_cmd: &[u8], _port| {
-            respond_startup(name, received_cmd)?;
-            Err(Err(
-                std::io::Error::from(std::io::ErrorKind::TimedOut).into()
-            ))
-        });
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                Err(Err(
+                    std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+                ))
+            },
+        );
         let get = || {
             let mut get = cmd("GET");
             get.arg("key");
@@ -12602,6 +12609,24 @@ mod cluster_async {
             shared.watchdog_phase.load(Ordering::Acquire),
             redis::PHASE_SENT,
             "the caller's shared command"
+        );
+
+        // Last, because the failed lookup starts a slot refresh. This node is not in the
+        // connection map, so the fast path does not apply and the event loop finds no connection
+        // to send the command on.
+        let unknown_node = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: "unknown-node".to_string(),
+            port: 6379,
+        });
+        let lock = OnceLock::new();
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(&get(), unknown_node, &lock))
+            .expect_err("the client has no connection to the node");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_QUEUED,
+            "a copy with no fast-path attempt"
         );
     }
 
