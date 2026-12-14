@@ -2422,8 +2422,26 @@ class TestFt:
     @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "reducer, expected",
+        [
+            (
+                FtAggregateReducer.count_distinctish("@price", name="value"),
+                REDUCERS_EXPECTED_DISTINCT_PRICE_COUNT,
+            ),
+            (
+                FtAggregateReducer.quantile("@price", 0, name="value"),
+                REDUCERS_EXPECTED_MIN_PRICE,
+            ),
+            (
+                FtAggregateReducer.quantile("@price", 1, name="value"),
+                REDUCERS_EXPECTED_MAX_PRICE,
+            ),
+        ],
+        ids=["count_distinctish", "quantile_min", "quantile_max"],
+    )
     async def test_ft_aggregate_distinctish_and_quantile_reducers(
-        self, glide_client: TGlideClient
+        self, glide_client: TGlideClient, reducer, expected
     ):
         prefix = "{ft-distinctish-quantile-" + str(uuid.uuid4()) + "}:"
         index = prefix + "index"
@@ -2448,31 +2466,11 @@ class TestFt:
                 index,
                 query="*",
                 options=FtAggregateOptions(
-                    clauses=[
-                        FtAggregateGroupBy(
-                            ["@category"],
-                            [
-                                FtAggregateReducer.count_distinctish(
-                                    "@price", name="distinct_prices"
-                                ),
-                                FtAggregateReducer.quantile(
-                                    "@price", 0, name="min_price"
-                                ),
-                                FtAggregateReducer.quantile(
-                                    "@price", 1, name="max_price"
-                                ),
-                            ],
-                        )
-                    ]
+                    clauses=[FtAggregateGroupBy(["@category"], [reducer])]
                 ),
             )
             assert len(result) == 1
-            row = result[0]
-            assert (
-                int(row[b"distinct_prices"]) == REDUCERS_EXPECTED_DISTINCT_PRICE_COUNT
-            )
-            assert float(row[b"min_price"]) == REDUCERS_EXPECTED_MIN_PRICE
-            assert float(row[b"max_price"]) == REDUCERS_EXPECTED_MAX_PRICE
+            assert float(result[0][b"value"]) == expected
         finally:
             await ft.dropindex(glide_client, index)
 

@@ -341,10 +341,25 @@ class TestFtAggregateReducerUnitTests:
             "median",
         ]
 
-    @pytest.mark.parametrize("quantile", [0, 1, 0.0, 1.0])
-    def test_quantile_bounds_are_emitted(self, quantile):
+    @pytest.mark.parametrize(
+        "quantile, expected",
+        [
+            (0, "0"),
+            (0.0, "0"),
+            (1, "1"),
+            (1.0, "1"),
+            (0.5, "0.5"),
+            (1e-7, "0.0000001"),
+        ],
+    )
+    def test_quantile_is_emitted_as_plain_decimal(self, quantile, expected):
         reducer = FtAggregateReducer.quantile("@latency", quantile)
-        assert reducer.to_args()[4] == str(quantile)
+        assert reducer.to_args()[4] == expected
+
+    @pytest.mark.parametrize("quantile", [-0.1, 1.1, float("nan")])
+    def test_quantile_out_of_range_raises(self, quantile):
+        with pytest.raises(ValueError, match="quantile must be between 0 and 1"):
+            FtAggregateReducer.quantile("@latency", quantile)
 
     def test_name_empty_string_is_not_omitted(self):
         reducer = FtAggregateReducer("COUNT", [], name="")
