@@ -482,164 +482,119 @@ describe("GlideFt", () => {
                     }
                 });
 
-                it("typed reducer factories: COUNT_DISTINCTISH", async () => {
-                    if (!capability) return;
+                it.each<[string, FtAggregateReducer[], Record<string, number>]>(
+                    [
+                        [
+                            "COUNT_DISTINCTISH",
+                            [
+                                FtAggregateReducer.countDistinctish(
+                                    "@price",
+                                    "distinct_prices",
+                                ),
+                            ],
+                            { distinct_prices: 4 },
+                        ],
+                        [
+                            "QUANTILE at 0 and 1",
+                            [
+                                FtAggregateReducer.quantile(
+                                    "@price",
+                                    1,
+                                    "max_price",
+                                ),
+                                FtAggregateReducer.quantile(
+                                    "@price",
+                                    0,
+                                    "min_price",
+                                ),
+                            ],
+                            { max_price: 40, min_price: 10 },
+                        ],
+                    ],
+                )(
+                    "typed reducer factories: %s",
+                    async (_label, reducers, expected) => {
+                        if (!capability) return;
 
-                    client = await GlideClusterClient.createClient(
-                        getClientConfigurationOption(
-                            cluster.getAddresses(),
-                            protocol,
-                        ),
-                    );
-                    const prefix = "{" + getRandomKey() + "}:";
-                    const indexName = prefix + "distinct_quantile_idx";
-                    const categoryField: TextField = {
-                        type: "TEXT",
-                        name: "category",
-                    };
-                    const priceField: NumericField = {
-                        type: "NUMERIC",
-                        name: "price",
-                    };
-                    await GlideFt.create(
-                        client,
-                        indexName,
-                        [categoryField, priceField],
-                        {
-                            dataType: "HASH",
-                            prefixes: [prefix],
-                        },
-                    );
-
-                    try {
-                        const prices = ["10", "10", "20", "30", "40"];
-
-                        for (const [i, price] of prices.entries()) {
-                            await client.hset(prefix + i, {
-                                category: "a",
-                                price,
-                            });
-                        }
-
-                        await waitFor(
-                            async () =>
-                                (
-                                    await GlideFt.search(client, indexName, "*")
-                                )[0] === prices.length,
-                            "documents were not indexed",
+                        client = await GlideClusterClient.createClient(
+                            getClientConfigurationOption(
+                                cluster.getAddresses(),
+                                protocol,
+                            ),
                         );
-
-                        const result = await GlideFt.aggregate(
+                        const prefix = "{" + getRandomKey() + "}:";
+                        const indexName = prefix + "distinct_quantile_idx";
+                        const categoryField: TextField = {
+                            type: "TEXT",
+                            name: "category",
+                        };
+                        const priceField: NumericField = {
+                            type: "NUMERIC",
+                            name: "price",
+                        };
+                        await GlideFt.create(
                             client,
                             indexName,
-                            "*",
+                            [categoryField, priceField],
                             {
-                                clauses: [
-                                    {
-                                        type: "GROUPBY",
-                                        properties: ["@category"],
-                                        reducers: [
-                                            FtAggregateReducer.countDistinctish(
-                                                "@price",
-                                                "distinct_prices",
-                                            ),
-                                        ],
-                                    },
-                                ],
+                                dataType: "HASH",
+                                prefixes: [prefix],
                             },
                         );
-                        expect(result.length).toBe(1);
-                        expect(
-                            Number(readRowField(result[0], "distinct_prices")),
-                        ).toBe(4);
-                    } finally {
-                        await client.customCommand(["FT.DROPINDEX", indexName]);
-                    }
-                });
 
-                it("typed reducer factories: QUANTILE at 0 and 1", async () => {
-                    if (!capability) return;
+                        try {
+                            const prices = ["10", "10", "20", "30", "40"];
 
-                    client = await GlideClusterClient.createClient(
-                        getClientConfigurationOption(
-                            cluster.getAddresses(),
-                            protocol,
-                        ),
-                    );
-                    const prefix = "{" + getRandomKey() + "}:";
-                    const indexName = prefix + "distinct_quantile_idx";
-                    const categoryField: TextField = {
-                        type: "TEXT",
-                        name: "category",
-                    };
-                    const priceField: NumericField = {
-                        type: "NUMERIC",
-                        name: "price",
-                    };
-                    await GlideFt.create(
-                        client,
-                        indexName,
-                        [categoryField, priceField],
-                        {
-                            dataType: "HASH",
-                            prefixes: [prefix],
-                        },
-                    );
+                            for (const [i, price] of prices.entries()) {
+                                await client.hset(prefix + i, {
+                                    category: "a",
+                                    price,
+                                });
+                            }
 
-                    try {
-                        const prices = ["10", "10", "20", "30", "40"];
+                            await waitFor(
+                                async () =>
+                                    (
+                                        await GlideFt.search(
+                                            client,
+                                            indexName,
+                                            "*",
+                                        )
+                                    )[0] === prices.length,
+                                "documents were not indexed",
+                            );
 
-                        for (const [i, price] of prices.entries()) {
-                            await client.hset(prefix + i, {
-                                category: "a",
-                                price,
-                            });
+                            const result = await GlideFt.aggregate(
+                                client,
+                                indexName,
+                                "*",
+                                {
+                                    clauses: [
+                                        {
+                                            type: "GROUPBY",
+                                            properties: ["@category"],
+                                            reducers,
+                                        },
+                                    ],
+                                },
+                            );
+                            expect(result.length).toBe(1);
+
+                            for (const [name, value] of Object.entries(
+                                expected,
+                            )) {
+                                expect(
+                                    Number(readRowField(result[0], name)),
+                                ).toBe(value);
+                            }
+                        } finally {
+                            await client.customCommand([
+                                "FT.DROPINDEX",
+                                indexName,
+                            ]);
                         }
-
-                        await waitFor(
-                            async () =>
-                                (
-                                    await GlideFt.search(client, indexName, "*")
-                                )[0] === prices.length,
-                            "documents were not indexed",
-                        );
-
-                        const result = await GlideFt.aggregate(
-                            client,
-                            indexName,
-                            "*",
-                            {
-                                clauses: [
-                                    {
-                                        type: "GROUPBY",
-                                        properties: ["@category"],
-                                        reducers: [
-                                            FtAggregateReducer.quantile(
-                                                "@price",
-                                                1,
-                                                "max_price",
-                                            ),
-                                            FtAggregateReducer.quantile(
-                                                "@price",
-                                                0,
-                                                "min_price",
-                                            ),
-                                        ],
-                                    },
-                                ],
-                            },
-                        );
-                        expect(result.length).toBe(1);
-                        expect(
-                            Number(readRowField(result[0], "max_price")),
-                        ).toBe(40);
-                        expect(
-                            Number(readRowField(result[0], "min_price")),
-                        ).toBe(10);
-                    } finally {
-                        await client.customCommand(["FT.DROPINDEX", indexName]);
-                    }
-                });
+                    },
+                );
 
                 it.each([
                     ["FLOAT16", encodeFloat16] as const,
