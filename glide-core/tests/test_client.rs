@@ -591,6 +591,189 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// The ID of `client`'s connection, which changes when it reconnects.
+    async fn connection_id(client: &mut Client) -> Value {
+        client
+            .send_command(cmd("CLIENT").arg("ID"), None)
+            .await
+            .expect("CLIENT ID")
+    }
+
+    /// A RESP3 subscription on the same connection survives a too-deep reply:
+    /// the connection isn't replaced, and a message published right after the
+    /// failed request arrives. Before, the reset dropped the subscription until
+    /// the client reconnected and subscribed again, so a message published in
+    /// between reached no subscriber and was lost.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_keeps_a_resp3_subscription() {
+        use glide_core::connection_request::{PubSubChannelsOrPatterns, PubSubSubscriptions};
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut publisher = test_basics.client.clone();
+            let channel = format!("r0b-channel-{}", generate_random_string(6));
+
+            let mut request = create_connection_request(
+                &[get_shared_server_address(false)],
+                &TestConfiguration {
+                    shared_server: true,
+                    protocol: ProtocolVersion::RESP3,
+                    ..Default::default()
+                },
+            );
+            let mut exact = PubSubChannelsOrPatterns::new();
+            exact
+                .channels_or_patterns
+                .push(channel.as_bytes().to_vec().into());
+            let mut subscriptions = PubSubSubscriptions::new();
+            subscriptions.channels_or_patterns_by_type.insert(0, exact);
+            request.pubsub_subscriptions = protobuf::MessageField::some(subscriptions);
+            let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut client = Client::new(request.into(), Some(push_tx))
+                .await
+                .expect("subscribed client");
+
+            // Wait until the server counts the subscriber.
+            retry(|| async {
+                let mut publisher = publisher.clone();
+                let receivers = publisher
+                    .send_command(cmd("PUBLISH").arg(&channel).arg("ready"), None)
+                    .await
+                    .ok()?;
+                (receivers == Value::Int(1)).then_some(())
+            })
+            .await;
+            let id_before = connection_id(&mut client).await;
+            while push_rx.try_recv().is_ok() {}
+
+            let mut deep = incr_and_return_nested(&generate_random_string(6), 101);
+            let err = client
+                .send_command(&mut deep, None)
+                .await
+                .expect_err("a reply 101 levels deep must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            let receivers = publisher
+                .send_command(cmd("PUBLISH").arg(&channel).arg("after"), None)
+                .await
+                .expect("PUBLISH");
+            assert_eq!(receivers, Value::Int(1), "still subscribed");
+
+            let after = Value::BulkString(b"after".to_vec().into());
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let push = push_rx.recv().await.expect("push channel open");
+                    if push.kind == redis::PushKind::Message && push.data.last() == Some(&after) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the message published right after the failed request arrives");
+            assert_eq!(
+                connection_id(&mut client).await,
+                id_before,
+                "same connection"
+            );
+        });
+    }
+
+    /// A server-assisted client-side cache survives a too-deep reply on its
+    /// tracking connection: the entry stays and is served without a `GET` to
+    /// the server, and invalidations still arrive. Before, the connection
+    /// closed and the cache was flushed, since invalidations stop with it.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_keeps_the_server_assisted_cache() {
+        use glide_core::connection_request::ClientSideCache;
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    protocol: ProtocolVersion::RESP3,
+                    client_side_cache: Some(ClientSideCache {
+                        cache_id: format!("r0b-{}", generate_random_string(6)).into(),
+                        max_cache_kb: 1024,
+                        entry_ttl_ms: 0,
+                        eviction_policy: None,
+                        enable_metrics: true,
+                        server_assisted: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = test_basics.client.clone();
+            let mut writer = create_client(
+                &test_basics.server,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = format!("r0b-cached-{}", generate_random_string(6));
+            writer
+                .send_command(cmd("SET").arg(&key).arg("v1"), None)
+                .await
+                .expect("SET");
+            client
+                .send_command(cmd("CONFIG").arg("RESETSTAT"), None)
+                .await
+                .expect("CONFIG RESETSTAT");
+            let v1 = Value::BulkString(b"v1".to_vec().into());
+            assert_eq!(
+                client.send_command(cmd("GET").arg(&key), None).await,
+                Ok(v1.clone())
+            );
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
+
+            let mut deep = incr_and_return_nested(&generate_random_string(6), 101);
+            let err = client
+                .send_command(&mut deep, None)
+                .await
+                .expect_err("a reply 101 levels deep must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            wait_until_ready(&client).await;
+            assert_eq!(
+                client.cache_entry_count().unwrap(),
+                Value::Int(1),
+                "the cache is not flushed"
+            );
+            assert_eq!(
+                client.send_command(cmd("GET").arg(&key), None).await,
+                Ok(v1)
+            );
+            assert_command_count(&mut client, "GET", 1, false).await;
+
+            writer
+                .send_command(cmd("SET").arg(&key).arg("v2"), None)
+                .await
+                .expect("SET");
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while client.cache_entry_count().unwrap() != Value::Int(0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the invalidation still arrives on the tracking connection");
+            assert_eq!(
+                client.send_command(cmd("GET").arg(&key), None).await,
+                Ok(Value::BulkString(b"v2".to_vec().into()))
+            );
+        });
+    }
+
     /// `send_command` borrows the caller's `Cmd` instead of cloning it, and the
     /// clone was what reset the watchdog fields the timeout diagnostics read. A
     /// reused `Cmd` must still start every send as Queued with zero retries.
