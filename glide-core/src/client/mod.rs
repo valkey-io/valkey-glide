@@ -1635,24 +1635,32 @@ impl Client {
             (lazy.config.clone(), lazy.push_sender.clone())
         };
         let password = background_password(&config);
-        let (wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
+        let (mut wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
         // Read-only and static discovery build a client even when every node failed.
         if let ClientWrapper::Standalone(client) = &wrapper {
             client.ensure_connected_node().await?;
         }
-        let current = {
+        {
             let mut guard = self.internal_client.write().await;
             let Some(lazy) = self.background_placeholder(&guard) else {
                 return Ok(());
             };
+            // A password stored while this attempt ran is the one to reconnect with.
+            // Applied before publishing, so a later update cannot be overwritten.
             let current = background_password(&lazy.config);
+            if current != password {
+                match &mut wrapper {
+                    ClientWrapper::Standalone(client) => {
+                        client.update_connection_password(current).await?;
+                    }
+                    ClientWrapper::Cluster { client, .. } => {
+                        client.update_connection_password(current).await?;
+                    }
+                    ClientWrapper::Lazy(_) => {}
+                }
+            }
             let _ = self.cert_material.set(cert_material);
             *guard = wrapper;
-            current
-        };
-        // A password stored while this attempt ran is the one to reconnect with.
-        if current != password {
-            self.update_stored_password(current).await?;
         }
         // Nothing waits on the subscriptions here, and a wait would hold the client.
         self.pubsub_synchronizer.trigger_reconciliation();
