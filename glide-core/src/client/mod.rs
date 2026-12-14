@@ -739,6 +739,11 @@ fn not_connected_yet(last_error: Option<&str>) -> RedisError {
 
 const MAX_LAST_ERROR_LEN: usize = 512;
 
+/// A failed attempt's error as commands report it: capped, without trailing whitespace.
+fn last_attempt_error(error: &str) -> &str {
+    error[..error.floor_char_boundary(MAX_LAST_ERROR_LEN)].trim_end()
+}
+
 fn background_password(config: &ConnectionRequest) -> Option<String> {
     config
         .authentication_info
@@ -777,7 +782,7 @@ fn spawn_background_connect(
                     .await
                 {
                     Ok(Ok(())) => return,
-                    Ok(Err(e)) => e.to_string(),
+                    Ok(Err(e)) => e.to_string().trim_end().to_owned(),
                     Err(_) => "timed out".to_string(),
                 };
             client.record_background_connect_error(&error).await;
@@ -1605,11 +1610,10 @@ impl Client {
     }
 
     async fn record_background_connect_error(&self, error: &str) {
-        let error = error.trim_end();
         if let ClientWrapper::Lazy(lazy) = &mut *self.internal_client.write().await
             && lazy.config.connect_in_background
         {
-            lazy.last_error = Some(error[..error.floor_char_boundary(MAX_LAST_ERROR_LEN)].into());
+            lazy.last_error = Some(last_attempt_error(error).into());
         }
     }
 
@@ -7847,18 +7851,16 @@ mod tests {
         }
     }
 
-    /// Polls until a command reports a failed background attempt, returning its error.
-    async fn wait_for_failed_attempt(client: &mut Client) -> String {
+    /// Polls until a command reports a failed background attempt.
+    async fn wait_for_failed_attempt(client: &mut Client) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let error = client
-                .send_command(&mut redis::cmd("PING"), None)
-                .await
-                .unwrap_err()
-                .to_string();
-            if error.contains("last attempt") {
-                return error;
-            }
+        while !client
+            .send_command(&mut redis::cmd("PING"), None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("last attempt")
+        {
             assert!(std::time::Instant::now() < deadline, "no failed attempt");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -7905,15 +7907,20 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[cfg(feature = "proto")]
-    async fn test_background_connect_error_has_no_trailing_newline() {
+    #[test]
+    fn test_last_attempt_error_has_no_trailing_whitespace() {
         // The standalone connect error's Debug text ends each node's entry in a newline.
-        let mut client = Client::new(refused_background_request(), None)
-            .await
-            .unwrap();
-        let error = wait_for_failed_attempt(&mut client).await;
-        assert_eq!(error.trim_end(), error, "trailing whitespace in {error:?}");
+        assert_eq!(last_attempt_error("refused\n"), "refused");
+        // The cap can also cut right after a newline.
+        let long = format!(
+            "{}\n{}",
+            "x".repeat(MAX_LAST_ERROR_LEN - 1),
+            "y".repeat(100)
+        );
+        assert_eq!(
+            last_attempt_error(&long),
+            "x".repeat(MAX_LAST_ERROR_LEN - 1)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
