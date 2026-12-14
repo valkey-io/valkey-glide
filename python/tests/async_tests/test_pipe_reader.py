@@ -2,8 +2,11 @@
 
 import asyncio
 import gc
+import json
 import os
 import struct
+import subprocess
+import sys
 import threading
 import warnings
 import weakref
@@ -301,6 +304,58 @@ def test_orphaned_frames_free_native_memory(
     assert len(pipe_client._lib.mock_calls) == (0 if frame_kind == "inline" else 1)
     assert pipe._pipe_remainder == b""
     pipe._c_parse_response.assert_not_called()
+
+
+_FFI_USERS_PROBE = """
+import json
+from unittest.mock import Mock
+
+import cffi
+
+opened = []
+_dlopen = cffi.FFI.dlopen
+
+
+def _recording_dlopen(self, name, *args, **kwargs):
+    opened.append(name)
+    return _dlopen(self, name, *args, **kwargs)
+
+
+cffi.FFI.dlopen = _recording_dlopen
+
+import glide
+from glide.glide_client import BaseClient
+from glide_shared._glide_ffi import LIB_FILE
+
+glide.get_min_compressed_size()
+users = {
+    "client": BaseClient(Mock(rdma=None))._ffi,
+    "script": glide.Script("return 1")._ffi,
+    "cursor": glide.ClusterScanCursor()._ffi,
+    "logger": glide.Logger._ffi,
+    "monitor": glide.MonitorClient()._ffi,
+}
+print(json.dumps({
+    "builds": opened.count(str(LIB_FILE.resolve())),
+    "ffi_ids": {name: id(ffi) for name, ffi in users.items()},
+}))
+"""
+
+
+def test_async_package_builds_one_ffi_instance():
+    # Every _GlideFFI() parses the whole cdef and opens the library once, so a
+    # fresh process counts the instances by counting opens of libglide_ffi.
+    probe = subprocess.run(
+        [sys.executable, "-c", _FFI_USERS_PROBE],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert probe.returncode == 0, probe.stderr
+    result = json.loads(probe.stdout.strip().splitlines()[-1])
+
+    assert result["builds"] == 1
+    assert len(set(result["ffi_ids"].values())) == 1, result["ffi_ids"]
 
 
 def test_client_registry_does_not_keep_clients_alive():

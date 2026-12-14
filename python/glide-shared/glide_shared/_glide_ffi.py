@@ -45,10 +45,11 @@ LIB_FILE = find_libglide_ffi(CURR_DIR)
 
 class _GlideFFI:
     """
-    FFI manager. Each package (glide-async, glide-sync) creates its own instance
-    to avoid corrupting CFFI's internal Python-side state (type cache, callback
-    registry, GC tracking) when accessed from different threads. The underlying
-    Rust library is the same shared object with process-global state regardless.
+    FFI manager. Each instance parses the whole cdef, so glide_shared and the
+    async package share the module-level ``GlideFFI`` below; glide-sync's
+    client builds its own (``glide_sync._ffi_instance._SYNC_FFI``). The
+    underlying Rust library is the same shared object with process-global
+    state regardless.
     """
 
     def __init__(self):

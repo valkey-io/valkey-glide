@@ -1880,8 +1880,7 @@ mod tests {
             assert!(is_readonly_nonatomic_pipeline(&graph_read), "{args:?}");
         }
 
-        // Not yet in `is_readonly_cmd` (#7703), so they keep a batch on the primary,
-        // as the binding docs state.
+        // Hash field TTL reads are read-only, so a batch of them follows `ReadFrom`.
         for command in ["HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME"] {
             let mut field_ttl = redis::Pipeline::new();
             field_ttl
@@ -1890,7 +1889,7 @@ mod tests {
                 .arg("FIELDS")
                 .arg(1)
                 .arg("f");
-            assert!(!is_readonly_nonatomic_pipeline(&field_ttl), "{command}");
+            assert!(is_readonly_nonatomic_pipeline(&field_ttl), "{command}");
         }
 
         let mut aggregate = redis::Pipeline::new();

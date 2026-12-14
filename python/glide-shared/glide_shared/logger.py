@@ -6,7 +6,7 @@ import traceback
 from enum import Enum
 from typing import Optional, cast
 
-from glide_shared._glide_ffi import _GlideFFI
+from glide_shared._glide_ffi import GlideFFI
 from glide_shared.exceptions import LoggerError
 
 ENCODING = "utf-8"
@@ -32,7 +32,7 @@ class Logger:
     """
 
     _instance: Logger | None = None
-    _glide_ffi = _GlideFFI()
+    _glide_ffi = GlideFFI
     _ffi = _glide_ffi.ffi
     _lib = _glide_ffi.lib
     # Pass the parsed type to new() so cleanup can allocate without parsing.
