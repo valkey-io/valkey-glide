@@ -19,7 +19,7 @@ glide-core = { path = "../../glide-core", features = ["socket-layer"] }
 
 # External dependencies
 bytes = { version = "^1.8" }
-pyo3 = { version = "^0.29", features = ["extension-module", "num-bigint"] }
+pyo3 = { version = "^0.30", features = ["extension-module", "num-bigint"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
