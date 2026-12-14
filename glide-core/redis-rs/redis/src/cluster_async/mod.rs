@@ -387,9 +387,21 @@ where
             Ok(value) => return Ok(value),
             Err(first_attempt_error) => first_attempt_error,
         };
-        let cmd = Arc::new(cmd.clone());
-        let _ = event_loop_cmd.set(cmd.clone());
-        self.route_on_event_loop(cmd, routing, None, first_attempt_error)
+        let copy = Arc::new(cmd.clone());
+        if first_attempt_error.is_some() {
+            // The fast path sent the first attempt, and the event loop takes the request over on
+            // this copy, which starts Queued: mark the copy Sent, as `try_cmd_request` marks an
+            // attempt the event loop sends, so a failure that is not retried reads as sent. The
+            // event loop sets it back to Queued if it keeps the request for a retry. The caller's
+            // command reads Queued again, as it does for any request the event loop routes on a
+            // copy.
+            copy.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, Ordering::Release);
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_QUEUED, Ordering::Release);
+        }
+        let _ = event_loop_cmd.set(copy.clone());
+        self.route_on_event_loop(copy, routing, None, first_attempt_error)
             .await
     }
 
@@ -470,17 +482,7 @@ where
                     .store(crate::cmd::PHASE_SENT, Ordering::Release);
                 match conn.req_packed_command(cmd).await {
                     Ok(value) => return Ok(value),
-                    Err(err) => {
-                        // The request now waits for the event loop, which may hold it until a
-                        // recovery ends and then retry it on its own clone of the command. Mark
-                        // the caller's command Queued again, as the caller's command reads for
-                        // any request the event loop routes on a clone. The command
-                        // `route_on_event_loop` hands over, which is what the watchdog reads, is
-                        // marked Sent instead, as an attempt the event loop sent would be.
-                        cmd.watchdog_phase
-                            .store(crate::cmd::PHASE_QUEUED, Ordering::Release);
-                        first_attempt_error = Some((address.into(), err));
-                    }
+                    Err(err) => first_attempt_error = Some((address.into(), err)),
                 }
             }
         }
@@ -495,14 +497,6 @@ where
         fan_out_deadline: Option<std::time::Instant>,
         first_attempt_error: Option<(OperationTarget, RedisError)>,
     ) -> RedisResult<Value> {
-        if first_attempt_error.is_some() {
-            // The first attempt was sent on the fast path, which set the command back to Queued
-            // (or it is a fresh clone, which starts Queued): mark it Sent, as `try_cmd_request`
-            // marks an attempt the event loop sends, so a failure that is not retried reads as
-            // sent. The event loop sets it back to Queued if it keeps the request for a retry.
-            cmd.watchdog_phase
-                .store(crate::cmd::PHASE_SENT, Ordering::Release);
-        }
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
