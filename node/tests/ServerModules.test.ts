@@ -40,6 +40,7 @@ import {
     JsonBatchForArrCommands,
     parseEndpoints,
     validateBatchResponse,
+    waitFor,
 } from "./TestUtilities";
 import {
     checkVersionLt,
@@ -3074,8 +3075,8 @@ describe("Server Module Tests", () => {
             },
         );
 
-        // skipped: FT.EXPLAIN, FT.ALIASADD, FT.ALIASDEL, FT.ALIASUPDATE, FT._ALIASLIST
-        // are currently unsupported
+        // skipped: FT.EXPLAIN, FT.ALIASADD, FT.ALIASDEL, FT.ALIASUPDATE, FT._ALIASLIST,
+        // FT.PROFILE are currently unsupported
         describe.skip("unknown/unsupported commands", () => {
             it("FT.EXPLAIN ft.explain FT.EXPLAINCLI ft.explaincli", async () => {
                 client = await GlideClusterClient.createClient(
@@ -3315,8 +3316,14 @@ describe("Server Module Tests", () => {
 
                 try {
                     await client.hset(prefix + 1, { genre: "Action" });
-                    await new Promise((resolve) =>
-                        setTimeout(resolve, DATA_PROCESSING_TIMEOUT),
+                    await waitFor(
+                        async () =>
+                            (
+                                await GlideFt.search(client, index, "*", {
+                                    count: true,
+                                })
+                            )[0] === 1,
+                        "Profile test document was not indexed",
                     );
 
                     const [records, metrics]: [
@@ -3326,7 +3333,9 @@ describe("Server Module Tests", () => {
                         loadFields: ["genre"],
                     });
                     expect(metrics).toBeTruthy();
-                    expect(records.length).toEqual(1);
+                    expect(records.map(convertGlideRecordToRecord)).toEqual([
+                        { genre: "Action" },
+                    ]);
                 } finally {
                     await GlideFt.dropindex(client, index);
                 }
@@ -3484,9 +3493,14 @@ describe("Server Module Tests", () => {
                     ),
                 ).toEqual("OK");
 
-                // let server digest the data and update index
-                await new Promise((resolve) =>
-                    setTimeout(resolve, DATA_PROCESSING_TIMEOUT),
+                await waitFor(
+                    async () =>
+                        (
+                            await GlideFt.search(client, indexBicycles, "*", {
+                                count: true,
+                            })
+                        )[0] === 10,
+                    "Bicycle documents were not indexed",
                 );
 
                 // FT.AGGREGATE idx:bicycle * LOAD 1 __key GROUPBY 1 @condition REDUCE COUNT 0 AS bicycles
@@ -3612,9 +3626,14 @@ describe("Server Module Tests", () => {
                     imdb_id: "tt0086190",
                 });
 
-                // let server digest the data and update index
-                await new Promise((resolve) =>
-                    setTimeout(resolve, DATA_PROCESSING_TIMEOUT),
+                await waitFor(
+                    async () =>
+                        (
+                            await GlideFt.search(client, indexMovies, "*", {
+                                count: true,
+                            })
+                        )[0] === 4,
+                    "Movie documents were not indexed",
                 );
 
                 // FT.AGGREGATE idx:movie * LOAD * APPLY ceil(@rating) as r_rating GROUPBY 1 @genre REDUCE
@@ -3700,6 +3719,7 @@ describe("Server Module Tests", () => {
                 await GlideFt.dropindex(client, indexMovies);
             },
         );
+
         it("FT.SEARCH 1.2 - SORTBY on HASH", async () => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
