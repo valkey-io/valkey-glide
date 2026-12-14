@@ -46,9 +46,9 @@ public class AsyncRegistryTest {
         assertEquals(0, AsyncRegistry.getActiveFutureCount());
         assertEquals(0, AsyncRegistry.getPendingTimeoutCount());
 
-        assertClosingException(f1, "test error");
-        assertClosingException(f2, "test error");
-        assertClosingException(f3, "test error");
+        assertFailsWith(ClosingException.class, f1, "test error");
+        assertFailsWith(ClosingException.class, f2, "test error");
+        assertFailsWith(ClosingException.class, f3, "test error");
     }
 
     @Test
@@ -59,7 +59,7 @@ public class AsyncRegistryTest {
         AsyncRegistry.failAllWithError(null);
 
         assertTrue(f.isCompletedExceptionally());
-        assertClosingException(f, "Native callback infrastructure failed");
+        assertFailsWith(ClosingException.class, f, "Native callback infrastructure failed");
     }
 
     @Test
@@ -70,7 +70,7 @@ public class AsyncRegistryTest {
         AsyncRegistry.failAllWithError("");
 
         assertTrue(f.isCompletedExceptionally());
-        assertClosingException(f, "Native callback infrastructure failed");
+        assertFailsWith(ClosingException.class, f, "Native callback infrastructure failed");
     }
 
     @Test
@@ -127,7 +127,7 @@ public class AsyncRegistryTest {
 
         // Future should be completed exceptionally
         assertTrue(f.isCompletedExceptionally());
-        assertClosingException(f, "Client is shutting down, cannot register new requests");
+        assertFailsWith(ClosingException.class, f, "Client is shutting down, cannot register new requests");
 
         // Should not be added to active futures
         assertEquals(0, AsyncRegistry.getActiveFutureCount());
@@ -297,28 +297,15 @@ public class AsyncRegistryTest {
         boolean completed = AsyncRegistry.completeCallbackWithErrorCode(correlationId, 3, message);
 
         assertTrue(completed);
-        try {
-            future.get();
-            throw new AssertionError("Expected ExecutionException");
-        } catch (ExecutionException e) {
-            assertInstanceOf(ConnectionException.class, e.getCause());
-            assertFalse(e.getCause() instanceof ClosingException);
-            assertEquals(message, e.getCause().getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError("Unexpected interruption", e);
-        }
+        assertFailsWith(ConnectionException.class, future, message);
     }
 
-    private static void assertClosingException(CompletableFuture<?> future, String expectedMessage) {
-        try {
-            future.get();
-        } catch (ExecutionException e) {
-            assertInstanceOf(ClosingException.class, e.getCause());
-            assertEquals(expectedMessage, e.getCause().getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError("Unexpected interruption", e);
-        }
+    private static void assertFailsWith(
+            Class<? extends Exception> expectedType,
+            CompletableFuture<?> future,
+            String expectedMessage) {
+        ExecutionException e = assertThrows(ExecutionException.class, future::get);
+        assertInstanceOf(expectedType, e.getCause());
+        assertEquals(expectedMessage, e.getCause().getMessage());
     }
 }
