@@ -664,6 +664,7 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
                   # Must match the wait step's name in test-published-release.
                   WAIT_STEP: Wait until the published version installs
+              shell: bash
               run: |
                   failed=$(gh api --paginate \
                       "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100" \
