@@ -687,7 +687,9 @@ public class FTAggregateOptions {
              * <code>field</code> at the given quantile in a group. <code>0</code> returns the smallest
              * value and <code>1</code> the largest. <code>nil</code>, <code>NaN</code> and non-numeric
              * values are ignored, and a group with no remaining numeric value yields <code>nan</code>.
-             * Requires valkey-search 1.3.0 or later. See the <a
+             * The server returns an approximation: the rank can be off by up to 1% of the group size, and
+             * for groups of more than 500 values the result can depend on record order. Requires
+             * valkey-search 1.3.0 or later. See the <a
              * href="https://valkey.io/commands/ft.aggregate/">FT.AGGREGATE documentation</a>.
              *
              * @param field The property whose values are measured.

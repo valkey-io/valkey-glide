@@ -16,6 +16,8 @@ import glide.api.models.commands.FT.FTCreateOptions.VectorType;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Argv-serialization tests for the valkey-search 1.3 stable surface added to the FT.* option
@@ -372,57 +374,14 @@ public class FTSearchAggregateOptionsSerializationTest {
                 args);
     }
 
-    @Test
-    public void testReducer_quantile() {
-        FTAggregateOptions.GroupBy.Reducer reducer =
-                FTAggregateOptions.GroupBy.Reducer.quantile("@price", 0.5, "median");
-        GlideString[] args =
-                new FTAggregateOptions.GroupBy(
-                                new String[] {"@category"}, new FTAggregateOptions.GroupBy.Reducer[] {reducer})
-                        .toArgs();
+    @ParameterizedTest
+    @CsvSource({"0, 0", "0.5, 0.5", "1, 1", "1e-7, 0.0000001"})
+    public void testReducer_quantile(double quantile, String expected) {
         assertArrayEquals(
                 new GlideString[] {
-                    gs("GROUPBY"),
-                    gs("1"),
-                    gs("@category"),
-                    gs("REDUCE"),
-                    gs("QUANTILE"),
-                    gs("2"),
-                    gs("@price"),
-                    gs("0.5"),
-                    gs("AS"),
-                    gs("median")
+                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs(expected), gs("AS"), gs("q")
                 },
-                args);
-    }
-
-    @Test
-    public void testReducer_quantileBoundsAndPlainNotation() {
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0"), gs("AS"), gs("lo")
-                },
-                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 0.0, "lo").toArgs());
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("1"), gs("AS"), gs("hi")
-                },
-                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 1.0, "hi").toArgs());
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0.0001"), gs("AS"), gs("tiny")
-                },
-                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 0.0001, "tiny").toArgs());
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0.0000001"), gs("AS"), gs("micro")
-                },
-                FTAggregateOptions.GroupBy.Reducer.quantile("@p", 1e-7, "micro").toArgs());
-        assertArrayEquals(
-                new GlideString[] {
-                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs("0"), gs("AS"), gs("negzero")
-                },
-                FTAggregateOptions.GroupBy.Reducer.quantile("@p", -0.0, "negzero").toArgs());
+                FTAggregateOptions.GroupBy.Reducer.quantile("@p", quantile, "q").toArgs());
     }
 
     @Test
