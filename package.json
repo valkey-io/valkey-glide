@@ -1,7 +1,7 @@
 {
     "devDependencies": {
         "@eslint/js": "10",
-        "@types/eslint-config-prettier": "6",
+        "@types/eslint-config-prettier": "10",
         "eslint": "10",
         "eslint-config-prettier": "10",
         "eslint-plugin-jsdoc": "65",
