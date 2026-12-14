@@ -218,6 +218,29 @@ where
     }
 }
 
+/// The codec a multiplexed connection reads and writes `stream` through:
+/// replies decoded by [`ValueCodec`], commands written by [`VectoredSink`].
+/// `and_then` flattens the codec's item, so a reply the codec returns as an
+/// error (`Ok(Some(Err(..)))`) reaches its request as an error reply, while a
+/// codec error (`Err(..)`) ends the stream. Tests build their connections with
+/// it too, so they decode exactly as production does.
+fn codec_over<C>(
+    stream: C,
+) -> impl Sink<crate::cmd::SendBuf, Error = RedisError>
+       + Stream<Item = RedisResult<Value>>
+       + Send
+       + 'static
+where
+    C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read_half, write_half) = ::tokio::io::split(stream);
+    SplitSinkStream {
+        read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
+            .and_then(|msg| async move { msg }),
+        write: VectoredSink::new(write_half),
+    }
+}
+
 // Senders which the result of a single request are sent through
 type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
@@ -1119,15 +1142,8 @@ impl MultiplexedConnection {
     where
         C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
     {
-        let (read_half, write_half) = ::tokio::io::split(stream);
-        let read_stream = tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
-            .and_then(|msg| async move { msg });
-        let codec = SplitSinkStream {
-            read: read_stream,
-            write: VectoredSink::new(write_half),
-        };
         let (mut pipeline, driver) = Pipeline::new(
-            codec,
+            codec_over(stream),
             glide_connection_options.disconnect_notifier,
             connection_info.redis.cache.clone(),
         );
@@ -1768,21 +1784,15 @@ mod tests {
     }
 
     /// A connection that decodes the bytes written to the returned stream end
-    /// with `ValueCodec`, wired like `new_with_response_timeout`'s (keep them
-    /// alike), without the connection setup.
+    /// through production's codec ([`codec_over`]), without the connection
+    /// setup.
     async fn connection_over_bytes() -> (
         MultiplexedConnection,
         tokio::io::DuplexStream,
         tokio::task::JoinHandle<()>,
     ) {
         let (client_end, server_end) = tokio::io::duplex(64 * 1024);
-        let (read_half, write_half) = tokio::io::split(client_end);
-        let codec = SplitSinkStream {
-            read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
-                .and_then(|msg| async move { msg }),
-            write: VectoredSink::new(write_half),
-        };
-        let (pipeline, driver) = Pipeline::new(codec, None, None);
+        let (pipeline, driver) = Pipeline::new(codec_over(client_end), None, None);
         let driver = tokio::spawn(driver);
         let connection = MultiplexedConnection::builder(pipeline)
             .with_response_timeout(Duration::from_secs(5))
