@@ -712,8 +712,12 @@ pub(crate) mod shared_client_tests {
     fn test_too_deep_reply_keeps_the_server_assisted_cache() {
         use glide_core::connection_request::ClientSideCache;
         block_on_all(async {
-            let test_basics = setup_test_basics(
-                false,
+            // One caching client only: `setup_test_basics` also builds a client
+            // from the same configuration, which would share this cache and
+            // deliver invalidations on its own tracking connection.
+            let server = BackingServer::Standalone(None);
+            let mut client = create_client(
+                &server,
                 TestConfiguration {
                     shared_server: true,
                     protocol: ProtocolVersion::RESP3,
@@ -730,9 +734,8 @@ pub(crate) mod shared_client_tests {
                 },
             )
             .await;
-            let mut client = test_basics.client.clone();
             let mut writer = create_client(
-                &test_basics.server,
+                &server,
                 TestConfiguration {
                     shared_server: true,
                     ..Default::default()
