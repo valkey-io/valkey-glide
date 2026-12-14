@@ -12612,9 +12612,9 @@ mod cluster_async {
             "the caller's shared command"
         );
 
-        // Last, because the failed lookup starts a slot refresh. This node is not in the
-        // connection map, so the fast path does not apply and the event loop finds no connection
-        // to send the command on.
+        // Last, because the failed lookup starts a slot refresh. The fast path never takes a
+        // `ByAddress` route, and this node is not in the connection map, so the event loop finds
+        // no connection to send the command on.
         let unknown_node = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
             host: "unknown-node".to_string(),
             port: 6379,
