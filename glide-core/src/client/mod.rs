@@ -4546,9 +4546,15 @@ impl Client {
     /// In `[RESET, SELECT 99]` with `SELECT 99` rejected, the connection is on db 0.
     ///
     /// Only an `Ok` result is inspected. When a batch fails as a whole (a timeout,
-    /// a command error with `raise_on_error=true`, or a `RESET` inside a
-    /// transaction, which Valkey runs at once and which makes `EXEC` fail), a
-    /// change the server applied is not recorded (#7705).
+    /// a command error with `raise_on_error=true`, a `RESET` inside a
+    /// transaction, which Valkey runs at once and which makes `EXEC` fail, or a
+    /// reply nested deeper than the parser's limit, even with
+    /// `raise_on_error=false`), a change the server applied is not recorded
+    /// (#7705). On a client that isn't pooled, the connection then stays on the
+    /// new database while replica reads, scoped connections and reconnects use
+    /// the recorded one; pooled clients are reset on release (`db_maybe_dirty`).
+    /// For a too-deep reply, redis-rs has already dropped the batch's other
+    /// replies, the `SELECT`'s included, so this function can't see them.
     fn applied_db_change(db_changes: &[(usize, u32)], result: &RedisResult<Value>) -> Option<u32> {
         db_changes
             .iter()

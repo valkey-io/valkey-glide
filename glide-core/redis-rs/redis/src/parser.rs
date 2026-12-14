@@ -947,6 +947,12 @@ mod aio_support {
     /// batch with `retry_connection_error` would send its commands again. The
     /// error is made by the client, though `RedisError::code` reports `ERR`
     /// for it, as for any `ResponseError`.
+    ///
+    /// The command whose reply this replaces ran on the server; sending it
+    /// again runs it twice. Because the batch fails as a whole, the replies of
+    /// its other commands are dropped, so glide-core can't record a `SELECT`
+    /// or `RESET` that ran earlier in it: the connection stays on that database
+    /// while glide-core keeps the old one (valkey-io/valkey-glide#7705).
     fn too_deep_reply_error() -> RedisError {
         RedisError::from((
             ErrorKind::ResponseError,
