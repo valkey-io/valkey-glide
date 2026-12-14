@@ -472,9 +472,10 @@ where
                     set_routed_node_on_span(&span, &address);
                 }
                 // Mark command as sent for watchdog diagnostics, as `try_cmd_request` does. That
-                // marks the event loop's clone of the command, which the caller reads only through
-                // `route_command_with_event_loop_copy`; this marks the caller's command, so a
-                // timeout after this point is reported as Sent.
+                // marks the command the event loop routes: its copy from
+                // `route_command_with_event_loop_copy`, or the caller's own `Arc` from
+                // `route_command_with_fan_out_deadline`. This marks the command sent from the
+                // caller's task, so a timeout after this point is reported as Sent.
                 // "Sent" means handed to the connection: `req_packed_command` may still wait for
                 // room in the connection's pipeline channel. glide-core's standalone
                 // `send_request` marks it at the same point (before even getting the connection).
