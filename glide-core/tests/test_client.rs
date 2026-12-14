@@ -2007,6 +2007,75 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_compression_rejection_aborts_transaction() {
+        use glide_core::compression::{CompressionBackendType, CompressionConfig};
+        use protobuf::Message as _;
+
+        block_on_all(async move {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut checker = setup_test_basics(false, config.clone()).await;
+            let bytes = scope_request_bytes(&checker.server, &config);
+            let mut request: glide_core::client::ConnectionRequest =
+                glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes)
+                    .unwrap()
+                    .into();
+            request.compression_config = Some(CompressionConfig::new(CompressionBackendType::Zstd));
+            let parent = Client::new(request, None).await.unwrap();
+            let scope = ScopeHandle::setup(parent, bytes, 0).await;
+            let prefix = generate_random_string(16);
+            let first = format!("{prefix}:first");
+            let counter = format!("{prefix}:counter");
+            let last = format!("{prefix}:last");
+            let incr_args = || [counter.as_bytes().to_vec()];
+            let set_args = |key: &str| [key.as_bytes().to_vec(), b"value".to_vec()];
+            let queued = Ok(Value::SimpleString("QUEUED".into()));
+
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&first)).await, queued);
+            let err = scope.send("INCR", &mut incr_args()).await.unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            assert_eq!(
+                err.detail(),
+                Some(
+                    "Command 'INCR' is incompatible with compression: INCR expects a numeric string value, but would receive compressed bytes"
+                )
+            );
+            assert_eq!(scope.send("SET", &mut set_args(&last)).await, queued);
+            let abort = scope.send("EXEC", &mut []).await.unwrap_err();
+            assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError);
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&first).arg(&counter).arg(&last), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("INCR", &mut incr_args()).await.unwrap_err(), err);
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
+
+            assert_eq!(scope.send("INCR", &mut incr_args()).await.unwrap_err(), err);
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&first)).await, queued);
+            assert_eq!(
+                scope.send("EXEC", &mut []).await,
+                Ok(Value::Array(vec![Value::Okay]))
+            );
+            assert_eq!(
+                send_get(&mut checker.client, &first).await,
+                Ok(response_option_string("value"))
+            );
+            scope.release();
+        });
+    }
+
     /// A scope on a read-only standalone client, its parent's error for a `SET`
     /// of `key`, and a normal client on the same server.
     async fn read_only_scope(key: &str) -> (ScopeHandle, redis::RedisError, TestBasics) {

@@ -434,6 +434,58 @@ async fn reject_write_in_read_only_scope(
     Err(rejected)
 }
 
+/// Make the server reject the queue without ending MULTI, so subsequent writes
+/// still queue until the caller sends EXEC or DISCARD.
+async fn abort_multi_on_compression_error(scope_id: u64, client: &Client) {
+    let connection = get_scope_registry()
+        .get(&scope_id)
+        .map(|entry| entry.connection.clone());
+    let Some(connection) = connection else {
+        return;
+    };
+    let mut conn = connection.lock().await;
+    if !conn.state.multi_active {
+        return;
+    }
+
+    // Cancellation or a timeout can drop the GET before it reaches the server.
+    // Kill the socket under the lock so even the current borrower cannot EXEC.
+    struct PendingRejection<'a> {
+        conn: &'a mut ScopedConnection,
+        confirmed: bool,
+    }
+    impl Drop for PendingRejection<'_> {
+        fn drop(&mut self) {
+            if !self.confirmed {
+                self.conn.connection.kill();
+                self.conn.state.must_discard = true;
+            }
+        }
+    }
+
+    let mut guard = PendingRejection {
+        conn: &mut conn,
+        confirmed: false,
+    };
+    // A keyless GET fails the server's arity check at queue time. Defer AUTH
+    // because it too would be queued inside MULTI.
+    let result = client
+        .send_command_on_connection(
+            &redis::cmd("GET"),
+            &mut guard.conn.connection,
+            &mut guard.conn.last_auth_generation,
+            true,
+        )
+        .await;
+    guard.confirmed = result.is_err_and(|err| {
+        err.is_server_reply()
+            && err.kind() == redis::ErrorKind::ResponseError
+            && err
+                .detail()
+                .is_some_and(|s| s.starts_with("wrong number of arguments"))
+    });
+}
+
 /// Whether a failed blocking command may have left a server-side waiter armed or the
 /// connection in an unknown state.
 pub(crate) fn is_poisoning_error(e: &RedisError) -> bool {
@@ -506,6 +558,7 @@ pub async fn send_scope_command(
             // APPEND against a compressed value — so reject it as the ordinary dispatch
             // paths do. Other compression failures fall back to the original args.
             if e.is_incompatible_command() {
+                abort_multi_on_compression_error(scope_id, client).await;
                 return Err(RedisError::from((
                     redis::ErrorKind::ClientError,
                     "Command is incompatible with compression",
@@ -3509,10 +3562,11 @@ mod tests {
         server_b.join().expect("mock server b exits cleanly");
     }
 
-    /// Seat one standalone connection on a server that answers no commands after
-    /// the handshake, and borrow it.
-    async fn borrowed_silent_scope() -> (Arc<ScopeMutex>, u64, Sender<()>, JoinHandle<()>) {
-        let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(0);
+    /// Borrow a standalone connection that falls silent after the given replies.
+    async fn borrowed_silent_scope(
+        replies: usize,
+    ) -> (Arc<ScopeMutex>, u64, Sender<()>, JoinHandle<()>) {
+        let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(replies);
         let request_bytes = request_bytes("", port);
         // A unique parent: `reserved_pool`'s fixed id 1 is a live client id other
         // tests destroy, which purges its scopes mid-test.
@@ -3542,6 +3596,67 @@ mod tests {
         (pool, scope_id, shutdown_sender, server)
     }
 
+    #[tokio::test]
+    async fn unconfirmed_scope_compression_rejection_kills_connection() {
+        use crate::compression::{CompressionBackendType, CompressionConfig};
+
+        let parent = Client::new(
+            ClientRequest {
+                addresses: vec![ClientAddress {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    unix_socket_path: None,
+                }],
+                lazy_connect: true,
+                request_timeout: Some(5000),
+                compression_config: Some(CompressionConfig::new(CompressionBackendType::Zstd)),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // The first OK answers MULTI. Either cancel the unanswered GET or
+        // let it receive an unexpected OK instead of an arity error.
+        for replies in [1, 2] {
+            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(replies).await;
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+                Ok(Value::Okay)
+            );
+            let mut args = [b"counter".to_vec()];
+            let rejected = super::send_scope_command(scope_id, "INCR", &mut args, &parent);
+            if replies == 1 {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), rejected)
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert_eq!(
+                    rejected.await.unwrap_err().kind(),
+                    redis::ErrorKind::ClientError
+                );
+            }
+
+            let registry = get_scope_registry();
+            {
+                let connection = registry.get(&scope_id).unwrap().connection.clone();
+                assert!(connection.lock().await.state.must_discard);
+            }
+            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+                .await
+                .expect_err("the current borrower must not be able to commit");
+            assert!(err.is_connection_dropped(), "{err}");
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+    }
+
     async fn assert_released_promptly(command: tokio::task::JoinHandle<RedisResult<Value>>) {
         let result = tokio::time::timeout(Duration::from_secs(2), command)
             .await
@@ -3555,7 +3670,7 @@ mod tests {
     /// still in flight rather than leaving it open until the server replies.
     #[tokio::test]
     async fn release_cancels_in_flight_blocking_command() {
-        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope().await;
+        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
         let command = tokio::spawn(async move {
             execute_scope_command(scope_id, "BLPOP", &[b"k".to_vec(), b"0".to_vec()], None).await
         });
@@ -3574,7 +3689,7 @@ mod tests {
     /// the scope is released must fail, not dispatch on a re-idled connection.
     #[tokio::test]
     async fn release_before_dispatch_stops_the_command() {
-        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope().await;
+        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
         let registry = crate::pool::get_scope_registry();
         let connection = registry
             .get(&scope_id)
