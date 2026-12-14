@@ -2664,7 +2664,10 @@ func (suite *GlideTestSuite) TestModuleFtAggregateCountDistinctishAndQuantileRed
 			map[string]string{"color": color, "price": strconv.Itoa((i + 1) * 10)})
 		require.NoError(suite.T(), err)
 	}
-	time.Sleep(time.Second)
+	suite.waitFor(func() bool {
+		res, err := glideft.ClusterFtSearch(ctx, client, index, "*", nil)
+		return err == nil && res.TotalResults == 5
+	}, "documents were not indexed")
 
 	suite.assertCountDistinctishAndQuantileReplies(func(reducers []options.FtAggregateReducer) ([]map[string]any, error) {
 		return glideft.ClusterFtAggregate(ctx, client, index, "*", &options.FtAggregateOptions{
@@ -2700,7 +2703,10 @@ func (suite *GlideTestSuite) TestModuleFtAggregateCountDistinctishAndQuantileRed
 			map[string]string{"color": color, "price": strconv.Itoa((i + 1) * 10)})
 		require.NoError(suite.T(), err)
 	}
-	time.Sleep(time.Second)
+	suite.waitFor(func() bool {
+		res, err := glideft.FtSearch(ctx, client, index, "*", nil)
+		return err == nil && res.TotalResults == 5
+	}, "documents were not indexed")
 
 	suite.assertCountDistinctishAndQuantileReplies(func(reducers []options.FtAggregateReducer) ([]map[string]any, error) {
 		return glideft.FtAggregate(ctx, client, index, "*", &options.FtAggregateOptions{
@@ -2712,26 +2718,31 @@ func (suite *GlideTestSuite) TestModuleFtAggregateCountDistinctishAndQuantileRed
 func (suite *GlideTestSuite) assertCountDistinctishAndQuantileReplies(
 	aggregate func([]options.FtAggregateReducer) ([]map[string]any, error),
 ) {
-	minimum, err := options.NewQuantileReducer("@price", 0, "min_price")
-	require.NoError(suite.T(), err)
-	median, err := options.NewQuantileReducer("@price", 0.5, "median_price")
-	require.NoError(suite.T(), err)
-	maximum, err := options.NewQuantileReducer("@price", 1, "max_price")
-	require.NoError(suite.T(), err)
+	quantile := func(q float64) options.FtAggregateReducer {
+		reducer, err := options.NewQuantileReducer("@price", q, "result")
+		require.NoError(suite.T(), err)
+		return reducer
+	}
+	cases := map[string]struct {
+		reducer options.FtAggregateReducer
+		want    float64
+	}{
+		"COUNT_DISTINCTISH": {options.NewCountDistinctishReducer("@color", "result"), 3},
+		"QUANTILE 0":        {quantile(0), 10},
+		"QUANTILE 0.5":      {quantile(0.5), 30},
+		"QUANTILE 1":        {quantile(1), 50},
+	}
 
-	rows, err := aggregate([]options.FtAggregateReducer{
-		options.NewCountDistinctishReducer("@color", "colors"),
-		minimum,
-		median,
-		maximum,
-	})
-	require.NoError(suite.T(), err)
-	require.Equal(suite.T(), 1, len(rows))
+	for name, tc := range cases {
+		suite.Run(name, func() {
+			rows, err := aggregate([]options.FtAggregateReducer{tc.reducer})
+			require.NoError(suite.T(), err)
+			require.Equal(suite.T(), 1, len(rows))
 
-	for name, want := range map[string]float64{"colors": 3, "min_price": 10, "median_price": 30, "max_price": 50} {
-		got, err := strconv.ParseFloat(fmt.Sprintf("%v", rows[0][name]), 64)
-		require.NoError(suite.T(), err, name)
-		assert.Equal(suite.T(), want, got, name)
+			got, err := strconv.ParseFloat(fmt.Sprintf("%v", rows[0]["result"]), 64)
+			require.NoError(suite.T(), err)
+			assert.Equal(suite.T(), tc.want, got)
+		})
 	}
 }
 
