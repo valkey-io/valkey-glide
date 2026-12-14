@@ -1297,7 +1297,15 @@ impl Client {
     /// Updates the stored password for different client types.
     async fn update_stored_password(&self, password: Option<String>) -> RedisResult<()> {
         let mut guard = self.internal_client.write().await;
-        match &mut *guard {
+        self.update_wrapper_password(&mut guard, password).await
+    }
+
+    async fn update_wrapper_password(
+        &self,
+        wrapper: &mut ClientWrapper,
+        password: Option<String>,
+    ) -> RedisResult<()> {
+        match wrapper {
             ClientWrapper::Standalone(client) => {
                 client.update_connection_password(password).await?;
             }
@@ -1654,15 +1662,7 @@ impl Client {
             // Applied before publishing, so a later update cannot be overwritten.
             let current = background_password(&lazy.config);
             if current != password {
-                match &mut wrapper {
-                    ClientWrapper::Standalone(client) => {
-                        client.update_connection_password(current).await?;
-                    }
-                    ClientWrapper::Cluster { client, .. } => {
-                        client.update_connection_password(current).await?;
-                    }
-                    ClientWrapper::Lazy(_) => {}
-                }
+                self.update_wrapper_password(&mut wrapper, current).await?;
             }
             let _ = self.cert_material.set(cert_material);
             *guard = wrapper;
