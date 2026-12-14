@@ -25,11 +25,13 @@ use combine::{
 };
 use num_bigint::BigInt;
 
-/// The deepest nesting of aggregates a reply may have. Past it, the
-/// multiplexed connection's codec (`ValueCodec`) fails only that reply, with a
-/// `ResponseError`; the combine-based parser (`parse_redis_value` and the sync
-/// and `aio::Connection` read paths) fails the whole parse with a
-/// `ParseError`, as it always has.
+/// The deepest nesting of aggregates a reply may have. Past it, the codec
+/// (`ValueCodec`: the multiplexed connection, and the `aio::Connection` pub/sub
+/// and monitor streams, which skip the message) fails only that reply, with a
+/// `ResponseError`, unless the frame is a RESP3 push or attribute or nests past
+/// [`MAX_SKIPPED_DEPTH`] (see `zero_copy::scan_resume`). The combine-based
+/// parser (`parse_redis_value`, and the sync and `aio::Connection` command
+/// replies) fails the whole parse with a `ParseError`, as it always has.
 pub(crate) const MAX_RECURSE_DEPTH: usize = 100;
 
 /// The deepest nesting the codec scans past [`MAX_RECURSE_DEPTH`] to find
@@ -464,15 +466,18 @@ mod zero_copy {
     /// left off.
     /// `Ok(Some(end))` — a complete value spans `0..end` of `buf`.
     /// `Ok(None)` — need more data (state saved; call again with more bytes).
-    /// `Err` — malformed input (connection-fatal, state irrelevant).
+    /// `Err` — malformed input, or a frame nested too deep to skip
+    /// (connection-fatal, state irrelevant).
     ///
     /// Nesting deeper than [`MAX_RECURSE_DEPTH`] is not an error here: the
     /// framing is still sound, so the scan marks the frame
     /// ([`ScanState::too_deep`]) and goes on to find its end. It is an error
     /// (connection-fatal) past [`MAX_SKIPPED_DEPTH`], and at once for a frame
-    /// that starts as a RESP3 push or attribute: a push answers no request, so
-    /// only failing the connection keeps replies matched to their requests,
-    /// and an attribute can wrap a push.
+    /// that starts as a RESP3 push or attribute. Whether a push answers a
+    /// request (a subscribe confirmation does, a message doesn't) depends on its
+    /// kind, which sits inside the frame the codec won't parse; so only failing
+    /// the connection keeps replies matched to their requests. An attribute can
+    /// wrap a push.
     pub(super) fn scan_resume(buf: &[u8], st: &mut ScanState) -> RedisResult<Option<usize>> {
         loop {
             // Close out completed aggregates.
@@ -559,7 +564,7 @@ mod zero_copy {
     }
 
     /// Build a [`Value`] from a complete frame, slicing bulk-string payloads
-    /// out of `frame` with zero copies. `scan_value` must have validated the
+    /// out of `frame` with zero copies. `scan_resume` must have validated the
     /// frame is complete; bounds are still checked defensively.
     pub(super) fn parse_value(frame: &Bytes, pos: &mut usize, depth: usize) -> RedisResult<Value> {
         let buf = &frame[..];
@@ -938,7 +943,9 @@ mod aio_support {
     /// the codec returns as that reply after dropping its frame: the stream
     /// stays in sync, so the connection's other requests are unaffected. In a
     /// batch the whole batch fails with it, though its other commands ran (in
-    /// a cluster, every command of the batch sent to that node gets it).
+    /// a cluster, every command of the batch sent to that node gets it, as a
+    /// `Value::ServerError` whose detail joins the two parts of the message,
+    /// like any per-node error in a cluster batch).
     ///
     /// It is a [`ErrorKind::ResponseError`] (the server sent a reply the client
     /// can't represent), which is not retried and not treated as a connection
@@ -1093,8 +1100,7 @@ pub fn parse_redis_value(bytes: &[u8]) -> RedisResult<Value> {
 /// aggregates' headers.
 #[cfg(all(test, feature = "aio"))]
 pub(crate) fn complete_nested(agg: u8, depth: usize) -> Vec<u8> {
-    let mut out = b"\x001\r\n".repeat(depth);
-    out.iter_mut().step_by(4).for_each(|b| *b = agg);
+    let mut out = [agg, b'1', b'\r', b'\n'].repeat(depth);
     out.extend_from_slice(b":0\r\n");
     let rest_of_each_level: &[u8] = match agg {
         b'%' => b":0\r\n",
@@ -1945,6 +1951,21 @@ mod tests {
         }
     }
 
+    /// A reply one level too deep whose too-deep aggregate is `agg`. A push or
+    /// attribute is nested in an array, since a frame that starts as one fails
+    /// the connection instead.
+    #[cfg(feature = "aio")]
+    fn too_deep_reply(agg: u8) -> Vec<u8> {
+        match agg {
+            b'>' | b'|' => [
+                b"*1\r\n".as_slice(),
+                &complete_nested(agg, MAX_RECURSE_DEPTH),
+            ]
+            .concat(),
+            _ => complete_nested(agg, MAX_RECURSE_DEPTH + 1),
+        }
+    }
+
     /// A reply nested deeper than `MAX_RECURSE_DEPTH` fails only itself: the
     /// codec consumes its whole frame and returns the error as that frame's
     /// item, so the connection stays in sync and the next reply decodes.
@@ -1952,16 +1973,8 @@ mod tests {
     #[test]
     fn test_codec_too_deep_reply_fails_only_its_own_frame() {
         use tokio_util::codec::Decoder;
-        // `>` marks a push nested in a reply, not a frame that is a push.
-        for agg in *b"*%~>" {
-            let frame = match agg {
-                b'>' => [
-                    b"*1\r\n".as_slice(),
-                    &complete_nested(agg, MAX_RECURSE_DEPTH),
-                ]
-                .concat(),
-                _ => complete_nested(agg, MAX_RECURSE_DEPTH + 1),
-            };
+        for agg in *b"*%~>|" {
+            let frame = too_deep_reply(agg);
             let mut codec = ValueCodec::default();
             let mut bytes = bytes::BytesMut::from(&frame[..]);
             bytes.extend_from_slice(b"+OK\r\n");
@@ -2000,33 +2013,112 @@ mod tests {
     #[test]
     fn test_codec_too_deep_reply_split_across_reads() {
         use tokio_util::codec::Decoder;
-        let mut input = complete_nested(b'*', MAX_RECURSE_DEPTH + 1);
-        input.extend_from_slice(b"+OK\r\n");
-        for chunk in 1..=8 {
-            let mut codec = ValueCodec::default();
-            let mut bytes = bytes::BytesMut::new();
-            let mut items = Vec::new();
-            for piece in input.chunks(chunk) {
-                bytes.extend_from_slice(piece);
-                while let Some(item) = codec.decode(&mut bytes).expect("no connection error") {
-                    items.push(item);
+        for agg in *b"*%~>|" {
+            let mut input = too_deep_reply(agg);
+            input.extend_from_slice(b"+OK\r\n");
+            for chunk in 1..=8 {
+                let case = format!("aggregate {:?}, chunk {chunk}", agg as char);
+                let mut codec = ValueCodec::default();
+                let mut bytes = bytes::BytesMut::new();
+                let mut items = Vec::new();
+                for piece in input.chunks(chunk) {
+                    bytes.extend_from_slice(piece);
+                    while let Some(item) = codec.decode(&mut bytes).expect("no connection error") {
+                        items.push(item);
+                    }
                 }
+                assert_eq!(items.len(), 2, "{case}: {items:?}");
+                assert_eq!(
+                    items[0].as_ref().unwrap_err().kind(),
+                    ErrorKind::ResponseError,
+                    "{case}"
+                );
+                assert_eq!(items[1], Ok(Value::Okay), "{case}");
+                assert!(bytes.is_empty(), "{case}");
             }
-            assert_eq!(items.len(), 2, "chunk {chunk}: {items:?}");
-            assert_eq!(
-                items[0].as_ref().unwrap_err().kind(),
-                ErrorKind::ResponseError,
-                "chunk {chunk}"
-            );
-            assert_eq!(items[1], Ok(Value::Okay), "chunk {chunk}");
-            assert!(bytes.is_empty(), "chunk {chunk}");
         }
     }
 
-    /// A push answers no request, and an attribute can wrap one, so failing
-    /// either alone would hand its error to a request that is waiting for its
-    /// own reply. A too-deep one fails the connection, as soon as the scan
-    /// reaches the limit, without waiting for the rest of the frame.
+    /// The scan and `parse_value` agree on what is too deep: an aggregate
+    /// header past the limit, even of an empty or nil aggregate, marks the
+    /// frame. If the scan let one through, `parse_value` would reject it and
+    /// the connection would fail. One level shallower, the same frames decode.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn test_codec_empty_or_nil_aggregate_past_the_limit_fails_only_its_frame() {
+        use tokio_util::codec::Decoder;
+        for innermost in ["*0", "*-1", "%0", "~0", ">0", "|0"] {
+            for (outer, too_deep) in [(MAX_RECURSE_DEPTH, true), (MAX_RECURSE_DEPTH - 1, false)] {
+                let case = format!("{innermost} inside {outer} arrays");
+                let mut input = b"*1\r\n".repeat(outer);
+                input.extend_from_slice(innermost.as_bytes());
+                input.extend_from_slice(b"\r\n");
+                if innermost == "|0" {
+                    // An attribute is followed by the value it describes.
+                    input.extend_from_slice(b":0\r\n");
+                }
+                input.extend_from_slice(b"+OK\r\n");
+                let mut codec = ValueCodec::default();
+                let mut bytes = bytes::BytesMut::from(&input[..]);
+                let first = codec
+                    .decode(&mut bytes)
+                    .unwrap_or_else(|e| panic!("{case}: connection error {e:?}"))
+                    .unwrap_or_else(|| panic!("{case}: incomplete"));
+                match (first, too_deep) {
+                    (Err(err), true) => {
+                        assert_eq!(err.kind(), ErrorKind::ResponseError, "{case}")
+                    }
+                    (Ok(_), false) => {}
+                    (other, _) => panic!("{case}: got {other:?}"),
+                }
+                assert_eq!(
+                    codec.decode(&mut bytes).unwrap().unwrap(),
+                    Ok(Value::Okay),
+                    "{case}: the next reply"
+                );
+                assert!(bytes.is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// The push and attribute rule looks at the first byte of the frame being
+    /// scanned, not of the buffer's first frame: a shallow push before a
+    /// too-deep array doesn't make the array fatal, and a reply before a
+    /// too-deep push doesn't make the push survivable.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn test_codec_frame_start_rule_with_several_frames_buffered() {
+        use tokio_util::codec::Decoder;
+        let mut input = b">3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$1\r\nx\r\n".to_vec();
+        input.extend_from_slice(&complete_nested(b'*', MAX_RECURSE_DEPTH + 1));
+        input.extend_from_slice(b"+OK\r\n");
+        let mut codec = ValueCodec::default();
+        let mut bytes = bytes::BytesMut::from(&input[..]);
+        assert!(matches!(
+            codec.decode(&mut bytes),
+            Ok(Some(Ok(Value::Push { .. })))
+        ));
+        assert!(
+            matches!(codec.decode(&mut bytes), Ok(Some(Err(ref e))) if e.kind() == ErrorKind::ResponseError)
+        );
+        assert_eq!(codec.decode(&mut bytes).unwrap().unwrap(), Ok(Value::Okay));
+
+        let mut input = b"+OK\r\n".to_vec();
+        input.extend_from_slice(&complete_nested(b'>', MAX_RECURSE_DEPTH + 1));
+        let mut codec = ValueCodec::default();
+        let mut bytes = bytes::BytesMut::from(&input[..]);
+        assert_eq!(codec.decode(&mut bytes).unwrap().unwrap(), Ok(Value::Okay));
+        let err = codec
+            .decode(&mut bytes)
+            .expect_err("a too-deep push fails the connection");
+        assert_eq!(err.kind(), ErrorKind::ParseError);
+    }
+
+    /// Whether a push answers a request depends on its kind, inside the frame,
+    /// and an attribute can wrap a push, so failing either alone could hand
+    /// its error to a request that is waiting for its own reply. A too-deep one
+    /// fails the connection, as soon as the scan reaches the limit, without
+    /// waiting for the rest of the frame.
     #[cfg(feature = "aio")]
     #[test]
     fn test_codec_too_deep_push_or_attribute_fails_the_connection() {

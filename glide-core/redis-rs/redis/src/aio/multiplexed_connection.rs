@@ -1860,8 +1860,9 @@ mod tests {
         }
     }
 
-    /// A fenced command whose reply is too deep gets the error, after the
-    /// fence's `PONG`, and the connection stays in sync.
+    /// A fenced command whose reply is too deep gets the error once the
+    /// fence's `PONG` (which follows that reply) arrives, and the connection
+    /// stays in sync.
     #[tokio::test]
     async fn test_too_deep_reply_to_a_fenced_command_keeps_the_connection_in_sync() {
         use tokio::io::AsyncWriteExt;
@@ -1881,6 +1882,64 @@ mod tests {
             Ok(Value::BulkString(b"after".to_vec().into()))
         );
         assert!(!driver.is_finished(), "the connection must stay open");
+    }
+
+    /// A too-deep reply anywhere in a batch fails the whole batch, once all of
+    /// its replies have arrived, and the next request gets its own reply: the
+    /// batch takes exactly its own frames. A transaction whose `EXEC` reply is
+    /// too deep fails the same way.
+    #[tokio::test]
+    async fn test_too_deep_reply_in_a_batch_fails_the_batch_and_keeps_the_connection_in_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let deep = crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        let ok = b"+OK\r\n".to_vec();
+        let queued = b"+QUEUED\r\n".to_vec();
+        let mut pipeline = crate::pipe();
+        pipeline.get("a").get("b").get("c");
+        let mut transaction = crate::pipe();
+        transaction.atomic().get("a").get("b");
+        for (case, batch, offset, count, replies) in [
+            ("middle", &pipeline, 0, 3, [&ok, &deep, &ok].as_slice()),
+            ("last", &pipeline, 0, 3, &[&ok, &ok, &deep]),
+            (
+                "transaction",
+                &transaction,
+                3,
+                1,
+                &[&ok, &queued, &queued, &deep],
+            ),
+        ] {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let mut sent = vec![0; batch.get_packed_pipeline().len()];
+            let mut sender = connection.clone();
+            let batch = batch.clone();
+            let request =
+                tokio::spawn(
+                    async move { sender.send_packed_commands(&batch, offset, count).await },
+                );
+            server.read_exact(&mut sent).await.unwrap();
+            for reply in replies {
+                server.write_all(reply).await.unwrap();
+            }
+            let err = request.await.unwrap().expect_err(case);
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{case}: {err:?}"
+            );
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into())),
+                "{case}"
+            );
+            assert!(
+                !driver.is_finished(),
+                "{case}: the connection must stay open"
+            );
+        }
     }
 
     fn asking_get(key: &str, fenced: bool) -> Cmd {

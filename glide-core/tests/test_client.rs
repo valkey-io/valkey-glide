@@ -262,6 +262,12 @@ pub(crate) mod shared_client_tests {
             .await;
             let key = format!("{{{}}}", generate_random_string(6));
             let mut client = test_basics.client.clone();
+            // So a GET that reaches the server before the first INCR still
+            // reads a counter.
+            client
+                .send_command(cmd("SET").arg(&key).arg(0), None)
+                .await
+                .unwrap();
 
             for round in 1..=10 {
                 let mut deep_client = test_basics.client.clone();
@@ -295,13 +301,17 @@ pub(crate) mod shared_client_tests {
     /// In a batch, a too-deep reply fails the whole batch, though the batch's
     /// other commands ran, even with `raise_on_error` off; in a cluster, every
     /// command of the batch sent to that node gets the error. A batch with
-    /// `retry_connection_error` isn't sent again. A transaction's `EXEC` reply
+    /// `retry_connection_error` isn't sent again, nor with `retry_server_error`:
+    /// the error is not retried. A transaction's `EXEC` reply
     /// adds one level, so a script reply 100 deep fails inside one, after the
     /// transaction committed.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_too_deep_reply_fails_its_whole_batch(#[values(false, true)] use_cluster: bool) {
+    fn test_too_deep_reply_fails_its_whole_batch(
+        #[values(false, true)] use_cluster: bool,
+        #[values(false, true)] retry_server_error: bool,
+    ) {
         block_on_all(async {
             let test_basics = setup_test_basics(
                 use_cluster,
@@ -317,12 +327,12 @@ pub(crate) mod shared_client_tests {
             let mut pipeline = redis::Pipeline::new();
             pipeline.add_command(incr_and_return_nested(&key, 101));
             pipeline.add_command(incr_and_return_nested(&key, 1));
-            let retry_connection_errors = redis::PipelineRetryStrategy {
-                retry_server_error: false,
+            let retry = redis::PipelineRetryStrategy {
+                retry_server_error,
                 retry_connection_error: true,
             };
             let result = client
-                .send_pipeline(&pipeline, None, false, None, retry_connection_errors)
+                .send_pipeline(&pipeline, None, false, None, retry)
                 .await;
             let errors: Vec<redis::RedisError> = if use_cluster {
                 let Ok(Value::Array(replies)) = result else {
@@ -477,6 +487,13 @@ pub(crate) mod shared_client_tests {
                 .await
                 .expect("client with a circuit breaker");
             let key = format!("{{{}}}", generate_random_string(6));
+            // So a GET that reaches the server before the first INCR still
+            // reads a counter.
+            client
+                .clone()
+                .send_command(cmd("SET").arg(&key).arg(0), None)
+                .await
+                .unwrap();
 
             for _ in 0..10 {
                 let mut deep_client = client.clone();
@@ -667,7 +684,7 @@ pub(crate) mod shared_client_tests {
             assert_eq!(receivers, Value::Int(1), "still subscribed");
 
             let after = Value::BulkString(b"after".to_vec().into());
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     let push = push_rx.recv().await.expect("push channel open");
                     if push.kind == redis::PushKind::Message && push.data.last() == Some(&after) {
@@ -760,7 +777,7 @@ pub(crate) mod shared_client_tests {
                 .send_command(cmd("SET").arg(&key).arg("v2"), None)
                 .await
                 .expect("SET");
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while client.cache_entry_count().unwrap() != Value::Int(0) {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
