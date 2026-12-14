@@ -1574,7 +1574,40 @@ mod cluster_async {
 
     #[tokio::test]
     #[serial_test::parallel(otel)]
+    async fn test_all_nodes_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AllNodes,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(otel)]
+    async fn test_az_affinity_replicas_and_primary_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(
+                "us-east-1a".to_string(),
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(otel)]
     async fn test_az_affinity_all_nodes_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityAllNodes(
+                "us-east-1a".to_string(),
+            ),
+        )
+        .await;
+    }
+
+    /// Cluster scan asks the slot map for a replica of each shard; strategies whose optional
+    /// reads include the primary must still keep the scan on replicas.
+    async fn test_cluster_scan_stays_on_replicas_helper(
+        strategy: redis::cluster_slotmap::ReadFromReplicaStrategy,
+    ) {
         // Skip test if version is less than Valkey 8.0
         if engine_version_less_than("8.0").await {
             return;
@@ -1587,7 +1620,6 @@ mod cluster_async {
         let cluster =
             TestClusterContext::new((replica_num * primaries_num) + primaries_num, replica_num);
         // Node AZs are deliberately left unset: the slot-map path used by cluster scan is AZ-blind.
-        let client_az = "us-east-1a".to_string();
 
         let mut connection = cluster.async_connection(None).await;
         let cluster_addresses: Vec<_> = cluster
@@ -1619,11 +1651,7 @@ mod cluster_async {
             .unwrap();
 
         let mut client = ClusterClient::builder(cluster_addresses.clone())
-            .read_from(
-                redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityAllNodes(
-                    client_az.clone(),
-                ),
-            )
+            .read_from(strategy)
             .build()
             .unwrap()
             .get_async_connection(None, None, None, None)

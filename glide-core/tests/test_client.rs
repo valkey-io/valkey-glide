@@ -2014,9 +2014,19 @@ pub(crate) mod shared_client_tests {
             shared_server: true,
             ..Default::default()
         };
+        read_only_scope_on(config, key).await
+    }
+
+    /// [`read_only_scope`] on the server `config` describes.
+    async fn read_only_scope_on(
+        config: TestConfiguration,
+        key: &str,
+    ) -> (ScopeHandle, redis::RedisError, TestBasics) {
+        use protobuf::Message as _;
         let checker = setup_test_basics(false, config.clone()).await;
         let bytes = scope_request_bytes(&checker.server, &config);
-        let mut request = create_connection_request(&[get_shared_server_address(false)], &config);
+        let mut request =
+            glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
         request.read_only = Some(true);
         let mut parent = Client::new(request.into(), None).await.unwrap();
         let parent_err = parent
@@ -2039,6 +2049,12 @@ pub(crate) mod shared_client_tests {
         block_on_all(async move {
             let key = generate_random_string(10);
             let (scope, parent_err, mut checker) = read_only_scope(&key).await;
+            let id = match scope.send("CLIENT", &mut [b"ID".to_vec()]).await {
+                Ok(Value::Int(id)) => id,
+                other => panic!(
+                    "expected CLIENT ID through the scope to return an integer, got {other:?}"
+                ),
+            };
             let err = scope
                 .send("set", &mut [key.clone().into_bytes(), b"v".to_vec()])
                 .await
@@ -2052,6 +2068,15 @@ pub(crate) mod shared_client_tests {
                     .await,
                 Ok(Value::Int(0)),
                 "the rejected scope write must not reach the server"
+            );
+            let mut list = cmd("CLIENT");
+            list.arg("LIST").arg("ID").arg(id);
+            let scope_client = checker.client.send_command(&mut list, None).await;
+            let scope_client: String =
+                redis::from_owned_redis_value(scope_client.unwrap()).unwrap();
+            assert!(
+                scope_client.contains(" cmd=client"),
+                "nothing must follow CLIENT ID on the scope connection: {scope_client}"
             );
             scope.release();
         });
@@ -2069,6 +2094,142 @@ pub(crate) mod shared_client_tests {
                 scope.send("GET", &mut [key.into_bytes()]).await,
                 Ok(Value::Nil)
             );
+            scope.release();
+        });
+    }
+
+    /// A scope of a read-only standalone client accepts the transaction commands
+    /// in any letter case and runs a transaction of reads.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_runs_transaction_of_reads() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope(&key).await;
+            let k = || vec![key.clone().into_bytes()];
+            assert_eq!(scope.send("watch", &mut k()).await, Ok(Value::Okay));
+            assert_eq!(scope.send("unwatch", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("discard", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            assert_eq!(
+                scope.send("get", &mut k()).await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            assert_eq!(
+                scope.send("exec", &mut []).await,
+                Ok(Value::Array(vec![Value::Nil]))
+            );
+            scope.release();
+        });
+    }
+
+    /// A write rejected inside MULTI fails with the parent's error and aborts the
+    /// transaction the way the server does for a command it refuses to queue:
+    /// later commands still queue, and EXEC fails with the server's own EXECABORT.
+    /// `unanswered` holds the scope's GET behind a read on a paused server, and the
+    /// write must still fail within the request timeout.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_write_aborts_transaction(#[values(false, true)] unanswered: bool) {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let config = TestConfiguration {
+                shared_server: !unanswered,
+                ..Default::default()
+            };
+            let (scope, parent_err, mut checker) = read_only_scope_on(config, &key).await;
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            if unanswered {
+                // A paused server refuses a GET with no key at once, so the GET
+                // only goes unanswered queued behind a command the pause holds.
+                let mut pause = cmd("CLIENT");
+                pause.arg("PAUSE").arg(2000);
+                checker.client.send_command(&mut pause, None).await.unwrap();
+                let held = scope.send("GET", &mut [key.clone().into_bytes()]).await;
+                assert!(held.is_err_and(|e| e.is_timeout()));
+            }
+            let started = std::time::Instant::now();
+            let rejected = scope
+                .send("SET", &mut [key.into_bytes(), b"v".to_vec()])
+                .await
+                .expect_err("rejected");
+            assert!(started.elapsed() < DEFAULT_RESPONSE_TIMEOUT * 4);
+            assert_eq!(rejected.to_string(), parent_err.to_string());
+            // Once the server answers again.
+            retry(|| {
+                let mut client = checker.client.clone();
+                async move { client.send_command(&mut cmd("PING"), None).await.ok() }
+            })
+            .await;
+            assert_eq!(
+                scope
+                    .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
+                    .await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
+
+            // The server's own EXECABORT, for a command it refused to queue.
+            checker
+                .client
+                .send_command(&mut cmd("MULTI"), None)
+                .await
+                .unwrap();
+            let _ = checker.client.send_command(&mut cmd("GET"), None).await;
+            let server_err = checker
+                .client
+                .send_command(&mut cmd("EXEC"), None)
+                .await
+                .expect_err("the server aborts the transaction");
+            assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
+            assert_eq!(err.to_string(), server_err.to_string());
+            scope.release();
+        });
+    }
+
+    /// A re-AUTH pending when a rejected write aborts a scoped transaction runs
+    /// once, after EXEC.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_reauths_after_aborted_transaction() {
+        block_on_all(async move {
+            let password = "ReallySecurePassword".to_string();
+            let config = TestConfiguration {
+                shared_server: false,
+                connection_info: Some(RedisConnectionInfo {
+                    username: Some("scopeuser".to_string()),
+                    password: Some(password.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope_on(config, &key).await;
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            let mut parent = scope.client.clone();
+            parent
+                .update_connection_password(Some(password), true)
+                .await
+                .unwrap();
+            let mut set = [key.into_bytes(), b"v".to_vec()];
+            scope.send("SET", &mut set).await.expect_err("rejected");
+            scope.send("EXEC", &mut []).await.expect_err("aborted");
+
+            // Sent with no parent client, so reading the count re-authenticates nothing.
+            let auth_calls = || async {
+                let info = [b"commandstats".to_vec()];
+                let raw =
+                    glide_core::scope::execute_scope_command(scope.scope_id, "INFO", &info, None);
+                auth_calls_from_info(raw.await.unwrap())
+            };
+            let before = auth_calls().await;
+            scope.send("PING", &mut []).await.unwrap();
+            assert_eq!(auth_calls().await - before, 1, "one re-AUTH, after EXEC");
             scope.release();
         });
     }

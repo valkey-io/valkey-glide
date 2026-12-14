@@ -619,19 +619,13 @@ where
                     self.round_robin_read_from_all_nodes_with_az_awareness(slot_map_value, az)
                 }
             },
-            // when the user strategy per command is replica_preffered
+            // Explicit replica routes stay in the replica rotation for every strategy:
+            // in-AZ replicas first for the AZ strategies, then any replica, and the
+            // primary only if no replica is connected.
             SlotAddr::ReplicaRequired => match &self.read_from_replica_strategy {
-                ReadFromReplicaStrategy::AZAffinity(az) => {
-                    self.round_robin_read_from_replica_with_az_awareness(slot_map_value, az)
-                }
-                ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(az) => self
-                    .round_robin_read_from_replica_with_az_awareness_replicas_and_primary(
-                        slot_map_value,
-                        az,
-                    ),
-                // Explicit replica routes stay in the replica rotation for this strategy:
-                // in-AZ replicas first, then any replica, primary only if no replica is connected.
-                ReadFromReplicaStrategy::AZAffinityAllNodes(az) => {
+                ReadFromReplicaStrategy::AZAffinity(az)
+                | ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(az)
+                | ReadFromReplicaStrategy::AZAffinityAllNodes(az) => {
                     self.round_robin_read_from_replica_with_az_awareness(slot_map_value, az)
                 }
                 _ => self.round_robin_read_from_replica(slot_map_value),
@@ -1525,6 +1519,41 @@ mod tests {
             container.connection_for_route(&Route::new(500, SlotAddr::Master)),
             &[1],
         ));
+    }
+
+    #[test]
+    fn get_replica_connection_for_replica_route_with_az_affinity_replicas_and_primary_when_only_the_primary_is_in_az(
+    ) {
+        let container: ConnectionsContainer<usize> = create_container_with_az_strategy(
+            false,
+            Some(ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(
+                "use-1a".to_string(),
+            )),
+        );
+        // Slot 2001: the primary is in the client's AZ, all three connected replicas are not.
+        for (node, az) in [
+            ("primary3", "use-1a"),
+            ("replica3-1", "use-1b"),
+            ("replica3-3", "use-1b"),
+        ] {
+            container
+                .connection_map
+                .get_mut(node)
+                .unwrap()
+                .user_connection
+                .az = Some(az.to_string());
+        }
+
+        let mut addresses: Vec<usize> = (0..6)
+            .map(|_| {
+                container
+                    .connection_for_route(&Route::new(2001, SlotAddr::ReplicaRequired))
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        addresses.sort();
+        assert_eq!(addresses, vec![31, 31, 32, 32, 33, 33]);
     }
 
     #[test]
