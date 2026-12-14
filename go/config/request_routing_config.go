@@ -71,8 +71,8 @@ const (
 	SlotTypeReplica
 )
 
-// Request routing configuration overrides the [api.ReadFrom] connection configuration.
-// If SlotTypeReplica is used, the request will be routed to a replica, even if the strategy is ReadFrom [api.PreferReplica].
+// Request routing configuration overrides the [ReadFrom] connection configuration.
+// If SlotTypeReplica is used, the request will be routed to a replica, even if the strategy is ReadFrom [Primary].
 type SlotIdRoute struct {
 	SlotType SlotType
 	SlotID   int32
@@ -80,7 +80,7 @@ type SlotIdRoute struct {
 
 // - slotType: Defines type of the node being addressed.
 // - slotId: Slot number. There are 16384 slots in a Valkey cluster, and each shard manages a slot range. Unless the slot is
-// known, it's better to route using [api.SlotTypePrimary].
+// known, it's better to route using [SlotTypePrimary].
 func NewSlotIdRoute(slotType SlotType, slotId int32) *SlotIdRoute {
 	return &SlotIdRoute{SlotType: slotType, SlotID: slotId}
 }
@@ -88,8 +88,8 @@ func NewSlotIdRoute(slotType SlotType, slotId int32) *SlotIdRoute {
 func (route SlotIdRoute) dummySingleNodeRoute() {}
 func (route SlotIdRoute) IsMultiNode() bool     { return false }
 
-// Request routing configuration overrides the [api.ReadFrom] connection configuration.
-// If SlotTypeReplica is used, the request will be routed to a replica, even if the strategy is ReadFrom [api.PreferReplica].
+// Request routing configuration overrides the [ReadFrom] connection configuration.
+// If SlotTypeReplica is used, the request will be routed to a replica, even if the strategy is ReadFrom [Primary].
 type SlotKeyRoute struct {
 	SlotType SlotType
 	SlotKey  string

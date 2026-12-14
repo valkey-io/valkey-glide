@@ -23,7 +23,7 @@ class SlotType(Enum):
     Address a replica node.
 
     `REPLICA` overrides the `read_from_replica` configuration. If it's used the request
-    will be routed to a replica, even if the strategy is `ALWAYS_FROM_MASTER`.
+    will be routed to a replica, even if the strategy is `ReadFrom.PRIMARY`.
     """
 
 
