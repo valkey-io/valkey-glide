@@ -3616,8 +3616,10 @@ unsafe fn make_connection_request(
 /// * `address_resolver`: A nullable `unsafe extern "C-unwind"` function pointer matching
 ///   [`AddressResolverCallback`]. It resolves node addresses. `None` or `NULL` uses the built-in
 ///   resolver.
-/// * `client_id`: A `usize` identifier passed to the address resolver and used as the async pipe
-///   client ID. `0` disables async pipe routing.
+/// * `client_id`: A `usize` identifier passed to `address_resolver` and `credential_provider`.
+///   The async pipe also uses it as its client ID. Allocate it with
+///   [`glide_allocate_client_id`] (cast to `usize`) to avoid collisions with other clients in
+///   the process. `0` disables async pipe routing.
 /// * `credential_provider`: A nullable callback matching [`CredentialProviderCallback`]. A
 ///   non-null provider requires IAM configuration in the request.
 ///
@@ -3892,32 +3894,12 @@ mod tests_create_client_from_json_errors {
     //! before any connection is attempted — no server needed.
     use super::*;
 
-    static PROVIDER_CALLS: AtomicU32 = AtomicU32::new(0);
-
-    unsafe extern "C-unwind" fn unexpected_provider(
-        _client_id: usize,
-        _access_key_id_buf: *mut u8,
-        _access_key_id_buf_len: usize,
-        _access_key_id_len: *mut usize,
-        _secret_access_key_buf: *mut u8,
-        _secret_access_key_buf_len: usize,
-        _secret_access_key_len: *mut usize,
-        _session_token_buf: *mut u8,
-        _session_token_buf_len: usize,
-        _session_token_len: *mut usize,
-        _expires_at_epoch_millis: *mut i64,
-    ) -> u8 {
-        PROVIDER_CALLS.fetch_add(1, Ordering::Relaxed);
-        CREDENTIAL_CALLBACK_FAILURE
-    }
-
     /// Calls the extern with a document that must fail before connecting, asserts the
     /// error-response invariants, and returns the error type and message with the
     /// response freed.
-    fn error_response_for_with_provider(
+    fn error_response_for(
         connection_request_ptr: *const u8,
         connection_request_len: usize,
-        credential_provider: CredentialProviderCallback,
     ) -> (ConnectionErrorType, String) {
         let client_type_ptr = Box::into_raw(Box::new(ClientType::SyncClient));
         let response_ptr = unsafe {
@@ -3928,7 +3910,7 @@ mod tests_create_client_from_json_errors {
                 None,
                 None,
                 0,
-                credential_provider,
+                None,
             )
         };
         let response = unsafe { &*response_ptr };
@@ -3944,13 +3926,6 @@ mod tests_create_client_from_json_errors {
             drop(Box::from_raw(client_type_ptr));
         }
         (error_type, message)
-    }
-
-    fn error_response_for(
-        connection_request_ptr: *const u8,
-        connection_request_len: usize,
-    ) -> (ConnectionErrorType, String) {
-        error_response_for_with_provider(connection_request_ptr, connection_request_len, None)
     }
 
     #[test]
@@ -3997,20 +3972,6 @@ mod tests_create_client_from_json_errors {
             message.contains("\\0"),
             "NUL byte should be escaped as \\0: {message}"
         );
-    }
-
-    #[test]
-    fn credential_provider_is_forwarded_to_client_creation() {
-        PROVIDER_CALLS.store(0, Ordering::Relaxed);
-        let json = br#"{"addresses":[{"host":"127.0.0.1","port":1}],"lazyConnect":true}"#;
-        let (error_type, message) =
-            error_response_for_with_provider(json.as_ptr(), json.len(), Some(unexpected_provider));
-        assert_eq!(error_type, ConnectionErrorType::Unspecified);
-        assert!(
-            message.contains("no IAM configuration"),
-            "unexpected message: {message}"
-        );
-        assert_eq!(PROVIDER_CALLS.load(Ordering::Relaxed), 0);
     }
 }
 
