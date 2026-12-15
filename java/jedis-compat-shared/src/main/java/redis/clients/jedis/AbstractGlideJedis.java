@@ -929,10 +929,12 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Authenticate with the server.
+     * Authenticate with the server. The connection keeps the new credentials, reconnects included,
+     * until the next AUTH.
      *
      * @param password the password
      * @return "OK" if successful
+     * @throws JedisException if the server rejects the credentials or the connection fails
      */
     public String auth(String password) {
         return executeCommandWithGlide(
@@ -940,11 +942,13 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Authenticate with username and password.
+     * Authenticate with username and password. The connection keeps the new user, reconnects
+     * included, until the next AUTH.
      *
      * @param user the username
      * @param password the password
      * @return "OK" if successful
+     * @throws JedisException if the server rejects the credentials or the connection fails
      */
     public String auth(String user, String password) {
         return executeCommandWithGlide(

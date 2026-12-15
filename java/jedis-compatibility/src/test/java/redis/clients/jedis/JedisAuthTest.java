@@ -2,6 +2,8 @@
 package redis.clients.jedis;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -41,10 +43,15 @@ class JedisAuthTest {
     @Test
     void auth_with_wrong_password_throws() {
         GlideClient client = mock(GlideClient.class);
+        RequestException rejected = new RequestException("WRONGPASS invalid username-password");
         CompletableFuture<Object> wrongPass = new CompletableFuture<>();
-        wrongPass.completeExceptionally(new RequestException("WRONGPASS invalid username-password"));
+        wrongPass.completeExceptionally(rejected);
         when(client.customCommand(new String[] {"AUTH", "reader", "bad"})).thenReturn(wrongPass);
 
-        assertThrows(JedisException.class, () -> new Jedis(client, CONFIG).auth("reader", "bad"));
+        Jedis jedis = new Jedis(client, CONFIG);
+        JedisException e = assertThrows(JedisException.class, () -> jedis.auth("reader", "bad"));
+        assertSame(rejected, e.getCause());
+        // A rejected AUTH leaves the pooled connection usable.
+        assertFalse(jedis.isBroken());
     }
 }
