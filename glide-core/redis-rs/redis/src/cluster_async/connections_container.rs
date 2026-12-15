@@ -654,6 +654,16 @@ where
         }
     }
 
+    /// Whether `lookup_route` sends `route` only to its slot's primary: a primary-only lookup, or
+    /// any lookup of a slot with no replicas in the slot map.
+    pub(crate) fn route_reaches_primary(&self, route: &Route) -> bool {
+        !self.route_uses_node_rotation(route)
+            || self
+                .slot_map
+                .slot_value_for_route(route)
+                .is_some_and(|slot_value| slot_value.addrs.replicas().is_empty())
+    }
+
     pub(crate) fn connection_for_route(
         &self,
         route: &Route,

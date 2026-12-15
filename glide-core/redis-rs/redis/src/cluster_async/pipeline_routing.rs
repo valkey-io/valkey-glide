@@ -86,27 +86,43 @@ mod tests {
 
     #[tokio::test]
     async fn batch_commands_for_a_slot_stay_on_one_node_while_the_batch_waits() {
-        // The batch waits for slot B's owner to reconnect. Meanwhile slot A, whose write the batch
-        // already mapped, changes node: its owner reconnects after the write went to the only
-        // connected node, or a MOVED for other traffic moves it off its connected owner. The
-        // batch's later read of "bar" must still follow its write, or it would run on the new node
-        // before the write bounces there (#7950).
-        let (owner_a, owner_b, other) = (
+        // The batch waits for slot B's owner to reconnect. Meanwhile slot A, whose write or read
+        // the batch already mapped, changes node: its owner reconnects after the command went to
+        // the only connected node, or a MOVED for other traffic moves it off its connected owner.
+        // The batch's later command for "bar" must still follow the earlier one, or a read would
+        // run on the new node before the write bounces there (#7950). A read reaches the primary
+        // under `AlwaysFromPrimary`, where slot A has a replica, and under round-robin reads,
+        // where slot A has none.
+        let (owner_a, replica_a, owner_b, other) = (
             "resolved-node:6380",
+            "resolved-node:6383",
             "resolved-node:6381",
             "resolved-node:6382",
         );
-        for owner_a_connected in [false, true] {
-            for multi_key in [false, true] {
-                let case =
-                    format!("owner_a_connected: {owner_a_connected}, multi_key: {multi_key}");
+        for (strategy, owner_a_connected) in [
+            (ReadFromReplicaStrategy::AlwaysFromPrimary, false),
+            (ReadFromReplicaStrategy::AlwaysFromPrimary, true),
+            (ReadFromReplicaStrategy::RoundRobin, false),
+            (ReadFromReplicaStrategy::RoundRobin, true),
+        ] {
+            for (multi_key, read_first) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let case = format!(
+                    "{strategy:?}, owner_a_connected: {owner_a_connected}, multi_key: {multi_key}, \
+                     read_first: {read_first}"
+                );
+                let replicas_a = match strategy {
+                    ReadFromReplicaStrategy::AlwaysFromPrimary => vec![replica_a.to_owned()],
+                    _ => vec![],
+                };
                 let core = core_with_slots(
                     vec![
-                        Slot::new(0, 8191, owner_a.to_owned(), vec![]),
+                        Slot::new(0, 8191, owner_a.to_owned(), replicas_a),
                         Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
                         Slot::new(13000, 16383, other.to_owned(), vec![]),
                     ],
-                    ReadFromReplicaStrategy::AlwaysFromPrimary,
+                    strategy.clone(),
                 );
                 complete_refresh(&core, other, 6382);
                 if owner_a_connected {
@@ -115,18 +131,26 @@ mod tests {
                 insert_in_progress_refresh(&core, owner_b, false);
 
                 // Slots: "bar" 5061, "foo" 12182, "x" 16287.
+                let (write, read) = if multi_key {
+                    (
+                        crate::cmd("MSET").arg(&["bar", "1", "x", "1"]).clone(),
+                        crate::cmd("MGET").arg(&["bar", "x"]).clone(),
+                    )
+                } else {
+                    (
+                        crate::cmd("SET").arg("bar").arg("1").clone(),
+                        crate::cmd("GET").arg("bar").clone(),
+                    )
+                };
+                let (first, last) = if read_first {
+                    (read, write)
+                } else {
+                    (write, read)
+                };
                 let mut pipeline = crate::pipe();
-                if multi_key {
-                    pipeline.cmd("MSET").arg(&["bar", "1", "x", "1"]);
-                } else {
-                    pipeline.cmd("SET").arg("bar").arg("1");
-                }
+                pipeline.add_command(first);
                 pipeline.cmd("SET").arg("foo").arg("1");
-                if multi_key {
-                    pipeline.cmd("MGET").arg(&["bar", "x"]);
-                } else {
-                    pipeline.cmd("GET").arg("bar");
-                }
+                pipeline.add_command(last);
                 let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
                 assert!(
                     (&mut mapping).now_or_never().is_none(),
@@ -148,11 +172,10 @@ mod tests {
                     .await
                     .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
 
-                // The write is the batch's command 0 and the read its command 2.
                 assert_eq!(
                     nodes_of(&pipelines, 2),
                     nodes_of(&pipelines, 0),
-                    "{case}: the read left its write's nodes"
+                    "{case}: the later command left the earlier one's nodes"
                 );
             }
         }
@@ -665,10 +688,11 @@ impl BatchRouting<'_> {
             Some(node_by_slot) => node_by_slot,
             None => self.mapped_slot_nodes(pipeline_map, &core),
         };
-        // A read from a replica is not promised to see the batch's writes, and following it would
-        // send a later write to that replica.
+        // A read that may go to a replica is not promised to see the batch's writes, and following
+        // it would send a later write to that replica. A read of a slot with no replicas goes to
+        // the primary, so it follows.
         let follows = follows_slot_node(cmd, self.search_coordinator)
-            && !core.conn_lock.read().route_uses_node_rotation(&route);
+            && core.conn_lock.read().route_reaches_primary(&route);
         let node_by_slot = self.node_by_slot.insert(node_by_slot);
         if let Some((address, context)) = node_by_slot
             .get(&route.slot())
@@ -741,7 +765,7 @@ impl BatchRouting<'_> {
         let container = core.conn_lock.read();
         routed
             .into_iter()
-            .filter(|(route, _)| !container.route_uses_node_rotation(route))
+            .filter(|(route, _)| container.route_reaches_primary(route))
             .map(|(route, address)| (route.slot(), address.clone()))
             .collect()
     }
