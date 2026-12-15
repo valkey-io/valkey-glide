@@ -938,7 +938,7 @@ pub(crate) mod shared_client_tests {
         #[values(false, true)] use_cluster: bool,
     ) {
         block_on_all(async {
-            // The cluster starts with the final password, which its stop script needs.
+            // The stop script runs after the rotation, so it gets the final password.
             let new_password = RedisConnectionInfo {
                 password: Some("new-password".to_string()),
                 ..Default::default()
@@ -996,7 +996,6 @@ pub(crate) mod shared_client_tests {
             let mut request = background_connect_request(proxy.port, 5_000);
             request.authentication_info = password_auth("old-password");
             request.cluster_mode_enabled = use_cluster;
-            request.request_timeout = 2_000;
             let mut client = Client::new(request.into(), None).await.unwrap();
             wait_for_accepts(&proxy.accepted, 1).await;
             // The attempt is held with the old password when the new one is stored.
@@ -1023,12 +1022,13 @@ pub(crate) mod shared_client_tests {
                 )
                 .await
                 .unwrap();
-            let _ = admin
+            admin
                 .send_command(
                     cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal"),
                     all_nodes,
                 )
-                .await;
+                .await
+                .unwrap();
             retry_until_timeout(get, std::time::Duration::from_secs(10)).await;
         });
     }
