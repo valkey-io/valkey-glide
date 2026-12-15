@@ -456,8 +456,8 @@ pub(crate) fn combine_and_sort_array_results(
             "Mismatch in the number of multi-slot results compared to the expected result count.",
             format!(
                 "Expected: {:?}, Found: {:?}",
-                values.len(),
-                result_indices.len()
+                result_indices.len(),
+                values.len()
             ),
         )));
     }
@@ -2482,6 +2482,24 @@ mod tests_routing {
                 Value::Nil
             ])
         );
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_missing_shard_result() {
+        // For example, `MGET k1 k2` where only one shard's result is received
+        let res1 = Value::Array(vec![Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0]),
+                (Route(12182, SlotAddr::Master), vec![1]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+        assert_eq!(err.detail(), Some("Expected: 2, Found: 1"));
     }
 
     #[test]
