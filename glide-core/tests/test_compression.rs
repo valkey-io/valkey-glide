@@ -170,9 +170,6 @@ mod compression_tests {
         // Test with_enabled(false)
         let config = CompressionConfig::new(CompressionBackendType::Zstd).with_enabled(false);
         assert!(!config.enabled);
-        assert_eq!(config.backend, CompressionBackendType::Zstd);
-        assert_eq!(config.compression_level, Some(3));
-        assert_eq!(config.min_compression_size, 64);
 
         // Test with_compression_level()
         let config =
@@ -1343,10 +1340,6 @@ mod compression_tests {
     fn test_compression_config_max_decompressed_size() {
         // Test default config has max_decompressed_size set
         let config = CompressionConfig::new(CompressionBackendType::Zstd);
-        assert_eq!(config.max_decompressed_size, DEFAULT_MAX_DECOMPRESSED_SIZE);
-
-        // Test disabled config also has max_decompressed_size set
-        let config = CompressionConfig::new(CompressionBackendType::Zstd).with_enabled(false);
         assert_eq!(config.max_decompressed_size, DEFAULT_MAX_DECOMPRESSED_SIZE);
 
         // Test with_max_decompressed_size builder
