@@ -434,7 +434,7 @@ jobs:
                     BASE_TAG="latest"
                   fi
                   # Read the dist-tags endpoint, which npm does not cache; `npm view` reads a copy cached for up to 5 minutes
-                  if ! DIST_TAGS=$(curl -fsS "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags") \
+                  if ! DIST_TAGS=$(curl -fsS --max-time 30 "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags") \
                     || ! CURRENT=$(jq -r --arg tag "$BASE_TAG" '.[$tag] // empty' <<<"$DIST_TAGS") || [[ -z "$CURRENT" ]]; then
                     echo "::error::Could not read dist-tags.${BASE_TAG} of @valkey/valkey-glide from npm"; exit 1
                   fi
@@ -500,7 +500,7 @@ jobs:
                   RELEASE: ${{ needs.get-build-parameters.outputs.release_version }}
               run: |
                   deadline=$(( $(date +%s) + 900 ))
-                  until [[ "$(curl -fsS "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags" | jq -r --arg tag "$NPM_TAG" '.[$tag] // empty')" == "$RELEASE" ]]; do
+                  until [[ "$(curl -fsS --max-time 30 "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags" | jq -r --arg tag "$NPM_TAG" '.[$tag] // empty')" == "$RELEASE" ]]; do
                     if (( $(date +%s) >= deadline )); then
                       echo "::warning::npm does not show ${NPM_TAG}=${RELEASE} after 15 minutes"; exit 0
                     fi
