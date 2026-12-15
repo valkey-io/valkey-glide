@@ -132,8 +132,10 @@ public abstract class BaseClientConfiguration {
      *       nodes in this AZ.
      * </ul>
      *
-     * <p>Required for all three. {@code createClient} throws a {@code ConfigurationError} when it is
-     * unset or blank.
+     * <p>Needed by all three. Surrounding whitespace is trimmed. When it is unset or blank, {@code
+     * createClient} throws a {@code ConfigurationError} for {@link ReadFrom#AZ_AFFINITY_ALL_NODES};
+     * for the other two, the core logs a warning and reads use {@link ReadFrom#PREFER_REPLICA}
+     * instead.
      */
     private final String clientAZ;
 
@@ -202,13 +204,13 @@ public abstract class BaseClientConfiguration {
      */
     private final AddressResolver addressResolver;
 
-    /*
+    /**
      * Configuration for automatic transparent compression of values.
      *
      * <p>When set, values sent to the server will be compressed using the specified backend if they
      * meet the minimum size threshold. Compressed values are automatically decompressed on retrieval.
      *
-     * <p><b>Note:</b> This feature is experimental. Currently only applies to GET and SET commands.
+     * <p>See {@link CompressionConfiguration} for the supported commands.
      *
      * @see CompressionConfiguration
      */

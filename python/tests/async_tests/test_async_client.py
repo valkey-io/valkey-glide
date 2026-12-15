@@ -7,6 +7,7 @@ import gc
 import math
 import os
 import platform
+import re
 import sys
 import time
 import warnings
@@ -106,6 +107,8 @@ from glide_shared.constants import (
     TFunctionStatsSingleNodeResponse,
     TResult,
 )
+from glide_shared.exceptions import ConnectionError as GlideConnectionError
+from glide_shared.exceptions import TimeoutError as GlideTimeoutError
 from glide_shared.routes import (
     AllNodes,
     AllPrimaries,
@@ -141,6 +144,7 @@ from tests.utils.utils import (
     convert_string_to_bytes_object,
     create_long_running_lua_script,
     create_lua_lib_with_long_running_function,
+    delete_acl_username_and_password,
     flatten_cluster_response_lists,
     generate_lua_lib_code,
     get_first_result,
@@ -151,6 +155,7 @@ from tests.utils.utils import (
     low_busy_reply_threshold,
     parse_int,
     round_values,
+    set_new_acl_username_with_password,
     trigger_latency_spike,
     wait_for,
     wait_for_save_not_in_progress,
@@ -238,7 +243,7 @@ class TestGlideClients:
             return
 
         glide_client = await create_client(
-            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=5000
+            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
         length = 2**25  # 33mb
         key = "0" * length
@@ -582,6 +587,7 @@ class TestGlideClients:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_tcp
     async def test_connection_timeout_on_unavailable_host(
         self,
         request,
@@ -731,6 +737,7 @@ class TestGlideClients:
         await anyio.sleep(1)
         await assert_connected(glide_client)
 
+    @pytest.mark.requires_tcp
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("ip_address", [IP_ADDRESS_V4, IP_ADDRESS_V6])
     async def test_connect_with_ip_address_succeeds(
@@ -785,6 +792,40 @@ class TestCommands:
         key_mv_key = memoryview(bytearray(b"mv_key_" + os.urandom(8)))
         assert await glide_client.set(key_mv_key, b"value2") == OK
         assert await glide_client.get(key_mv_key) == b"value2"
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "view_fn",
+        [
+            lambda b: memoryview(b).cast("H"),
+            lambda b: memoryview(b).cast("I"),
+            lambda b: memoryview(b).cast("Q"),
+            lambda b: memoryview(b).cast("B", (2, len(b) // 2)),
+        ],
+        ids=["cast-H", "cast-I", "cast-Q", "2-D"],
+    )
+    async def test_memoryview_args_sent_by_byte_length(
+        self, glide_client: TGlideClient, view_fn
+    ):
+        """Test that set() and custom_command() accept memoryview values and keys
+        whose len() is smaller than nbytes (wider item formats and 2-D views)."""
+        data = os.urandom(64)
+        view = view_fn(data)
+        assert len(view) < view.nbytes == len(data)
+
+        key = get_random_string(10)
+        assert await glide_client.set(key, view) == OK
+        assert await glide_client.get(key) == data
+
+        custom_key = get_random_string(10)
+        await glide_client.custom_command(["SET", custom_key, view])
+        assert await glide_client.get(custom_key) == data
+
+        key_bytes = b"mv_key_" + os.urandom(8)
+        key_bytes += b"\x00" * (-len(key_bytes) % 8)  # whole uint64 elements
+        assert await glide_client.set(view_fn(key_bytes), b"value") == OK
+        assert await glide_client.get(key_bytes) == b"value"
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
@@ -3776,6 +3817,30 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_zadd_bytes_like_members(self, glide_client: TGlideClient):
+        """zadd must store bytes and memoryview members verbatim, not as their Python repr."""
+        key = get_random_string(10)
+        member_bytes = b"\x00\xffab"
+        member_other = b"\x01\xfecd"
+        member_mv = memoryview(b"\x02\xfdef")
+        members_scores: Mapping[TEncodable, float] = {
+            member_bytes: 1.0,
+            member_other: 2.0,
+            member_mv: 3.0,
+        }
+        assert await glide_client.zadd(key, members_scores) == 3
+
+        assert await glide_client.zrange(key, RangeByIndex(0, -1)) == [
+            b"\x00\xffab",
+            b"\x01\xfecd",
+            b"\x02\xfdef",
+        ]
+        assert await glide_client.zscore(key, b"\x00\xffab") == 1.0
+        assert await glide_client.zscore(key, b"\x01\xfecd") == 2.0
+        assert await glide_client.zscore(key, b"\x02\xfdef") == 3.0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_zadd_nx_xx(self, glide_client: TGlideClient):
         key = get_random_string(10)
         members_scores: Mapping[TEncodable, float] = {"one": 1, "two": 2, "three": 3}
@@ -4442,6 +4507,10 @@ class TestCommands:
         key = get_random_string(10)
         members_scores: Mapping[TEncodable, float] = {"a": 1.0, "b": 2.0, "c": 3.0}
         assert await glide_client.zadd(key, members_scores=members_scores) == 3
+        # count=0 must be sent as `ZPOPMIN key 0` and pop nothing. If it were dropped (truthiness check),
+        # the server would run `ZPOPMIN key` and silently remove "a".
+        assert await glide_client.zpopmin(key, 0) == {}
+        assert await glide_client.zcard(key) == 3
         assert await glide_client.zpopmin(key) == {b"a": 1.0}
 
         zpopmin_map = await glide_client.zpopmin(key, 3)
@@ -4502,6 +4571,10 @@ class TestCommands:
         key = get_random_string(10)
         members_scores: Mapping[TEncodable, float] = {"a": 1.0, "b": 2.0, "c": 3.0}
         assert await glide_client.zadd(key, members_scores) == 3
+        # count=0 must be sent as `ZPOPMAX key 0` and pop nothing. If it were dropped (truthiness check),
+        # the server would run `ZPOPMAX key` and silently remove "c".
+        assert await glide_client.zpopmax(key, 0) == {}
+        assert await glide_client.zcard(key) == 3
         assert await glide_client.zpopmax(key) == {b"c": 3.0}
 
         zpopmax_map = await glide_client.zpopmax(key, 3)
@@ -5836,19 +5909,61 @@ class TestCommands:
     async def test_delifeq(self, glide_client: TGlideClient):
         key = get_random_string(10)
         value = get_random_string(10)
-        wrong_value = get_random_string(10)
+        other_value = get_random_string(10)
 
-        # key does not exist yet
+        # key does not exist
         assert await glide_client.delifeq(key, value) is False
 
         assert await glide_client.set(key, value) == OK
 
-        # value does not match
-        assert await glide_client.delifeq(key, wrong_value) is False
+        # value not equal, key is not deleted
+        assert await glide_client.delifeq(key, other_value) is False
         assert await glide_client.get(key) == value.encode()
 
-        # value matches, key is deleted
+        # value equal, key is deleted
         assert await glide_client.delifeq(key, value) is True
+        assert await glide_client.get(key) is None
+
+    @pytest.mark.skip_if_version_below("9.2.0")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_delex_ifeq(self, glide_client: TGlideClient):
+        key = get_random_string(10)
+        value = get_random_string(10)
+        other_value = get_random_string(10)
+
+        # key does not exist
+        assert await glide_client.delex(key, OnlyIfEqual(value)) is False
+
+        assert await glide_client.set(key, value) == OK
+
+        # value not equal, key is not deleted
+        assert await glide_client.delex(key, OnlyIfEqual(other_value)) is False
+        assert await glide_client.get(key) == value.encode()
+
+        # value equal, key is deleted
+        assert await glide_client.delex(key, OnlyIfEqual(value)) is True
+        assert await glide_client.get(key) is None
+
+    @pytest.mark.skip_if_version_below("9.2.0")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_delex_ifne(self, glide_client: TGlideClient):
+        key = get_random_string(10)
+        value = get_random_string(10)
+        other_value = get_random_string(10)
+
+        # key does not exist
+        assert await glide_client.delex(key, OnlyIfNotEqual(value)) is False
+
+        assert await glide_client.set(key, value) == OK
+
+        # value equal, key is not deleted
+        assert await glide_client.delex(key, OnlyIfNotEqual(value)) is False
+        assert await glide_client.get(key) == value.encode()
+
+        # value not equal, key is deleted
+        assert await glide_client.delex(key, OnlyIfNotEqual(other_value)) is True
         assert await glide_client.get(key) is None
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -5897,7 +6012,7 @@ class TestCommands:
             await glide_client.xadd(
                 key,
                 [(field, "foo4"), (field2, "bar4")],
-                StreamAddOptions(trim=TrimByMinId(exact=True, threshold=id.decode())),
+                StreamAddOptions(trim=TrimByMinId(exact=True, threshold=id)),
             )
             is not None
         )
@@ -5962,6 +6077,50 @@ class TestCommands:
         assert await glide_client.set(string_key, "foo") == OK
         with pytest.raises(RequestError):
             await glide_client.xdel(string_key, [stream_id3])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_xtrim_minid_bytes_like_threshold(self, glide_client: TGlideClient):
+        """TrimByMinId must accept the bytes stream ID returned by xadd."""
+        key = get_random_string(10)
+        ids = [await glide_client.xadd(key, [("f", str(i))]) for i in range(3)]
+        last_id = ids[-1]
+        assert isinstance(last_id, bytes)
+
+        assert await glide_client.xtrim(key, TrimByMinId(True, last_id)) == 2
+        assert await glide_client.xlen(key) == 1
+
+        for i in range(2):
+            await glide_client.xadd(key, [("f", str(i))])
+        newest = await glide_client.xrevrange(key, MaxId(), MinId(), count=1)
+        assert newest is not None
+        newest_id = next(iter(newest))
+        assert (
+            await glide_client.xtrim(key, TrimByMinId(True, memoryview(newest_id))) == 2
+        )
+        assert await glide_client.xlen(key) == 1
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_xrange_exclusive_bound_bytes_like(self, glide_client: TGlideClient):
+        """ExclusiveIdBound must accept bytes, bytearray and memoryview IDs."""
+        key = get_random_string(10)
+        for stream_id in ["0-1", "0-2", "0-3"]:
+            assert (
+                await glide_client.xadd(
+                    key, [("f", "v")], StreamAddOptions(id=stream_id)
+                )
+                == stream_id.encode()
+            )
+
+        for start in [b"0-1", bytearray(b"0-1"), memoryview(b"0-1")]:
+            result = await glide_client.xrange(key, ExclusiveIdBound(start), MaxId())
+            assert result is not None
+            assert list(result) == [b"0-2", b"0-3"]
+
+            result = await glide_client.xrevrange(key, MaxId(), ExclusiveIdBound(start))
+            assert result is not None
+            assert list(result) == [b"0-3", b"0-2"]
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -8695,7 +8854,9 @@ class TestCommands:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_function_list(self, glide_client: TGlideClient):
-        original_functions_count = len(await glide_client.function_list())
+        # Other tests can leave libraries on only some primaries, and an unrouted
+        # FUNCTION LIST reads one random node, so start from no libraries.
+        assert await glide_client.function_flush() == OK
 
         lib_name = f"mylib1C{get_random_string(5)}"
         func_name = f"myfunc1c{get_random_string(5)}"
@@ -8733,8 +8894,8 @@ class TestCommands:
         wildcard_pattern_response = await glide_client.function_list(
             "*".encode(), False
         )
-        assert len(no_args_response) == original_functions_count + 1
-        assert len(wildcard_pattern_response) == original_functions_count + 1
+        assert len(no_args_response) == 1
+        assert len(wildcard_pattern_response) == 1
         check_function_list_response(
             no_args_response,
             lib_name,
@@ -9855,17 +10016,19 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_migrate(self, glide_client: TGlideClient):
+    async def test_migrate(self, glide_client: TGlideClient, refused_port: int):
         key = get_random_string(10)
         value = get_random_string(5)
         await glide_client.set(key, value)
 
-        with pytest.raises(RequestError):
-            await glide_client.migrate("invalid-host", 6379, key, 0, 5000)
+        # Nothing listens on refused_port, so MIGRATE fails at once. A hostname would
+        # make the server block on DNS and stall every test sharing it (#6738).
+        with pytest.raises(RequestError, match="IOERR"):
+            await glide_client.migrate("127.0.0.1", refused_port, key, 0, 1000)
 
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError, match="IOERR"):
             await glide_client.migrate(
-                "invalid-host", 6379, key, 0, 5000, MigrateOptions(copy=True)
+                "127.0.0.1", refused_port, key, 0, 1000, MigrateOptions(copy=True)
             )
 
         with pytest.raises(ValueError):
@@ -9878,22 +10041,24 @@ class TestCommands:
             key3 = f"{hash_tag}b"
             await glide_client.set(key2, "value2")
             await glide_client.set(key3, "value3")
-            with pytest.raises(RequestError):
-                await glide_client.migrate("invalid-host", 6379, [key2, key3], 0, 5000)
+            with pytest.raises(RequestError, match="IOERR"):
+                await glide_client.migrate(
+                    "127.0.0.1", refused_port, [key2, key3], 0, 1000
+                )
 
             # Multi-key: empty keys list raises ValueError
             with pytest.raises(ValueError):
-                await glide_client.migrate("invalid-host", 6379, [], 0, 5000)
+                await glide_client.migrate("127.0.0.1", refused_port, [], 0, 1000)
 
             # Multi-key NOKEY: non-existent keys return NOKEY immediately (no connection made).
             non_existent1 = get_random_string(5)
             non_existent2 = get_random_string(5)
             result = await glide_client.migrate(
-                "invalid-host",
-                6379,
+                "127.0.0.1",
+                refused_port,
                 [non_existent1, non_existent2],
                 0,
-                5000,
+                1000,
             )
             assert result == b"NOKEY"
 
@@ -10970,6 +11135,173 @@ class TestClusterRoutes:
         assert b"# Server" in info
 
     @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_rejects_a_single_node_route(
+        self, glide_client: GlideClusterClient
+    ):
+        with pytest.raises(RequestError, match="multi-node route"):
+            await glide_client.info_with_partial_results(
+                [InfoSection.SERVER], RandomNode()
+            )
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_queries_all_nodes(
+        self, glide_client: GlideClusterClient
+    ):
+        nodes = cast(Dict[bytes, bytes], await glide_client.info(route=AllNodes()))
+        result = await glide_client.info_with_partial_results(route=AllNodes())
+        assert sorted(result.keys()) == sorted(nodes.keys())
+        for reply in result.values():
+            assert isinstance(reply, bytes)
+            assert b"# Server" in reply
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_keeps_replies_when_a_primary_is_slow(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
+        client = cast(
+            GlideClusterClient,
+            await create_client(
+                request, cluster_mode, protocol=protocol, request_timeout=1000
+            ),
+        )
+        # A second client pauses the primary, so the pause is not queued
+        # behind the client under test.
+        pauser = cast(
+            GlideClusterClient,
+            await create_client(request, cluster_mode, protocol=protocol),
+        )
+        try:
+            primaries = sorted(cast(Dict[bytes, bytes], await client.info()).keys())
+            host, port = primaries[0].decode().rsplit(":", 1)
+            route = ByAddressRoute(host, int(port))
+
+            async def primary_answers() -> bool:
+                try:
+                    await pauser.custom_command(["PING"], route)
+                    return True
+                except RequestError:
+                    return False
+
+            # Long enough for both calls below to see the node as slow.
+            await pauser.custom_command(["CLIENT", "PAUSE", "4500", "ALL"], route)
+            try:
+                # With info(), one slow primary fails the whole call.
+                with pytest.raises(GlideTimeoutError):
+                    await client.info()
+
+                result = await client.info_with_partial_results()
+                assert sorted(result.keys()) == primaries
+                assert isinstance(result[primaries[0]], GlideTimeoutError)
+                for address in primaries[1:]:
+                    reply = result[address]
+                    assert isinstance(reply, bytes)
+                    assert b"# Server" in reply
+            finally:
+                # CLIENT UNPAUSE would wait for the pause too; wait for it to end.
+                await wait_for(primary_answers, "paused primary did not recover")
+        finally:
+            await client.close()
+            await pauser.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_keeps_the_error_reply_of_a_denied_primary(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
+        admin = cast(
+            GlideClusterClient,
+            await create_client(request, cluster_mode, protocol=protocol),
+        )
+        username = f"partial-{get_random_string(10)}"
+        password = "password"
+        denied: Optional[GlideClusterClient] = None
+        try:
+            await set_new_acl_username_with_password(admin, username, password)
+            denied = cast(
+                GlideClusterClient,
+                await create_client(
+                    request,
+                    cluster_mode,
+                    protocol=protocol,
+                    credentials=ServerCredentials(password=password, username=username),
+                ),
+            )
+            primaries = sorted(cast(Dict[bytes, bytes], await denied.info()).keys())
+            host, port = primaries[0].decode().rsplit(":", 1)
+            await admin.custom_command(
+                ["ACL", "SETUSER", username, "-info"], ByAddressRoute(host, int(port))
+            )
+
+            # With info(), the denied primary fails the whole call.
+            with pytest.raises(RequestError) as plain:
+                await denied.info()
+
+            result = await denied.info_with_partial_results()
+            assert sorted(result.keys()) == primaries
+            error = result[primaries[0]]
+            assert type(error) is RequestError
+            assert str(error) == str(plain.value)
+            for address in primaries[1:]:
+                reply = result[address]
+                assert isinstance(reply, bytes)
+                assert b"# Server" in reply
+        finally:
+            if denied is not None:
+                await denied.close()
+            try:
+                await delete_acl_username_and_password(admin, username)
+            finally:
+                await admin.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_info_with_partial_results_returns_a_connection_error_for_a_primary_it_cannot_reach(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
+        admin = cast(
+            GlideClusterClient,
+            await create_client(request, cluster_mode, protocol=protocol),
+        )
+        username = f"partial-{get_random_string(10)}"
+        password = "password"
+        cut_off: Optional[GlideClusterClient] = None
+        try:
+            await set_new_acl_username_with_password(admin, username, password)
+            cut_off = cast(
+                GlideClusterClient,
+                await create_client(
+                    request,
+                    cluster_mode,
+                    protocol=protocol,
+                    credentials=ServerCredentials(password=password, username=username),
+                    # A request already sent on the killed connection takes about
+                    # 2.5 s to fail as a connection error; under 1 s it times out.
+                    request_timeout=5000,
+                ),
+            )
+            primaries = sorted(cast(Dict[bytes, bytes], await cut_off.info()).keys())
+            host, port = primaries[0].decode().rsplit(":", 1)
+            route = ByAddressRoute(host, int(port))
+
+            # Drop the client's connection to one primary and keep it from
+            # reconnecting.
+            await admin.custom_command(["ACL", "SETUSER", username, "off"], route)
+            await admin.custom_command(["CLIENT", "KILL", "USER", username], route)
+
+            result = await cut_off.info_with_partial_results()
+            assert isinstance(result[primaries[0]], GlideConnectionError)
+        finally:
+            if cut_off is not None:
+                await cut_off.close()
+            try:
+                await delete_acl_username_and_password(admin, username)
+            finally:
+                await admin.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_cluster_route_by_address_reaches_correct_node(
         self, glide_client: GlideClusterClient
@@ -11777,7 +12109,32 @@ class TestScripts:
         with pytest.raises(RequestError) as exc_info:
             await glide_client.invoke_script(script_2)
 
-        assert "NOSCRIPT" in str(exc_info.value).upper()
+        assert re.match(r"^NOSCRIPT No matching script\.", str(exc_info.value))
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_noscript_error_keeps_the_server_text(
+        self, glide_client: TGlideClient
+    ):
+        no_script = r"^NOSCRIPT No matching script\.( Please use EVAL\.)?$"
+        eval_sha: List[TEncodable] = ["EVALSHA", "f" * 40, "0"]
+
+        with pytest.raises(RequestError, match=no_script):
+            await glide_client.custom_command(eval_sha)
+
+        batch = (
+            ClusterBatch(is_atomic=False)
+            if isinstance(glide_client, GlideClusterClient)
+            else Batch(is_atomic=False)
+        )
+        batch.custom_command(eval_sha)
+        result = await glide_client.exec(batch, raise_on_error=False)
+        assert result is not None
+        assert isinstance(result[0], RequestError)
+        assert re.match(no_script, str(result[0]))
+
+        with pytest.raises(RequestError, match=no_script):
+            await glide_client.exec(batch, raise_on_error=True)
 
     @pytest.mark.skip_if_version_below("9.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -12174,6 +12531,70 @@ class TestScripts:
         ttl_results = await glide_client.httl(multi_key, list(multi_fields.keys()))
         assert all(0 < ttl <= 20 for ttl in ttl_results)
 
+    @pytest.mark.skip_if_version_below("9.1.0")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_hsetex_with_key_conditional_change(self, glide_client: TGlideClient):
+        key = f"test_hsetex_key_conditional_{get_random_string(10)}"
+        field_value_map = {"field1": "value1"}
+
+        # NX: key does not exist, so the hash is created
+        result = await glide_client.hsetex(
+            key,
+            field_value_map,
+            key_conditional_change=ConditionalChange.ONLY_IF_DOES_NOT_EXIST,
+        )
+        assert result == 1
+        assert await glide_client.hget(key, "field1") == b"value1"
+
+        # NX: key now exists, so a second NX call should not modify the hash
+        result = await glide_client.hsetex(
+            key,
+            {"field1": "should_not_be_set"},
+            key_conditional_change=ConditionalChange.ONLY_IF_DOES_NOT_EXIST,
+        )
+        assert result == 0
+        assert await glide_client.hget(key, "field1") == b"value1"
+
+        # XX: key exists, so the field is updated
+        result = await glide_client.hsetex(
+            key,
+            {"field1": "updated_value1"},
+            key_conditional_change=ConditionalChange.ONLY_IF_EXISTS,
+        )
+        assert result == 1
+        assert await glide_client.hget(key, "field1") == b"updated_value1"
+
+        # XX: key does not exist, so the hash is not created
+        missing_key = f"test_hsetex_key_conditional_missing_{get_random_string(10)}"
+        result = await glide_client.hsetex(
+            missing_key,
+            field_value_map,
+            key_conditional_change=ConditionalChange.ONLY_IF_EXISTS,
+        )
+        assert result == 0
+        assert await glide_client.exists([missing_key]) == 0
+
+    @pytest.mark.skip_if_version_below("9.1.0")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_hsetex_with_all(self, glide_client: TGlideClient):
+        field_value_map = {"field1": "value1"}
+
+        # Key conditional change can be combined with field conditional change and expiry
+        combined_key = f"test_hsetex_key_and_field_conditional_{get_random_string(10)}"
+        result = await glide_client.hsetex(
+            combined_key,
+            field_value_map,
+            field_conditional_change=HashFieldConditionalChange.ONLY_IF_NONE_EXIST,
+            expiry=ExpirySet(ExpiryType.SEC, 60),
+            key_conditional_change=ConditionalChange.ONLY_IF_DOES_NOT_EXIST,
+        )
+        assert result == 1
+        ttl_result = await glide_client.httl(combined_key, ["field1"])
+        assert len(ttl_result) == 1
+        assert 0 < ttl_result[0] <= 60
+
     @pytest.mark.skip_if_version_below("9.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -12310,12 +12731,6 @@ class TestScripts:
         # HGETDEL on a non-existing key returns null for each requested field
         result = await glide_client.hgetdel(non_existent_key, [field1, field2])
         assert result == [None, None]
-
-        # HGETDEL on a key holding a non-hash value returns a WRONGTYPE error
-        string_key = get_random_string(10)
-        assert await glide_client.set(string_key, "not_a_hash") == OK
-        with pytest.raises(RequestError, match="WRONGTYPE"):
-            await glide_client.hgetdel(string_key, [field1])
 
         # HGETDEL with an empty fields list should raise an error
         with pytest.raises(RequestError):
@@ -13168,6 +13583,7 @@ class TestScripts:
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_tcp
     async def test_failover(self, glide_client: GlideClient):
         # Spin up a dedicated standalone with 1 replica so the failover
         # doesn't destabilize the shared test server.

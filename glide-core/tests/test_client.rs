@@ -161,6 +161,125 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_empty_command_is_rejected_and_later_replies_are_correct(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut empty = redis::Cmd::new();
+            let err = test_basics
+                .client
+                .send_command(&mut empty, None)
+                .await
+                .expect_err("empty command must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+
+            for atomic in [false, true] {
+                let mut pipeline = redis::Pipeline::new();
+                if atomic {
+                    pipeline.atomic();
+                }
+                pipeline.add_command(redis::cmd("PING"));
+                pipeline.add_command(redis::Cmd::new());
+                let result = if atomic {
+                    test_basics
+                        .client
+                        .send_transaction(&pipeline, None, None, true)
+                        .await
+                } else {
+                    test_basics
+                        .client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            true,
+                            None,
+                            redis::PipelineRetryStrategy::default(),
+                        )
+                        .await
+                };
+                let err = result.expect_err("batch with an empty command must fail");
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            }
+
+            let prefix = generate_random_string(6);
+            for i in 0..30 {
+                send_set_and_get(test_basics.client.clone(), format!("{prefix}{i}")).await;
+            }
+        });
+    }
+
+    /// `send_command` borrows the caller's `Cmd` instead of cloning it, and the
+    /// clone was what reset the watchdog fields the timeout diagnostics read. A
+    /// reused `Cmd` must still start every send as Queued with zero retries.
+    /// Both clients mark the caller's `Cmd` as Sent while sending (the cluster
+    /// client on its caller-task fast path, which a single-key command takes on
+    /// a healthy cluster), so for the SET only the retry count shows the reset.
+    /// A cluster command routed to a random node goes through the event loop,
+    /// which sends its own copy, so after the reply the caller's `Cmd` shows
+    /// exactly what `send_command` reset it to.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_reused_cmd_starts_each_send_with_reset_watchdog_fields(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut cmd = redis::cmd("SET");
+            cmd.arg(generate_random_string(6)).arg("value");
+            let mut ping = redis::cmd("PING");
+            for _ in 0..3 {
+                // Leftovers from an earlier send of the same `Cmd`.
+                cmd.watchdog_phase
+                    .store(redis::PHASE_SENT, Ordering::Release);
+                cmd.watchdog_retry_count.store(7, Ordering::Relaxed);
+                let reply = test_basics.client.send_command(&mut cmd, None).await;
+                assert_eq!(reply, Ok(Value::Okay));
+                assert_eq!(cmd.watchdog_retry_count.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    cmd.watchdog_phase.load(Ordering::Acquire),
+                    redis::PHASE_SENT
+                );
+                if use_cluster {
+                    ping.watchdog_phase
+                        .store(redis::PHASE_SENT, Ordering::Release);
+                    ping.watchdog_retry_count.store(7, Ordering::Relaxed);
+                    let random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+                    let reply = test_basics
+                        .client
+                        .send_command(&mut ping, Some(random))
+                        .await;
+                    assert!(reply.is_ok(), "{reply:?}");
+                    assert_eq!(ping.watchdog_retry_count.load(Ordering::Relaxed), 0);
+                    assert_eq!(
+                        ping.watchdog_phase.load(Ordering::Acquire),
+                        redis::PHASE_QUEUED
+                    );
+                }
+            }
+        });
+    }
+
+    // TODO #7673: Add a test that a batch with a multi-node route returns an error.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_transaction_is_not_routed() {
         // This test checks that a transaction without user routing isn't routed to a random node before reaching its target.
         // This is tested by checking how many requests each node has received - one of the 6 nodes should have more requests than the others.
@@ -317,6 +436,135 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    async fn send_response_option_command(client: &mut Client, args: &[&str]) -> Value {
+        let mut command = redis::cmd(args[0]);
+        command.arg(&args[1..]);
+        client
+            .send_command(&mut command, None)
+            .await
+            .unwrap_or_else(|error| panic!("{args:?}: {error}"))
+    }
+
+    fn response_option_string(value: &str) -> Value {
+        Value::BulkString(value.as_bytes().to_vec().into())
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_response_option_keywords_as_data(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: false,
+                    protocol,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            for args in [
+                &["SET", "IDX", "abc"][..],
+                &["SET", "other", "abc"],
+                &["HSET", "WITHVALUES", "field", "value"],
+                &["ZADD", "WITHSCORES", "1", "WITHSCORE"],
+                &["GEOADD", "geo", "0", "0", "WITHDIST"],
+                &["XADD", "FULL", "1-0", "field", "value"],
+                &["XGROUP", "CREATE", "FULL", "group", "0"],
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "group",
+                    "source",
+                    "STREAMS",
+                    "FULL",
+                    ">",
+                ],
+            ] {
+                send_response_option_command(client, args).await;
+            }
+            let fields = Value::Array(vec![Value::Array(vec![
+                response_option_string("field"),
+                response_option_string("value"),
+            ])]);
+            let is_7_0_or_newer = version_greater_or_equal(client, "7.0.0").await;
+            let mut autoclaim = vec![
+                response_option_string("0-0"),
+                Value::Map(vec![(response_option_string("1-0"), fields.clone())]),
+            ];
+            if is_7_0_or_newer {
+                autoclaim.push(Value::Array(vec![]));
+            }
+            // One regression per command in #7631; option order, case and NUL
+            // aliases are covered by the converter unit table.
+            let mut cases: Vec<(&[&str], Value)> = vec![
+                (
+                    &["XCLAIM", "FULL", "group", "JUSTID", "0", "1-0"],
+                    Value::Map(vec![(Value::SimpleString("1-0".into()), fields)]),
+                ),
+                (
+                    &["XAUTOCLAIM", "FULL", "group", "JUSTID", "0", "0-0"],
+                    Value::Array(autoclaim),
+                ),
+                (
+                    &[
+                        "GEOSEARCH",
+                        "geo",
+                        "FROMMEMBER",
+                        "WITHDIST",
+                        "BYRADIUS",
+                        "1",
+                        "km",
+                    ],
+                    Value::Array(vec![response_option_string("WITHDIST")]),
+                ),
+                (
+                    &["ZRANGE", "WITHSCORES", "0", "-1"],
+                    Value::Array(vec![response_option_string("WITHSCORE")]),
+                ),
+                (
+                    &["ZRANDMEMBER", "WITHSCORES", "1"],
+                    Value::Array(vec![response_option_string("WITHSCORE")]),
+                ),
+                (
+                    &["HRANDFIELD", "WITHVALUES", "1"],
+                    Value::Array(vec![response_option_string("field")]),
+                ),
+                (&["ZRANK", "WITHSCORES", "WITHSCORE"], Value::Int(0)),
+                (&["ZADD", "members", "1", "INCR"], Value::Int(1)),
+            ];
+            if is_7_0_or_newer {
+                cases.push((&["LCS", "IDX", "other"], response_option_string("abc")));
+            }
+            for (args, expected) in cases {
+                assert_eq!(
+                    send_response_option_command(client, args).await,
+                    expected,
+                    "{args:?}"
+                );
+            }
+            let value = send_response_option_command(client, &["XINFO", "STREAM", "FULL"]).await;
+            let Value::Map(entries) = value else {
+                panic!("Expected XINFO STREAM map, got {value:?}")
+            };
+            assert!(entries.contains(&(response_option_string("length"), Value::Int(1))));
+            assert!(entries.contains(&(response_option_string("groups"), Value::Int(1))));
+            assert!(entries.contains(&(
+                response_option_string("first-entry"),
+                Value::Array(vec![
+                    response_option_string("1-0"),
+                    Value::Array(vec![
+                        response_option_string("field"),
+                        response_option_string("value")
+                    ])
+                ])
+            )));
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -370,6 +618,38 @@ pub(crate) mod shared_client_tests {
                 get_result.is_connection_dropped()
                     || get_result.kind() == redis::ErrorKind::ConnectionNotFoundForRoute
             );
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_update_connection_password_timeout_is_a_timeout_error() {
+        block_on_all(async {
+            // Accepts connections but never answers, so the lazy connect inside the
+            // password update outlasts the request timeout.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.push(stream);
+                }
+            });
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+                &TestConfiguration {
+                    lazy_connect: true,
+                    request_timeout: Some(300),
+                    ..Default::default()
+                },
+            );
+            let mut client = Client::new(connection_request.into(), None).await.unwrap();
+
+            let err = client
+                .update_connection_password(Some("password".to_string()), false)
+                .await
+                .expect_err("the password update should time out");
+            assert!(err.is_timeout(), "expected a timeout error, got: {err}");
         });
     }
 
@@ -1544,7 +1824,7 @@ pub(crate) mod shared_client_tests {
         client: Client,
         client_id: u64,
         scope_id: u64,
-        pool: std::sync::Arc<tokio::sync::Mutex<glide_core::pool::ScopePool>>,
+        pool: std::sync::Arc<glide_core::pool::ScopeMutex>,
         released: std::cell::Cell<bool>,
     }
 
@@ -1574,14 +1854,14 @@ pub(crate) mod shared_client_tests {
                 glide_core::pool::ScopeTarget::ClusterPrimary(_) => Some(routing_slot),
             };
             let reservation = {
-                let mut guard = pool.lock().await;
+                let mut guard = pool.lock();
                 match guard.try_acquire(
                     glide_core::pool::get_scope_registry(),
                     target.clone(),
                     client.current_database(),
                     acquisition_slot,
                 ) {
-                    glide_core::pool::ScopeAcquire::Reserved(reservation) => reservation,
+                    glide_core::pool::ScopeAcquire::Reserved { reservation, .. } => reservation,
                     other => panic!("expected a fresh reservation from an empty pool: {other:?}"),
                 }
             };
@@ -1595,7 +1875,7 @@ pub(crate) mod shared_client_tests {
             .await;
 
             let scope_id = {
-                let mut guard = pool.lock().await;
+                let mut guard = pool.lock();
                 match guard.try_acquire(
                     glide_core::pool::get_scope_registry(),
                     target,
@@ -1724,6 +2004,233 @@ pub(crate) mod shared_client_tests {
                 "scope {} must be rejected while {MAX_TOTAL} are held, got {over_capacity:?}",
                 MAX_TOTAL + 1
             );
+        });
+    }
+
+    /// A scope on a read-only standalone client, its parent's error for a `SET`
+    /// of `key`, and a normal client on the same server.
+    async fn read_only_scope(key: &str) -> (ScopeHandle, redis::RedisError, TestBasics) {
+        let config = TestConfiguration {
+            shared_server: true,
+            ..Default::default()
+        };
+        read_only_scope_on(config, key).await
+    }
+
+    /// [`read_only_scope`] on the server `config` describes.
+    async fn read_only_scope_on(
+        config: TestConfiguration,
+        key: &str,
+    ) -> (ScopeHandle, redis::RedisError, TestBasics) {
+        use protobuf::Message as _;
+        let checker = setup_test_basics(false, config.clone()).await;
+        let bytes = scope_request_bytes(&checker.server, &config);
+        let mut request =
+            glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
+        request.read_only = Some(true);
+        let mut parent = Client::new(request.into(), None).await.unwrap();
+        let parent_err = parent
+            .send_command(cmd("SET").arg(key).arg("v"), None)
+            .await
+            .expect_err("a read-only client rejects SET");
+        (
+            ScopeHandle::setup(parent, bytes, 0).await,
+            parent_err,
+            checker,
+        )
+    }
+
+    /// A scope of a read-only standalone client rejects a write with its parent's
+    /// error and sends nothing.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_rejects_write() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, parent_err, mut checker) = read_only_scope(&key).await;
+            let id = match scope.send("CLIENT", &mut [b"ID".to_vec()]).await {
+                Ok(Value::Int(id)) => id,
+                other => panic!(
+                    "expected CLIENT ID through the scope to return an integer, got {other:?}"
+                ),
+            };
+            let err = scope
+                .send("set", &mut [key.clone().into_bytes(), b"v".to_vec()])
+                .await
+                .expect_err("a read-only scope rejects SET");
+            assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "got: {err}");
+            assert_eq!(err.to_string(), parent_err.to_string());
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&key), None)
+                    .await,
+                Ok(Value::Int(0)),
+                "the rejected scope write must not reach the server"
+            );
+            let mut list = cmd("CLIENT");
+            list.arg("LIST").arg("ID").arg(id);
+            let scope_client = checker.client.send_command(&mut list, None).await;
+            let scope_client: String =
+                redis::from_owned_redis_value(scope_client.unwrap()).unwrap();
+            assert!(
+                scope_client.contains(" cmd=client"),
+                "nothing must follow CLIENT ID on the scope connection: {scope_client}"
+            );
+            scope.release();
+        });
+    }
+
+    /// A scope of a read-only standalone client still runs reads.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_runs_read() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope(&key).await;
+            assert_eq!(
+                scope.send("GET", &mut [key.into_bytes()]).await,
+                Ok(Value::Nil)
+            );
+            scope.release();
+        });
+    }
+
+    /// A scope of a read-only standalone client accepts the transaction commands
+    /// in any letter case and runs a transaction of reads.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_runs_transaction_of_reads() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope(&key).await;
+            let k = || vec![key.clone().into_bytes()];
+            assert_eq!(scope.send("watch", &mut k()).await, Ok(Value::Okay));
+            assert_eq!(scope.send("unwatch", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("discard", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            assert_eq!(
+                scope.send("get", &mut k()).await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            assert_eq!(
+                scope.send("exec", &mut []).await,
+                Ok(Value::Array(vec![Value::Nil]))
+            );
+            scope.release();
+        });
+    }
+
+    /// A write rejected inside MULTI fails with the parent's error and aborts the
+    /// transaction the way the server does for a command it refuses to queue:
+    /// later commands still queue, and EXEC fails with the server's own EXECABORT.
+    /// `unanswered` holds the scope's GET behind a read on a paused server, and the
+    /// write must still fail within the request timeout.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_write_aborts_transaction(#[values(false, true)] unanswered: bool) {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let config = TestConfiguration {
+                shared_server: !unanswered,
+                ..Default::default()
+            };
+            let (scope, parent_err, mut checker) = read_only_scope_on(config, &key).await;
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            if unanswered {
+                // A paused server refuses a GET with no key at once, so the GET
+                // only goes unanswered queued behind a command the pause holds.
+                let mut pause = cmd("CLIENT");
+                pause.arg("PAUSE").arg(2000);
+                checker.client.send_command(&mut pause, None).await.unwrap();
+                let held = scope.send("GET", &mut [key.clone().into_bytes()]).await;
+                assert!(held.is_err_and(|e| e.is_timeout()));
+            }
+            let started = std::time::Instant::now();
+            let rejected = scope
+                .send("SET", &mut [key.into_bytes(), b"v".to_vec()])
+                .await
+                .expect_err("rejected");
+            assert!(started.elapsed() < DEFAULT_RESPONSE_TIMEOUT * 4);
+            assert_eq!(rejected.to_string(), parent_err.to_string());
+            // Once the server answers again.
+            retry(|| {
+                let mut client = checker.client.clone();
+                async move { client.send_command(&mut cmd("PING"), None).await.ok() }
+            })
+            .await;
+            assert_eq!(
+                scope
+                    .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
+                    .await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
+
+            // The server's own EXECABORT, for a command it refused to queue.
+            checker
+                .client
+                .send_command(&mut cmd("MULTI"), None)
+                .await
+                .unwrap();
+            let _ = checker.client.send_command(&mut cmd("GET"), None).await;
+            let server_err = checker
+                .client
+                .send_command(&mut cmd("EXEC"), None)
+                .await
+                .expect_err("the server aborts the transaction");
+            assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
+            assert_eq!(err.to_string(), server_err.to_string());
+            scope.release();
+        });
+    }
+
+    /// A re-AUTH pending when a rejected write aborts a scoped transaction runs
+    /// once, after EXEC.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_reauths_after_aborted_transaction() {
+        block_on_all(async move {
+            let password = "ReallySecurePassword".to_string();
+            let config = TestConfiguration {
+                shared_server: false,
+                connection_info: Some(RedisConnectionInfo {
+                    username: Some("scopeuser".to_string()),
+                    password: Some(password.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope_on(config, &key).await;
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            let mut parent = scope.client.clone();
+            parent
+                .update_connection_password(Some(password), true)
+                .await
+                .unwrap();
+            let mut set = [key.into_bytes(), b"v".to_vec()];
+            scope.send("SET", &mut set).await.expect_err("rejected");
+            scope.send("EXEC", &mut []).await.expect_err("aborted");
+
+            // Sent with no parent client, so reading the count re-authenticates nothing.
+            let auth_calls = || async {
+                let info = [b"commandstats".to_vec()];
+                let raw =
+                    glide_core::scope::execute_scope_command(scope.scope_id, "INFO", &info, None);
+                auth_calls_from_info(raw.await.unwrap())
+            };
+            let before = auth_calls().await;
+            scope.send("PING", &mut []).await.unwrap();
+            assert_eq!(auth_calls().await - before, 1, "one re-AUTH, after EXEC");
+            scope.release();
         });
     }
 
@@ -1875,7 +2382,7 @@ pub(crate) mod shared_client_tests {
 
             // A clean protocol error leaves the connection reusable: it is returned
             // to idle and still counted, rather than discarded.
-            let pool = scope.pool.lock().await;
+            let pool = scope.pool.lock();
             assert!(
                 !pool.idle.is_empty(),
                 "connection with a clean protocol error was discarded instead of reused"
@@ -1937,7 +2444,7 @@ pub(crate) mod shared_client_tests {
 
             // The discarded connection must not be reusable: not parked as idle,
             // not tracked as in-use, and not counted toward the pool total.
-            let pool = scope.pool.lock().await;
+            let pool = scope.pool.lock();
             assert!(
                 pool.idle.is_empty(),
                 "cancelled blocking connection was returned to the idle pool"
@@ -1961,21 +2468,13 @@ pub(crate) mod shared_client_tests {
     fn test_scoped_release_contended_lock_reclaims_slot_synchronously(
         #[values(false, true)] use_cluster: bool,
     ) {
-        // Regression for the release() Err(_) branch: when a scoped blocking
-        // command is still holding the connection lock at release time (its
-        // binding-side await was cancelled but the native task kept running and
-        // is parked in an unbounded BLPOP), release() cannot lock the connection
-        // and takes the try_lock -> Err path. The pool slot MUST be reclaimed
-        // synchronously there; the earlier code deferred the total_count
-        // decrement into a spawned task gated on acquiring that same connection
-        // lock, so for an unbounded blocking command the lock never freed and the
-        // slot leaked forever (total_count stuck at 1).
+        // A command still holding the connection at release (a native BLPOP
+        // whose binding-side await was cancelled) must not gate slot reclaim on
+        // it: a decrement deferred until the lock frees leaks the slot forever
+        // for an unbounded blocking command.
         //
-        // We force the contended path deterministically: hold a clone of the
-        // connection's Arc<Mutex> for the whole test, then call release(). The
-        // internal try_lock is guaranteed to fail, so we exercise exactly the
-        // Err(_) branch. We assert total_count returns to 0 immediately, WITHOUT
-        // ever releasing our held lock (mirroring a never-completing BLPOP).
+        // Hold the connection's lock for the whole test, mirroring a
+        // never-completing BLPOP, and assert total_count returns to 0 at once.
         block_on_all(async {
             let config = TestConfiguration {
                 request_timeout: Some(1), // millisecond
@@ -1991,7 +2490,7 @@ pub(crate) mod shared_client_tests {
 
             // A seated + acquired scope means the slot is counted.
             {
-                let pool = scope.pool.lock().await;
+                let pool = scope.pool.lock();
                 assert_eq!(
                     pool.total_count.load(std::sync::atomic::Ordering::Acquire),
                     1,
@@ -2016,14 +2515,12 @@ pub(crate) mod shared_client_tests {
             // pool lock ourselves (as release_scope's Ok arm does) and stay inside
             // the runtime so the best-effort cleanup task has a reactor.
             {
-                let mut pool = scope.pool.lock().await;
+                let mut pool = scope.pool.lock();
                 let reclaimed = pool.release(scope.scope_id, registry);
                 assert!(reclaimed, "release should report the scope was reclaimed");
 
-                // The decrement must have happened synchronously in the Err(_)
-                // branch — we are STILL holding the connection lock, so any
-                // lock-gated deferred decrement (the buggy path) could not have
-                // run yet. Pre-fix this reads 1 (leaked); post-fix it reads 0.
+                // We still hold the connection lock, so a lock-gated decrement
+                // could not have run yet.
                 assert_eq!(
                     pool.total_count.load(std::sync::atomic::Ordering::Acquire),
                     0,
@@ -2042,167 +2539,465 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// Whether the server shows connection `conn_id`, on the node owning `slot`,
+    /// blocked in BLPOP. Filtered by id because the server is shared.
+    async fn blocked_blpop_clients(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+    ) -> usize {
+        let routing = use_cluster.then(|| {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                slot,
+                SlotAddr::Master,
+            )))
+        });
+        let mut list = cmd("CLIENT");
+        list.arg("LIST");
+        let list = match client.send_command(&mut list, routing).await {
+            Ok(Value::BulkString(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(Value::VerbatimString { text, .. }) => text,
+            other => panic!("unexpected CLIENT LIST reply: {other:?}"),
+        };
+        let id_field = format!("id={conn_id} ");
+        list.lines()
+            .filter(|l| {
+                l.starts_with(&id_field)
+                    && l.contains("cmd=blpop")
+                    && l.split(' ')
+                        .any(|f| f.starts_with("flags=") && f.contains('b'))
+            })
+            .count()
+    }
+
+    /// Polls until connection `conn_id` is no longer blocked in BLPOP or a deadline passes.
+    async fn blocked_blpop_clients_after_settle(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+    ) -> usize {
+        for _ in 0..40 {
+            if blocked_blpop_clients(client, use_cluster, slot, conn_id).await == 0 {
+                return 0;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        blocked_blpop_clients(client, use_cluster, slot, conn_id).await
+    }
+
+    /// Starts an unbounded scoped BLPOP and waits until the server shows it blocked.
+    /// Returns the task and the scope connection's server-side id.
+    async fn spawn_blocked_scoped_blpop(
+        test_basics: &mut TestBasics,
+        scope: &ScopeHandle,
+        key: String,
+        use_cluster: bool,
+        slot: u16,
+    ) -> (tokio::task::JoinHandle<redis::RedisResult<Value>>, i64) {
+        let conn_id = match scope.send("CLIENT", &mut [b"ID".to_vec()]).await {
+            Ok(Value::Int(id)) => id,
+            other => panic!("unexpected CLIENT ID reply: {other:?}"),
+        };
+        let (scope_id, client) = (scope.scope_id, test_basics.client.clone());
+        let blpop = tokio::spawn(async move {
+            let mut args = vec![key.into_bytes(), b"0".to_vec()];
+            glide_core::scope::send_scope_command(scope_id, "BLPOP", &mut args, &client).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            blocked_blpop_clients(&mut test_basics.client, use_cluster, slot, conn_id).await,
+            1,
+            "precondition: the scoped BLPOP is blocked server-side"
+        );
+        (blpop, conn_id)
+    }
+
+    /// Releasing a scope whose blocking command was abandoned
+    /// closes its socket, so the server drops the waiter instead of letting it
+    /// consume a later push. Covers both a binding that leaves the native command
+    /// running and a caller that drops its future.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    #[ignore = "Fails on the pre-existing gap tracked in #7000: dropping the \
-                MultiplexedConnection doesn't close the socket while a command is \
-                outstanding, so a cancelled BLPOP's server-side waiter can still steal \
-                a later push. Not a regression from this PR."]
-    fn test_scoped_blocking_command_expired_does_not_steal_later_push(
+    fn test_released_scope_closes_socket_under_blocking_command(
         #[values(false, true)] use_cluster: bool,
+        #[values(false, true)] future_dropped: bool,
     ) {
-        // Full end-to-end version of the "no silent consumption" guarantee: a
-        // scoped BLPOP is cancelled in flight and its scope released; a later
-        // legitimate consumer then blocks on the same key and must receive a
-        // subsequent push, proving the stale scoped connection did not intercept it.
         block_on_all(async {
             let config = TestConfiguration {
-                request_timeout: Some(1), // millisecond
                 shared_server: true,
                 ..Default::default()
             };
             let mut test_basics = setup_test_basics(use_cluster, config.clone()).await;
             let bytes = scope_request_bytes(&test_basics.server, &config);
             let key = generate_random_string(10);
-            let routing_slot = glide_core::pool::slot_for_key(key.as_bytes());
-
-            let scope = ScopeHandle::setup(test_basics.client.clone(), bytes, routing_slot).await;
-
-            // Cancel an in-flight scoped BLPOP, then release (connection discarded).
-            let cancelled = {
-                let key = key.clone();
-                tokio::time::timeout(std::time::Duration::from_millis(300), async {
-                    let mut args = vec![key.clone().into_bytes(), b"0".to_vec()];
-                    scope.send("BLPOP", &mut args).await
-                })
-                .await
+            let slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let scope = ScopeHandle::setup(test_basics.client.clone(), bytes, slot).await;
+            let (blpop, conn_id) =
+                spawn_blocked_scoped_blpop(&mut test_basics, &scope, key, use_cluster, slot).await;
+            let blpop = if future_dropped {
+                blpop.abort();
+                assert!(blpop.await.expect_err("aborted").is_cancelled());
+                None
+            } else {
+                Some(blpop)
             };
-            assert!(
-                cancelled.is_err(),
-                "expected cancellation, got {cancelled:?}"
+
+            glide_core::scope::release_scope(
+                scope.scope_id,
+                scope.client_id,
+                &tokio::runtime::Handle::current(),
             );
-            scope.release();
-
-            // A legitimate consumer blocks on the same key with a finite timeout.
-            let consumer = {
-                let mut consumer_client = test_basics.client.clone();
-                let key = key.clone();
-                tokio::spawn(async move {
-                    let mut cmd = redis::Cmd::new();
-                    cmd.arg("BLPOP").arg(&key).arg(2); // seconds
-                    consumer_client.send_command(&mut cmd, None).await
-                })
-            };
-
-            // Give the consumer time to register its waiter, then push once.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            let mut push_cmd = redis::Cmd::new();
-            push_cmd.arg("RPUSH").arg(&key).arg("payload");
-            let _ = test_basics.client.send_command(&mut push_cmd, None).await;
-
-            // The push must reach the legitimate consumer, not a stale scoped waiter.
-            let consumed = consumer.await.expect("consumer task join");
-            let value = consumed.expect("consumer BLPOP result");
-            match value {
-                Value::Array(items) => {
-                    assert_eq!(items.len(), 2, "BLPOP should return [key, value]");
-                    assert_eq!(items[1], Value::BulkString(b"payload".to_vec().into()));
-                }
-                other => panic!("legitimate consumer did not receive the push: {other:?}"),
+            assert_eq!(
+                blocked_blpop_clients_after_settle(
+                    &mut test_basics.client,
+                    use_cluster,
+                    slot,
+                    conn_id
+                )
+                .await,
+                0,
+                "the released scope's socket is still open with BLPOP blocked"
+            );
+            if let Some(blpop) = blpop {
+                assert!(blpop.await.expect("join").is_err());
             }
+        });
+    }
+
+    /// A pooled client built from the test server's request, borrowed from a pool of one.
+    async fn borrowed_pooled_client(
+        server: &BackingServer,
+        configuration: &TestConfiguration,
+    ) -> (std::sync::Arc<glide_core::pool::PoolMutex>, u64, Client) {
+        use protobuf::Message as _;
+        let bytes = scope_request_bytes(server, configuration);
+        let request =
+            glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
+        let client = Client::new(request.into(), None)
+            .await
+            .expect("pooled client connects");
+        let pool_arc = std::sync::Arc::new(glide_core::pool::PoolMutex::new(
+            glide_core::pool::ClientPool::new(glide_core::pool::PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                idle_timeout: std::time::Duration::from_secs(300),
+                request_timeout: std::time::Duration::from_secs(1),
+                test_on_borrow: false,
+                connection_request: bytes,
+                is_async: true,
+                configured_database_id: 0,
+                abandon_timeout: std::time::Duration::from_secs(300),
+            })
+            .expect("valid pool config"),
+        ));
+        let client_id = {
+            let mut pool = pool_arc.lock();
+            let id = pool.add_client(client.clone());
+            assert_eq!(pool.try_acquire(), id as i64);
+            id
+        };
+        (pool_arc, client_id, client)
+    }
+
+    fn slot_route(use_cluster: bool, slot: u16) -> Option<RoutingInfo> {
+        use_cluster.then(|| {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                slot,
+                SlotAddr::Master,
+            )))
+        })
+    }
+
+    /// The server-side id of `client`'s connection to the node owning `slot`.
+    async fn connection_id_for_slot(client: &mut Client, use_cluster: bool, slot: u16) -> i64 {
+        match client
+            .send_command(
+                &mut cmd("CLIENT").arg("ID").to_owned(),
+                slot_route(use_cluster, slot),
+            )
+            .await
+        {
+            Ok(Value::Int(id)) => id,
+            other => panic!("unexpected CLIENT ID reply: {other:?}"),
+        }
+    }
+
+    /// The `CLIENT LIST` line for `conn_id` on the node owning `slot`, empty once it is gone.
+    async fn client_list_line(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+    ) -> String {
+        let mut list = cmd("CLIENT");
+        list.arg("LIST").arg("ID").arg(conn_id);
+        match client
+            .send_command(&mut list, slot_route(use_cluster, slot))
+            .await
+        {
+            Ok(Value::BulkString(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(Value::VerbatimString { text, .. }) => text,
+            other => panic!("unexpected CLIENT LIST reply: {other:?}"),
+        }
+    }
+
+    /// Polls until the server shows `conn_id` running `command`.
+    async fn wait_until_running(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+        command: &str,
+    ) {
+        let field = format!("cmd={command} ");
+        for _ in 0..40 {
+            if client_list_line(client, use_cluster, slot, conn_id)
+                .await
+                .contains(&field)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("precondition: connection {conn_id} never showed {field}");
+    }
+
+    /// Releasing a pooled client with a blocking command in flight closes its
+    /// socket, so the server drops the waiter instead of letting it take later data.
+    /// A-B: pre-fix the socket stays open with BLPOP blocked.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_released_pooled_client_closes_socket_under_blocking_command(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(use_cluster, config.clone()).await;
+            let key = generate_random_string(10);
+            let slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let (pool_arc, client_id, mut pooled) =
+                borrowed_pooled_client(&test_basics.server, &config).await;
+            let conn_id = connection_id_for_slot(&mut pooled, use_cluster, slot).await;
+
+            // What a binding does around a blocking dispatch.
+            glide_core::pool::get_blocking_flag(client_id)
+                .expect("pooled client has a flag")
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let blpop = tokio::spawn(async move {
+                pooled
+                    .send_command(cmd("BLPOP").arg(key).arg(0), None)
+                    .await
+            });
+            wait_until_running(&mut test_basics.client, use_cluster, slot, conn_id, "blpop").await;
+
+            glide_core::pool::release_client_async(pool_arc, client_id).await;
+
+            assert_eq!(
+                blocked_blpop_clients_after_settle(
+                    &mut test_basics.client,
+                    use_cluster,
+                    slot,
+                    conn_id
+                )
+                .await,
+                0,
+                "the released client's socket is still open with BLPOP blocked"
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), blpop)
+                .await
+                .expect("the blocked send returns once its socket closes")
+                .expect("join");
+            assert!(result.is_err(), "BLPOP on a killed socket: {result:?}");
+        });
+    }
+
+    /// The same for `XREADGROUP ... BLOCK 0`: an entry added after the release
+    /// stays out of the released consumer's pending list. A-B: pre-fix the orphaned
+    /// read takes it, so the PEL holds 1.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_released_pooled_client_xreadgroup_takes_no_later_entry() {
+        block_on_all(async {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(false, config.clone()).await;
+            let stream = generate_random_string(10);
+            test_basics
+                .client
+                .send_command(
+                    cmd("XGROUP")
+                        .arg("CREATE")
+                        .arg(&stream)
+                        .arg("g")
+                        .arg("$")
+                        .arg("MKSTREAM"),
+                    None,
+                )
+                .await
+                .expect("XGROUP CREATE");
+            let (pool_arc, client_id, mut pooled) =
+                borrowed_pooled_client(&test_basics.server, &config).await;
+            let conn_id = connection_id_for_slot(&mut pooled, false, 0).await;
+
+            glide_core::pool::get_blocking_flag(client_id)
+                .expect("pooled client has a flag")
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let read_stream = stream.clone();
+            let read = tokio::spawn(async move {
+                pooled
+                    .send_command(
+                        cmd("XREADGROUP")
+                            .arg("GROUP")
+                            .arg("g")
+                            .arg("c")
+                            .arg("BLOCK")
+                            .arg(0)
+                            .arg("STREAMS")
+                            .arg(read_stream)
+                            .arg(">"),
+                        None,
+                    )
+                    .await
+            });
+            wait_until_running(&mut test_basics.client, false, 0, conn_id, "xreadgroup").await;
+
+            glide_core::pool::release_client_async(pool_arc, client_id).await;
+            for _ in 0..40 {
+                if client_list_line(&mut test_basics.client, false, 0, conn_id)
+                    .await
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            test_basics
+                .client
+                .send_command(cmd("XADD").arg(&stream).arg("*").arg("f").arg("v"), None)
+                .await
+                .expect("XADD");
+
+            let pending = match test_basics
+                .client
+                .send_command(cmd("XPENDING").arg(&stream).arg("g"), None)
+                .await
+            {
+                Ok(Value::Array(summary)) => summary.into_iter().next(),
+                other => panic!("unexpected XPENDING reply: {other:?}"),
+            };
+            assert_eq!(
+                pending,
+                Some(Value::Int(0)),
+                "the released consumer took an entry added after release"
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+                .await
+                .expect("the blocked read returns once its socket closes")
+                .expect("join");
+            assert!(result.is_err(), "XREADGROUP on a killed socket: {result:?}");
         });
     }
 
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_scoped_blocking_connection_discarded_on_concurrent_release(
+    fn test_parent_close_closes_scoped_socket_under_blocking_command(
         #[values(false, true)] use_cluster: bool,
     ) {
-        // Guards the clear-then-requeue race on the deferred release path. When
-        // `release` races a command still holding the connection lock, `try_lock`
-        // fails and the work is deferred to a spawned task. A binding may cancel a
-        // blocking command and release the scope while the native command is still
-        // parked; if a push then satisfies it, the command completes and clears its
-        // in-flight marker. A release that re-inspected state *after* the command
-        // finished would see a clean connection and requeue it — even though the
-        // push was already consumed. Correct behaviour is to discard from the fact
-        // that release raced an in-flight command, not from post-completion state.
-        //
-        // We reproduce deterministically: hold the lock so release defers, then
-        // reset the state to clean BEFORE the deferred task runs, then release the
-        // lock and assert the connection is still discarded.
         block_on_all(async {
             let config = TestConfiguration {
-                request_timeout: Some(1), // millisecond
                 shared_server: true,
                 ..Default::default()
             };
-            let test_basics = setup_test_basics(use_cluster, config.clone()).await;
+            let mut test_basics = setup_test_basics(use_cluster, config.clone()).await;
             let bytes = scope_request_bytes(&test_basics.server, &config);
             let key = generate_random_string(10);
-            let routing_slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let scope = ScopeHandle::setup(test_basics.client.clone(), bytes, slot).await;
+            let (blpop, conn_id) =
+                spawn_blocked_scoped_blpop(&mut test_basics, &scope, key, use_cluster, slot).await;
 
-            let scope = ScopeHandle::setup(test_basics.client, bytes, routing_slot).await;
+            glide_core::scope::unregister_client(scope.client_id);
+            assert_eq!(
+                blocked_blpop_clients_after_settle(
+                    &mut test_basics.client,
+                    use_cluster,
+                    slot,
+                    conn_id
+                )
+                .await,
+                0,
+                "the scope's socket outlived its parent's close"
+            );
+            assert!(blpop.await.expect("join").is_err());
+        });
+    }
 
-            // Clone the registry entry's connection Arc and hold its lock so that
-            // release's `try_lock` fails and the spawned (deferred) path is taken.
+    /// A blocking command whose connection the server kills poisons the scope, so
+    /// release discards the connection instead of returning it to idle.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_server_killed_blocking_scope_is_discarded_on_release(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(use_cluster, config.clone()).await;
+            let bytes = scope_request_bytes(&test_basics.server, &config);
+            let key = generate_random_string(10);
+            let slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let scope = ScopeHandle::setup(test_basics.client.clone(), bytes, slot).await;
+            let scope_conn_id = match scope.send("CLIENT", &mut [b"ID".to_vec()]).await {
+                Ok(Value::Int(id)) => id,
+                other => panic!("unexpected CLIENT ID reply: {other:?}"),
+            };
+
+            let (scope_id, client) = (scope.scope_id, test_basics.client.clone());
+            let blpop = tokio::spawn(async move {
+                let mut args = vec![key.into_bytes(), b"5".to_vec()];
+                glide_core::scope::send_scope_command(scope_id, "BLPOP", &mut args, &client).await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let routing = use_cluster.then(|| {
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    slot,
+                    SlotAddr::Master,
+                )))
+            });
+            let mut kill = cmd("CLIENT");
+            kill.arg("KILL").arg("ID").arg(scope_conn_id);
+            test_basics
+                .client
+                .send_command(&mut kill, routing)
+                .await
+                .expect("CLIENT KILL");
+            assert!(blpop.await.expect("join").is_err());
+
             let registry = glide_core::pool::get_scope_registry();
-            let conn_arc = registry
-                .get(&scope.scope_id)
-                .expect("scope entry present before release")
-                .connection
-                .clone();
-            let mut guard = conn_arc.lock().await;
-
-            // Release while the lock is held -> Err(_)/try_lock-contention branch.
-            let released = {
-                let mut pool = scope.pool.lock().await;
-                pool.release(scope.scope_id, registry)
-            };
-            assert!(released, "release should report success even when deferred");
-
-            // Simulate the racing blocking command completing (a late push arrived)
-            // and clearing every marker before the deferred task runs. This is the
-            // exact window the old post-completion state check got wrong: the
-            // connection now looks perfectly clean.
-            guard.state = glide_core::pool::ConnectionState::with_configured_db(0);
+            let mut pool = scope.pool.lock();
+            assert!(pool.release(scope.scope_id, registry));
             assert!(
-                guard.state.is_clean_for(0),
-                "precondition: state must look clean so a post-completion check \
-                 would (wrongly) requeue"
+                pool.idle.is_empty(),
+                "a killed connection was returned to idle"
             );
-
-            // Let the spawned task acquire the connection now that we release it.
-            drop(guard);
-
-            // Wait (bounded) for the deferred task to finish adjusting pool state.
-            let discarded = {
-                let mut discarded = false;
-                for _ in 0..200 {
-                    let pool = scope.pool.lock().await;
-                    if pool.idle.is_empty()
-                        && pool.total_count.load(std::sync::atomic::Ordering::Acquire) == 0
-                    {
-                        discarded = true;
-                        break;
-                    }
-                    drop(pool);
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                discarded
-            };
-
-            let pool = scope.pool.lock().await;
-            assert!(
-                discarded,
-                "deferred release requeued a connection that raced an in-flight \
-                 blocking command (clear-then-requeue race): idle={}, total_count={}",
-                pool.idle.len(),
-                pool.total_count.load(std::sync::atomic::Ordering::Acquire)
+            assert_eq!(
+                pool.total_count.load(std::sync::atomic::Ordering::Acquire),
+                0
             );
-            drop(pool);
         });
     }
 
@@ -2673,6 +3468,20 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A cluster pipeline sent on a connection that is still reconnecting returns `Ok` with
+    /// the connection errors inside the array, so a retry has to look at each entry. The
+    /// rejected reply is printed, so a retry that times out still shows what came back.
+    fn has_server_error(value: &Value) -> bool {
+        let Value::Array(values) = value else {
+            return false;
+        };
+        let rejected = values.iter().any(|v| matches!(v, Value::ServerError(_)));
+        if rejected {
+            println!("Retrying the pipeline after: {value:?}");
+        }
+        rejected
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -2723,6 +3532,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -2814,7 +3624,7 @@ pub(crate) mod shared_client_tests {
                     };
 
                     assert!(
-                        result.iter().all(|r| matches!(r, Value::ServerError(e) if e.err_code().contains("BrokenPipe"))
+                        result.iter().all(|r| matches!(r, Value::ServerError(e) if e.err_code() == "FatalReceiveError")
                             ),
                         "Not all responses are ServerError: {result:?}"
                     );
@@ -2880,6 +3690,7 @@ pub(crate) mod shared_client_tests {
                         )
                         .await
                         .ok()
+                        .filter(|value| !has_server_error(value))
                 },
                 std::time::Duration::from_millis(10_000),
             )
@@ -3031,6 +3842,230 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    fn route_to_key(key: &[u8]) -> SingleNodeRoutingInfo {
+        SingleNodeRoutingInfo::SpecificNode(Route::new(get_slot(key), SlotAddr::Master))
+    }
+
+    fn per_command_route_retry_strategy() -> PipelineRetryStrategy {
+        PipelineRetryStrategy {
+            retry_server_error: false,
+            retry_connection_error: false,
+        }
+    }
+
+    /// A non-atomic cluster batch sends a command added with its own route to that route's
+    /// node, and every other command where its keys send it, replying in order (#7697).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_pipeline_per_command_routes(#[values(true)] use_cluster: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            // "a" (slot 15495) and "b" (slot 3300) are on different primaries in the
+            // three-shard test cluster
+            let route_a = route_to_key(b"a");
+            let route_b = route_to_key(b"b");
+            let mut myid = cmd("CLUSTER");
+            myid.arg("MYID");
+            let id_a = client
+                .send_command(
+                    &mut myid.clone(),
+                    Some(RoutingInfo::SingleNode(route_a.clone())),
+                )
+                .await
+                .expect("CLUSTER MYID to a's node");
+            let id_b = client
+                .send_command(
+                    &mut myid.clone(),
+                    Some(RoutingInfo::SingleNode(route_b.clone())),
+                )
+                .await
+                .expect("CLUSTER MYID to b's node");
+            assert_ne!(id_a, id_b, "a and b should be on different primaries");
+
+            // The address of a's node, for a ByAddress route
+            let mut nodes = cmd("CLUSTER");
+            nodes.arg("NODES");
+            let nodes = client
+                .send_command(&mut nodes, Some(RoutingInfo::SingleNode(route_a.clone())))
+                .await
+                .expect("CLUSTER NODES");
+            let nodes = String::from_redis_value(&nodes).expect("CLUSTER NODES text");
+            let address = nodes
+                .lines()
+                .find(|line| line.contains("myself"))
+                .and_then(|line| line.split(' ').nth(1))
+                .and_then(|address| address.split('@').next())
+                .expect("address of a's node");
+            let (host, port) = address.rsplit_once(':').expect("host:port");
+            let by_address = SingleNodeRoutingInfo::ByAddress {
+                host: host.to_string(),
+                port: port.parse().expect("port"),
+            };
+
+            let key = generate_random_string(10);
+            let mut pipeline = Pipeline::new();
+            pipeline.add_command_with_route(myid.clone(), route_b);
+            pipeline.add_command(cmd("SET").arg(&key).arg("value").clone());
+            pipeline.add_command_with_route(myid.clone(), route_a);
+            pipeline.add_command(cmd("GET").arg(&key).clone());
+            pipeline.add_command_with_route(myid.clone(), by_address);
+            // A fan-out command and a randomly routed one next to the routed commands
+            pipeline.add_command(cmd("DBSIZE"));
+            pipeline.add_command_with_route(myid.clone(), SingleNodeRoutingInfo::Random);
+
+            let result = client
+                .send_pipeline(
+                    &pipeline,
+                    None,
+                    true,
+                    Some(PIPELINE_TEST_TIMEOUT_MS),
+                    per_command_route_retry_strategy(),
+                )
+                .await
+                .expect("pipeline with per-command routes");
+
+            let Value::Array(values) = result else {
+                panic!("Pipeline result: {result:?}");
+            };
+            assert_eq!(
+                values[..5],
+                [
+                    id_b,
+                    Value::Okay,
+                    id_a.clone(),
+                    Value::BulkString(b"value".to_vec().into()),
+                    id_a,
+                ],
+                "Pipeline result: {values:?}"
+            );
+            assert!(
+                matches!(values[5], Value::Int(n) if n >= 1),
+                "DBSIZE: {:?}",
+                values[5]
+            );
+            assert!(
+                matches!(values[6], Value::BulkString(_)),
+                "Random-routed CLUSTER MYID: {:?}",
+                values[6]
+            );
+            assert_eq!(values.len(), 7);
+        });
+    }
+
+    /// A standalone client ignores per-command routes in a non-atomic batch, as it ignores a
+    /// batch-level route, and rejects them in an atomic batch (#7697).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_pipeline_per_command_routes_standalone(#[values(false)] use_cluster: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            let mut pipeline = Pipeline::new();
+            pipeline.add_command_with_route(cmd("PING"), route_to_key(b"a"));
+            pipeline.add_command(cmd("PING"));
+
+            let result = client
+                .send_pipeline(
+                    &pipeline,
+                    None,
+                    true,
+                    Some(PIPELINE_TEST_TIMEOUT_MS),
+                    per_command_route_retry_strategy(),
+                )
+                .await
+                .expect("standalone pipeline with a per-command route");
+            assert_eq!(
+                result,
+                Value::Array(vec![
+                    Value::SimpleString("PONG".to_string()),
+                    Value::SimpleString("PONG".to_string()),
+                ]),
+                "Pipeline result: {result:?}"
+            );
+
+            let mut atomic = pipeline.clone();
+            atomic.atomic();
+            let err = client
+                .send_transaction(&atomic, None, Some(PIPELINE_TEST_TIMEOUT_MS), true)
+                .await
+                .expect_err("atomic standalone batch with a per-command route");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        });
+    }
+
+    /// Per-command routes are rejected in an atomic batch and next to a batch-level route
+    /// (#7697).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_pipeline_per_command_route_errors(#[values(true)] use_cluster: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            let mut myid = cmd("CLUSTER");
+            myid.arg("MYID");
+            let mut pipeline = Pipeline::new();
+            pipeline.add_command_with_route(myid, route_to_key(b"a"));
+
+            let mut atomic = pipeline.clone();
+            atomic.atomic();
+            let err = client
+                .send_transaction(&atomic, None, Some(PIPELINE_TEST_TIMEOUT_MS), true)
+                .await
+                .expect_err("atomic batch with a per-command route");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            assert!(
+                err.to_string()
+                    .contains("per-command routes are not supported in atomic batches"),
+                "{err}"
+            );
+
+            let err = client
+                .send_pipeline(
+                    &pipeline,
+                    Some(RoutingInfo::SingleNode(route_to_key(b"b"))),
+                    true,
+                    Some(PIPELINE_TEST_TIMEOUT_MS),
+                    per_command_route_retry_strategy(),
+                )
+                .await
+                .expect_err("batch-level route with a per-command route");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            assert!(
+                err.to_string()
+                    .contains("a batch can't have both a batch-level route and per-command routes"),
+                "{err}"
+            );
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -3170,6 +4205,45 @@ pub(crate) mod shared_client_tests {
 
             // Confirm 1 connection & client remain
             assert_eq!(Telemetry::total_connections(), 1);
+            assert_eq!(Telemetry::total_clients(), 1);
+        });
+    }
+
+    /// The standalone client is cloned out of the client wrapper on every command.
+    /// The "client dropped" telemetry decrement must fire once per client, not once
+    /// per per-command clone (it used to drive `total_clients` to 0 after the first
+    /// command).
+    #[test]
+    #[serial_test::serial]
+    fn test_client_telemetry_standalone_survives_commands() {
+        Telemetry::reset();
+        block_on_all(async move {
+            let server_config = TestConfiguration {
+                use_tls: false,
+                ..Default::default()
+            };
+            let test_basics = utilities::setup_test_basics_internal(&server_config).await;
+            let server = BackingServer::Standalone(test_basics.server);
+            // The `Client` wrapper is what clones the standalone client per command.
+            let mut client = create_client(&server, server_config).await;
+            assert_eq!(Telemetry::total_clients(), 2);
+            for i in 0..50 {
+                client
+                    .send_command(redis::cmd("SET").arg(format!("k{i}")).arg("v"), None)
+                    .await
+                    .expect("SET");
+                client
+                    .send_command(redis::cmd("GET").arg(format!("k{i}")), None)
+                    .await
+                    .expect("GET");
+            }
+            assert_eq!(
+                Telemetry::total_clients(),
+                2,
+                "per-command clones must not decrement total_clients"
+            );
+            assert_eq!(Telemetry::total_connections(), 2);
+            drop(client);
             assert_eq!(Telemetry::total_clients(), 1);
         });
     }
@@ -3319,10 +4393,19 @@ pub(crate) mod shared_client_tests {
             let mut select_cmd = redis::Cmd::new();
             select_cmd.arg("SELECT").arg("5");
 
+            // Client IDs are per node, so in cluster mode pin CLIENT INFO to a single node.
+            // With random routing, IDs from different nodes can coincide or differ spuriously.
+            let client_info_route = use_cluster.then(|| {
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    0,
+                    SlotAddr::Master,
+                )))
+            });
+
             // Verify initial connection is to database 0
             let initial_client_info_response = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await
                 .unwrap();
 
@@ -3351,7 +4434,7 @@ pub(crate) mod shared_client_tests {
             // Verify we're now on database 5
             let post_select_client_info_response = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await
                 .unwrap();
 
@@ -3373,7 +4456,7 @@ pub(crate) mod shared_client_tests {
             // Try to send another command - this should trigger reconnection
             let res = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await;
             match res {
                 Err(err) => {
@@ -3401,8 +4484,8 @@ pub(crate) mod shared_client_tests {
                     assert!(client_info.contains("db=5"));
                 }
                 Ok(response) => {
-                    // Command succeeded — reconnection completed within the timeout.
-                    // Extract new client ID and verify it changed (new connection).
+                    // Command succeeded, so it ran on a new connection: the server stops serving
+                    // a killed connection once CLIENT KILL replies. Verify the client ID changed.
                     let new_client_info = match response {
                         Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).to_string(),
                         Value::VerbatimString { text, .. } => text,
@@ -4971,7 +6054,7 @@ pub(crate) mod shared_client_tests {
             redis: RedisConnectionInfo::default(),
         })
         .unwrap();
-        let mut setup_conn = retry(|| async {
+        let setup_conn = retry(|| async {
             setup_client
                 .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                 .await
@@ -5058,16 +6141,13 @@ pub(crate) mod shared_client_tests {
     ) {
         use ::protobuf::MessageField;
         use glide_core::connection_request as protobuf;
+        use protobuf::AuthenticationInfo as ProtoAuthInfo;
         use protobuf::ConnectionRequest as ProtoConnectionRequest;
         use protobuf::TlsMode;
-        use protobuf::{AuthenticationInfo as ProtoAuthInfo, NodeAddress};
 
-        let server = RedisServer::new(ServerType::Tcp { tls: false });
+        let server = RedisServer::new(standalone_server_type(false));
         let addr = server.get_client_addr();
-        let (host, port) = match &addr {
-            redis::ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
-            other => panic!("Expected a plain TCP test server address, got: {other:?}"),
-        };
+        let node_address = get_address_info(&addr);
 
         let admin_client = redis::Client::open(redis::ConnectionInfo {
             addr,
@@ -5084,11 +6164,7 @@ pub(crate) mod shared_client_tests {
         set_requirepass(&mut admin_conn, password).await;
 
         let mut proto_request = ProtoConnectionRequest::new();
-        proto_request.addresses.push(NodeAddress {
-            host: host.into(),
-            port: port.into(),
-            ..Default::default()
-        });
+        proto_request.addresses.push(node_address);
         proto_request.tls_mode = TlsMode::NoTls.into();
         let mut auth_info = ProtoAuthInfo::new();
         auth_info.password = password.into();
@@ -5174,6 +6250,63 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// Updating the password via `update_connection_password` while a connection
+    /// is dropped must allow the reconnect loop to recover with the new password (#7698).
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_update_connection_password_during_reconnect_loop() {
+        block_on_all(async {
+            let (_server, mut admin_conn, proto_request) =
+                setup_password_local_server("old-password").await;
+            let mut client = Client::new(proto_request.into(), None)
+                .await
+                .expect("Client::new with initial password should succeed");
+
+            set_requirepass(&mut admin_conn, "new-password").await;
+
+            // Drop the client's connection, keeping admin_conn, so the client enters the reconnect loop
+            admin_conn
+                .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
+                .await
+                .expect("CLIENT KILL should succeed");
+
+            // Wait until the server has rejected a reconnect attempt with the old password
+            retry_until_timeout(
+                || async {
+                    let log: Vec<Value> = redis::from_owned_redis_value(
+                        admin_conn
+                            .send_packed_command(redis::cmd("ACL").arg("LOG"))
+                            .await
+                            .expect("ACL LOG should succeed"),
+                    )
+                    .expect("ACL LOG should return an array");
+                    (!log.is_empty()).then_some(())
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("update_connection_password should succeed");
+
+            retry_until_timeout(
+                || async {
+                    client
+                        .clone()
+                        .send_command(&mut redis::cmd("PING"), None)
+                        .await
+                        .ok()
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
     /// A raw `AUTH <user> <password>` sent through the Client changes what a
     /// reconnect authenticates with, so it must change what a new scope
     /// authenticates with, for the username as well as the password.
@@ -5185,7 +6318,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5249,7 +6382,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5322,7 +6455,7 @@ pub(crate) mod shared_client_tests {
         use glide_core::scope;
 
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (_server, admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let bytes = proto_request
                 .write_to_bytes()
@@ -5593,7 +6726,7 @@ pub(crate) mod shared_client_tests {
                 .expect("scope works before the password changes");
             scope::release_scope(scope_a, client_id, &runtime);
             let pool = glide_core::pool::get_or_create_scope_pool(client_id, bytes.clone()).pool;
-            retry(|| async { (pool.lock().await.idle.len() == 1).then_some(()) }).await;
+            retry(|| async { (pool.lock().idle.len() == 1).then_some(()) }).await;
 
             // `<OLD_PASSWORD` removes the old password, so any later AUTH with it
             // is rejected.
@@ -5709,7 +6842,7 @@ pub(crate) mod shared_client_tests {
                 redis: RedisConnectionInfo::default(),
             })
             .unwrap();
-            let mut admin_conn = retry(|| async {
+            let admin_conn = retry(|| async {
                 admin_client
                     .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                     .await
@@ -5748,7 +6881,7 @@ pub(crate) mod shared_client_tests {
 
             scope.release();
 
-            let pool = scope.pool.lock().await;
+            let pool = scope.pool.lock();
             assert!(
                 pool.idle.is_empty(),
                 "a connection whose re-auth failed must not be returned to idle"
@@ -6086,7 +7219,7 @@ pub(crate) mod shared_client_tests {
                 redis: RedisConnectionInfo::default(),
             })
             .unwrap();
-            let mut admin_conn = retry(|| async {
+            let admin_conn = retry(|| async {
                 admin_client
                     .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                     .await
@@ -6173,7 +7306,7 @@ pub(crate) mod shared_client_tests {
                     redis: RedisConnectionInfo::default(),
                 })
                 .unwrap();
-                let mut conn = retry(|| async {
+                let conn = retry(|| async {
                     admin
                         .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
                         .await
@@ -6321,12 +7454,17 @@ pub(crate) mod shared_client_tests {
     /// 1. (all versions) A MULTI opened on `AllNodes` must be cleared on every node
     ///    on release: re-acquire and assert `PING` to each primary returns `PONG`
     ///    (an open MULTI replies `QUEUED`). Fails deterministically on the pre-fix
-    ///    single-node DISCARD, which leaves ≥2 of 3 primaries dirty.
+    ///    single-node DISCARD, which leaves ≥2 of 3 primaries dirty. Releasing that
+    ///    no-MULTI borrow must also re-idle despite every node's "DISCARD without
+    ///    MULTI".
     /// 2. (all versions) A MULTI opened on a SINGLE primary must still re-idle: the
     ///    release DISCARD fans out to `AllNodes`, so the owner answers `+OK` while
     ///    the siblings answer "DISCARD without MULTI" and the aggregate is `Err` —
     ///    which must be tolerated, not read as a reset failure that discards the
     ///    connection. Exercises the classify-by-message branch on a live cluster.
+    ///    Then (2b) `CLIENT REPLY OFF` and (2c) a MULTI whose DISCARD the holder
+    ///    denies must be discarded, while (2d) a clean borrow and (2e) a WATCH
+    ///    borrow must be reused with an unused primary paused, the WATCH cleared.
     /// 3. (Valkey 9.0+ multi-db clusters) A borrow that `SELECT`ed another db must
     ///    be restored to the configured db on release — guards against the wrong
     ///    fix of skipping `SELECT` by topology, which would leak db 7.
@@ -6335,11 +7473,10 @@ pub(crate) mod shared_client_tests {
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_cluster_pool_release_returns_clean_connection_to_idle() {
-        use glide_core::pool::{ClientPool, PoolConfig, release_client_async};
+        use glide_core::pool::{ClientPool, PoolConfig, PoolMutex, release_client_async};
         use protobuf::Message as _;
         use std::sync::Arc;
         use std::time::Duration;
-        use tokio::sync::Mutex as TokioMutex;
 
         block_on_all(async {
             // Dedicated 3-shard cluster: a known N≥2 so the AllNodes-vs-one-node
@@ -6371,16 +7508,26 @@ pub(crate) mod shared_client_tests {
                 configured_database_id: 0,
                 abandon_timeout: Duration::ZERO,
             };
-            let pool_arc = Arc::new(TokioMutex::new(
+            let pool_arc = Arc::new(PoolMutex::new(
                 ClientPool::new(pool_config).expect("valid pool config"),
             ));
 
             // ── borrow helpers ──────────────────────────────────────────────
-            let add_and_acquire = |pool_arc: Arc<TokioMutex<ClientPool>>, client: Client| async move {
-                let mut pool = pool_arc.lock().await;
+            let add_and_acquire = |pool_arc: &Arc<PoolMutex>, client: Client| {
+                let mut pool = pool_arc.lock();
                 let id = pool.add_client(client);
                 assert_eq!(pool.try_acquire(), id as i64, "the fresh client is idle");
                 id
+            };
+            // The pool lock is released before anything is awaited on the client.
+            let borrowed = |pool_arc: &Arc<PoolMutex>, client_id: u64| -> Client {
+                pool_arc
+                    .lock()
+                    .in_use
+                    .get(&client_id)
+                    .expect("borrowed entry")
+                    .client
+                    .clone()
             };
 
             let all_nodes = || RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
@@ -6389,19 +7536,17 @@ pub(crate) mod shared_client_tests {
             let client = Client::new(connection_request.clone().into(), None)
                 .await
                 .expect("cluster client creation");
-            let client_id = add_and_acquire(pool_arc.clone(), client).await;
+            let client_id = add_and_acquire(&pool_arc, client);
             {
-                let pool = pool_arc.lock().await;
-                let mut entry = pool.in_use.get_mut(&client_id).expect("borrowed entry");
-                entry
-                    .client
+                let mut client = borrowed(&pool_arc, client_id);
+                client
                     .send_command(&mut redis::cmd("MULTI"), Some(all_nodes()))
                     .await
                     .expect("MULTI on all primaries");
             }
             release_client_async(pool_arc.clone(), client_id).await;
             {
-                let mut pool = pool_arc.lock().await;
+                let mut pool = pool_arc.lock();
                 assert_eq!(
                     pool.idle_count(),
                     1,
@@ -6418,10 +7563,8 @@ pub(crate) mod shared_client_tests {
                 );
             }
             {
-                let pool = pool_arc.lock().await;
-                let mut entry = pool.in_use.get_mut(&client_id).expect("reused entry");
-                let reply = entry
-                    .client
+                let mut client = borrowed(&pool_arc, client_id);
+                let reply = client
                     .send_command(&mut redis::cmd("PING"), Some(all_nodes()))
                     .await
                     .expect("PING all primaries on the reused connection");
@@ -6444,6 +7587,18 @@ pub(crate) mod shared_client_tests {
                     );
                 }
             }
+            release_client_async(pool_arc.clone(), client_id).await;
+            {
+                let mut pool = pool_arc.lock();
+                assert_eq!(
+                    pool.idle_count(),
+                    1,
+                    "a no-MULTI cluster release must re-idle"
+                );
+                assert!(pool.drain_discarded_ids().is_empty());
+                // Keep it borrowed so section 2 starts from the same pool state.
+                assert_eq!(pool.try_acquire(), client_id as i64);
+            }
 
             // ── 2. MULTI open on a SINGLE primary: release must still re-idle ──
             // The production shape the AllNodes DISCARD aggregation must tolerate:
@@ -6455,7 +7610,7 @@ pub(crate) mod shared_client_tests {
             let client = Client::new(connection_request.clone().into(), None)
                 .await
                 .expect("cluster client creation");
-            let client_id = add_and_acquire(pool_arc.clone(), client).await;
+            let client_id = add_and_acquire(&pool_arc, client);
             let one_primary = {
                 let key = format!("{{{}}}:pool7301multi", generate_random_string(8));
                 RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
@@ -6464,17 +7619,15 @@ pub(crate) mod shared_client_tests {
                 )))
             };
             {
-                let pool = pool_arc.lock().await;
-                let mut entry = pool.in_use.get_mut(&client_id).expect("borrowed entry");
-                entry
-                    .client
+                let mut client = borrowed(&pool_arc, client_id);
+                client
                     .send_command(&mut redis::cmd("MULTI"), Some(one_primary.clone()))
                     .await
                     .expect("MULTI on a single primary");
             }
             release_client_async(pool_arc.clone(), client_id).await;
             {
-                let mut pool = pool_arc.lock().await;
+                let mut pool = pool_arc.lock();
                 assert_eq!(
                     pool.idle_count(),
                     1,
@@ -6493,10 +7646,8 @@ pub(crate) mod shared_client_tests {
                 );
             }
             {
-                let pool = pool_arc.lock().await;
-                let mut entry = pool.in_use.get_mut(&client_id).expect("reused entry");
-                let reply = entry
-                    .client
+                let mut client = borrowed(&pool_arc, client_id);
+                let reply = client
                     .send_command(&mut redis::cmd("PING"), Some(all_nodes()))
                     .await
                     .expect("PING all primaries on the reused connection");
@@ -6514,6 +7665,404 @@ pub(crate) mod shared_client_tests {
                 }
             }
 
+            // ── 2b. a node left unable to reply must be discarded, not re-idled ──
+            // Short timeout: CLIENT REPLY OFF itself times out.
+            let short_timeout = create_connection_request(
+                &addresses,
+                &TestConfiguration {
+                    cluster_mode: ClusterMode::Enabled,
+                    request_timeout: Some(500),
+                    ..Default::default()
+                },
+            );
+            let client = Client::new(short_timeout.into(), None)
+                .await
+                .expect("cluster client creation");
+            let client_id = add_and_acquire(&pool_arc, client);
+            {
+                let mut client = borrowed(&pool_arc, client_id);
+                let _ = client
+                    .send_command(
+                        redis::cmd("CLIENT").arg("REPLY").arg("OFF"),
+                        Some(one_primary.clone()),
+                    )
+                    .await;
+            }
+            release_client_async(pool_arc.clone(), client_id).await;
+            {
+                let mut pool = pool_arc.lock();
+                assert_eq!(
+                    pool.drain_discarded_ids(),
+                    vec![client_id],
+                    "a CLIENT REPLY OFF node must fail the reset and be discarded"
+                );
+            }
+
+            // ── 2c. a MULTI left open on one primary must be discarded ──
+            // Only the holder denies DISCARD, so the release DISCARD gets NOPERM there
+            // and "without MULTI" elsewhere, and the aggregate keeps whichever comes
+            // first. A holder on each primary puts a sibling first at least once, which
+            // only the post-DISCARD PING catches. A-B: re-idled without it.
+            let mut admin = Client::new(connection_request.clone().into(), None)
+                .await
+                .expect("cluster admin client");
+            for slot in [0u16, 8000, 16000] {
+                let user = format!("nodisc{slot}");
+                let holder = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                    Route::new(slot, SlotAddr::Master),
+                ));
+                admin
+                    .send_command(
+                        redis::cmd("ACL")
+                            .arg("SETUSER")
+                            .arg(&user)
+                            .arg("on")
+                            .arg("nopass")
+                            .arg("+@all"),
+                        Some(all_nodes()),
+                    )
+                    .await
+                    .expect("create the user on every node");
+                admin
+                    .send_command(
+                        redis::cmd("ACL").arg("SETUSER").arg(&user).arg("-discard"),
+                        Some(holder.clone()),
+                    )
+                    .await
+                    .expect("deny DISCARD on the holder only");
+
+                let as_user = create_connection_request(
+                    &addresses,
+                    &TestConfiguration {
+                        cluster_mode: ClusterMode::Enabled,
+                        request_timeout: Some(10_000),
+                        connection_info: Some(redis::RedisConnectionInfo {
+                            username: Some(user.clone()),
+                            password: Some("unused".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+                let client = Client::new(as_user.into(), None)
+                    .await
+                    .expect("cluster client as the restricted user");
+                let client_id = add_and_acquire(&pool_arc, client);
+                {
+                    let mut client = borrowed(&pool_arc, client_id);
+                    client
+                        .send_command(&mut redis::cmd("MULTI"), Some(holder.clone()))
+                        .await
+                        .expect("MULTI on the holder");
+                    let denied = client
+                        .send_command(&mut redis::cmd("DISCARD"), Some(holder.clone()))
+                        .await;
+                    assert_eq!(
+                        denied.map_err(|e| e.kind()),
+                        Err(redis::ErrorKind::PermissionDenied),
+                        "slot {slot}: the holder must deny DISCARD"
+                    );
+                }
+                release_client_async(pool_arc.clone(), client_id).await;
+                let mut pool = pool_arc.lock();
+                assert_eq!(
+                    pool.drain_discarded_ids(),
+                    vec![client_id],
+                    "slot {slot}: a MULTI left open on the holder must be discarded"
+                );
+            }
+
+            // ── 2d. a clean borrow must be reused while a primary it never used is
+            // paused. A-B: discarded when release sent DISCARD/PING to every node ──
+            let short_timeout = create_connection_request(
+                &addresses,
+                &TestConfiguration {
+                    cluster_mode: ClusterMode::Enabled,
+                    request_timeout: Some(500),
+                    ..Default::default()
+                },
+            );
+            let client = Client::new(short_timeout.into(), None)
+                .await
+                .expect("cluster client creation");
+            let client_id = add_and_acquire(&pool_arc, client);
+            let paused = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                0,
+                SlotAddr::Master,
+            )));
+            admin
+                .send_command(
+                    redis::cmd("CLIENT").arg("PAUSE").arg(2000),
+                    Some(paused.clone()),
+                )
+                .await
+                .expect("pause one primary");
+            release_client_async(pool_arc.clone(), client_id).await;
+            {
+                let mut pool = pool_arc.lock();
+                assert!(pool.drain_discarded_ids().is_empty(), "nothing to reset");
+                // Re-borrow it so later sections start from the same pool state.
+                assert_eq!(
+                    pool.try_acquire(),
+                    client_id as i64,
+                    "the clean client must be re-idled"
+                );
+            }
+            // Let the pause lapse before later sections use that primary.
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+
+            // ── 2e. a WATCH borrow must be reused while a primary it never used is
+            // paused, and its WATCH must still be cleared. A-B: discarded when the
+            // release UNWATCH went to every primary ──
+            // Cross-slot: two slots on one healthy primary and one on another, so
+            // the release UNWATCH must reach both primaries, once each.
+            let tag_in = |lo: u16, hi: u16, skip: Option<u16>| {
+                (0..)
+                    .map(|i| format!("{{w{i}}}"))
+                    .find(|tag| {
+                        let slot = get_slot(tag.as_bytes());
+                        (lo..=hi).contains(&slot) && Some(slot) != skip
+                    })
+                    .expect("a hash tag in the slot range")
+            };
+            let shard3_a = tag_in(10_923, 16_383, None);
+            let shard3_b = tag_in(10_923, 16_383, Some(get_slot(shard3_a.as_bytes())));
+            let shard2 = tag_in(5_461, 10_922, None);
+            let watched: Vec<String> = [&shard3_a, &shard3_b, &shard2]
+                .iter()
+                .map(|tag| format!("{tag}:watched"))
+                .collect();
+            let mut watch = redis::cmd("WATCH");
+            for key in &watched {
+                watch.arg(key);
+            }
+            borrowed(&pool_arc, client_id)
+                .send_command(&mut watch, None)
+                .await
+                .expect("WATCH keys on two healthy primaries");
+            admin
+                .send_command(
+                    redis::cmd("CLIENT").arg("PAUSE").arg(2000),
+                    Some(paused.clone()),
+                )
+                .await
+                .expect("pause another primary");
+            release_client_async(pool_arc.clone(), client_id).await;
+            {
+                let mut pool = pool_arc.lock();
+                assert!(
+                    pool.drain_discarded_ids().is_empty(),
+                    "a WATCH borrow is resettable"
+                );
+                assert_eq!(
+                    pool.try_acquire(),
+                    client_id as i64,
+                    "the client must be re-idled"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            let mut client = borrowed(&pool_arc, client_id);
+            for tag in [&shard3_a, &shard2] {
+                admin
+                    .send_command(
+                        redis::cmd("SET").arg(format!("{tag}:watched")).arg("x"),
+                        None,
+                    )
+                    .await
+                    .expect("touch a watched key from another connection");
+                let primary = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                    Route::new(get_slot(tag.as_bytes()), SlotAddr::Master),
+                ));
+                client
+                    .send_command(&mut redis::cmd("MULTI"), Some(primary.clone()))
+                    .await
+                    .expect("MULTI");
+                client
+                    .send_command(redis::cmd("SET").arg(format!("{tag}:other")).arg("v"), None)
+                    .await
+                    .expect("queue SET");
+                let exec = client
+                    .send_command(&mut redis::cmd("EXEC"), Some(primary))
+                    .await
+                    .expect("EXEC");
+                assert_ne!(
+                    exec,
+                    Value::Nil,
+                    "{tag}: the WATCH must be cleared on release"
+                );
+            }
+
+            // ── 2f. a WATCH borrow released with its circuit breaker open must be
+            // reused with the breaker still open: the targeted UNWATCH skips the
+            // breaker. A-B: discarded when it went through the breaker ──
+            let mut breaker_request = create_connection_request(
+                &addresses,
+                &TestConfiguration {
+                    cluster_mode: ClusterMode::Enabled,
+                    request_timeout: Some(500),
+                    ..Default::default()
+                },
+            );
+            breaker_request.client_circuit_breaker = protobuf::MessageField::some(
+                glide_core::connection_request::ClientCircuitBreakerConfig {
+                    window_size_ms: 60_000,
+                    failure_rate_threshold: 0.5,
+                    min_errors: 1,
+                    open_timeout_ms: 60_000,
+                    count_timeouts: true,
+                    consecutive_successes: 1,
+                    ..Default::default()
+                },
+            );
+            let client = Client::new(breaker_request.into(), None)
+                .await
+                .expect("cluster client with a breaker");
+            let breaker_id = add_and_acquire(&pool_arc, client);
+            let mut client = borrowed(&pool_arc, breaker_id);
+            client
+                .send_command(redis::cmd("WATCH").arg(format!("{shard3_a}:watched")), None)
+                .await
+                .expect("WATCH on a healthy shard");
+            // Trip the breaker with a timeout on another primary.
+            admin
+                .send_command(
+                    redis::cmd("CLIENT").arg("PAUSE").arg(1000),
+                    Some(paused.clone()),
+                )
+                .await
+                .expect("pause another primary");
+            let on_paused = format!("{}:k", tag_in(0, 5_460, None));
+            let _ = client
+                .send_command(redis::cmd("GET").arg(on_paused), None)
+                .await;
+            assert!(
+                !client.is_circuit_breaker_healthy(),
+                "the timeout trips the breaker"
+            );
+            release_client_async(pool_arc.clone(), breaker_id).await;
+            {
+                let mut pool = pool_arc.lock();
+                assert!(
+                    pool.drain_discarded_ids().is_empty(),
+                    "the WATCH borrow is resettable"
+                );
+                assert_eq!(
+                    pool.try_acquire(),
+                    breaker_id as i64,
+                    "the client must be re-idled"
+                );
+            }
+            assert!(
+                !client.is_circuit_breaker_healthy(),
+                "its open breaker is kept"
+            );
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+
+            // ── 2g. a WATCH routed by address may be on a replica, which the release
+            // UNWATCH can't reliably reach, so the client must be discarded. A-B:
+            // re-idled when the replica-routed WATCH wasn't flagged ──
+            let (host, port) = match &addresses[0] {
+                redis::ConnectionAddr::Tcp(host, port) => (host.clone(), *port),
+                other => panic!("tcp address expected: {other:?}"),
+            };
+            let by_address = || {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                    host: host.clone(),
+                    port,
+                }))
+            };
+            let client = Client::new(connection_request.clone().into(), None)
+                .await
+                .expect("cluster client creation");
+            let client_id = add_and_acquire(&pool_arc, client);
+            let _ = borrowed(&pool_arc, client_id)
+                .send_command(redis::cmd("WATCH").arg("by-address"), by_address())
+                .await;
+            release_client_async(pool_arc.clone(), client_id).await;
+            assert_eq!(
+                pool_arc.lock().drain_discarded_ids(),
+                vec![client_id],
+                "a WATCH that may be on a replica must be discarded"
+            );
+
+            // Same for a batch's WATCH. A-B: re-idled when a batch WATCH was always
+            // treated as any primary.
+            let client = Client::new(connection_request.clone().into(), None)
+                .await
+                .expect("cluster client creation");
+            let client_id = add_and_acquire(&pool_arc, client);
+            let mut watch_batch = redis::pipe();
+            watch_batch.cmd("WATCH").arg("by-address");
+            let _ = borrowed(&pool_arc, client_id)
+                .send_pipeline(
+                    &watch_batch,
+                    by_address(),
+                    false,
+                    None,
+                    redis::PipelineRetryStrategy::default(),
+                )
+                .await;
+            release_client_async(pool_arc.clone(), client_id).await;
+            assert_eq!(
+                pool_arc.lock().drain_discarded_ids(),
+                vec![client_id],
+                "a batch WATCH that may be on a replica must be discarded"
+            );
+
+            // Same for a WATCH with its own route in a batch without a batch-level route.
+            // A-B: re-idled when `send_pipeline` didn't pass the command's route to the
+            // WATCH tracking, which then classified the WATCH from its key as a primary.
+            let client = Client::new(connection_request.clone().into(), None)
+                .await
+                .expect("cluster client creation");
+            let client_id = add_and_acquire(&pool_arc, client);
+            let mut routed_watch_batch = redis::pipe();
+            routed_watch_batch.add_command_with_route(
+                redis::cmd("WATCH").arg("by-address").to_owned(),
+                SingleNodeRoutingInfo::ByAddress {
+                    host: host.clone(),
+                    port,
+                },
+            );
+            let _ = borrowed(&pool_arc, client_id)
+                .send_pipeline(
+                    &routed_watch_batch,
+                    None,
+                    false,
+                    None,
+                    redis::PipelineRetryStrategy::default(),
+                )
+                .await;
+            release_client_async(pool_arc.clone(), client_id).await;
+            assert_eq!(
+                pool_arc.lock().drain_discarded_ids(),
+                vec![client_id],
+                "a batch WATCH routed by its own route that may be on a replica must be discarded"
+            );
+
+            // A `Random`-routed batch goes to any node, replicas included (only a
+            // single command is narrowed to a random primary). A-B: re-idled when
+            // `Random` was classified as any primary for a batch too.
+            let client = Client::new(connection_request.clone().into(), None)
+                .await
+                .expect("cluster client creation");
+            let client_id = add_and_acquire(&pool_arc, client);
+            let _ = borrowed(&pool_arc, client_id)
+                .send_pipeline(
+                    &watch_batch,
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
+                    false,
+                    None,
+                    redis::PipelineRetryStrategy::default(),
+                )
+                .await;
+            release_client_async(pool_arc.clone(), client_id).await;
+            assert_eq!(
+                pool_arc.lock().drain_discarded_ids(),
+                vec![client_id],
+                "a Random-routed batch WATCH must be discarded"
+            );
+
             // ── 3. db drift must be restored (Valkey 9.0+ multi-db cluster) ──
             let mut version_probe = Client::new(connection_request.clone().into(), None)
                 .await
@@ -6522,7 +8071,7 @@ pub(crate) mod shared_client_tests {
                 let client = Client::new(connection_request.into(), None)
                     .await
                     .expect("cluster client creation");
-                let client_id = add_and_acquire(pool_arc.clone(), client).await;
+                let client_id = add_and_acquire(&pool_arc, client);
                 // Drift to db 7 on a single primary (reachable in production via
                 // customCommand), using a hash-tagged key's slot.
                 let key = format!("{{{}}}:pool7301", generate_random_string(8));
@@ -6530,19 +8079,17 @@ pub(crate) mod shared_client_tests {
                     Route::new(get_slot(key.as_bytes()), SlotAddr::Master),
                 ));
                 {
-                    let pool = pool_arc.lock().await;
-                    let mut entry = pool.in_use.get_mut(&client_id).expect("borrowed entry");
+                    let mut client = borrowed(&pool_arc, client_id);
                     let mut select7 = redis::cmd("SELECT");
                     select7.arg("7");
-                    entry
-                        .client
+                    client
                         .send_command(&mut select7, Some(route.clone()))
                         .await
                         .expect("SELECT 7 on a 9.0+ cluster");
                 }
                 release_client_async(pool_arc.clone(), client_id).await;
                 {
-                    let mut pool = pool_arc.lock().await;
+                    let mut pool = pool_arc.lock();
                     assert_eq!(
                         pool.idle_count(),
                         1,
@@ -6555,12 +8102,10 @@ pub(crate) mod shared_client_tests {
                     );
                 }
                 {
-                    let pool = pool_arc.lock().await;
-                    let mut entry = pool.in_use.get_mut(&client_id).expect("reused entry");
+                    let mut client = borrowed(&pool_arc, client_id);
                     let mut info = redis::cmd("CLIENT");
                     info.arg("INFO");
-                    let reply = entry
-                        .client
+                    let reply = client
                         .send_command(&mut info, Some(route))
                         .await
                         .expect("CLIENT INFO on the reused connection");

@@ -70,7 +70,7 @@ impl ToValkeyArgs for SetExpiry {
     }
 }
 
-/// Existence check for `SET` and `GEOADD`.
+/// Existence check for `SET`, `GEOADD` and `HSETEX`.
 ///
 /// Mirrors redis-rs's `ExistenceCheck` type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,14 +116,25 @@ impl ToSingleValkeyArg for FieldExistenceCheck {}
 
 /// Options for the `HSETEX` command.
 ///
-/// Mirrors redis-rs's `HashFieldExpirationOptions` type.
+/// Mirrors redis-rs's `HashFieldExpirationOptions` type, plus a key existence
+/// check (`NX`/`XX`), which redis-rs does not support.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HashFieldExpirationOptions {
+    key_existence_check: Option<ExistenceCheck>,
     existence_check: Option<FieldExistenceCheck>,
     expiration: Option<SetExpiry>,
 }
 
 impl HashFieldExpirationOptions {
+    /// Set the key existence check: only set the fields if the hash key does
+    /// not exist (`NX`), or only if it already exists (`XX`).
+    ///
+    /// Since Valkey 9.1.0.
+    pub fn set_key_existence_check(mut self, key_existence_check: ExistenceCheck) -> Self {
+        self.key_existence_check = Some(key_existence_check);
+        self
+    }
+
     /// Set the field existence check (`FNX`/`FXX`).
     pub fn set_existence_check(mut self, field_existence_check: FieldExistenceCheck) -> Self {
         self.existence_check = Some(field_existence_check);
@@ -139,6 +150,9 @@ impl HashFieldExpirationOptions {
 
 impl ToValkeyArgs for HashFieldExpirationOptions {
     fn write_valkey_args<W: ?Sized + ValkeyWrite>(&self, out: &mut W) {
+        if let Some(ref key_existence_check) = self.key_existence_check {
+            key_existence_check.write_valkey_args(out);
+        }
         if let Some(ref existence_check) = self.existence_check {
             existence_check.write_valkey_args(out);
         }
@@ -227,8 +241,8 @@ pub type FlushDbOptions = FlushAllOptions;
 /// Options for the `FUNCTION FLUSH` command.
 pub type FunctionFlushOptions = FlushAllOptions;
 
-/// Value comparison for `SET` — whether the key's current value must equal,
-/// or must not equal, the given one.
+/// Value comparison for `SET` and `DELEX` — whether the key's
+/// current value must equal, or must not equal, the given one.
 ///
 /// Mirrors redis-rs's `ValueComparison` type, without its digest
 /// comparisons (`IFDEQ`/`IFDNE`), which Valkey does not support.
@@ -237,18 +251,16 @@ pub type FunctionFlushOptions = FlushAllOptions;
 // instead of a `String`: redis-rs builds that `String` lossily, silently
 // breaking comparisons of binary (non-UTF-8) values. See #7447 for a related
 // binary option-value issue in the Java client.
-//
-// TODO #7238: Use for `del_ex` (`DELEX`, Valkey 9.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValueComparison {
-    /// Only set if the key exists and its value equals the given value (`IFEQ`).
+    /// Compare for equality with the given value (`IFEQ`).
     ///
-    /// Since Valkey 8.1.0.
+    /// Since Valkey 8.1.0 for `SET`.
+    /// Since Valkey 9.2.0 for `DELEX`.
     IFEQ(Vec<u8>),
 
-    /// Only set if the key does not exist or its value does not equal the given
-    /// value (`IFNE`).
+    /// Compare for inequality with the given value (`IFNE`).
     ///
     /// Since Valkey 9.2.0.
     IFNE(Vec<u8>),
@@ -466,6 +478,79 @@ impl ToValkeyArgs for FunctionRestorePolicy {
 }
 
 impl ToSingleValkeyArg for FunctionRestorePolicy {}
+
+/// Section of information for the `INFO` command.
+///
+/// Mirrors Python `InfoSection`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InfoSection {
+    /// Return all sections, excluding module generated ones (`all`).
+    All,
+    /// Client connections section (`clients`).
+    Clients,
+    /// Valkey Cluster section (`cluster`).
+    Cluster,
+    /// Valkey Cluster information (`cluster_info`).
+    ///
+    /// Since Valkey 9.1.0.
+    ClusterInfo,
+    /// Valkey command statistics (`commandstats`).
+    CommandStats,
+    /// CPU consumption statistics (`cpu`).
+    Cpu,
+    /// Return only the default set of sections (`default`).
+    Default,
+    /// Valkey error statistics (`errorstats`).
+    ErrorStats,
+    /// Includes all and modules (`everything`).
+    Everything,
+    /// Database related statistics (`keyspace`).
+    Keyspace,
+    /// Valkey command latency percentile distribution statistics (`latencystats`).
+    LatencyStats,
+    /// Memory consumption related information (`memory`).
+    Memory,
+    /// Modules section (`modules`).
+    Modules,
+    /// RDB and AOF related information (`persistence`).
+    Persistence,
+    /// Primary/replica replication information (`replication`).
+    Replication,
+    /// Valkey Sentinel section, only applicable to Sentinel instances (`sentinel`).
+    Sentinel,
+    /// General information about the server (`server`).
+    Server,
+    /// General statistics (`stats`).
+    Stats,
+}
+
+impl ToValkeyArgs for InfoSection {
+    fn write_valkey_args<W: ?Sized + ValkeyWrite>(&self, out: &mut W) {
+        out.write_arg(match self {
+            InfoSection::All => b"all".as_slice(),
+            InfoSection::Clients => b"clients".as_slice(),
+            InfoSection::Cluster => b"cluster".as_slice(),
+            InfoSection::ClusterInfo => b"cluster_info".as_slice(),
+            InfoSection::CommandStats => b"commandstats".as_slice(),
+            InfoSection::Cpu => b"cpu".as_slice(),
+            InfoSection::Default => b"default".as_slice(),
+            InfoSection::ErrorStats => b"errorstats".as_slice(),
+            InfoSection::Everything => b"everything".as_slice(),
+            InfoSection::Keyspace => b"keyspace".as_slice(),
+            InfoSection::LatencyStats => b"latencystats".as_slice(),
+            InfoSection::Memory => b"memory".as_slice(),
+            InfoSection::Modules => b"modules".as_slice(),
+            InfoSection::Persistence => b"persistence".as_slice(),
+            InfoSection::Replication => b"replication".as_slice(),
+            InfoSection::Sentinel => b"sentinel".as_slice(),
+            InfoSection::Server => b"server".as_slice(),
+            InfoSection::Stats => b"stats".as_slice(),
+        });
+    }
+}
+
+impl ToSingleValkeyArg for InfoSection {}
 
 /// Mode for the `CLIENT PAUSE` command.
 ///
@@ -780,6 +865,19 @@ mod tests {
             HashFieldExpirationOptions::default().set_existence_check(FieldExistenceCheck::FXX),
             &["FXX"],
         );
+        assert_args(
+            HashFieldExpirationOptions::default().set_key_existence_check(ExistenceCheck::NX),
+            &["NX"],
+        );
+        // Builder call order does not affect the argument order (NX/XX before
+        // FNX/FXX before the expiry).
+        assert_args(
+            HashFieldExpirationOptions::default()
+                .set_expiration(SetExpiry::KEEPTTL)
+                .set_existence_check(FieldExistenceCheck::FNX)
+                .set_key_existence_check(ExistenceCheck::XX),
+            &["XX", "FNX", "KEEPTTL"],
+        );
     }
 
     #[test]
@@ -893,5 +991,27 @@ mod tests {
         assert_args(FunctionRestorePolicy::Append, &["APPEND"]);
         assert_args(FunctionRestorePolicy::Flush, &["FLUSH"]);
         assert_args(FunctionRestorePolicy::Replace, &["REPLACE"]);
+    }
+
+    #[test]
+    fn info_section_args() {
+        assert_args(InfoSection::All, &["all"]);
+        assert_args(InfoSection::Clients, &["clients"]);
+        assert_args(InfoSection::Cluster, &["cluster"]);
+        assert_args(InfoSection::ClusterInfo, &["cluster_info"]);
+        assert_args(InfoSection::CommandStats, &["commandstats"]);
+        assert_args(InfoSection::Cpu, &["cpu"]);
+        assert_args(InfoSection::Default, &["default"]);
+        assert_args(InfoSection::ErrorStats, &["errorstats"]);
+        assert_args(InfoSection::Everything, &["everything"]);
+        assert_args(InfoSection::Keyspace, &["keyspace"]);
+        assert_args(InfoSection::LatencyStats, &["latencystats"]);
+        assert_args(InfoSection::Memory, &["memory"]);
+        assert_args(InfoSection::Modules, &["modules"]);
+        assert_args(InfoSection::Persistence, &["persistence"]);
+        assert_args(InfoSection::Replication, &["replication"]);
+        assert_args(InfoSection::Sentinel, &["sentinel"]);
+        assert_args(InfoSection::Server, &["server"]);
+        assert_args(InfoSection::Stats, &["stats"]);
     }
 }

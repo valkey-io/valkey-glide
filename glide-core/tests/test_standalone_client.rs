@@ -125,6 +125,455 @@ mod standalone_client_tests {
         });
     }
 
+    /// A killed node doesn't reconnect, and its connection leaves the telemetry
+    /// count once across the kill, the failed send's reconnect and the client's drop.
+    /// A-B: drops by 2 without `reconnect`'s early return for a dropped node.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_does_not_reconnect() {
+        block_on_all(async move {
+            let mut test_basics = setup_test_basics_internal(&TestConfiguration {
+                cluster_mode: ClusterMode::Disabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            // Headroom: other tests leave the global count low, and a decrement
+            // past zero saturates, which would hide a double count-out.
+            glide_core::Telemetry::incr_total_connections(10);
+            let before = glide_core::Telemetry::total_connections();
+
+            test_basics.client.kill();
+            let mut ping = redis::Cmd::new();
+            ping.arg("PING");
+            test_basics
+                .client
+                .send_command(&ping)
+                .await
+                .expect_err("a send on a killed node fails");
+            drop(test_basics.client);
+
+            let counted_out = before - glide_core::Telemetry::total_connections();
+            glide_core::Telemetry::decr_total_connections(10);
+            assert_eq!(
+                counted_out, 1,
+                "a killed connection is counted out exactly once"
+            );
+        });
+    }
+
+    /// A send waiting for a reconnect fails once the client is killed. A-B: hangs
+    /// without the kill's signal, spins without `get_connection`'s dropped check.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_wakes_waiting_sends() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+            let configuration = TestConfiguration {
+                // A reconnect backoff longer than the wait below, so only the kill
+                // can wake the waiting send.
+                connection_retry_strategy: Some(
+                    glide_core::connection_request::ConnectionRetryStrategy {
+                        number_of_retries: 1,
+                        factor: 5_000,
+                        exponent_base: 2,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            };
+            let connection_request =
+                create_connection_request(&[server.get_client_addr()], &configuration);
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            drop(server);
+
+            // A send on the dead socket starts the reconnect.
+            let mut ping = redis::Cmd::new();
+            ping.arg("PING");
+            while let Ok(Ok(_)) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                client.send_command(&ping),
+            )
+            .await
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+
+            let mut waiting_client = client.clone();
+            let waiter = tokio::spawn(async move {
+                let mut ping = redis::Cmd::new();
+                ping.arg("PING");
+                waiting_client.send_command(&ping).await
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(!waiter.is_finished(), "the send waits for the reconnect");
+
+            client.kill();
+
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .expect("the waiting send fails promptly after kill()")
+                .expect("waiter task panicked");
+            assert_eq!(
+                result.map_err(|err| err.kind()),
+                Err(redis::ErrorKind::ClientClosed)
+            );
+        });
+    }
+
+    /// A cached read fails after the kill. A-B: the cache hit succeeds while `kill`
+    /// leaves the lock-free connection handle set.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_rejects_cache_hits() {
+        block_on_all(async move {
+            let mut test_basics = setup_test_basics_internal(&TestConfiguration {
+                cluster_mode: ClusterMode::Disabled,
+                shared_server: true,
+                client_side_cache: Some(glide_core::connection_request::ClientSideCache {
+                    cache_id: "test_killed_standalone_cache".into(),
+                    max_cache_kb: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
+            let mut set = redis::Cmd::new();
+            set.arg("SET").arg("killed_cache_key").arg("value");
+            test_basics.client.send_command(&set).await.unwrap();
+            let mut get = redis::Cmd::new();
+            get.arg("GET").arg("killed_cache_key");
+            for _ in 0..2 {
+                assert_eq!(
+                    test_basics.client.send_command(&get).await.unwrap(),
+                    Value::BulkString(b"value".to_vec().into())
+                );
+            }
+
+            test_basics.client.kill();
+
+            assert_eq!(
+                test_basics
+                    .client
+                    .send_command(&get)
+                    .await
+                    .map_err(|err| err.kind()),
+                Err(redis::ErrorKind::ClientClosed)
+            );
+        });
+    }
+
+    /// A reconnect whose dial completes after the kill installs nothing and sends no
+    /// probe, so nothing reaches the new socket. A-B: without the dropped check before
+    /// the install, the send after the kill succeeds on the new connection; without the
+    /// one before the probe, the server sees its PING.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_killed_standalone_node_mid_reconnect_installs_nothing() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let server_addr = match server.get_client_addr() {
+                redis::ConnectionAddr::Tcp(host, port) => format!("{host}:{port}"),
+                other => panic!("unexpected server address {other:?}"),
+            };
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+
+            // A proxy that holds the second connection (the reconnect's dial) until
+            // `release` is notified.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = listener.local_addr().unwrap().port();
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+            let proxy = tokio::spawn({
+                let release = release.clone();
+                async move {
+                    for n in 0..u32::MAX {
+                        let (mut inbound, _) = listener.accept().await.unwrap();
+                        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                        let release = release.clone();
+                        let server_addr = server_addr.clone();
+                        let task = tokio::spawn(async move {
+                            if n == 1 {
+                                release.notified().await;
+                            }
+                            let mut outbound =
+                                tokio::net::TcpStream::connect(server_addr).await.unwrap();
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            let _ = done_tx.send(());
+                        });
+                        accepted_tx.send((task, done_rx)).unwrap();
+                    }
+                }
+            });
+
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(
+                    "127.0.0.1".to_string(),
+                    proxy_port,
+                )],
+                &Default::default(),
+            );
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            let (first, _) = accepted_rx.recv().await.expect("the initial connection");
+
+            // Cut the initial connection; the client's next send reconnects.
+            first.abort();
+            let mut ping = redis::Cmd::new();
+            ping.arg("PING");
+            let _ = client.send_command(&ping).await;
+            let (_second, second_done) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), accepted_rx.recv())
+                    .await
+                    .expect("the client reconnects")
+                    .expect("the reconnect's dial");
+
+            client.kill();
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: server.get_client_addr(),
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            let _: () = redis::cmd("CONFIG")
+                .arg("RESETSTAT")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(2), second_done)
+                .await
+                .expect("the candidate connection closes")
+                .expect("the proxy reports the close");
+            let stats: String = redis::cmd("INFO")
+                .arg("commandstats")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            assert!(
+                !stats.contains("cmdstat_ping"),
+                "the killed reconnect sent its probe: {stats}"
+            );
+
+            let result = client.send_command(&ping).await;
+            assert!(
+                result.is_err(),
+                "a send after the kill must not reach the new connection: {result:?}"
+            );
+            proxy.abort();
+        });
+    }
+
+    /// A reconnect leaves the connection it replaces open, so requests in flight on
+    /// it finish, and `kill` still closes it. The proxy stops forwarding the first
+    /// connection's requests, which fills its send channel until a send fails and
+    /// reconnects with the socket still open. A-B: with a kill in `reconnect`, the
+    /// first `BLPOP` fails; without `kill` closing replaced connections, the second stays.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_reconnect_lets_outgoing_requests_finish() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let server_addr = match server.get_client_addr() {
+                redis::ConnectionAddr::Tcp(host, port) => format!("{host}:{port}"),
+                other => panic!("unexpected server address {other:?}"),
+            };
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+
+            // Forwards every connection; the first one's client-to-server direction
+            // pauses while `stalled` is true.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = listener.local_addr().unwrap().port();
+            let (stall_tx, stall_rx) = tokio::sync::watch::channel(false);
+            let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+            let forwarded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let proxy_forwarded = forwarded.clone();
+            let proxy = tokio::spawn(async move {
+                for n in 0..u32::MAX {
+                    let (mut inbound, _) = listener.accept().await.unwrap();
+                    let mut outbound = tokio::net::TcpStream::connect(server_addr.clone())
+                        .await
+                        .unwrap();
+                    let mut stall_rx = stall_rx.clone();
+                    let forwarded = proxy_forwarded.clone();
+                    accepted_tx.send(()).unwrap();
+                    tokio::spawn(async move {
+                        if n > 0 {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            return;
+                        }
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let (mut in_read, mut in_write) = inbound.into_split();
+                        let (mut out_read, mut out_write) = outbound.into_split();
+                        let replies = tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut out_read, &mut in_write).await;
+                        });
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            while *stall_rx.borrow_and_update() {
+                                if stall_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                            match in_read.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => {
+                                    if out_write.write_all(&buf[..read]).await.is_err() {
+                                        break;
+                                    }
+                                    forwarded.fetch_add(read, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        // Dropping the write half sends FIN, so the server closes its side.
+                        drop(out_write);
+                        replies.abort();
+                    });
+                }
+            });
+
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(
+                    "127.0.0.1".to_string(),
+                    proxy_port,
+                )],
+                &TestConfiguration {
+                    request_timeout: Some(10_000),
+                    ..Default::default()
+                },
+            );
+            let client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            accepted_rx.recv().await.expect("the initial connection");
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: server.get_client_addr(),
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            let blpop_count = |list: &str| list.lines().filter(|l| l.contains("cmd=blpop")).count();
+
+            let blpop = |key: &'static str| {
+                let mut client = client.clone();
+                tokio::spawn(async move {
+                    let mut blpop = redis::Cmd::new();
+                    blpop.arg("BLPOP").arg(key).arg(0);
+                    client.send_command(&blpop).await
+                })
+            };
+            let first = blpop("reconnect_outgoing_a");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let list: String = redis::cmd("CLIENT")
+                    .arg("LIST")
+                    .query_async(&mut admin)
+                    .await
+                    .unwrap();
+                if blpop_count(&list) == 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the BLPOP never blocked: {list}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // The server runs it once the first is served, so CLIENT LIST can't show it
+            // yet; wait for the proxy to forward it instead.
+            let before = forwarded.load(std::sync::atomic::Ordering::SeqCst);
+            let second = blpop("reconnect_outgoing_b");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while forwarded.load(std::sync::atomic::Ordering::SeqCst) == before {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the second BLPOP never reached the server"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            // Fill the socket and the send channel until a send fails and reconnects.
+            stall_tx.send(true).unwrap();
+            let value = vec![b'x'; 256 * 1024];
+            let senders: Vec<_> = (0..200)
+                .map(|_| {
+                    let mut client = client.clone();
+                    let mut set = redis::Cmd::new();
+                    set.arg("SET").arg("reconnect_outgoing_filler").arg(&value);
+                    tokio::spawn(async move { client.send_command(&set).await })
+                })
+                .collect();
+            tokio::time::timeout(std::time::Duration::from_secs(10), accepted_rx.recv())
+                .await
+                .expect("the client reconnects")
+                .expect("the reconnect's dial");
+            stall_tx.send(false).unwrap();
+
+            let _: i64 = redis::cmd("LPUSH")
+                .arg("reconnect_outgoing_a")
+                .arg("job")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+                .await
+                .expect("the first BLPOP returns")
+                .expect("the first BLPOP task does not panic");
+            assert_eq!(
+                reply,
+                Ok(Value::Array(vec![
+                    Value::BulkString(b"reconnect_outgoing_a".to_vec().into()),
+                    Value::BulkString(b"job".to_vec().into()),
+                ]))
+            );
+
+            client.kill();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let list: String = redis::cmd("CLIENT")
+                    .arg("LIST")
+                    .query_async(&mut admin)
+                    .await
+                    .unwrap();
+                if blpop_count(&list) == 0 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the killed client's replaced connection still blocks on BLPOP: {list}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+                .await
+                .expect("the second BLPOP returns")
+                .expect("the second BLPOP task does not panic");
+            assert!(reply.is_err(), "the killed BLPOP returned {reply:?}");
+            for sender in senders {
+                sender.abort();
+            }
+            proxy.abort();
+        });
+    }
+
     fn get_mock_addresses(mocks: &[ServerMock]) -> Vec<redis::ConnectionAddr> {
         mocks.iter().flat_map(|mock| mock.get_addresses()).collect()
     }
@@ -336,6 +785,666 @@ mod standalone_client_tests {
             config.expected_replica_reads,
             replica_reads
         );
+    }
+
+    fn assert_pipeline_routes_to_primary(pipeline: redis::Pipeline) {
+        let servers = create_primary_mock_with_replicas(1);
+        for server in &servers {
+            for command in pipeline.cmd_iter() {
+                server.add_response(command.as_ref(), "+OK\r\n".to_string());
+            }
+        }
+
+        let command_count = pipeline.len();
+        let addresses = get_mock_addresses(&servers);
+        let mut connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            let result = client
+                .send_pipeline(&pipeline, 0, command_count)
+                .await
+                .unwrap();
+            assert_eq!(result.len(), command_count);
+        });
+
+        assert_eq!(
+            servers[0].get_number_of_received_commands(),
+            command_count as u16
+        );
+        assert_eq!(servers[1].get_number_of_received_commands(), 0);
+    }
+
+    #[rstest]
+    #[case(ReadFrom::Primary, 4, 0)]
+    #[case(ReadFrom::PreferReplica, 0, 4)]
+    #[case(ReadFrom::AllNodes, 2, 2)]
+    #[case(ReadFrom::AZAffinity, 0, 4)]
+    #[case(ReadFrom::AZAffinityReplicasAndPrimary, 0, 4)]
+    #[case(ReadFrom::AZAffinityAllNodes, 2, 2)]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_readonly_pipeline_uses_read_from_strategy(
+        #[case] read_from: ReadFrom,
+        #[case] expected_primary_reads: u16,
+        #[case] expected_replica_reads: u16,
+    ) {
+        let servers = create_primary_mock_with_replicas_az(1, Some("test-az"), &["test-az"]);
+        let mut first_get = redis::cmd("GET");
+        first_get.arg("key-1");
+        let mut second_get = redis::cmd("GET");
+        second_get.arg("key-2");
+
+        for server in &servers {
+            for _ in 0..2 {
+                server.add_response(&first_get, "$-1\r\n".to_string());
+                server.add_response(&second_get, "$-1\r\n".to_string());
+            }
+        }
+
+        let addresses = get_mock_addresses(&servers);
+        let mut connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        connection_request.read_from = read_from.into();
+        connection_request.client_az = "test-az".to_string().into();
+
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            let mut pipeline = redis::Pipeline::new();
+            pipeline.add_command(first_get).add_command(second_get);
+
+            for _ in 0..2 {
+                let result = client.send_pipeline(&pipeline, 0, 2).await.unwrap();
+                assert_eq!(result, vec![Value::Nil, Value::Nil]);
+            }
+        });
+
+        assert_eq!(
+            servers[0].get_number_of_received_commands(),
+            expected_primary_reads
+        );
+        assert_eq!(
+            servers[1].get_number_of_received_commands(),
+            expected_replica_reads
+        );
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_pipeline_with_write_uses_primary() {
+        let mut pipeline = redis::Pipeline::new();
+        pipeline.get("key").set("key", "value");
+        assert_pipeline_routes_to_primary(pipeline);
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_pipeline_with_config_set_uses_primary() {
+        let mut pipeline = redis::Pipeline::new();
+        pipeline.cmd("CONFIG").arg("SET").arg("maxmemory").arg("0");
+        assert_pipeline_routes_to_primary(pipeline);
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_pipeline_with_cursor_aggregate_uses_primary() {
+        let mut pipeline = redis::Pipeline::new();
+        pipeline
+            .cmd("FT.AGGREGATE")
+            .arg("index")
+            .arg("*")
+            .arg("WITHCURSOR");
+        assert_pipeline_routes_to_primary(pipeline);
+    }
+
+    /// A mock that answers the named commands with the given RESP replies; the
+    /// last reply of each script repeats. Commands without a script must match a
+    /// response queued with `add_response`, or the request fails.
+    fn create_scripted_mock(
+        responses: HashMap<String, Value>,
+        scripts: &[(&str, &[&str])],
+    ) -> ServerMock {
+        ServerMock::new_with_command_scripts(
+            responses,
+            scripts
+                .iter()
+                .map(|(name, replies)| {
+                    let replies = replies.iter().map(|reply| reply.to_string()).collect();
+                    (name.to_string(), replies)
+                })
+                .collect(),
+        )
+    }
+
+    fn create_replica_read_client_request(
+        servers: &[ServerMock],
+        read_from: ReadFrom,
+        request_timeout: Option<u32>,
+    ) -> glide_core::connection_request::ConnectionRequest {
+        let addresses = get_mock_addresses(servers);
+        let mut connection_request = create_connection_request(
+            addresses.as_slice(),
+            &TestConfiguration {
+                request_timeout,
+                ..Default::default()
+            },
+        );
+        connection_request.read_from = read_from.into();
+        connection_request
+    }
+
+    async fn send_batch(client: &mut GlideClient, commands: &[redis::Cmd]) -> Value {
+        let mut pipeline = redis::Pipeline::new();
+        for command in commands {
+            pipeline.add_command(command.clone());
+        }
+        client
+            .send_pipeline(
+                &pipeline,
+                None,
+                false,
+                None,
+                redis::PipelineRetryStrategy::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn select_cmd(database_id: u32) -> redis::Cmd {
+        let mut select = redis::cmd("SELECT");
+        select.arg(database_id);
+        select
+    }
+
+    fn get_cmd() -> redis::Cmd {
+        let mut get = redis::cmd("GET");
+        get.arg("key");
+        get
+    }
+
+    const WAIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
+        let deadline = std::time::Instant::now() + WAIT_DEADLINE;
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Sends `GET`s until `server` has received `received` commands. Replica sync
+    /// runs in the background, so reads reach a replica only once it has selected
+    /// the database.
+    async fn get_until_received(client: &mut GlideClient, server: &ServerMock, received: u16) {
+        let deadline = std::time::Instant::now() + WAIT_DEADLINE;
+        while server.get_number_of_received_commands() < received {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "server never received {received} commands"
+            );
+            assert_eq!(
+                client.send_command(&mut get_cmd(), None).await.unwrap(),
+                Value::Nil
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_batch_select_selects_database_on_replicas() {
+        let servers = vec![
+            create_scripted_mock(create_primary_responses(), &[("GET", &["$-1\r\n"])]),
+            create_scripted_mock(create_replica_response(), &[("GET", &["$-1\r\n"])]),
+        ];
+        // Exact matches, so both nodes must receive `SELECT 1`.
+        for server in &servers {
+            server.add_response(&select_cmd(1), "+OK\r\n".to_string());
+        }
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                send_batch(&mut client, &[select_cmd(1)]).await,
+                Value::Array(vec![Value::Okay])
+            );
+            // SELECT 1, then a GET.
+            get_until_received(&mut client, &servers[1], 2).await;
+        });
+
+        assert_eq!(servers[1].get_number_of_received_commands(), 2);
+    }
+
+    /// A batch `RESET` returns the primary to db 0, so replicas must select db 0
+    /// again before they serve reads, also when the batch selected another db
+    /// before the `RESET`.
+    #[rstest]
+    #[case::reset_only(false)]
+    #[case::select_then_reset(true)]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_batch_reset_selects_database_zero_on_replicas(#[case] select_first: bool) {
+        let servers = vec![
+            create_scripted_mock(create_primary_responses(), &[("GET", &["$-1\r\n"])]),
+            create_scripted_mock(create_replica_response(), &[("GET", &["$-1\r\n"])]),
+        ];
+        servers[0].add_response(&select_cmd(1), "+OK\r\n".to_string());
+        let mut reset_batch = vec![redis::cmd("RESET")];
+        let mut reset_replies = vec![Value::SimpleString("RESET".to_string())];
+        if select_first {
+            servers[0].add_response(&select_cmd(2), "+OK\r\n".to_string());
+            reset_batch.insert(0, select_cmd(2));
+            reset_replies.insert(0, Value::Okay);
+        }
+        servers[0].add_response(&redis::cmd("RESET"), "+RESET\r\n".to_string());
+        // Exact matches, so the replica must receive `SELECT 1`, then `SELECT 0`.
+        servers[1].add_response(&select_cmd(1), "+OK\r\n".to_string());
+        servers[1].add_response(&select_cmd(0), "+OK\r\n".to_string());
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                send_batch(&mut client, &[select_cmd(1)]).await,
+                Value::Array(vec![Value::Okay])
+            );
+            // SELECT 1, then a GET.
+            get_until_received(&mut client, &servers[1], 2).await;
+
+            assert_eq!(
+                send_batch(&mut client, &reset_batch).await,
+                Value::Array(reset_replies)
+            );
+            // No reads until the replica has selected db 0: without the sync, the
+            // replica would stay on db 1 and receive nothing more.
+            wait_until(
+                || servers[1].get_number_of_received_commands() == 3,
+                "the replica SELECT 0",
+            )
+            .await;
+            get_until_received(&mut client, &servers[1], 4).await;
+        });
+
+        // SELECT 1, GET, SELECT 0, GET.
+        assert_eq!(servers[1].get_number_of_received_commands(), 4);
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_batch_select_with_primary_read_from_does_not_select_on_replicas() {
+        let servers = vec![
+            create_scripted_mock(create_primary_responses(), &[("SELECT", &["+OK\r\n"])]),
+            create_scripted_mock(create_replica_response(), &[("SELECT", &["+OK\r\n"])]),
+        ];
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::Primary, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                send_batch(&mut client, &[select_cmd(1)]).await,
+                Value::Array(vec![Value::Okay])
+            );
+            // Give a replica sync, if one were started, time to send its SELECT.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        assert_eq!(servers[0].get_number_of_received_commands(), 1);
+        assert_eq!(servers[1].get_number_of_received_commands(), 0);
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_batch_select_with_unresponsive_replica_does_not_delay_requests() {
+        let request_timeout = std::time::Duration::from_millis(1_000);
+        let servers = vec![
+            create_scripted_mock(
+                create_primary_responses(),
+                &[("SELECT", &["+OK\r\n"]), ("GET", &["$-1\r\n"])],
+            ),
+            // The replica never answers SELECT.
+            create_scripted_mock(create_replica_response(), &[("SELECT", &[""])]),
+        ];
+        let connection_request = create_replica_read_client_request(
+            &servers,
+            ReadFrom::PreferReplica,
+            Some(request_timeout.as_millis() as u32),
+        );
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            let started = std::time::Instant::now();
+            assert_eq!(
+                send_batch(&mut client, &[select_cmd(1)]).await,
+                Value::Array(vec![Value::Okay])
+            );
+            assert!(started.elapsed() < request_timeout / 2);
+
+            wait_until(
+                || servers[1].get_number_of_received_commands() == 1,
+                "the replica SELECT",
+            )
+            .await;
+            // The replica SELECT is pending: reads skip the replica, without waiting.
+            let started = std::time::Instant::now();
+            assert_eq!(
+                client.send_command(&mut get_cmd(), None).await.unwrap(),
+                Value::Nil
+            );
+            assert!(started.elapsed() < request_timeout / 2);
+        });
+
+        // SELECT, then the GET.
+        assert_eq!(servers[0].get_number_of_received_commands(), 2);
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_batch_select_retries_replica_until_it_selects() {
+        let servers = vec![
+            create_scripted_mock(
+                create_primary_responses(),
+                &[("SELECT", &["+OK\r\n"]), ("GET", &["$-1\r\n"])],
+            ),
+            create_scripted_mock(
+                create_replica_response(),
+                &[
+                    ("SELECT", &["-ERR busy\r\n", "+OK\r\n"]),
+                    ("GET", &["$-1\r\n"]),
+                ],
+            ),
+        ];
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            send_batch(&mut client, &[select_cmd(1)]).await;
+            // A failed SELECT, the retried SELECT, then a GET.
+            get_until_received(&mut client, &servers[1], 3).await;
+        });
+
+        assert_eq!(servers[1].get_number_of_received_commands(), 3);
+    }
+
+    #[rstest]
+    #[case(ReadFrom::PreferReplica, 0, 4)]
+    #[case(ReadFrom::AllNodes, 2, 2)]
+    #[case(ReadFrom::AZAffinity, 0, 4)]
+    #[case(ReadFrom::AZAffinityReplicasAndPrimary, 0, 4)]
+    #[case(ReadFrom::AZAffinityAllNodes, 0, 4)]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_batch_select_skips_only_replicas_that_failed_to_select(
+        #[case] read_from: ReadFrom,
+        #[case] expected_primary_reads: u16,
+        #[case] expected_replica_reads: u16,
+    ) {
+        // Both replicas are in the client's AZ. The failing replica has no GET
+        // reply, so a read sent to it fails the request.
+        let servers = vec![
+            create_scripted_mock(
+                create_response_with_az(create_primary_responses(), "az-2"),
+                &[("SELECT", &["+OK\r\n"]), ("GET", &["$-1\r\n"])],
+            ),
+            create_scripted_mock(
+                create_response_with_az(create_replica_response(), "az-1"),
+                &[("SELECT", &["-ERR busy\r\n"])],
+            ),
+            create_scripted_mock(
+                create_response_with_az(create_replica_response(), "az-1"),
+                &[("SELECT", &["+OK\r\n"]), ("GET", &["$-1\r\n"])],
+            ),
+        ];
+        let mut connection_request = create_replica_read_client_request(&servers, read_from, None);
+        connection_request.client_az = "az-1".to_string().into();
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            send_batch(&mut client, &[select_cmd(1)]).await;
+            // SELECT, then a GET.
+            get_until_received(&mut client, &servers[2], 2).await;
+
+            let primary_before = servers[0].get_number_of_received_commands();
+            let replica_before = servers[2].get_number_of_received_commands();
+            for _ in 0..4 {
+                assert_eq!(
+                    send_batch(&mut client, &[get_cmd()]).await,
+                    Value::Array(vec![Value::Nil])
+                );
+            }
+            assert_eq!(
+                servers[0].get_number_of_received_commands() - primary_before,
+                expected_primary_reads
+            );
+            assert_eq!(
+                servers[2].get_number_of_received_commands() - replica_before,
+                expected_replica_reads
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_single_select_supersedes_replica_sync_of_earlier_batch_select() {
+        let servers = vec![
+            create_primary_mock_with_replicas(0).pop().unwrap(),
+            create_scripted_mock(create_replica_response(), &[("GET", &["$-1\r\n"])]),
+        ];
+        servers[0].add_response(&select_cmd(1), "+OK\r\n".to_string());
+        servers[0].add_response(&select_cmd(2), "+OK\r\n".to_string());
+        // Exact matches: a second `SELECT 1` from a stale retry would fail the
+        // replica connection.
+        servers[1].add_response(&select_cmd(1), "-ERR busy\r\n".to_string());
+        servers[1].add_response(&select_cmd(2), "+OK\r\n".to_string());
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            send_batch(&mut client, &[select_cmd(1)]).await;
+            wait_until(
+                || servers[1].get_number_of_received_commands() == 1,
+                "the failed replica SELECT",
+            )
+            .await;
+
+            // A single SELECT reaches every node, so the replica is current again.
+            assert_eq!(
+                client.send_command(&mut select_cmd(2), None).await.unwrap(),
+                Value::Okay
+            );
+            assert_eq!(
+                client.send_command(&mut get_cmd(), None).await.unwrap(),
+                Value::Nil
+            );
+            // Past the first retry delay: the retry must not send SELECT 1 again.
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            assert_eq!(
+                client.send_command(&mut get_cmd(), None).await.unwrap(),
+                Value::Nil
+            );
+        });
+
+        assert_eq!(servers[0].get_number_of_received_commands(), 2);
+        // SELECT 1, SELECT 2, then two GETs.
+        assert_eq!(servers[1].get_number_of_received_commands(), 4);
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_replica_sync_stops_after_client_is_dropped() {
+        let servers = vec![
+            create_scripted_mock(create_primary_responses(), &[("SELECT", &["+OK\r\n"])]),
+            create_scripted_mock(create_replica_response(), &[("SELECT", &["-ERR busy\r\n"])]),
+        ];
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            send_batch(&mut client, &[select_cmd(1)]).await;
+            wait_until(
+                || servers[1].get_number_of_received_commands() == 1,
+                "the failed replica SELECT",
+            )
+            .await;
+            drop(client);
+            // Past the first two retry delays (1s, then 2s).
+            tokio::time::sleep(std::time::Duration::from_millis(3_500)).await;
+        });
+
+        assert_eq!(servers[1].get_number_of_received_commands(), 1);
+    }
+
+    #[rstest]
+    #[case::applied("*1\r\n+OK\r\n", 2)]
+    #[case::aborted("*-1\r\n", 0)]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_transaction_select_selects_database_on_replicas(
+        #[case] exec_reply: &str,
+        #[case] expected_replica_commands: u16,
+    ) {
+        let servers = vec![
+            create_scripted_mock(
+                create_primary_responses(),
+                &[
+                    ("MULTI", &["+OK\r\n"]),
+                    ("SELECT", &["+QUEUED\r\n"]),
+                    ("EXEC", &[exec_reply]),
+                    ("GET", &["$-1\r\n"]),
+                ],
+            ),
+            create_scripted_mock(create_replica_response(), &[("GET", &["$-1\r\n"])]),
+        ];
+        servers[1].add_response(&select_cmd(1), "+OK\r\n".to_string());
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            let mut transaction = redis::Pipeline::new();
+            transaction.atomic().add_command(select_cmd(1));
+            client
+                .send_transaction(&transaction, None, None, false)
+                .await
+                .unwrap();
+            if expected_replica_commands > 0 {
+                // SELECT 1, then a GET.
+                get_until_received(&mut client, &servers[1], expected_replica_commands).await;
+            } else {
+                // Give a replica sync, if one were started, time to send its SELECT.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        });
+
+        assert_eq!(
+            servers[1].get_number_of_received_commands(),
+            expected_replica_commands
+        );
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_readonly_pipeline_while_multi_open_uses_primary(
+        #[values(false, true)] multi_in_batch: bool,
+    ) {
+        let servers = vec![
+            create_scripted_mock(
+                create_primary_responses(),
+                &[
+                    ("MULTI", &["+OK\r\n"]),
+                    ("GET", &["+QUEUED\r\n"]),
+                    ("EXEC", &["*1\r\n$-1\r\n"]),
+                ],
+            ),
+            create_scripted_mock(create_replica_response(), &[("GET", &["$-1\r\n"])]),
+        ];
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            if multi_in_batch {
+                send_batch(&mut client, &[redis::cmd("MULTI")]).await;
+            } else {
+                client
+                    .send_command(&mut redis::cmd("MULTI"), None)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                send_batch(&mut client, &[get_cmd()]).await,
+                Value::Array(vec![Value::SimpleString("QUEUED".to_string())])
+            );
+            assert_eq!(
+                send_batch(&mut client, &[redis::cmd("EXEC")]).await,
+                Value::Array(vec![Value::Array(vec![Value::Nil])])
+            );
+        });
+
+        // MULTI, GET, EXEC.
+        assert_eq!(servers[0].get_number_of_received_commands(), 3);
+        assert_eq!(servers[1].get_number_of_received_commands(), 0);
+    }
+
+    #[rstest]
+    #[case("SCAN")]
+    #[case("HSCAN")]
+    #[case("SSCAN")]
+    #[case("ZSCAN")]
+    #[case("SELECT")]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_pipeline_with_node_local_state_uses_primary(#[case] command_name: &str) {
+        let mut pipeline = redis::Pipeline::new();
+        pipeline.cmd(command_name);
+        assert_pipeline_routes_to_primary(pipeline);
     }
 
     #[rstest]
@@ -624,6 +1733,58 @@ mod standalone_client_tests {
         });
     }
 
+    // Both entry points trim the client AZ: `Client::new` for bindings and the Rust client,
+    // `StandaloneClient::create_client` for direct callers. Only the 1a replica is in the
+    // client's zone, so every strategy sends it all reads.
+    #[rstest]
+    #[case(glide_core::client::ReadFrom::AZAffinity as fn(String) -> glide_core::client::ReadFrom)]
+    #[case(glide_core::client::ReadFrom::AZAffinityReplicasAndPrimary)]
+    #[case(glide_core::client::ReadFrom::AZAffinityAllNodes)]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_padded_client_az_routes_to_matching_replica(
+        #[case] read_from: fn(String) -> glide_core::client::ReadFrom,
+        #[values(true, false)] via_client_new: bool,
+    ) {
+        let servers = create_primary_mock_with_replicas_az(
+            3,
+            Some("us-east-1b"),
+            &["us-east-1a", "us-east-1b", "us-east-1b"],
+        );
+        let mut cmd = redis::cmd("GET");
+        cmd.arg("foo");
+        for server in servers.iter() {
+            for _ in 0..3 {
+                server.add_response(&cmd, "$-1\r\n".to_string());
+            }
+        }
+        let mut request: glide_core::client::ConnectionRequest =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default()).into();
+        request.read_from = Some(read_from(" us-east-1a ".to_string()));
+
+        block_on_all(async {
+            if via_client_new {
+                let mut client = GlideClient::new(request, None).await.unwrap();
+                for _ in 0..3 {
+                    client.send_command(&mut cmd, None).await.unwrap();
+                }
+            } else {
+                let mut client = StandaloneClient::create_client(request, None, None, None)
+                    .await
+                    .unwrap();
+                for _ in 0..3 {
+                    client.send_command(&cmd).await.unwrap();
+                }
+            }
+        });
+
+        let reads: Vec<_> = servers
+            .iter()
+            .map(|server| server.get_number_of_received_commands())
+            .collect();
+        assert_eq!(reads, vec![0, 3, 0, 0], "reads per [primary, replicas...]");
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -710,21 +1871,20 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::parallel]
+    #[case("ACL", &["SETUSER", "foo"])]
+    #[case("SELECT", &["1"])]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_send_acl_request_to_all_nodes() {
+    fn test_send_request_to_all_nodes(#[case] command: &str, #[case] arguments: &[&str]) {
         let mocks = create_primary_mock_with_replicas(2);
-        let mut cmd = redis::cmd("ACL");
-        cmd.arg("SETUSER").arg("foo");
+        let mut cmd = redis::cmd(command);
+        cmd.arg(arguments);
 
-        for mock in mocks.iter() {
-            for _ in 0..3 {
-                mock.add_response(&cmd, "+OK\r\n".to_string());
-            }
+        for mock in &mocks {
+            mock.add_response(&cmd, "+OK\r\n".to_string());
         }
 
-        let addresses: Vec<redis::ConnectionAddr> =
-            mocks.iter().flat_map(|mock| mock.get_addresses()).collect();
-
+        let addresses = get_mock_addresses(&mocks);
         let connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
 
@@ -896,6 +2056,8 @@ mod standalone_client_tests {
                 "Lazy client (on dedicated server) should not connect before the first command. Before: {clients_before_lazy_init}, After: {clients_after_lazy_init}. protocol={protocol:?}"
             );
 
+            assert!(lazy_glide_client_enum.is_lazy());
+
             // 7. Send the first command using the lazy client (which is a GlideClient)
             glide_logger::log_info(
                 "TestStandaloneLazy",
@@ -904,6 +2066,7 @@ mod standalone_client_tests {
                 ),
             );
             assert_connected(&mut lazy_glide_client_enum).await;
+            assert!(!lazy_glide_client_enum.is_lazy());
 
             // 8. Assert that a new connection was made by the lazy client on the dedicated server
             let clients_after_first_command = get_connected_clients(monitoring_client).await; // Pass &mut StandaloneClient
@@ -1047,6 +2210,8 @@ mod standalone_client_tests {
         });
     }
 
+    // TODO #7707: Add tests that root certificates with `TlsMode::InsecureTls` are rejected,
+    // in standalone and cluster mode.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -1262,6 +2427,7 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_unsupported_client_setinfo_does_not_prevent_connection() {
         let mut responses = create_primary_responses();
@@ -1292,6 +2458,7 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_setinfo_in_library_name_keeps_setup_responses_synchronized() {
         let mut responses = create_primary_responses();
@@ -1704,6 +2871,277 @@ mod standalone_client_tests {
                     .contains("write commands are not allowed in read-only mode"),
                 "Error message should indicate write commands are not allowed, got: {}",
                 err
+            );
+        });
+    }
+
+    async fn connections_named(admin: &mut redis::aio::MultiplexedConnection, name: &str) -> usize {
+        let list: String = redis::cmd("CLIENT")
+            .arg("LIST")
+            .query_async(admin)
+            .await
+            .unwrap();
+        list.lines()
+            .filter(|line| line.contains(&format!(" name={name} ")))
+            .count()
+    }
+
+    #[rstest]
+    #[serial_test::parallel]
+    #[timeout(LONG_STANDALONE_TEST_TIMEOUT)]
+    fn test_drop_after_request_timed_out_closes_connection() {
+        // A request that timed out while the server was paused is still owed a reply.
+        // Once the client is dropped and the server answers, the connection must close.
+        block_on_all(async {
+            const CLIENT_NAME: &str = "drop-after-timeout";
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let request = create_connection_request(
+                std::slice::from_ref(&addr),
+                &TestConfiguration {
+                    client_name: Some(CLIENT_NAME.to_string()),
+                    request_timeout: Some(500),
+                    ..Default::default()
+                },
+            );
+            let mut client = GlideClient::new(request.into(), None).await.unwrap();
+
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: addr.clone(),
+                redis: redis::RedisConnectionInfo {
+                    protocol: redis::ProtocolVersion::RESP2,
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            assert_eq!(connections_named(&mut admin, CLIENT_NAME).await, 1);
+
+            // The periodic connection check keeps a handle to the connection until its next
+            // tick (every 3 s), and the connection only starts closing once every handle is
+            // gone. The pause outlasts that, so the reply is still owed when it does.
+            let mut pause = redis::cmd("CLIENT");
+            pause.arg("PAUSE").arg(8000).arg("ALL");
+            let _: () = pause.query_async(&mut admin).await.unwrap();
+            let mut get = redis::cmd("GET");
+            get.arg("key");
+            let result = client.send_command(&mut get, None).await;
+            assert!(
+                result.as_ref().is_err_and(|err| err.is_timeout()),
+                "GET under CLIENT PAUSE: {result:?}"
+            );
+
+            drop(client);
+
+            // CLIENT LIST itself waits for the pause to end.
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                while connections_named(&mut admin, CLIENT_NAME).await > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "the dropped client's connection is still open after the server answered"
+            );
+        });
+    }
+
+    /// A read-only `Client` on the shared primary, plus a normal client to check
+    /// what reached the server.
+    async fn read_only_batch_clients() -> (GlideClient, StandaloneClient) {
+        let config = TestConfiguration {
+            shared_server: true,
+            ..Default::default()
+        };
+        let checker = setup_test_basics_internal(&config).await.client;
+        let mut request = create_connection_request(&[get_shared_server_address(false)], &config);
+        request.cluster_mode_enabled = false;
+        request.read_only = Some(true);
+        let client = GlideClient::new(request.into(), None).await.unwrap();
+        (client, checker)
+    }
+
+    async fn send_batch_or_transaction(
+        client: &mut GlideClient,
+        pipe: &redis::Pipeline,
+        atomic: bool,
+        raise_on_error: bool,
+    ) -> redis::RedisResult<Value> {
+        if atomic {
+            client
+                .send_transaction(pipe, None, None, raise_on_error)
+                .await
+        } else {
+            client
+                .send_pipeline(pipe, None, raise_on_error, None, Default::default())
+                .await
+        }
+    }
+
+    async fn key_exists(checker: &mut StandaloneClient, key: &str) -> bool {
+        let reply = checker
+            .send_command(redis::cmd("EXISTS").arg(key))
+            .await
+            .unwrap();
+        i64::from_owned_redis_value(reply).unwrap() == 1
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_mode_rejects_batch_with_write(
+        #[values(false, true)] atomic: bool,
+        #[values(0, 1, 2)] write_index: usize,
+        #[values(false, true)] raise_on_error: bool,
+    ) {
+        block_on_all(async move {
+            let (mut client, mut checker) = read_only_batch_clients().await;
+            let key = generate_random_string(10);
+            let mut pipe = redis::pipe();
+            if atomic {
+                pipe.atomic();
+            }
+            for i in 0..3 {
+                if i == write_index {
+                    pipe.cmd("set").arg(&key).arg("value");
+                } else {
+                    pipe.cmd("GET").arg(&key);
+                }
+            }
+
+            let err = send_batch_or_transaction(&mut client, &pipe, atomic, raise_on_error)
+                .await
+                .expect_err("a batch with a write should be rejected in read-only mode");
+            let single_err = client
+                .send_command(redis::cmd("SET").arg(&key).arg("value"), None)
+                .await
+                .expect_err("a single write should be rejected in read-only mode");
+            assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "got: {err}");
+            assert_eq!(err.to_string(), single_err.to_string());
+            assert!(
+                !key_exists(&mut checker, &key).await,
+                "the rejected batch must not write {key}"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_mode_runs_read_only_batch(#[values(false, true)] atomic: bool) {
+        block_on_all(async move {
+            let (mut client, mut checker) = read_only_batch_clients().await;
+            let key = generate_random_string(10);
+            checker
+                .send_command(redis::cmd("SET").arg(&key).arg("value"))
+                .await
+                .unwrap();
+            let mut pipe = redis::pipe();
+            if atomic {
+                pipe.atomic();
+            }
+            pipe.cmd("GET").arg(&key).cmd("EXISTS").arg(&key);
+
+            let reply = send_batch_or_transaction(&mut client, &pipe, atomic, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                Value::Array(vec![
+                    Value::BulkString(b"value".to_vec().into()),
+                    Value::Int(1)
+                ])
+            );
+        });
+    }
+
+    /// A failed `GlideClient::new` must not leave an orphaned connect task
+    /// redialling in the background (#7809). The accept loop runs inside the same
+    /// `block_on_all` future, so the runtime stays alive while an orphaned task
+    /// would be retrying.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_failed_client_creation_leaves_no_orphaned_connect_task() {
+        block_on_all(async move {
+            // Bind the listener up front and let the port come from it: a TCP
+            // connect then succeeds while no server speaks RESP, so creation
+            // times out. This also removes the probe-then-bind race that
+            // `get_available_port()` leaves open.
+            let listener = get_listener_on_available_port();
+            let port = listener
+                .local_addr()
+                .expect("listener should have a local address")
+                .port();
+            listener
+                .set_nonblocking(true)
+                .expect("listener should go non-blocking");
+
+            let mut request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(IP_ADDRESS_V4.to_string(), port)],
+                &TestConfiguration {
+                    // Tiny backoff, so an unfixed reconnect loop would redial
+                    // continuously rather than in rare bursts.
+                    connection_retry_strategy: Some(
+                        glide_core::connection_request::ConnectionRetryStrategy {
+                            number_of_retries: 1,
+                            factor: 1,
+                            exponent_base: 1,
+                            ..Default::default()
+                        },
+                    ),
+                    ..Default::default()
+                },
+            );
+            request.connection_timeout = 300;
+
+            let error = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("creation against a listener that never speaks RESP should fail"),
+                Err(error) => error,
+            };
+            // Pin the path that spawns the CreateError reconnect task: a real
+            // connection attempt made it past validation and timed out on the RESP
+            // handshake, rather than being rejected before the task was spawned.
+            assert!(
+                matches!(error, ConnectionError::Standalone(_)),
+                "expected a standalone connection failure, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains("timed out"),
+                "expected the RESP handshake to time out, got {error}"
+            );
+
+            // All owners of the failed node's connection are gone by now: an
+            // orphaned reconnect task would connect to this listener on every
+            // retry, a fixed one exits at its next ownership check. Count empty
+            // polls rather than measure a quiet window by wall clock: one
+            // in-flight attempt may still land, but an orphan keeps redialling,
+            // so the empty-poll streak never reaches the threshold. A stalled
+            // process cannot end the loop early either.
+            const QUIET_POLLS: usize = 50;
+            let total = std::time::Duration::from_secs(3);
+            let start = std::time::Instant::now();
+            let mut empty_polls = 0;
+            while start.elapsed() < total && empty_polls < QUIET_POLLS {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        empty_polls = 0;
+                        drop(stream); // close it, so a redialling loop reconnects
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        empty_polls += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            }
+
+            assert_eq!(
+                empty_polls, QUIET_POLLS,
+                "an orphaned connect task is still redialling after the failed \
+                 creation dropped its connection"
             );
         });
     }

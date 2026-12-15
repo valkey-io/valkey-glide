@@ -5,6 +5,7 @@
 import contextvars
 import os
 import threading
+import warnings
 import weakref
 from contextlib import contextmanager
 from enum import IntEnum
@@ -15,7 +16,9 @@ from glide_shared._glide_ffi import GlideFFI as _GlideFFI_singleton
 
 class _WeakCredentialProviderRegistry:
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # Reentrant: the garbage collector can free an owner while this thread
+        # holds the lock, and the owner's weakref callback `discard` takes it too.
+        self._lock = threading.RLock()
         self._owners: dict[int, weakref.ReferenceType[Any]] = {}
 
     def register(self, callback_id: int, owner: Any) -> None:
@@ -46,7 +49,7 @@ class _WeakCredentialProviderRegistry:
                 self._owners.pop(callback_id, None)
 
     def reset_after_fork(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._owners = {}
 
 
@@ -130,6 +133,46 @@ class _CredentialProviderCallbackOwner:
         with self._lock:
             self._closed = True
         _credential_provider_owners.unregister(self.callback_id, self)
+
+
+_unclosed_monitor_callbacks: list[Any] = []
+
+
+def _close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
+    """Close the native client of a monitor client dropped without close().
+
+    The core calls ``callback`` until the native close returns, so the close
+    holds a reference to it until then. Closing waits for the monitor task, and
+    a garbage collection inside a monitor callback runs this finalizer on that
+    task's thread, so the close runs on a new thread.
+    """
+    if create_pid != os.getpid():
+        return
+    # finally: under -W error::ResourceWarning the warning raises, and a
+    # finalizer does not run twice, so the monitor would never close.
+    try:
+        warnings.warn(
+            "MonitorClient was garbage-collected without being closed; closing "
+            "its connection. Close it, or use it as a context manager.",
+            ResourceWarning,
+            stacklevel=2,
+        )
+    finally:
+        try:
+            threading.Thread(
+                target=_close_monitor_client,
+                args=(lib, core_client, callback),
+                name="glide-monitor-cleanup",
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            # No thread to close on: the monitor stays open, so its callback
+            # must live for the rest of the process.
+            _unclosed_monitor_callbacks.append(callback)
+
+
+def _close_monitor_client(lib, core_client, _callback) -> None:
+    lib.close_monitor_client(core_client)
 
 
 ENCODING = "utf-8"
@@ -336,6 +379,8 @@ def convert_commands_to_c_batch_info(ffi, commands, is_atomic):
                 "args": c_arg_array,
                 "arg_count": len(args),
                 "args_len": c_lengths,
+                # No per-command route
+                "route_info": ffi.NULL,
             },
         )
 

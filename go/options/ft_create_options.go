@@ -378,6 +378,18 @@ type FtCreateOptions struct {
 	StopWords []string
 	// Punctuation is a custom set of punctuation characters to use during tokenization.
 	Punctuation string
+	// Filter is a filter expression limiting which documents the index applies to
+	// (valkey-search 1.3.0). A document that doesn't match this expression is excluded from the
+	// index even if its key matches a configured prefix. An empty string omits FILTER entirely,
+	// matching this package's convention for every other optional string field.
+	Filter string
+	// ScoreField is the name of a document field whose numeric value is used as the document's
+	// custom score, multiplying into the final relevance score (valkey-search 1.3.0). The field
+	// must already exist in the document; it is not itself a schema definition. FT.INFO only
+	// reports this option back under index_definition's score_field key when
+	// search.emulate-release is at least 1.3.0; below that level the pair is omitted and
+	// default_score reports the literal string "1" regardless of this option.
+	ScoreField string
 }
 
 // ToArgs returns the command arguments for FtCreateOptions.
@@ -421,6 +433,12 @@ func (o *FtCreateOptions) ToArgs() ([]string, error) {
 	}
 	if o.Punctuation != "" {
 		args = append(args, "PUNCTUATION", o.Punctuation)
+	}
+	if o.Filter != "" {
+		args = append(args, "FILTER", o.Filter)
+	}
+	if o.ScoreField != "" {
+		args = append(args, "SCORE_FIELD", o.ScoreField)
 	}
 	return args, nil
 }

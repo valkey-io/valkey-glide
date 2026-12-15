@@ -13,7 +13,9 @@ import java.util.HashSet;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import redis.clients.jedis.exceptions.JedisException;
+import redis.clients.jedis.params.AbstractHSetExParams;
 import redis.clients.jedis.params.BitPosParams;
+import redis.clients.jedis.params.HSetExParams;
 import redis.clients.jedis.params.MigrateParams;
 import redis.clients.jedis.params.SortingParams;
 import redis.clients.jedis.params.XAddParams;
@@ -139,5 +141,29 @@ public class Jedis4ParamBehaviorTest {
                 new SortingParams().by("weight-*").by("score-*").get("#").get("field-*").get("#");
         assertArrayEquals(
                 new String[] {"BY", "score-*", "GET", "#", "GET", "field-*", "GET", "#"}, p.getParams());
+    }
+
+    @Test
+    public void hSetExParams_keyConditionDefaultsToNullAndLastCallWins() {
+        assertNull(HSetExParams.hSetExParams().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.NX, HSetExParams.hSetExParams().nx().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.XX, HSetExParams.hSetExParams().xx().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.XX,
+                HSetExParams.hSetExParams().nx().xx().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.NX,
+                HSetExParams.hSetExParams().xx().nx().getKeyCondition());
+    }
+
+    @Test
+    public void hSetExParams_keyConditionIsIndependentOfFieldConditionAndExpiry() {
+        HSetExParams p = HSetExParams.hSetExParams().ex(60).fxx().nx();
+        assertEquals(AbstractHSetExParams.KeyCondition.NX, p.getKeyCondition());
+        assertEquals(AbstractHSetExParams.ExistenceCondition.FXX, p.getExistenceCondition());
+        assertEquals(AbstractHSetExParams.ExpiryType.EX, p.getExpirationType());
+        assertEquals(Long.valueOf(60L), p.getExpirationValue());
     }
 }

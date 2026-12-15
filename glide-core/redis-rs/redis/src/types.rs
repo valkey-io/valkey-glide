@@ -198,6 +198,9 @@ pub enum ErrorKind {
     ClientError,
     /// Client circuit breaker is open, rejecting requests.
     CircuitBreakerOpen,
+    /// The client was closed or taken away from its user (e.g. a pooled client
+    /// the pool reclaimed); it will not serve again.
+    ClientClosed,
     /// An extension error.  This is an error created by the server
     /// that is not directly understood by the library.
     ExtensionError,
@@ -249,19 +252,27 @@ pub enum ServerErrorKind {
     PermissionDenied,
 }
 
+/// An error held as a value, such as an error reply nested in a server's reply.
 #[derive(PartialEq, Debug, Clone, Display)]
 pub enum ServerError {
+    /// An error whose code has no [`ErrorKind`] of its own.
     ExtensionError {
+        /// The error code, such as the first word of the server's reply.
         code: String,
+        /// The rest of the message.
         detail: Option<String>,
     },
+    /// An error with a known kind.
     KnownError {
+        /// The kind of the error.
         kind: ServerErrorKind,
+        /// The rest of the message.
         detail: Option<String>,
     },
 }
 
 impl ServerError {
+    /// The error code, such as `ERR` or `NOPERM`.
     pub fn err_code(&self) -> &str {
         match self {
             ServerError::ExtensionError { code, .. } => code,
@@ -283,6 +294,7 @@ impl ServerError {
         }
     }
 
+    /// The rest of the message, after the code.
     pub fn details(&self) -> Option<&str> {
         match self {
             ServerError::ExtensionError { detail, .. } => detail.as_ref().map(|str| str.as_str()),
@@ -394,6 +406,101 @@ impl From<RedisError> for ServerError {
     }
 }
 
+/// Extension code of a [`ServerError`] that holds a client-side timeout as a
+/// value, such as a node that did not answer in a partial-results reply.
+/// Converting the error back into a [`RedisError`] restores the timeout kind.
+///
+/// The code contains a space, and the code of a server error reply is its
+/// first word, so no reply from a server can carry it.
+pub const TIMEOUT_ERROR_CODE: &str = "Client timeout";
+
+/// Start of the extension code of a [`ServerError`] that holds a client-side
+/// connection error as a value, followed by the error kind and, for an I/O
+/// error, its `io::ErrorKind` (`Client IoError ConnectionReset`). Like
+/// [`TIMEOUT_ERROR_CODE`], no reply from a server can carry it.
+const CLIENT_ERROR_CODE_PREFIX: &str = "Client ";
+
+/// The client-side errors whose kind a [`ServerError`] keeps: those that say
+/// the connection to the node failed.
+const KEPT_CLIENT_ERROR_KINDS: [ErrorKind; 6] = [
+    ErrorKind::IoError,
+    ErrorKind::FatalSendError,
+    ErrorKind::FatalReceiveError,
+    ErrorKind::ProtocolDesync,
+    ErrorKind::ParseError,
+    ErrorKind::ConnectionNotFoundForRoute,
+];
+
+/// Description of a connection error restored from a [`ServerError`].
+const CLIENT_ERROR_DESCRIPTION: &str = "Node request failed";
+
+/// The kind a [`ServerError`] code restores: an I/O error kind or an error kind.
+fn client_error_kind(code: &str) -> Option<Result<io::ErrorKind, ErrorKind>> {
+    if code == TIMEOUT_ERROR_CODE {
+        return Some(Ok(io::ErrorKind::TimedOut));
+    }
+    let name = code.strip_prefix(CLIENT_ERROR_CODE_PREFIX)?;
+    if let Some(io_kind) = name.strip_prefix("IoError ") {
+        return Some(Ok(match io_kind {
+            "ConnectionRefused" => io::ErrorKind::ConnectionRefused,
+            "NotFound" => io::ErrorKind::NotFound,
+            "ConnectionReset" => io::ErrorKind::ConnectionReset,
+            "ConnectionAborted" => io::ErrorKind::ConnectionAborted,
+            "NotConnected" => io::ErrorKind::NotConnected,
+            "BrokenPipe" => io::ErrorKind::BrokenPipe,
+            "UnexpectedEof" => io::ErrorKind::UnexpectedEof,
+            "PermissionDenied" => io::ErrorKind::PermissionDenied,
+            "Unsupported" => io::ErrorKind::Unsupported,
+            _ => io::ErrorKind::Other,
+        }));
+    }
+    KEPT_CLIENT_ERROR_KINDS
+        .into_iter()
+        .find(|kind| kind.to_string() == name)
+        .map(Err)
+}
+
+impl ServerError {
+    /// Same as `ServerError::from`, except that a client-side timeout or
+    /// connection error gets a code that restores its kind when converted
+    /// back, and a server's error reply keeps its message as the server sent
+    /// it. This is how partial results hold a node's error.
+    pub fn from_error_keeping_kind(error: RedisError) -> Self {
+        if error.is_timeout() {
+            return ServerError::ExtensionError {
+                code: TIMEOUT_ERROR_CODE.into(),
+                detail: Some(error.to_string()),
+            };
+        }
+        if error.is_server_reply() {
+            if let Some(kind) = Option::<ServerErrorKind>::from(error.kind()) {
+                // `ServerError::from` would put the server-error description into
+                // the detail, and converting back adds it a second time.
+                return ServerError::KnownError {
+                    kind,
+                    detail: error.detail().map(str::to_string),
+                };
+            }
+            return error.into();
+        }
+        if !KEPT_CLIENT_ERROR_KINDS.contains(&error.kind()) {
+            return error.into();
+        }
+        let (code, detail) = match error.repr {
+            ErrorRepr::IoError(err) => (format!("IoError {:?}", err.kind()), err.to_string()),
+            ErrorRepr::WithDescription(kind, desc) => (kind.to_string(), desc.to_string()),
+            ErrorRepr::WithDescriptionAndDetail(kind, desc, detail) => {
+                (kind.to_string(), format!("{desc}: {detail}"))
+            }
+            ErrorRepr::ExtensionError(code, detail) => (code, detail),
+        };
+        ServerError::ExtensionError {
+            code: format!("{CLIENT_ERROR_CODE_PREFIX}{code}"),
+            detail: Some(detail),
+        }
+    }
+}
+
 impl From<tokio::time::error::Elapsed> for RedisError {
     fn from(_: tokio::time::error::Elapsed) -> Self {
         RedisError::from((ErrorKind::IoError, "Operation timed out"))
@@ -407,11 +514,25 @@ impl From<tokio::time::error::Elapsed> for RedisError {
 /// [`RedisError::command_not_sent`] rather than this description.
 pub const SERVER_ERROR_DESCRIPTION: &str = "An error was signalled by the server:";
 
+/// A client-side timeout or connection error held by
+/// [`ServerError::from_error_keeping_kind`] gets its kind back. Any other
+/// client-side error held in a [`ServerError`] comes back as a server reply
+/// (`is_server_reply()` is true): an [`ErrorKind::ExtensionError`] whose code
+/// names the error, or, for a kind that servers also send such as
+/// `ResponseError`, that kind with the server-error description.
 impl From<ServerError> for RedisError {
     fn from(value: ServerError) -> Self {
         // TODO - Consider changing RedisError to explicitly represent whether an error came from the server or not. Today it is only implied.
         match value {
-            ServerError::ExtensionError { code, detail } => make_extension_error(code, detail),
+            ServerError::ExtensionError { code, detail } => match client_error_kind(&code) {
+                Some(Ok(kind)) => {
+                    io::Error::new(kind, detail.unwrap_or_else(|| kind.to_string())).into()
+                }
+                Some(Err(kind)) => {
+                    (kind, CLIENT_ERROR_DESCRIPTION, detail.unwrap_or_default()).into()
+                }
+                None => make_extension_error(code, detail),
+            },
             ServerError::KnownError { kind, detail } => {
                 let desc = SERVER_ERROR_DESCRIPTION;
                 let kind: ErrorKind = kind.into();
@@ -644,8 +765,17 @@ impl Value {
     /// decoder is a slice of its response's single frame buffer, so
     /// retaining even one small slice pins the *entire* frame (e.g. keeping
     /// one 16-byte element of a 6 MB MGET response holds all 6 MB — plus its
-    /// recycled `buf_pool` allocation — alive). If you extract and keep a
-    /// subset of a response, detach it first.
+    /// recycled `buf_pool` allocation — alive). Responses of up to 4 KiB
+    /// (other than RESP3 pushes) are split off the connection's read buffer
+    /// instead, so retaining one of their slices pins that read buffer
+    /// allocation (typically 8 KiB, at most about 85 KiB) for as long as it
+    /// is held, including while a language binding holds the response until
+    /// its caller frees it. If you extract and keep a subset of a response,
+    /// detach it first.
+    ///
+    /// To turn such a slice into a `Vec<u8>`, use [`bytes_into_vec`] rather
+    /// than `Vec::from`: on the last slice of a read buffer, `Vec::from`
+    /// would keep the whole read buffer as the `Vec`'s capacity.
     pub fn detach_buffers(self) -> Value {
         match self {
             Value::BulkString(b) => Value::BulkString(bytes::Bytes::copy_from_slice(&b)),
@@ -1104,6 +1234,7 @@ impl RedisError {
             ErrorKind::ExtensionError => "extension error",
             ErrorKind::ClientError => "client error",
             ErrorKind::CircuitBreakerOpen => "circuit breaker open",
+            ErrorKind::ClientClosed => "client closed",
             ErrorKind::ReadOnly => "read-only",
             ErrorKind::MasterNameNotFoundBySentinel => "master name not found by sentinel",
             ErrorKind::NoValidReplicasFoundBySentinel => "no valid replicas found by sentinel",
@@ -1292,6 +1423,7 @@ impl RedisError {
             ErrorKind::CrossSlot => RetryMethod::NoRetry,
             ErrorKind::ClientError => RetryMethod::NoRetry,
             ErrorKind::CircuitBreakerOpen => RetryMethod::NoRetry,
+            ErrorKind::ClientClosed => RetryMethod::NoRetry,
             ErrorKind::EmptySentinelList => RetryMethod::NoRetry,
             ErrorKind::NotBusy => RetryMethod::NoRetry,
             ErrorKind::RESP3NotSupported => RetryMethod::NoRetry,
@@ -2146,7 +2278,9 @@ macro_rules! from_vec_from_redis_value {
                     // Binary data is parsed into a single-element vector, except
                     // for the element type `u8`, which directly consumes the entire
                     // array of bytes.
-                    Value::BulkString(bytes) => FromRedisValue::from_owned_byte_vec(bytes.into()).map($convert),
+                    // `bytes_into_vec`, not `bytes.into()`: a small value split
+                    // off the read buffer would otherwise keep the whole buffer.
+                    Value::BulkString(bytes) => FromRedisValue::from_owned_byte_vec(bytes_into_vec(bytes)).map($convert),
                     Value::Array(items) => FromRedisValue::from_owned_redis_values(items).map($convert),
                     Value::Set(items) => FromRedisValue::from_owned_redis_values(items).map($convert),
                     Value::Map(items) => {
@@ -2525,6 +2659,25 @@ impl FromRedisValue for bytes::Bytes {
             _ => invalid_type_error!(v, "Not a bulk string"),
         }
     }
+}
+
+/// Converts the bytes of a reply value into an owned `Vec<u8>` whose
+/// capacity is at most `2 * len + 64`.
+///
+/// Use this instead of `Vec::from(bytes)` (or `bytes.into()`) when handing
+/// reply bytes to code that keeps the `Vec`. When a `Bytes` holds the only
+/// reference to its allocation, `Vec::from` reuses that allocation with its
+/// full capacity. A small value the decoder split off the connection's read
+/// buffer shares that buffer, so `Vec::from` on the last such value keeps
+/// the whole read buffer (typically 8 KiB) behind a few bytes. This
+/// function shrinks the result in that case. A `Vec` that is not much
+/// larger than its contents is returned without a reallocation.
+pub fn bytes_into_vec(bytes: bytes::Bytes) -> Vec<u8> {
+    let mut vec = Vec::from(bytes);
+    if vec.capacity() > 2 * vec.len() + 64 {
+        vec.shrink_to_fit();
+    }
+    vec
 }
 
 /// A shortcut function to invoke `FromRedisValue::from_redis_value`
