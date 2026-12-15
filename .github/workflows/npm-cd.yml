@@ -511,7 +511,7 @@ jobs:
                   package_name=$(jq -r .name package.json)
                   version=$(jq -r .version package.json)
                   echo "Publishing base package ${package_name}@${version} with tag ${NPM_TAG}"
-                  if ! npm publish --ignore-scripts --tag "${NPM_TAG}" --access public --provenance --scope=@valkey; then
+                  if ! npm publish --tag "${NPM_TAG}" --access public --provenance --scope=@valkey; then
                       echo "::error::Base package publish failed"; exit 1
                   fi
 
