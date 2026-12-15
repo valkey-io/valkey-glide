@@ -171,7 +171,7 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
             "python/.gitignore",
             "\n".join(line for line in ignore.splitlines() if "pb2.py" not in line),
         )
-        for proto in ("command_request", "connection_request", "response"):
+        for proto in ("command_request", "connection_request", "response", "added"):
             for suffix in ("py", "pyi"):
                 self.write(
                     f"python/glide-shared/glide_shared/protobuf/{proto}_pb2.{suffix}"

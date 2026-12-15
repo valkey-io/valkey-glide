@@ -542,13 +542,10 @@ jobs:
                     "python/glide-async/pyproject.toml"
                     "python/glide-shared/pyproject.toml"
                     "python/glide-sync/pyproject.toml"
-                    # Packaging exposes these generated files by editing python/.gitignore.
-                    "python/glide-shared/glide_shared/protobuf/command_request_pb2.py"
-                    "python/glide-shared/glide_shared/protobuf/command_request_pb2.pyi"
-                    "python/glide-shared/glide_shared/protobuf/connection_request_pb2.py"
-                    "python/glide-shared/glide_shared/protobuf/connection_request_pb2.pyi"
-                    "python/glide-shared/glide_shared/protobuf/response_pb2.py"
-                    "python/glide-shared/glide_shared/protobuf/response_pb2.pyi"
+                    # Packaging exposes these generated files by editing python/.gitignore;
+                    # dev.py generates a pair for every glide-core/src/protobuf/*.proto.
+                    "python/glide-shared/glide_shared/protobuf/*_pb2.py"
+                    "python/glide-shared/glide_shared/protobuf/*_pb2.pyi"
                     "python/glide-async/.gitignore"
                     "python/glide-sync/.gitignore"
                   )
@@ -560,7 +557,9 @@ jobs:
                   while IFS= read -r -d '' path; do
                     allowed=false
                     for allowed_path in "${allowed_paths[@]}"; do
-                      if [[ "$path" == "$allowed_path" ]]; then
+                      # Unquoted so the protobuf entries match as patterns.
+                      # shellcheck disable=SC2053
+                      if [[ "$path" == $allowed_path ]]; then
                         allowed=true
                         break
                       fi
