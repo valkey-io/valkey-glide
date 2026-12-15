@@ -447,15 +447,9 @@ pub(crate) fn combine_and_sort_array_results(
     route_arg_indices: &[(Route, Vec<usize>)],
     args_pattern: &MultiSlotArgPattern,
 ) -> RedisResult<Value> {
-    let result_indices = calculate_multi_slot_result_indices(route_arg_indices, args_pattern)?;
-    let mut results = Vec::new();
-    results.resize(
-        values.iter().fold(0, |acc, value| match value {
-            Value::Array(values) => values.len() + acc,
-            _ => 0,
-        }),
-        Value::Nil,
-    );
+    let result_indices: Vec<_> =
+        calculate_multi_slot_result_indices(route_arg_indices, args_pattern)?.collect();
+
     if values.len() != result_indices.len() {
         return Err(RedisError::from((
             ErrorKind::ClientError,
@@ -468,6 +462,7 @@ pub(crate) fn combine_and_sort_array_results(
         )));
     }
 
+    let mut results = vec![Value::Nil; result_indices.iter().map(|indices| indices.len()).sum()];
     for (key_indices, value) in result_indices.into_iter().zip(values) {
         match value {
             Value::Array(values) => {
@@ -2523,6 +2518,24 @@ mod tests_routing {
 
         let err = results.unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_non_array_result() {
+        // For example, `MGET k1 k2` where the second slot's shard returns an integer
+        let res1 = Value::Array(vec![Value::Nil]);
+        let res2 = Value::Int(1);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0]),
+                (Route(12182, SlotAddr::Master), vec![1]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::TypeError);
     }
 
     #[test]
