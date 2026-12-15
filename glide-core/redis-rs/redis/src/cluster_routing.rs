@@ -199,7 +199,7 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
             vec![initial_value; values.len()]
         } else if values.len() != acc.len() {
             return Err((
-                ErrorKind::TypeError,
+                ErrorKind::ResponseError,
                 "expected all shards to return the same number of results",
             )
                 .into());
@@ -253,7 +253,7 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
             vec![initial_value; values.len()]
         } else if values.len() != acc.len() {
             return Err((
-                ErrorKind::TypeError,
+                ErrorKind::ResponseError,
                 "expected all shards to return the same number of results",
             )
                 .into());
@@ -468,7 +468,7 @@ pub(crate) fn combine_and_sort_array_results(
             Value::Array(values) => {
                 if values.len() != key_indices.len() {
                     return Err(RedisError::from((
-                        ErrorKind::ClientError,
+                        ErrorKind::ResponseError,
                         "Mismatch in the number of results returned by a shard in a multi-slot command.",
                         format!(
                             "Expected: {:?}, Found: {:?}",
@@ -482,7 +482,11 @@ pub(crate) fn combine_and_sort_array_results(
                 }
             }
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -2517,7 +2521,7 @@ mod tests_routing {
         );
 
         let err = results.unwrap_err();
-        assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
     #[test]
@@ -2535,7 +2539,7 @@ mod tests_routing {
         );
 
         let err = results.unwrap_err();
-        assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
     #[test]
@@ -2553,7 +2557,7 @@ mod tests_routing {
         );
 
         let err = results.unwrap_err();
-        assert_eq!(err.kind(), crate::ErrorKind::TypeError);
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
     #[test]
@@ -2583,7 +2587,7 @@ mod tests_routing {
         );
 
         let err = results.unwrap_err();
-        assert_eq!(err.kind(), crate::ErrorKind::TypeError);
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
     #[test]
@@ -2613,7 +2617,7 @@ mod tests_routing {
         );
 
         let err = results.unwrap_err();
-        assert_eq!(err.kind(), crate::ErrorKind::TypeError);
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
     // TODO #7689: Add a case with a channel repeated within one node's reply.
