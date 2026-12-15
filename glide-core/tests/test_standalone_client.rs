@@ -2604,4 +2604,92 @@ mod standalone_client_tests {
             );
         });
     }
+
+    /// A failed `GlideClient::new` must not leave an orphaned connect task
+    /// redialling in the background (#7809). The accept loop runs inside the same
+    /// `block_on_all` future, so the runtime stays alive while an orphaned task
+    /// would be retrying.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_failed_client_creation_leaves_no_orphaned_connect_task() {
+        block_on_all(async move {
+            // Bind the listener up front and let the port come from it: a TCP
+            // connect then succeeds while no server speaks RESP, so creation
+            // times out. This also removes the probe-then-bind race that
+            // `get_available_port()` leaves open.
+            let listener = get_listener_on_available_port();
+            let port = listener
+                .local_addr()
+                .expect("listener should have a local address")
+                .port();
+            listener
+                .set_nonblocking(true)
+                .expect("listener should go non-blocking");
+
+            let mut request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(IP_ADDRESS_V4.to_string(), port)],
+                &TestConfiguration {
+                    // Tiny backoff, so an unfixed reconnect loop would redial
+                    // continuously rather than in rare bursts.
+                    connection_retry_strategy: Some(
+                        glide_core::connection_request::ConnectionRetryStrategy {
+                            number_of_retries: 1,
+                            factor: 1,
+                            exponent_base: 1,
+                            ..Default::default()
+                        },
+                    ),
+                    ..Default::default()
+                },
+            );
+            request.connection_timeout = 300;
+
+            let error = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("creation against a listener that never speaks RESP should fail"),
+                Err(error) => error,
+            };
+            // Pin the path that spawns the CreateError reconnect task: a real
+            // connection attempt made it past validation and timed out on the RESP
+            // handshake, rather than being rejected before the task was spawned.
+            assert!(
+                matches!(error, ConnectionError::Standalone(_)),
+                "expected a standalone connection failure, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains("timed out"),
+                "expected the RESP handshake to time out, got {error}"
+            );
+
+            // All owners of the failed node's connection are gone by now: an
+            // orphaned reconnect task would connect to this listener on every
+            // retry, a fixed one exits at its next ownership check. Count empty
+            // polls rather than measure a quiet window by wall clock: one
+            // in-flight attempt may still land, but an orphan keeps redialling,
+            // so the empty-poll streak never reaches the threshold. A stalled
+            // process cannot end the loop early either.
+            const QUIET_POLLS: usize = 50;
+            let total = std::time::Duration::from_secs(3);
+            let start = std::time::Instant::now();
+            let mut empty_polls = 0;
+            while start.elapsed() < total && empty_polls < QUIET_POLLS {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        empty_polls = 0;
+                        drop(stream); // close it, so a redialling loop reconnects
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        empty_polls += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            }
+
+            assert_eq!(
+                empty_polls, QUIET_POLLS,
+                "an orphaned connect task is still redialling after the failed \
+                 creation dropped its connection"
+            );
+        });
+    }
 }
