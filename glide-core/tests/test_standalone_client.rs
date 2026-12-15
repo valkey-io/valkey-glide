@@ -125,6 +125,87 @@ mod standalone_client_tests {
         });
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum CountOut {
+        NodeNeverConnected,
+        CreationCancelled,
+        DroppedWhileReconnecting,
+    }
+
+    /// A connection leaves the telemetry count once, and only if it was counted:
+    /// a node that never connected, a creation cancelled after one node connected,
+    /// and a client dropped after its reconnect counted the connection out each end
+    /// where they started.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_connection_leaves_the_telemetry_count_once(
+        #[values(
+            CountOut::NodeNeverConnected,
+            CountOut::CreationCancelled,
+            CountOut::DroppedWhileReconnecting
+        )]
+        case: CountOut,
+    ) {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+            let mut addresses = vec![server.get_client_addr()];
+            if case != CountOut::DroppedWhileReconnecting {
+                // Accepts and never answers, so its node never connects and holds
+                // creation open until the connection timeout.
+                let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = silent.local_addr().unwrap().port();
+                addresses.push(redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port));
+                tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((stream, _)) = silent.accept().await {
+                        held.push(stream);
+                    }
+                });
+            }
+            // Headroom: other tests leave the global count low, and a decrement
+            // past zero saturates, which would hide a double count-out.
+            glide_core::Telemetry::incr_total_connections(10);
+            let before = glide_core::Telemetry::total_connections();
+            let count_reaches = |n| {
+                retry_until_timeout(
+                    move || async move {
+                        (glide_core::Telemetry::total_connections() == n).then_some(())
+                    },
+                    std::time::Duration::from_secs(5),
+                )
+            };
+
+            let request = create_connection_request(&addresses, &Default::default());
+            let create = tokio::spawn(StandaloneClient::create_client(
+                request.into(),
+                None,
+                None,
+                None,
+            ));
+            match case {
+                CountOut::NodeNeverConnected => drop(create.await.unwrap().unwrap()),
+                CountOut::CreationCancelled => {
+                    count_reaches(before + 1).await;
+                    create.abort();
+                    let _ = create.await;
+                }
+                CountOut::DroppedWhileReconnecting => {
+                    let client = create.await.unwrap().unwrap();
+                    drop(server);
+                    // The reconnect counts the dropped connection out.
+                    count_reaches(before).await;
+                    drop(client);
+                }
+            }
+
+            let after = glide_core::Telemetry::total_connections();
+            glide_core::Telemetry::decr_total_connections(10);
+            assert_eq!(after, before, "the count moved by the client's connections");
+        });
+    }
+
     /// A killed node doesn't reconnect, and its connection leaves the telemetry
     /// count once across the kill, the failed send's reconnect and the client's drop.
     /// A-B: drops by 2 without `reconnect`'s early return for a dropped node.

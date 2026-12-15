@@ -162,6 +162,9 @@ struct InnerReconnectingConnection {
     /// Locked only while holding `state`.
     replaced: Mutex<Vec<Weak<GlideConnection>>>,
     backend: ConnectionBackend,
+    /// Whether this connection is in `total_connections`, so it is counted out once
+    /// and only after it was counted in.
+    counted: AtomicBool,
 }
 
 impl InnerReconnectingConnection {
@@ -174,12 +177,38 @@ impl InnerReconnectingConnection {
                 ArcSwapOption::empty()
             }
         };
-        Self {
+        let connected = matches!(state, ConnectionState::Connected(_));
+        let inner = Self {
             state: Mutex::new(state),
             live,
             replaced: Mutex::new(Vec::new()),
             backend,
+            counted: AtomicBool::new(false),
+        };
+        if connected {
+            inner.count_in();
         }
+        inner
+    }
+
+    fn count_in(&self) {
+        if !self.counted.swap(true, Ordering::Relaxed) {
+            Telemetry::incr_total_connections(1);
+        }
+    }
+
+    fn count_out(&self) {
+        if self.counted.swap(false, Ordering::Relaxed) {
+            Telemetry::decr_total_connections(1);
+        }
+    }
+}
+
+impl Drop for InnerReconnectingConnection {
+    /// Covers a connection dropped without `mark_as_dropped`, such as one from a
+    /// client creation that was cancelled.
+    fn drop(&mut self) {
+        self.count_out();
     }
 }
 
@@ -350,7 +379,6 @@ async fn create_connection(
                         .addr
                 ),
             );
-            Telemetry::incr_total_connections(1);
             Ok(ReconnectingConnection {
                 inner: Arc::new(InnerReconnectingConnection::new(
                     ConnectionState::Connected(connection),
@@ -493,7 +521,7 @@ impl ReconnectingConnection {
         if !was_dropped {
             // Update the telemetry for each connection that is dropped. A dropped connection
             // will not be re-connected, so update the telemetry here
-            Telemetry::decr_total_connections(1);
+            self.inner.count_out();
         }
     }
 
@@ -626,7 +654,7 @@ impl ReconnectingConnection {
         if reason.eq(&ReconnectReason::ConnectionDropped) {
             // Attempting to reconnect a connection that was dropped (for any reason) - update the telemetry by reducing
             // the number of opened connections by 1, it will be incremented by 1 after a successful re-connect
-            Telemetry::decr_total_connections(1);
+            self.inner.count_out();
         }
 
         // The reconnect task is spawned instead of awaited here, so that the reconnect attempt will continue in the
@@ -724,7 +752,7 @@ impl ReconnectingConnection {
                                 *guard = ConnectionState::Connected(connection);
                             }
 
-                            Telemetry::incr_total_connections(1);
+                            conn.count_in();
                             return;
                         }
                     }
