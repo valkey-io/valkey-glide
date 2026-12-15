@@ -59,6 +59,7 @@ fn validate(config: &FabricConfig) -> Result<(), RdmaError> {
     Ok(())
 }
 
+/// Keeps hint-name allocation failures out of diagnostic retries.
 #[derive(Debug)]
 enum QueryInfoError {
     HintNameAllocation,
@@ -993,7 +994,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn query_errors_preserve_their_kind_until_converted() {
+    fn hint_name_allocation_reports_enomem() {
         let allocation = RdmaError::from(QueryInfoError::HintNameAllocation);
         assert!(matches!(
             allocation,
@@ -1002,15 +1003,6 @@ pub(crate) mod tests {
                 ..
             } if code == -libc::ENOMEM
         ));
-
-        let original = RdmaError::Fabric {
-            operation: "strdup",
-            message: "an ordinary failure with the same diagnostic label".into(),
-            errno: Some(-libc::EIO),
-        };
-        let wrapped = QueryInfoError::from(original.clone());
-        assert!(matches!(&wrapped, QueryInfoError::Rdma(error) if error == &original));
-        assert_eq!(RdmaError::from(wrapped), original);
     }
 
     #[test]

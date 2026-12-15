@@ -41,7 +41,7 @@ pub enum RdmaError {
         operation: &'static str,
         /// A description of the failure.
         message: String,
-        /// The negative libfabric error code, or `-ENOMEM` for a local allocation failure.
+        /// The negative error code, where one is known.
         errno: Option<i32>,
     },
 
