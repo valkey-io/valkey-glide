@@ -514,7 +514,8 @@ pub fn pool_counts(pool_id: u64) -> Option<PoolCounts> {
 ///
 /// This is the shared implementation used by all language bindings (FFI, JNI).
 /// It performs:
-/// 1. Takes the client out of `in_use`
+/// 1. Takes the client out of `in_use`, discarding it at once (no reset) if a
+///    blocking command is in flight
 /// 2. Resets dirtied connection state (`reset_connection_state`) with a timeout
 ///    of 2× request_timeout
 /// 3. Returns the client to idle on success, or discards it on failure
@@ -529,7 +530,8 @@ pub async fn release_client_async(pool_arc: Arc<PoolMutex>, client_id: u64) {
 
 /// Release by lease. Ends the lease before returning, so a later lookup or
 /// release of it finds nothing; the reset runs in the returned future.
-/// `None` for a lease whose borrow already ended.
+/// `None` for a lease whose borrow already ended, or whose client was discarded
+/// because a blocking command was in flight.
 pub fn release_lease(
     pool_arc: Arc<PoolMutex>,
     lease_id: u64,
@@ -562,7 +564,22 @@ fn release_taken(
         let mut pool = pool_arc.lock();
         let configured_db = pool.config.configured_database_id;
         let timeout = pool.config.request_timeout * 2;
-        (take(&mut pool)?, configured_db, timeout)
+        let entry = take(&mut pool)?;
+        // A blocking command still in flight (the caller gave up waiting) holds the
+        // node's connection; nothing a reset sends can cancel it. Discard here, not
+        // in the returned future, so its socket closes before release returns and
+        // the server drops the command before it can take later data.
+        if entry.is_blocking.load(Ordering::Acquire) > 0 {
+            pool.discard_entry(entry);
+            drop(pool);
+            glide_logger::log_warn_rate_limited!(
+                "pool",
+                10,
+                "Pooled client released with a blocking command in flight — discarding connection"
+            );
+            return None;
+        }
+        (entry, configured_db, timeout)
     };
 
     // Remove client→pool mapping so refresh_activity_by_client no-ops from here on.
@@ -589,23 +606,12 @@ async fn finish_release(
     timeout_duration: Duration,
     mut guard: LeakGuard,
 ) {
-    // A blocking command still in flight (the caller gave up waiting) holds the
-    // node's connection, so the next borrower's commands there would queue behind
-    // it; nothing a reset sends can cancel it. Like the scope pool's
-    // `blocking_in_flight`, discard instead of resetting.
-    let reset_result = if entry.is_blocking.load(Ordering::Acquire) > 0 {
-        Ok(Err(redis::RedisError::from((
-            redis::ErrorKind::ClientError,
-            "Pooled client released with a blocking command in flight",
-        ))))
-    } else {
-        // Undo the borrow's state (see `reset_connection_state`); failure discards.
-        tokio::time::timeout(
-            timeout_duration,
-            entry.client.reset_connection_state(configured_db),
-        )
-        .await
-    };
+    // Undo the borrow's state (see `reset_connection_state`); failure discards.
+    let reset_result = tokio::time::timeout(
+        timeout_duration,
+        entry.client.reset_connection_state(configured_db),
+    )
+    .await;
 
     match &reset_result {
         Ok(Ok(_)) => {}
@@ -4453,6 +4459,195 @@ pub(crate) mod scope_pool_tests {
             assert_eq!(pool.drain_discarded_ids(), vec![client_id]);
         }
         blpop.abort();
+    }
+
+    /// Longer than a connection's own close on drop, shorter than the 3 s periodic
+    /// check that closes a dropped node's socket without a kill.
+    const SOCKET_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+    async fn connection_id(client: &mut crate::client::Client) -> i64 {
+        match client
+            .send_command(redis::cmd("CLIENT").arg("ID"), None)
+            .await
+        {
+            Ok(redis::Value::Int(id)) => id,
+            other => panic!("unexpected CLIENT ID reply: {other:?}"),
+        }
+    }
+
+    /// The server's `CLIENT LIST` line for connection `id`, empty once it is gone.
+    async fn client_list_line(observer: &mut crate::client::Client, id: i64) -> String {
+        match observer
+            .send_command(redis::cmd("CLIENT").arg("LIST").arg("ID").arg(id), None)
+            .await
+        {
+            Ok(redis::Value::BulkString(line)) => String::from_utf8_lossy(&line).into_owned(),
+            Ok(redis::Value::VerbatimString { text, .. }) => text,
+            other => panic!("unexpected CLIENT LIST reply: {other:?}"),
+        }
+    }
+
+    /// Whether connection `id` is still open after waiting up to `settle` for it to close.
+    async fn still_open_after(
+        observer: &mut crate::client::Client,
+        id: i64,
+        settle: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + settle;
+        loop {
+            let open = !client_list_line(observer, id).await.is_empty();
+            if !open || std::time::Instant::now() >= deadline {
+                return open;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait_until_running(observer: &mut crate::client::Client, id: i64, cmd: &str) {
+        let field = format!("cmd={cmd} ");
+        for _ in 0..40 {
+            if client_list_line(observer, id).await.contains(&field) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("precondition: connection {id} never showed {field}");
+    }
+
+    /// Destroying a pool closes a borrowed client's socket, so a blocked BLPOP
+    /// fails and the server drops it. A-B: pre-fix the socket stays open.
+    #[tokio::test]
+    async fn destroy_kills_a_borrowed_blocking_client() {
+        let server = TestServer::start().await;
+        let mut client = crate::client::Client::new(request_for(&[server.port]), None)
+            .await
+            .expect("client connects");
+        let mut observer = crate::client::Client::new(request_for(&[server.port]), None)
+            .await
+            .expect("observer connects");
+        let (pool_arc, _) = pool_with_borrowed(&client);
+        let id = connection_id(&mut client).await;
+        let mut blocked = client.clone();
+        let blpop = tokio::spawn(async move {
+            blocked
+                .send_command(redis::cmd("BLPOP").arg("empty").arg(0), None)
+                .await
+        });
+        wait_until_running(&mut observer, id, "blpop").await;
+
+        super::ClientPool::destroy(pool_arc.lock());
+
+        assert!(
+            !still_open_after(&mut observer, id, SOCKET_SETTLE).await,
+            "the destroyed pool's borrowed socket is still open"
+        );
+        let result = tokio::time::timeout(SOCKET_SETTLE, blpop)
+            .await
+            .expect("the blocked BLPOP returns once its socket closes")
+            .expect("join");
+        assert!(result.is_err(), "BLPOP on a killed socket: {result:?}");
+    }
+
+    /// Destroy is a force close: a slow non-blocking command in flight fails. A-B:
+    /// pre-fix it completes once the server answers.
+    #[tokio::test]
+    async fn destroy_fails_in_flight_non_blocking_command() {
+        let server = TestServer::start().await;
+        let mut request = request_for(&[server.port]);
+        // Above the pause, so the command can't time out on its own.
+        request.request_timeout = Some(5_000);
+        let mut client = crate::client::Client::new(request, None)
+            .await
+            .expect("client connects");
+        let mut observer = crate::client::Client::new(request_for(&[server.port]), None)
+            .await
+            .expect("observer connects");
+        let (pool_arc, _) = pool_with_borrowed(&client);
+        let id = connection_id(&mut client).await;
+        observer
+            .send_command(
+                redis::cmd("CLIENT").arg("PAUSE").arg(2_000).arg("WRITE"),
+                None,
+            )
+            .await
+            .expect("CLIENT PAUSE");
+        let mut slow = client.clone();
+        let set = tokio::spawn(async move {
+            slow.send_command(redis::cmd("SET").arg("paused-key").arg("v"), None)
+                .await
+        });
+        wait_until_running(&mut observer, id, "set").await;
+
+        super::ClientPool::destroy(pool_arc.lock());
+
+        let result = tokio::time::timeout(SOCKET_SETTLE, set)
+            .await
+            .expect("the in-flight SET returns once its socket closes")
+            .expect("join");
+        assert!(result.is_err(), "SET on a killed socket: {result:?}");
+        assert!(
+            !still_open_after(&mut observer, id, SOCKET_SETTLE).await,
+            "the destroyed pool's borrowed socket is still open"
+        );
+    }
+
+    /// Idle eviction and abandon reclaim close the discarded client's socket at
+    /// once, and leave the pool's other clients working. A-B: pre-fix each socket
+    /// stays open until the periodic connection check notices the drop.
+    #[tokio::test]
+    async fn discard_kills_idle_and_reclaimed_sockets() {
+        let server = TestServer::start().await;
+        let connect = || crate::client::Client::new(request_for(&[server.port]), None);
+        let mut observer = connect().await.expect("observer connects");
+        let (mut evicted, mut reclaimed, mut kept) = (
+            connect().await.expect("client connects"),
+            connect().await.expect("client connects"),
+            connect().await.expect("client connects"),
+        );
+        let evicted_id = connection_id(&mut evicted).await;
+        let reclaimed_id = connection_id(&mut reclaimed).await;
+        let pool_arc = Arc::new(super::PoolMutex::new(
+            super::ClientPool::new(super::PoolConfig {
+                max_size: 3,
+                min_idle: 0,
+                idle_timeout: std::time::Duration::from_millis(100),
+                request_timeout: std::time::Duration::from_secs(1),
+                test_on_borrow: false,
+                connection_request: Vec::new(),
+                is_async: true,
+                configured_database_id: 0,
+                abandon_timeout: std::time::Duration::from_secs(300),
+            })
+            .expect("valid pool config"),
+        ));
+        pool_arc.lock().add_client(evicted.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        {
+            let mut pool = pool_arc.lock();
+            let reclaimed_pool_id = pool.add_client(reclaimed.clone());
+            pool.add_client(kept.clone());
+            assert!(pool.try_acquire() >= 0, "borrows the kept client");
+            assert_eq!(pool.try_acquire(), reclaimed_pool_id as i64);
+            assert_eq!(pool.try_acquire(), -3, "evicts the expired client");
+            // What the abandon monitor does to an inactive borrow.
+            let entry = pool.remove_in_use(reclaimed_pool_id).expect("borrowed");
+            pool.discard_entry(entry);
+        }
+
+        assert!(
+            !still_open_after(&mut observer, evicted_id, SOCKET_SETTLE).await,
+            "the evicted idle client's socket is still open"
+        );
+        assert!(
+            !still_open_after(&mut observer, reclaimed_id, SOCKET_SETTLE).await,
+            "the reclaimed client's socket is still open"
+        );
+        assert_eq!(
+            kept.send_command(&mut redis::cmd("PING"), None)
+                .await
+                .expect("the pool's other client keeps working"),
+            redis::Value::SimpleString("PONG".into())
+        );
     }
 
     /// A blocking command that the client timed out on (the server was paused) may
