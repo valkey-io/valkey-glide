@@ -1805,10 +1805,11 @@ impl Client {
         // (wrong arguments, an ACL denial), no transaction opened, so the flag goes
         // back to what it was; a MULTI nested in an open one restores `true`. Any
         // other failure leaves it set: the MULTI may have reached the server. So
-        // does a MULTI sent to several nodes, whose one error can hide a node that
-        // accepted it.
+        // does a MULTI a cluster client sends to several nodes, whose one error can
+        // hide a node that accepted it; a standalone client ignores the routing and
+        // sends it once.
         let multi_was_active = (name_bytes(&cmd_name) == b"MULTI"
-            && !matches!(routing, Some(RoutingInfo::MultiNode(_))))
+            && !(self.is_cluster && matches!(routing, Some(RoutingInfo::MultiNode(_)))))
         .then(|| self.multi_active.load(Ordering::Acquire));
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.

@@ -1057,6 +1057,41 @@ mod graph_query {
         });
     }
 
+    /// A standalone client sends a `MULTI` once whatever its routing says, so a
+    /// rejected one routed to all nodes opens no transaction and leaves typed
+    /// calls working.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_rejected_multi_routed_to_all_nodes_on_standalone_is_not_tracked(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(Servers::Standalone, protocol).await;
+            let graph = graph_name("standalone-all-nodes-multi");
+            let err = client
+                .send_command(
+                    &mut raw(&["MULTI", "extra"]),
+                    Some(RoutingInfo::MultiNode((
+                        MultipleNodeRoutingInfo::AllNodes,
+                        None,
+                    ))),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("wrong number of arguments"),
+                "{err}"
+            );
+            let reply = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1));
+            delete(&mut client, &graph).await;
+        });
+    }
+
     /// A `MULTI` sent to several nodes that comes back as an error keeps the
     /// transaction tracked: one node's error can hide another that accepted it.
     #[rstest]
