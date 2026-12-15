@@ -2,24 +2,24 @@ name: Prepare Python test wrapper
 description: Build the default debug clients or install wheels saved by this PR run
 inputs:
     os:
+        description: "The current operating system (one of: amazon-linux, macos, ubuntu)"
         required: true
-        description: Runner OS
     target:
-        required: true
         description: Rust target triple
+        required: true
     python:
-        required: true
         description: Matrix Python version, including the free-threaded suffix
+        required: true
     engine-version:
-        required: true
         description: Engine to install for the tests
-    github-token:
         required: true
+    github-token:
         description: Token used by dependency setup
+        required: true
     publish-wheels:
+        description: Save the built clients for retries of this workflow run
         required: false
         default: "false"
-        description: Save the built clients for retries of this workflow run
 outputs:
     reused-wheels:
         description: Whether the default debug clients were installed from this run's artifact
