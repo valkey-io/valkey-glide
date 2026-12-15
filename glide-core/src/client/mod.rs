@@ -1650,10 +1650,9 @@ impl Client {
             self.admit(cmd).await?;
             // A typed graph call: core completes the server command and decodes
             // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
-            // Boxed: the cold branch would otherwise add its future's size to
-            // every command's inline future.
             if cmd.is_typed_graph_call() {
-                return Box::pin(self.send_graph_command_ungated(cmd, routing))
+                return self
+                    .send_graph_command_ungated(cmd, routing)
                     .await
                     .map(crate::graph::GraphReply::into_value);
             }
@@ -6011,6 +6010,47 @@ mod tests {
             let result = get_request_timeout(&cmd, Duration::from_millis(250)).unwrap();
             assert_eq!(result, Some(Duration::from_millis(250)), "{name}");
         }
+    }
+
+    /// Both batch paths refuse a typed graph call before sending anything, so
+    /// a lazy client that never connects gets the refusal. These pin the call
+    /// sites; `graph::tests` pins `refuse_typed` itself.
+    #[test]
+    fn test_a_typed_graph_call_is_refused_in_either_batch() {
+        let typed = || {
+            let mut cmd = crate::graph::typed_command("GRAPH.QUERY");
+            cmd.arg("g").arg("RETURN 1");
+            cmd
+        };
+        let mut pipeline = redis::Pipeline::new();
+        pipeline
+            .add_command(redis::cmd("PING"))
+            .add_command(typed());
+        let mut transaction = redis::Pipeline::new();
+        transaction.atomic().add_command(typed());
+
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let errors = [
+            rt.block_on(client.send_pipeline(
+                &pipeline,
+                None,
+                false,
+                None,
+                redis::PipelineRetryStrategy {
+                    retry_server_error: false,
+                    retry_connection_error: false,
+                },
+            ))
+            .unwrap_err(),
+            rt.block_on(client.send_transaction(&transaction, None, None, false))
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(err.to_string().contains("in a batch"), "{err}");
+        }
+        assert!(client.is_lazy(), "nothing was sent");
     }
 
     #[test]

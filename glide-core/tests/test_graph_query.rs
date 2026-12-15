@@ -201,7 +201,11 @@ fn fixtures_decode_to_their_expected_values_and_tagged_form() {
         }
     }
     if bless {
-        std::fs::write(FIXTURES, fixtures_text(&fixtures)).expect("write the fixtures");
+        // Through a temporary file and a rename, so a test reading the fixtures
+        // meanwhile sees the old file or the new one, never a truncated one.
+        let staged = format!("{FIXTURES}.tmp");
+        std::fs::write(&staged, fixtures_text(&fixtures)).expect("write the fixtures");
+        std::fs::rename(&staged, FIXTURES).expect("replace the fixtures");
     }
 }
 
@@ -885,9 +889,9 @@ mod graph_query {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
             let victim = graph_name("victim");
-            run(&mut client, RequestType::GraphQuery, &victim, "CREATE (:A)")
-                .await
-                .unwrap();
+            // `seed` waits for a replica, so the replicated write is counted
+            // before the reset, not after it.
+            seed(&mut client, &victim).await;
             reset_stats(servers);
 
             let with_args = |request: RequestType, args: &[&[u8]]| {
