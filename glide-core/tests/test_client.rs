@@ -2359,6 +2359,192 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_reset_clears_multi_and_watch_state_and_preserves_discard() {
+        use glide_core::compression::{CompressionBackendType, CompressionConfig};
+        use protobuf::Message as _;
+        use std::sync::atomic::Ordering;
+
+        block_on_all(async move {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut checker = setup_test_basics(false, config.clone()).await;
+            let bytes = scope_request_bytes(&checker.server, &config);
+            let mut request: glide_core::client::ConnectionRequest =
+                glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes)
+                    .unwrap()
+                    .into();
+            request.compression_config = Some(CompressionConfig::new(CompressionBackendType::Zstd));
+            let parent = Client::new(request, None).await.unwrap();
+            let scope = ScopeHandle::setup(parent, bytes, 0).await;
+            let connection = glide_core::pool::get_scope_registry()
+                .get(&scope.scope_id)
+                .unwrap()
+                .connection
+                .clone();
+
+            let prefix = generate_random_string(16);
+            let watched = format!("{prefix}:watched");
+            let first = format!("{prefix}:first");
+            let committed = format!("{prefix}:committed");
+            let second = format!("{prefix}:second");
+            let third = format!("{prefix}:third");
+            let fourth = format!("{prefix}:fourth");
+            let counter = format!("{prefix}:counter");
+            let incr_args = || [counter.as_bytes().to_vec()];
+            let set_args = |key: &str| [key.as_bytes().to_vec(), b"value".to_vec()];
+            let queued = Ok(Value::SimpleString("QUEUED".into()));
+
+            // 1. WATCH + MULTI + queued write + compression rejection (keyless GET
+            // error) + RESET: Valkey returns +RESET, discards the transaction, and
+            // clears both multi_active and watch_active without poisoning the scope.
+            assert_eq!(
+                scope
+                    .send("WATCH", &mut [watched.as_bytes().to_vec()])
+                    .await,
+                Ok(Value::Okay)
+            );
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&first)).await, queued);
+            let comp_err = scope
+                .send("INCR", &mut incr_args())
+                .await
+                .expect_err("compression-incompatible INCR inside MULTI must fail");
+            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
+
+            assert_eq!(
+                scope.send("RESET", &mut []).await,
+                Ok(Value::SimpleString("RESET".into()))
+            );
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(!conn.state.watch_active);
+                assert!(!conn.state.must_discard);
+            }
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&first), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+
+            // 2. Outside MULTI after RESET: compression rejection does not poison
+            // the connection and a new MULTI succeeds cleanly.
+            let comp_err = scope
+                .send("INCR", &mut incr_args())
+                .await
+                .expect_err("compression-incompatible INCR outside MULTI must fail");
+            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&committed)).await, queued);
+            assert_eq!(
+                scope.send("EXEC", &mut []).await,
+                Ok(Value::Array(vec![Value::Okay]))
+            );
+            assert_eq!(
+                send_get(&mut checker.client, &committed).await,
+                Ok(response_option_string("value"))
+            );
+
+            // 3. New MULTI after RESET still guards compression rejections with
+            // server-driven EXECABORT.
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&second)).await, queued);
+            let comp_err = scope
+                .send("INCR", &mut incr_args())
+                .await
+                .expect_err("compression-incompatible INCR in new MULTI must fail");
+            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
+            assert_eq!(scope.send("SET", &mut set_args(&third)).await, queued);
+            let abort = scope
+                .send("EXEC", &mut [])
+                .await
+                .expect_err("compression rejection in new MULTI must EXECABORT");
+            assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError, "{abort}");
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&second).arg(&third), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+
+            // 4. Failed malformed RESET inside WATCH + MULTI preserves both flags
+            // and connection health; compression rejection still flags EXECABORT,
+            // and DISCARD continues to exit MULTI cleanly.
+            assert_eq!(
+                scope
+                    .send("WATCH", &mut [watched.as_bytes().to_vec()])
+                    .await,
+                Ok(Value::Okay)
+            );
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&fourth)).await, queued);
+            let mut bad_reset_args = [b"extra".to_vec()];
+            let reset_err = scope
+                .send("RESET", &mut bad_reset_args)
+                .await
+                .expect_err("malformed RESET must be rejected by server");
+            assert_eq!(reset_err.kind(), redis::ErrorKind::ResponseError);
+            {
+                let conn = connection.lock().await;
+                assert!(conn.state.multi_active);
+                assert!(conn.state.watch_active);
+                assert!(!conn.state.must_discard);
+            }
+            let comp_err = scope
+                .send("INCR", &mut incr_args())
+                .await
+                .expect_err("compression-incompatible INCR after failed RESET must fail");
+            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(!conn.state.watch_active);
+                assert!(!conn.state.must_discard);
+            }
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&fourth), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+
+            // 5. WATCH-only RESET clears watch_active so release re-idles cleanly.
+            assert_eq!(
+                scope
+                    .send("WATCH", &mut [watched.as_bytes().to_vec()])
+                    .await,
+                Ok(Value::Okay)
+            );
+            assert!(connection.lock().await.state.watch_active);
+            assert_eq!(
+                scope.send("RESET", &mut []).await,
+                Ok(Value::SimpleString("RESET".into()))
+            );
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(!conn.state.watch_active);
+                assert!(!conn.state.must_discard);
+            }
+
+            let pool = scope.pool.clone();
+            drop(connection);
+            scope.release();
+            assert_eq!(pool.lock().idle.len(), 1);
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        });
+    }
+
     /// A scope on a read-only standalone client, its parent's error for a `SET`
     /// of `key`, and a normal client on the same server.
     async fn read_only_scope(key: &str) -> (ScopeHandle, redis::RedisError, TestBasics) {

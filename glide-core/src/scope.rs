@@ -283,26 +283,30 @@ pub async fn execute_scope_command(
     let is_multi = cmd_name.eq_ignore_ascii_case("MULTI");
     let is_exec = cmd_name.eq_ignore_ascii_case("EXEC");
     let is_discard = cmd_name.eq_ignore_ascii_case("DISCARD");
+    let is_reset = cmd_name.eq_ignore_ascii_case("RESET");
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
     // Captured before the update below, which clears multi_active on the very
-    // command that closes the transaction (EXEC/DISCARD); the post-update state
+    // command that closes the transaction (EXEC/DISCARD/RESET); the post-update state
     // would attempt AUTH while the server is still in the old mode.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
 
-    // Transaction state transitions (`MULTI` entry, `DISCARD`, `EXEC`) update
-    // `conn.state` only after a confirmed server outcome under this lock, so a
-    // rejected command (e.g. malformed `MULTI extra`) cannot leave
-    // `multi_active` out of sync with the server. A nested `MULTI` while
-    // already active preserves the existing transaction state.
+    // Transaction state transitions (`MULTI` entry, `DISCARD`, `EXEC`, `RESET`)
+    // update `conn.state` only after a confirmed server outcome under this lock,
+    // so a rejected command (e.g. malformed `MULTI extra` or `RESET extra`)
+    // cannot leave `multi_active` or `watch_active` out of sync with the server.
+    // A nested `MULTI` while already active preserves the existing transaction
+    // state.
     let multi_transition = if is_multi && !multi_active_before_command {
         Some(MultiTransition::Enter)
     } else if is_discard && multi_active_before_command {
         Some(MultiTransition::Discard)
     } else if is_exec && multi_active_before_command {
         Some(MultiTransition::Exec)
+    } else if is_reset {
+        Some(MultiTransition::Reset)
     } else {
         None
     };
@@ -373,10 +377,10 @@ pub async fn execute_scope_command(
 
     // Execute via Client (gets timeout, decompression, IAM refresh) or raw fallback
     let result = if let Some(transition) = multi_transition {
-        // Record `MULTI` entry/exit only after a confirmed server outcome. A
-        // confirmed server error reply that leaves transaction mode unchanged
-        // (e.g. malformed `MULTI extra`, `DISCARD extra`, `EXEC extra`) keeps
-        // the connection reusable; cancellation, transport failure, or any
+        // Record `MULTI`/`WATCH` entry/exit only after a confirmed server outcome.
+        // A confirmed server error reply that leaves transaction mode unchanged
+        // (e.g. malformed `MULTI extra`, `DISCARD extra`, `EXEC extra`, `RESET extra`)
+        // keeps the connection reusable; cancellation, transport failure, or any
         // unexpected reply could leave client and server out of sync on
         // whether a transaction is open, so kill and discard the connection.
         let mut guard = KillUnlessConfirmed {
@@ -397,6 +401,10 @@ pub async fn execute_scope_command(
                 update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
             }
             (MultiTransition::Exec, Err(err)) if err.kind() == redis::ErrorKind::ExecAbortError => {
+                guard.confirmed = true;
+                update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
+            }
+            (MultiTransition::Reset, Ok(Value::SimpleString(reply))) if reply == "RESET" => {
                 guard.confirmed = true;
                 update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
             }
@@ -479,6 +487,7 @@ enum MultiTransition {
     Enter,
     Discard,
     Exec,
+    Reset,
 }
 
 async fn dispatch_scope_command(
@@ -503,7 +512,7 @@ async fn dispatch_scope_command(
 
 /// Kills the socket and marks the connection for discard on drop unless
 /// `confirmed` is set. Used when a transaction state transition (`MULTI` entry,
-/// `DISCARD`/`EXEC` exit, or rejection probe) must be confirmed by the server
+/// `DISCARD`/`EXEC`/`RESET` exit, or rejection probe) must be confirmed by the server
 /// before releasing the connection lock.
 struct KillUnlessConfirmed<'a> {
     conn: &'a mut ScopedConnection,
@@ -569,8 +578,8 @@ async fn abort_multi_on_compression_error(scope_id: u64, client: &Client) {
     };
 
     // Serialize with other scoped commands under the fair connection lock so
-    // `conn.state.multi_active` reflects any queued MULTI, EXEC, or DISCARD
-    // ahead of this rejection.
+    // `conn.state.multi_active` reflects any queued MULTI, EXEC, DISCARD, or
+    // RESET ahead of this rejection.
     let mut conn = connection.lock().await;
     if conn.state.multi_active {
         confirm_multi_rejection_on_locked_conn(client, &mut conn).await;
@@ -4918,6 +4927,50 @@ mod tests {
             assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
             server.join().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_reset_preserves_state_and_discards_connection() {
+        let parent = compression_test_parent().await;
+        let registry = get_scope_registry();
+
+        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(2).await;
+        let connection = registry.get(&scope_id).unwrap().connection.clone();
+
+        let mut watch_args = [b"k".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "WATCH", &mut watch_args, &parent).await,
+            Ok(Value::Okay)
+        );
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+
+        let reset_fut = super::send_scope_command(scope_id, "RESET", &mut [], &parent);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), reset_fut)
+                .await
+                .is_err()
+        );
+        {
+            let conn = connection.lock().await;
+            assert!(conn.state.multi_active);
+            assert!(conn.state.watch_active);
+            assert!(conn.state.must_discard);
+        }
+        let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("cancelled RESET must kill the socket");
+        assert!(err.is_connection_dropped(), "{err}");
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert!(pool.lock().idle.is_empty());
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+        tokio::task::yield_now().await;
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
     }
 
     async fn assert_released_promptly(command: tokio::task::JoinHandle<RedisResult<Value>>) {

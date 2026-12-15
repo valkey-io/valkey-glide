@@ -1007,9 +1007,9 @@ pub struct ConnectionState {
     /// clean protocol errors clear it so the connection is reused.
     pub blocking_in_flight: bool,
     /// Set after failed reauthentication, an unconfirmed transaction transition
-    /// (`MULTI`, `DISCARD`, `EXEC`), or when a transaction rejection could not
-    /// be confirmed. Reuse would retry a failed AUTH or return a connection
-    /// closed to prevent an untracked transaction or a partial commit.
+    /// (`MULTI`, `DISCARD`, `EXEC`, `RESET`), or when a transaction rejection
+    /// could not be confirmed. Reuse would retry a failed AUTH or return a
+    /// connection closed to prevent an untracked transaction or a partial commit.
     pub must_discard: bool,
 }
 
@@ -1080,7 +1080,7 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
         "WATCH" => state.watch_active = true,
         "UNWATCH" => state.watch_active = false,
         "MULTI" => state.multi_active = true,
-        "EXEC" | "DISCARD" => {
+        "EXEC" | "DISCARD" | "RESET" => {
             state.watch_active = false;
             state.multi_active = false;
         }
