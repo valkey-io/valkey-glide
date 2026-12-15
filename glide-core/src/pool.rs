@@ -1306,8 +1306,6 @@ pub struct ScopePool {
     /// `Drop`, can signal without reaching back to the handle. Carries no
     /// payload; the woken acquire re-runs the classifier to learn what changed.
     pub wakeup: Arc<Notify>,
-    /// Closed idle connections dropped under the lock and not yet logged.
-    dropped_closed: Vec<DroppedScope>,
 }
 
 /// Saturating give-back for the sites the guard doesn't own (idle eviction,
@@ -1388,13 +1386,6 @@ pub struct EvictedScope {
     pub target: ScopeTarget,
 }
 
-/// An idle connection the pool dropped because its socket had closed.
-#[derive(Debug)]
-pub struct DroppedScope {
-    pub target: ScopeTarget,
-    pub idle_for: Duration,
-}
-
 /// Outcome of [`ScopePool::try_acquire`], which owns the `max_total` reservation
 /// for the acquire path. The prewarm path reserves through the same guard.
 #[derive(Debug)]
@@ -1457,7 +1448,6 @@ impl ScopePool {
             #[cfg(feature = "proto")]
             last_create_warn: None,
             wakeup: Arc::new(Notify::new()),
-            dropped_closed: Vec::new(),
         }
     }
 
@@ -1498,9 +1488,10 @@ impl ScopePool {
 
         while let Some(conn) = self.idle.pop_back() {
             if conn.connection.is_closed() {
-                self.drop_closed_idle(conn);
+                saturating_dec(&self.total_count);
                 continue;
             }
+            // Evict if idle too long
             let idle_duration = Instant::now().duration_since(conn.last_idle_at);
             if idle_duration > self.config.idle_timeout {
                 saturating_dec(&self.total_count);
@@ -1570,29 +1561,6 @@ impl ScopePool {
         }
     }
 
-    /// Free the slot of an idle connection whose socket closed while it sat in
-    /// the pool. Dropping `conn` releases the pipeline; the driver has exited or
-    /// is about to. Recorded for [`Self::drain_dropped_closed`] rather than
-    /// logged here, since every caller holds the pool lock.
-    ///
-    /// Wakes waiters because the caller may not use the freed slot itself: an
-    /// acquire can go on to reuse another idle connection, and a resync can find
-    /// nothing left to re-`SELECT`.
-    fn drop_closed_idle(&mut self, conn: ScopedConnection) {
-        saturating_dec(&self.total_count);
-        self.dropped_closed.push(DroppedScope {
-            target: conn.target,
-            idle_for: Instant::now().duration_since(conn.last_idle_at),
-        });
-        self.wakeup.notify_waiters();
-    }
-
-    /// Take the closed idle connections dropped since the last drain, for the
-    /// caller to log once the pool lock is released.
-    pub fn drain_dropped_closed(&mut self) -> Vec<DroppedScope> {
-        std::mem::take(&mut self.dropped_closed)
-    }
-
     /// Reserve one slot against `max_total` without consulting idle connections.
     /// Returns `None` if closed or at capacity.
     pub fn reserve_slot(&mut self) -> Option<ScopeReservation> {
@@ -1629,10 +1597,6 @@ impl ScopePool {
         let mut mismatched: Vec<ScopedConnection> = Vec::new();
         let mut taken: Option<ScopedConnection> = None;
         while let Some(conn) = self.idle.pop_back() {
-            if conn.connection.is_closed() {
-                self.drop_closed_idle(conn);
-                continue;
-            }
             if conn.target == target && conn.state.selected_db != runtime_db {
                 taken = Some(conn);
                 break;
@@ -2334,75 +2298,6 @@ mod closed_scope_connection_tests {
             pool.total_count.load(Ordering::Acquire),
             1,
             "the evicted slot is freed; only the new reservation is counted"
-        );
-        let dropped = pool.drain_dropped_closed();
-        assert_eq!(
-            dropped.len(),
-            1,
-            "the drop is recorded for logging: {dropped:?}"
-        );
-        assert_eq!(dropped[0].target, ScopeTarget::Standalone);
-        assert!(pool.drain_dropped_closed().is_empty());
-    }
-
-    /// An acquirer that reuses another idle connection leaves the freed slot
-    /// unused, so only a waiter can take it.
-    #[tokio::test]
-    async fn acquire_evicting_a_closed_idle_connection_wakes_waiters() {
-        let mut pool = ScopePool::new(ScopePoolConfig::default(), Vec::new(), 7_680);
-        let registry = DashMap::new();
-        let (mut open, _open_peer) = fake_scoped_connection(ConnectionState::default()).await;
-        open.borrowed_at = None;
-        let (mut closed, closed_peer) = fake_scoped_connection(ConnectionState::default()).await;
-        closed.borrowed_at = None;
-        hang_up(&closed, closed_peer).await;
-        pool.idle.push_back(open);
-        pool.idle.push_back(closed);
-        pool.total_count.store(2, Ordering::Release);
-
-        let wakeup = pool.wakeup.clone();
-        let mut notified = std::pin::pin!(wakeup.notified());
-        notified.as_mut().enable();
-
-        let acquired = pool.try_acquire(&registry, ScopeTarget::Standalone, 0, None);
-
-        assert!(
-            matches!(acquired, ScopeAcquire::Reused(_)),
-            "the open idle connection must be reused: {acquired:?}"
-        );
-        assert_eq!(pool.total_count.load(Ordering::Acquire), 1);
-        assert!(
-            futures::FutureExt::now_or_never(notified).is_some(),
-            "a waiter must be woken for the freed slot"
-        );
-    }
-
-    #[tokio::test]
-    async fn resync_evicts_a_closed_idle_connection() {
-        let mut pool = ScopePool::new(ScopePoolConfig::default(), Vec::new(), 7_680);
-        let (mut conn, peer) = fake_scoped_connection(ConnectionState::with_configured_db(1)).await;
-        conn.borrowed_at = None;
-        hang_up(&conn, peer).await;
-        pool.idle.push_back(conn);
-        pool.total_count.store(1, Ordering::Release);
-
-        // Registered before the call, as the acquirer that asked for the resync is.
-        let wakeup = pool.wakeup.clone();
-        let mut notified = std::pin::pin!(wakeup.notified());
-        notified.as_mut().enable();
-
-        let taken = pool.take_idle_for_resync(ScopeTarget::Standalone, 0);
-
-        assert!(
-            taken.is_none(),
-            "a closed idle connection must not be re-SELECTed"
-        );
-        assert!(pool.idle.is_empty());
-        assert_eq!(pool.total_count.load(Ordering::Acquire), 0);
-        assert_eq!(pool.drain_dropped_closed().len(), 1);
-        assert!(
-            futures::FutureExt::now_or_never(notified).is_some(),
-            "the acquirer waiting on the resync must be woken"
         );
     }
 
