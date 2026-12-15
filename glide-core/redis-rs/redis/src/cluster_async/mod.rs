@@ -651,7 +651,16 @@ where
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             drop(runtime.spawn_blocking(kill));
         } else {
-            let _ = std::thread::Builder::new().spawn(kill);
+            if let Err(err) = std::thread::Builder::new().spawn(kill) {
+                // The caller cannot act on it: the connections stay open until the client drops.
+                log_warn_rate_limited!(
+                    "cluster",
+                    10,
+                    format!(
+                        "Could not start the thread that closes the cluster connections: {err}"
+                    )
+                );
+            }
         }
     }
 
