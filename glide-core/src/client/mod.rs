@@ -7909,6 +7909,7 @@ mod tests {
 
     #[test]
     fn test_last_attempt_error_has_no_trailing_whitespace() {
+        use super::{MAX_LAST_ERROR_LEN, last_attempt_error};
         // The standalone connect error's Debug text ends each node's entry in a newline.
         assert_eq!(last_attempt_error("refused\n"), "refused");
         // The cap can also cut right after a newline.

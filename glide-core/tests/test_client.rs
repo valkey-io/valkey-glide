@@ -934,20 +934,52 @@ pub(crate) mod shared_client_tests {
 
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_background_connect_reconnects_with_a_password_updated_during_the_attempt() {
+    fn test_background_connect_reconnects_with_a_password_updated_during_the_attempt(
+        #[values(false, true)] use_cluster: bool,
+    ) {
         block_on_all(async {
-            let server = RedisServer::new(ServerType::Tcp { tls: false });
-            let addr = server.get_client_addr();
-            let redis::ConnectionAddr::Tcp(_, server_port) = addr.clone() else {
+            // The cluster starts with the final password, which its stop script needs.
+            let new_password = RedisConnectionInfo {
+                password: Some("new-password".to_string()),
+                ..Default::default()
+            };
+            let cluster = use_cluster
+                .then(|| RedisCluster::new(false, &Some(new_password.clone()), Some(3), Some(0)));
+            let server = (!use_cluster).then(|| RedisServer::new(ServerType::Tcp { tls: false }));
+            let addrs = match (&cluster, &server) {
+                (Some(cluster), _) => cluster.get_server_addresses(),
+                (_, Some(server)) => vec![server.get_client_addr()],
+                _ => unreachable!(),
+            };
+            let redis::ConnectionAddr::Tcp(_, seed_port) = addrs[0].clone() else {
                 panic!("expected a TCP server");
             };
-            wait_for_server_to_become_ready(&addr).await;
+            if !use_cluster {
+                // The cluster is ready once started; the standalone server may not be yet.
+                wait_for_server_to_become_ready(&addrs[0]).await;
+            }
             let mut admin = Client::new(
-                create_connection_request(&[addr], &Default::default()).into(),
+                create_connection_request(
+                    &addrs,
+                    &TestConfiguration {
+                        cluster_mode: if use_cluster {
+                            ClusterMode::Enabled
+                        } else {
+                            ClusterMode::Disabled
+                        },
+                        connection_info: use_cluster.then_some(new_password),
+                        ..Default::default()
+                    },
+                )
+                .into(),
                 None,
             )
             .await
             .unwrap();
+            let all_nodes = use_cluster.then_some(RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::AllNodes,
+                None,
+            )));
             // Mid-rotation, the server takes both passwords.
             admin
                 .send_command(
@@ -956,13 +988,15 @@ pub(crate) mod shared_client_tests {
                         .arg("default")
                         .arg(">old-password")
                         .arg(">new-password"),
-                    None,
+                    all_nodes.clone(),
                 )
                 .await
                 .unwrap();
-            let proxy = held_proxy(server_port).await;
+            let proxy = held_proxy(seed_port).await;
             let mut request = background_connect_request(proxy.port, 5_000);
             request.authentication_info = password_auth("old-password");
+            request.cluster_mode_enabled = use_cluster;
+            request.request_timeout = 2_000;
             let mut client = Client::new(request.into(), None).await.unwrap();
             wait_for_accepts(&proxy.accepted, 1).await;
             // The attempt is held with the old password when the new one is stored.
@@ -977,7 +1011,7 @@ pub(crate) mod shared_client_tests {
             };
             retry_until_timeout(get, std::time::Duration::from_secs(10)).await;
 
-            // The rotation ends and the connection drops, so the client must
+            // The rotation ends and the connections drop, so the client must
             // reconnect with the new password.
             admin
                 .send_command(
@@ -985,14 +1019,16 @@ pub(crate) mod shared_client_tests {
                         .arg("SETUSER")
                         .arg("default")
                         .arg("<old-password"),
-                    None,
+                    all_nodes.clone(),
                 )
                 .await
                 .unwrap();
-            admin
-                .send_command(cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal"), None)
-                .await
-                .unwrap();
+            let _ = admin
+                .send_command(
+                    cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal"),
+                    all_nodes,
+                )
+                .await;
             retry_until_timeout(get, std::time::Duration::from_secs(10)).await;
         });
     }
