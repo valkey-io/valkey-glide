@@ -214,6 +214,37 @@ pub(crate) struct IamTokenState {
     /// default AWS credential chain. The callback must be `Send + Sync` so that
     /// it can be called from the async background refresh task.
     pub(crate) credentials_provider: Option<CredentialsProvider>,
+    /// Shared by every clone, so the refresh task, the reconnect path and the
+    /// manager wait on one provider call.
+    provider_call: ProviderCall,
+}
+
+/// A credentials provider call that is still running after its caller gave up
+/// (a timeout or a dropped future). The next caller waits on it instead of calling
+/// the provider again, so a provider that never returns holds one blocked thread,
+/// and a slow one can finish across callers.
+#[derive(Clone, Default)]
+struct ProviderCall(Arc<tokio::sync::Mutex<Option<JoinHandle<ProviderResult>>>>);
+
+type ProviderResult = Result<CustomCredentials, GlideIAMError>;
+
+impl ProviderCall {
+    async fn run(&self, provider: &CredentialsProvider, timeout: Duration) -> ProviderResult {
+        let mut running = self.0.lock().await;
+        let call = running.get_or_insert_with(|| {
+            let provider = Arc::clone(provider);
+            tokio::task::spawn_blocking(move || provider())
+        });
+        let joined = tokio::time::timeout(timeout, call).await.map_err(|_| {
+            GlideIAMError::CredentialsError(format!(
+                "Custom credentials callback did not return within {timeout:?}. \
+                 Check your GlideCredentialProvider implementation."
+            ))
+        })?;
+        *running = None;
+        joined
+            .map_err(|e| GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {e}")))?
+    }
 }
 
 impl std::fmt::Debug for IamTokenState {
@@ -338,6 +369,7 @@ impl IAMTokenManager {
             refresh_interval_seconds: validated_refresh_interval
                 .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECONDS),
             credentials_provider,
+            provider_call: ProviderCall::default(),
         };
 
         Ok(Self {
@@ -619,27 +651,15 @@ impl IAMTokenManager {
         // When a custom credentials callback is configured, use it; otherwise fall back to
         // the default AWS credential chain.
         let creds = if let Some(provider) = &state.credentials_provider {
-            let provider = Arc::clone(provider);
             // Bound the callback with a timeout so a slow or hung credentials
             // provider (e.g. an unreachable Vault endpoint) cannot block token
             // refresh indefinitely.  10 seconds is generous for a network round
             // trip while still being short enough to surface the problem quickly.
             const CREDENTIALS_CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
-            let credentials = tokio::time::timeout(
-                CREDENTIALS_CALLBACK_TIMEOUT,
-                tokio::task::spawn_blocking(move || provider()),
-            )
-            .await
-            .map_err(|_| {
-                GlideIAMError::CredentialsError(format!(
-                    "Custom credentials callback did not return within {:?}. \
-                     Check your GlideCredentialProvider implementation.",
-                    CREDENTIALS_CALLBACK_TIMEOUT
-                ))
-            })?
-            .map_err(|e| {
-                GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {e}"))
-            })??;
+            let credentials = state
+                .provider_call
+                .run(provider, CREDENTIALS_CALLBACK_TIMEOUT)
+                .await?;
             let (access_key_id, secret_access_key, session_token, expires_at) =
                 validate_custom_credentials(credentials)?;
             aws_credential_types::Credentials::new(
@@ -836,6 +856,7 @@ mod tests {
             service_type,
             refresh_interval_seconds: DEFAULT_REFRESH_INTERVAL_SECONDS,
             credentials_provider: None,
+            provider_call: ProviderCall::default(),
         }
     }
 

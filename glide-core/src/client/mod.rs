@@ -8189,17 +8189,9 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[cfg(feature = "proto")]
-    async fn test_background_connect_fetches_the_iam_token_after_creation() {
-        // The provider answers only once creation has returned.
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let released = std::sync::Mutex::new(released);
-        let provider: crate::iam::CredentialsProvider = Arc::new(move || {
-            let _ = released.lock().unwrap().recv();
-            Ok(("key".to_string(), "secret".to_string(), None, None))
-        });
-        let request = ConnectionRequest {
+    /// A background-connecting IAM request to a port nothing listens on.
+    fn iam_background_request(provider: crate::iam::CredentialsProvider) -> ConnectionRequest {
+        ConnectionRequest {
             tls_mode: Some(TlsMode::SecureTls),
             authentication_info: Some(crate::client::types::AuthenticationInfo {
                 username: Some("iam-test-user".to_string()),
@@ -8213,20 +8205,65 @@ mod tests {
                 }),
             }),
             ..refused_background_request()
-        };
-        let client = Client::new(request, None)
-            .await
-            .expect("creation does not wait for the IAM token");
-        release.send(()).unwrap();
+        }
+    }
+
+    /// Polls until the IAM token manager has a token.
+    async fn wait_for_iam_token(client: &Client) {
         let manager = client.iam_token_manager().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while manager.get_token().await.is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no background token fetch"
-            );
+            assert!(std::time::Instant::now() < deadline, "no IAM token");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_fetches_the_iam_token_after_creation() {
+        // The provider answers only once creation has returned.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let provider: crate::iam::CredentialsProvider = Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let client = Client::new(iam_background_request(provider), None)
+            .await
+            .expect("creation does not wait for the IAM token");
+        release.send(()).unwrap();
+        wait_for_iam_token(&client).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_waits_on_one_slow_iam_provider_call() {
+        // Each attempt gives up after 600 ms and the provider takes 2 s, so only
+        // attempts that wait on the first call can get the token.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let provider: crate::iam::CredentialsProvider = Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let request = ConnectionRequest {
+            connection_timeout: Some(100),
+            connection_retry_strategy: Some(crate::client::types::ConnectionRetryStrategy {
+                exponent_base: 2,
+                factor: 10,
+                number_of_retries: 3,
+                jitter_percent: Some(0),
+            }),
+            ..iam_background_request(provider)
+        };
+        let client = Client::new(request, None).await.unwrap();
+        wait_for_iam_token(&client).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an attempt called the provider again"
+        );
     }
 
     #[test]
