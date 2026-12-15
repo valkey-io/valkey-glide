@@ -116,15 +116,24 @@ jobs:
               env:
                   RELEASE: ${{ steps.pull-request-params.outputs.release_version || steps.workflow-dispatch-params.outputs.release_version || steps.tag-push-params.outputs.release_version }}
               run: |
-                  # npm-tag logic - simple latest/next determination
+                  # RCs get "next" and releases get "latest", unless an older line is being published:
+                  # then the version gets next-MAJOR.MINOR or latest-MAJOR.MINOR and the shared tag is left alone
                   if [[ "$RELEASE" == *-rc* ]]; then
-                    # Any release candidate version gets "next" tag
-                    TAG="next"
+                    BASE_TAG="next"
                   else
-                    # Regular releases get "latest" tag
-                    TAG="latest"
+                    BASE_TAG="latest"
                   fi
-
+                  if ! CURRENT=$(npm view @valkey/valkey-glide "dist-tags.${BASE_TAG}") || [[ -z "$CURRENT" ]]; then
+                    echo "::error::Could not read dist-tags.${BASE_TAG} of @valkey/valkey-glide from npm"; exit 1
+                  fi
+                  echo "Published ${BASE_TAG}: $CURRENT"
+                  LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT" | sort -V | head -n1)
+                  if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT" ]]; then
+                    MINOR=$(echo "$RELEASE" | cut -d. -f1-2)
+                    TAG="${BASE_TAG}-${MINOR}"
+                  else
+                    TAG="$BASE_TAG"
+                  fi
                   echo "Using npm tag: $TAG"
                   echo "npm_tag=$TAG" >> $GITHUB_OUTPUT
 
@@ -428,6 +437,9 @@ jobs:
               env:
                   NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTH_TOKEN }}
                   NPM_TAG: ${{ needs.get-build-parameters.outputs.npm_tag }}
+                  # The prepublishOnly hook publishes the platform packages via napi prepublish, which has no --tag flag;
+                  # set the dist-tag via npm config env instead.
+                  npm_config_tag: ${{ needs.get-build-parameters.outputs.npm_tag }}
               run: |
                   package_name=$(cat package.json | jq -r .name)
                   version=$(cat package.json | jq -r .version)
