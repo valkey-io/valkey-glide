@@ -20,6 +20,9 @@ class CleanTreeTests(GitRepoTestCase):
         self.write("tracked", "original\n")
 
     def guard(self, expected):
+        # A stale stat entry makes a plain `git status` rewrite the index.
+        os.utime(self.repo / "tracked", (0, 0))
+        index = (self.repo / ".git/index").read_bytes()
         before = self.status()
         result = subprocess.run(
             ["bash", "-c", SCRIPT],
@@ -33,6 +36,7 @@ class CleanTreeTests(GitRepoTestCase):
             self.assertIn("Context: fixture operation", result.stdout)
             self.assertIn("Worktree status", result.stdout)
         self.assertEqual(before, self.status())
+        self.assertEqual(index, (self.repo / ".git/index").read_bytes())
 
     def test_clean_passes(self):
         self.guard(0)

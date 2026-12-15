@@ -63,4 +63,6 @@ class GitRepoTestCase(unittest.TestCase):
         )
 
     def status(self):
-        return self.git("status", "--porcelain=v1", "--untracked-files=all")
+        return self.git(
+            "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"
+        )
