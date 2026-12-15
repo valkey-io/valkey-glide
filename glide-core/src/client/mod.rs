@@ -1722,6 +1722,9 @@ impl Client {
         crate::graph::prepare(cmd, routing.as_ref())?;
         let cmd_name = CmdName::of(cmd);
         let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        // The check above reads client-side tracking, which can miss an open
+        // transaction; the server's `QUEUED` is the proof.
+        crate::graph::refuse_queued(&reply)?;
         crate::graph::decode_query_reply(reply)
     }
 
@@ -1801,9 +1804,12 @@ impl Client {
         // A MULTI is tracked as open before it is sent. If the server rejects it
         // (wrong arguments, an ACL denial), no transaction opened, so the flag goes
         // back to what it was; a MULTI nested in an open one restores `true`. Any
-        // other failure leaves it set: the MULTI may have reached the server.
-        let multi_was_active =
-            (name_bytes(&cmd_name) == b"MULTI").then(|| self.multi_active.load(Ordering::Acquire));
+        // other failure leaves it set: the MULTI may have reached the server. So
+        // does a MULTI sent to several nodes, whose one error can hide a node that
+        // accepted it.
+        let multi_was_active = (name_bytes(&cmd_name) == b"MULTI"
+            && !matches!(routing, Some(RoutingInfo::MultiNode(_))))
+        .then(|| self.multi_active.load(Ordering::Acquire));
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());

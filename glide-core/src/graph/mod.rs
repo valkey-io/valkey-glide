@@ -27,7 +27,7 @@ mod decode;
 mod value;
 
 use redis::cluster_routing::RoutingInfo;
-use redis::{Cmd, ErrorKind, RedisError, RedisResult, cmd};
+use redis::{Cmd, ErrorKind, RedisError, RedisResult, Value, cmd};
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
@@ -107,6 +107,25 @@ pub(crate) fn refuse_typed(cmd: &Cmd, place: &str) -> RedisResult<()> {
             format!(
                 "a typed graph command can't be sent {place} yet; send a raw GRAPH.* command there instead"
             ),
+        )));
+    }
+    Ok(())
+}
+
+/// Fails a typed graph call whose reply is `QUEUED`: a transaction was open on
+/// the connection although the client's tracking said otherwise (a raw
+/// `DISCARD` the server rejected, a `MULTI` that only some nodes accepted). The
+/// server queued the query, so `EXEC` will run it and return its raw reply;
+/// nothing has run yet.
+pub(crate) fn refuse_queued(reply: &Value) -> RedisResult<()> {
+    if matches!(reply, Value::SimpleString(status) if status == "QUEUED") {
+        return Err(RedisError::from((
+            ErrorKind::ClientError,
+            "Typed graph command queued in a transaction",
+            "a raw MULTI is open on this connection, so the server queued the query: EXEC will \
+             run it and return its raw reply. Close the transaction with EXEC or DISCARD before \
+             sending typed calls"
+                .to_string(),
         )));
     }
     Ok(())
@@ -286,5 +305,19 @@ mod tests {
             err.to_string().contains("can't be sent in a batch"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_queued_reply_is_refused_and_any_other_reply_is_not() {
+        let err = refuse_queued(&Value::SimpleString("QUEUED".into())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ClientError);
+        assert!(err.to_string().contains("EXEC will run it"), "{err}");
+        for reply in [
+            Value::Okay,
+            Value::SimpleString("OK".into()),
+            Value::Array(vec![]),
+        ] {
+            assert!(refuse_queued(&reply).is_ok(), "{reply:?}");
+        }
     }
 }

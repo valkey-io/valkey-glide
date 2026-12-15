@@ -1018,6 +1018,81 @@ mod graph_query {
         });
     }
 
+    /// The client's transaction tracking can miss an open transaction: here a
+    /// `DISCARD` the server rejects clears it although the transaction stays
+    /// open. The server then answers the typed call `QUEUED`, and the call
+    /// fails with an error that says so, not as a reply that didn't decode.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_typed_call_queued_in_an_untracked_transaction_is_reported(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(Servers::Standalone, protocol).await;
+            let graph = graph_name("queued");
+            assert_eq!(
+                send(&mut client, raw(&["MULTI"])).await.unwrap(),
+                Value::Okay
+            );
+            send(&mut client, raw(&["DISCARD", "extra"]))
+                .await
+                .unwrap_err();
+            let err = run(&mut client, RequestType::GraphQuery, &graph, "CREATE (:A)")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+            assert!(err.to_string().contains("queued the query"), "{err}");
+            // The transaction was still open, and discarding it drops the query.
+            assert_eq!(
+                send(&mut client, raw(&["DISCARD"])).await.unwrap(),
+                Value::Okay
+            );
+            let reply = run(&mut client, RequestType::GraphQuery, &graph, COUNT_A)
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(0));
+            delete(&mut client, &graph).await;
+        });
+    }
+
+    /// A `MULTI` sent to several nodes that comes back as an error keeps the
+    /// transaction tracked: one node's error can hide another that accepted it.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_rejected_multi_node_multi_stays_tracked(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(Servers::Cluster, protocol).await;
+            let graph = graph_name("multi-node");
+            client
+                .send_command(
+                    &mut raw(&["MULTI", "extra"]),
+                    Some(RoutingInfo::MultiNode((
+                        MultipleNodeRoutingInfo::AllNodes,
+                        None,
+                    ))),
+                )
+                .await
+                .unwrap_err();
+            let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("raw MULTI is open"), "{err}");
+            // The server had none open; a DISCARD clears the tracking.
+            send(&mut client, raw(&["DISCARD"])).await.unwrap_err();
+            let reply = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1));
+            delete(&mut client, &graph).await;
+        });
+    }
+
     /// A typed call is refused while a raw `MULTI` is open: the server would
     /// only queue it, and `EXEC` would return its reply undecoded. Nothing is
     /// queued.
