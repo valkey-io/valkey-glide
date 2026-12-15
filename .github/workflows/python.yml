@@ -145,6 +145,9 @@ jobs:
             engine-matrix-output: ${{ steps.get-matrices.outputs.engine-matrix-output }}
             host-matrix-output: ${{ steps.get-matrices.outputs.host-matrix-output }}
             version-matrix-output: ${{ steps.get-matrices.outputs.version-matrix-output }}
+            run-full-matrix: ${{ env.RUN_FULL_MATRIX }}
+            run-sync-only: ${{ env.RUN_SYNC_ONLY }}
+            run-async-only: ${{ env.RUN_ASYNC_ONLY }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - id: get-matrices
@@ -342,7 +345,7 @@ jobs:
         if: >-
             always() && needs.get-matrices.result == 'success'
             && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
-            && (inputs.full-matrix || github.event_name == 'schedule' || inputs.run_sync_tests != true || inputs.run_async_tests == true)
+            && (needs.get-matrices.outputs.run-full-matrix == 'true' || needs.get-matrices.outputs.run-sync-only != 'true')
         timeout-minutes: 120
         strategy: &pubsub-strategy
             fail-fast: false
@@ -472,7 +475,7 @@ jobs:
         if: >-
             always() && needs.get-matrices.result == 'success'
             && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
-            && (inputs.full-matrix || github.event_name == 'schedule' || inputs.run_async_tests != true || inputs.run_sync_tests == true)
+            && (needs.get-matrices.outputs.run-full-matrix == 'true' || needs.get-matrices.outputs.run-async-only != 'true')
         timeout-minutes: 120
         strategy: *pubsub-strategy
         env:
