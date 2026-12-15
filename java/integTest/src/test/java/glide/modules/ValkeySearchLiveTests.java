@@ -1090,22 +1090,10 @@ public class ValkeySearchLiveTests {
                             String f = "@price";
                             Reducer distinctish = Reducer.countDistinctish(f, "r");
                             return Stream.of(
-                                    Arguments.of(
-                                            client,
-                                            named("count_distinctish", distinctish),
-                                            5.0),
-                                    Arguments.of(
-                                            client,
-                                            named("quantile_0", Reducer.quantile(f, 0.0, "r")),
-                                            10.0),
-                                    Arguments.of(
-                                            client,
-                                            named("quantile_0.5", Reducer.quantile(f, 0.5, "r")),
-                                            30.0),
-                                    Arguments.of(
-                                            client,
-                                            named("quantile_1", Reducer.quantile(f, 1.0, "r")),
-                                            50.0));
+                                    Arguments.of(client, named("count_distinctish", distinctish), 5.0),
+                                    Arguments.of(client, named("quantile_0", Reducer.quantile(f, 0.0, "r")), 10.0),
+                                    Arguments.of(client, named("quantile_0.5", Reducer.quantile(f, 0.5, "r")), 30.0),
+                                    Arguments.of(client, named("quantile_1", Reducer.quantile(f, 1.0, "r")), 50.0));
                         });
     }
 
@@ -1136,9 +1124,11 @@ public class ValkeySearchLiveTests {
 
         String[] prices = {"10", "20", "30", "40", "50", "50"};
         String[] keys = new String[prices.length];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = prefix + i;
+        }
         try {
             for (int i = 0; i < prices.length; i++) {
-                keys[i] = prefix + i;
                 Map<String, String> row = new HashMap<>();
                 row.put("category", "a");
                 row.put("price", prices[i]);
