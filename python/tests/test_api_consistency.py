@@ -142,6 +142,7 @@ EXCLUDED_TESTS = {
         # sync tests use their own helpers; the sync client has no async providers.
         "asynchronous",
         "provider",
+        "refresh_failed",
         "sync",
         "test_async_provider_without_a_running_loop_is_rejected",
     ],
