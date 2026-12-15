@@ -62,6 +62,39 @@ pub enum RdmaOutcome<T, M: glide_rdma::MemoryKind = glide_rdma::Host> {
     Recalled(redis::RedisError),
 }
 
+/// How a transfer through a shared region ended its window loan.
+///
+/// Each variant describes this call. Other transfers or threads may revoke the
+/// region at any time. See
+/// [`Client::rdma_get_shared`] for the allocation owner's lifetime requirements.
+#[derive(Debug)]
+#[must_use]
+pub enum RdmaSharedOutcome<T> {
+    /// The window was returned, or the call was refused before lending it.
+    /// The result says whether the transfer succeeded, failed or was refused.
+    /// This can be returned even when the region is already closed.
+    Settled(Result<T, redis::RedisError>),
+    /// The call ended by recalling the whole region, including when another
+    /// actor had already revoked it or its native close failed. Every window
+    /// becomes unavailable for new transfers.
+    ///
+    /// Keep the entire allocation untouched until the registration owner drops.
+    /// On tcp the fabric
+    /// may retain it until it closes; after a failed close it can retain it for
+    /// the rest of the process. Use a fresh allocation to resume immediately.
+    Recalled(redis::RedisError),
+}
+
+impl<T> RdmaSharedOutcome<T> {
+    /// Map a successful transfer's value, preserving how its loan ended.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> RdmaSharedOutcome<U> {
+        match self {
+            Self::Settled(result) => RdmaSharedOutcome::Settled(result.map(f)),
+            Self::Recalled(error) => RdmaSharedOutcome::Recalled(error),
+        }
+    }
+}
+
 /// A RDMA transfer command: how it lends the buffer, how it reads the server's reply,
 /// and what it makes of the bytes once the buffer is back.
 trait Transfer<M: glide_rdma::MemoryKind> {
@@ -588,9 +621,8 @@ impl Client {
     /// server refused it without running it, or when it was never sent. So no
     /// earlier attempt can still be using the memory.
     ///
-    /// A connection error saying the command was never sent (`FatalSendError`) is
-    /// still recalled, unless the handshake built it. That is more cautious than
-    /// needed, but costs only a new registration.
+    /// A connection error with `is_command_not_sent()` is still recalled unless
+    /// the handshake built it, preserving the owned-buffer behavior.
     ///
     /// `permit` is what [`Self::rdma_preflight`] returned in [`Self::transfer`],
     /// before the buffer was lent.
@@ -768,22 +800,28 @@ impl Client {
 
     /// [`Self::rdma_get`] through a window of a shared region.
     ///
-    /// The window is handed back when the server replied with a result or an
-    /// error, or when the transfer was never sent, such as when the connection was
-    /// lost before it went out. Any other end revokes the whole region, ending
-    /// every transfer through it, from any thread or client:
+    /// Returns [`RdmaSharedOutcome::Settled`] when refused before lending or
+    /// when the window is handed back: the server replied with a result or an
+    /// error, or the transfer was never sent, such as when the connection was
+    /// lost before it went out. The following cases return
+    /// [`RdmaSharedOutcome::Recalled`] and recall the whole region, ending every
+    /// transfer through it, from any thread or client:
     ///
     /// - A reply that is neither, such as `+QUEUED` from a `MULTI` a clone opened
     ///   on the connection, since the server may still run the transfer.
     /// - A read the server says ran past the window, which may have reached other
     ///   windows.
     /// - A connection lost after the transfer may have gone out.
-    /// - Dropping this future once its window is lent.
+    /// - A region revoked while the transfer has a lent window.
     ///
-    /// Dropping a transfer after lending its window queues a revoke on the
-    /// fabric's closing thread. Leave the entire allocation untouched until
-    /// the owner supplied at registration is dropped. The fabric can retain
-    /// the memory after [`glide_rdma::RdmaFabric::wait_for_closes`] returns,
+    /// Each variant describes this call. A sibling can revoke the region even
+    /// when this call settles. A recalled outcome includes a failed native close;
+    /// keep the allocation untouched until the registration owner drops.
+    ///
+    /// Dropping a transfer after lending its window returns no outcome and
+    /// queues a revoke on the fabric's closing thread. Leave the entire allocation
+    /// untouched until the owner supplied at registration is dropped. The fabric
+    /// can retain the memory after [`glide_rdma::RdmaFabric::wait_for_closes`] returns,
     /// including for the rest of the process if revocation failed. Register a
     /// fresh allocation to resume transfers immediately.
     pub async fn rdma_get_shared(
@@ -792,11 +830,19 @@ impl Client {
         region: &glide_rdma::RdmaSharedBuffer,
         offset: usize,
         length: usize,
-    ) -> Result<Option<glide_rdma::ReadReceipt>, redis::RedisError> {
-        let permit = self.shared_preflight(region).await?;
-        let (command, loan) = region
-            .lend_for_get(key, offset, length)
-            .map_err(crate::rdma::protocol::as_redis_error)?;
+    ) -> RdmaSharedOutcome<Option<glide_rdma::ReadReceipt>> {
+        let permit = match self.shared_preflight(region).await {
+            Ok(permit) => permit,
+            Err(error) => return RdmaSharedOutcome::Settled(Err(error)),
+        };
+        let (command, loan) = match region.lend_for_get(key, offset, length) {
+            Ok(lent) => lent,
+            Err(error) => {
+                return RdmaSharedOutcome::Settled(Err(crate::rdma::protocol::as_redis_error(
+                    error,
+                )));
+            }
+        };
         self.shared_transfer(
             command,
             loan,
@@ -816,11 +862,19 @@ impl Client {
         offset: usize,
         length: usize,
         checksum: glide_rdma::SetChecksum,
-    ) -> Result<(), redis::RedisError> {
-        let permit = self.shared_preflight(region).await?;
-        let (command, loan) = region
-            .lend_for_set(key, offset, length, checksum)
-            .map_err(crate::rdma::protocol::as_redis_error)?;
+    ) -> RdmaSharedOutcome<()> {
+        let permit = match self.shared_preflight(region).await {
+            Ok(permit) => permit,
+            Err(error) => return RdmaSharedOutcome::Settled(Err(error)),
+        };
+        let (command, loan) = match region.lend_for_set(key, offset, length, checksum) {
+            Ok(lent) => lent,
+            Err(error) => {
+                return RdmaSharedOutcome::Settled(Err(crate::rdma::protocol::as_redis_error(
+                    error,
+                )));
+            }
+        };
         self.shared_transfer(
             command,
             loan,
@@ -838,7 +892,7 @@ impl Client {
         loan: glide_rdma::LentWindow,
         permit: DispatchPermit,
         parse: fn(redis::Value) -> redis::RedisResult<glide_rdma::TransferReply>,
-    ) -> Result<Option<glide_rdma::ReadReceipt>, redis::RedisError> {
+    ) -> RdmaSharedOutcome<Option<glide_rdma::ReadReceipt>> {
         let mut command = crate::rdma::protocol::redis_command(&command);
         let cmd_name = super::CmdName::of(&command);
         let mut permit = permit;
@@ -852,14 +906,22 @@ impl Client {
         };
         let reclaim = |loan: glide_rdma::LentWindow, reply| {
             // SAFETY: as in `reclaim_rdma_loan`.
-            unsafe { loan.reclaim(reply) }.map_err(crate::rdma::protocol::as_redis_error)
+            match unsafe { loan.reclaim(reply) } {
+                Err(error @ glide_rdma::RdmaError::PayloadTooLarge { .. }) => {
+                    // Reclaim revoked the region; checksum errors leave it alone.
+                    RdmaSharedOutcome::Recalled(crate::rdma::protocol::as_redis_error(error))
+                }
+                result => RdmaSharedOutcome::Settled(
+                    result.map_err(crate::rdma::protocol::as_redis_error),
+                ),
+            }
         };
         match reply {
             Some(Ok(value)) => match parse(value) {
                 Ok(reply) => reclaim(loan, reply),
                 Err(error) => {
                     let _ = loan.recall();
-                    Err(error)
+                    RdmaSharedOutcome::Recalled(error)
                 }
             },
             Some(Err(error)) if crate::rdma::server_is_done_with(&error) => {
@@ -868,24 +930,31 @@ impl Client {
                     !crate::rdma::looks_built_locally(&error),
                     "handing back a window after a client error: {error}"
                 );
-                reclaim(loan, glide_rdma::TransferReply::Failed).and(Err(error))
+                match reclaim(loan, glide_rdma::TransferReply::Failed) {
+                    RdmaSharedOutcome::Settled(result) => {
+                        RdmaSharedOutcome::Settled(result.and(Err(error)))
+                    }
+                    RdmaSharedOutcome::Recalled(error) => RdmaSharedOutcome::Recalled(error),
+                }
             }
             Some(Err(error)) if crate::rdma::never_sent(&error) => {
                 // Unlike `rdma_transfer`, which recalls it: a recall here would end
                 // every transfer through the region, not just this one.
                 // SAFETY: `never_sent` says no attempt of this command is running.
                 unsafe { loan.cancel_unsent() };
-                Err(error)
+                RdmaSharedOutcome::Settled(Err(error))
             }
             Some(Err(error)) => {
                 let cause = self.shared_cancel_cause(&loan);
                 let _ = loan.recall();
-                Err(crate::rdma::cancelled_if(Err(error), cause).expect_err("stays an error"))
+                RdmaSharedOutcome::Recalled(
+                    crate::rdma::cancelled_if(Err(error), cause).expect_err("stays an error"),
+                )
             }
             None => {
                 let cause = self.shared_cancel_cause(&loan);
                 let _ = loan.recall();
-                Err(crate::rdma::cancellation(
+                RdmaSharedOutcome::Recalled(crate::rdma::cancellation(
                     cause.unwrap_or(crate::rdma::CancelCause::RegionRevoked),
                 ))
             }

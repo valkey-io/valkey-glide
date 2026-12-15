@@ -48,7 +48,7 @@ use dispatch_permit::{Admission, DispatchPermit};
 #[cfg(feature = "rdma")]
 mod rdma;
 #[cfg(feature = "rdma")]
-pub use rdma::RdmaOutcome;
+pub use rdma::{RdmaOutcome, RdmaSharedOutcome};
 pub mod rdma_connection;
 mod reconnecting_connection;
 pub use reconnecting_connection::IAMTokenHandle;
@@ -3775,13 +3775,6 @@ impl Client {
 
         if let Some(conflict) = request.rdma_conflict() {
             return Err(crate::rdma::RdmaUnavailable::IncompatibleSetting(conflict).into());
-        }
-        #[cfg(feature = "rdma")]
-        if matches!(&request.rdma, crate::rdma::RdmaSetting::Shared { group, .. } if group.is_empty())
-        {
-            return Err(ConnectionError::Configuration(
-                "RdmaConfig.fabric_group must not be empty".to_string(),
-            ));
         }
 
         // Open the fabric before connecting, or fail fast with the root cause.
@@ -7967,7 +7960,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
                 .await
                 .expect("revoking ends both waits while admission is still blocked");
-        for error in [get.unwrap_err(), set.unwrap_err()] {
+        for outcome in [get.map(|_| ()), set] {
+            let super::RdmaSharedOutcome::Settled(Err(error)) = outcome else {
+                panic!("admission refusal must settle without recalling a loan: {outcome:?}");
+            };
             assert_eq!(error.kind(), redis::ErrorKind::ClientError);
             assert!(error.to_string().contains("region was revoked"), "{error}");
         }
@@ -7995,7 +7991,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
                 .await
                 .expect("admission resumes once the wrapper lock is released");
-        for error in [get.unwrap_err(), set.unwrap_err()] {
+        for outcome in [get.map(|_| ()), set] {
+            let super::RdmaSharedOutcome::Settled(Err(error)) = outcome else {
+                panic!("admission refusal must settle without recalling a loan: {outcome:?}");
+            };
             assert_eq!(
                 error.kind(),
                 redis::ErrorKind::InvalidClientConfig,
@@ -8097,7 +8096,10 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(get, set) })
                 .await
                 .expect("admission resumes once the wrapper lock is released");
-        for error in [get.unwrap_err(), set.unwrap_err()] {
+        for outcome in [get.map(|_| ()), set] {
+            let super::RdmaSharedOutcome::Settled(Err(error)) = outcome else {
+                panic!("admission refusal must settle without recalling a loan: {outcome:?}");
+            };
             assert_eq!(error.kind(), redis::ErrorKind::ClientError, "{error}");
             assert!(error.to_string().contains("client is closed"), "{error}");
         }
@@ -8157,6 +8159,42 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn an_empty_group_uses_the_fabric_validation_before_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let rdma = crate::rdma::RdmaSetting::Shared {
+            group: String::new(),
+            config: crate::rdma::FabricConfig::new(crate::rdma::Provider::EfaDirect),
+        };
+        let crate::rdma::RdmaUnavailable::GroupConfiguration(expected) =
+            crate::rdma::open(&rdma).unwrap_err()
+        else {
+            panic!("the fabric rejects an empty group as configuration");
+        };
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                unix_socket_path: None,
+            }],
+            rdma,
+            ..Default::default()
+        };
+        let super::ConnectionError::Configuration(actual) = Client::new(request, None)
+            .await
+            .err()
+            .expect("an empty group prevents client creation")
+        else {
+            panic!("client creation preserves the group configuration error");
+        };
+        assert_eq!(actual, expected);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
     #[cfg(feature = "rdma-tcp-dev")]
     #[tokio::test]
     async fn an_iam_update_timeout_returns_the_owned_rdma_buffer() {
@@ -8198,10 +8236,12 @@ mod tests {
             assert!(manager.token_changed(), "admission leaves IAM pending");
             manager.refresh_token().await.unwrap();
             region.revoke().unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(1), get)
+            let outcome = tokio::time::timeout(Duration::from_secs(1), get)
                 .await
-                .expect("revoke cancels the preflight")
-                .unwrap_err();
+                .expect("revoke cancels the preflight");
+            let super::RdmaSharedOutcome::Settled(Err(error)) = outcome else {
+                panic!("a revoke before lending settles the refusal: {outcome:?}");
+            };
             assert!(error.to_string().contains("region was revoked"), "{error}");
         }
         assert!(manager.token_changed(), "the newer rotation stays pending");

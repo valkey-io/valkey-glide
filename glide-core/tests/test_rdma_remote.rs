@@ -41,7 +41,9 @@
 
 #[cfg(test)]
 mod remote_dma_tests {
-    use glide_core::client::{Client, ConnectionRequest, NodeAddress, RdmaOutcome};
+    use glide_core::client::{
+        Client, ConnectionRequest, NodeAddress, RdmaOutcome, RdmaSharedOutcome,
+    };
     use glide_core::rdma::{FabricConfig, Provider, RdmaSetting};
     use glide_rdma::RdmaBuffer;
     use redis::Value;
@@ -123,28 +125,38 @@ mod remote_dma_tests {
         let ptr = std::ptr::NonNull::from(memory.as_mut_slice());
         // SAFETY: the Vec moves into the registration and keeps its allocation alive.
         let region = unsafe { a.register_rdma_shared_region_raw(ptr, memory) }.unwrap();
-        tokio::try_join!(
-            a.rdma_set_shared(
-                key_a.as_bytes(),
-                &region,
-                0,
-                N,
-                glide_rdma::SetChecksum::Compute
+        tokio::join!(
+            shared_succeeded(
+                a.rdma_set_shared(
+                    key_a.as_bytes(),
+                    &region,
+                    0,
+                    N,
+                    glide_rdma::SetChecksum::Compute,
+                ),
+                "SET a",
             ),
-            b.rdma_set_shared(
-                key_b.as_bytes(),
-                &region,
-                N,
-                N,
-                glide_rdma::SetChecksum::Compute
+            shared_succeeded(
+                b.rdma_set_shared(
+                    key_b.as_bytes(),
+                    &region,
+                    N,
+                    N,
+                    glide_rdma::SetChecksum::Compute,
+                ),
+                "SET b",
             )
-        )
-        .unwrap();
-        let (read_a, read_b) = tokio::try_join!(
-            b.rdma_get_shared(key_a.as_bytes(), &region, 2 * N, N),
-            a.rdma_get_shared(key_b.as_bytes(), &region, 3 * N, N)
-        )
-        .unwrap();
+        );
+        let (read_a, read_b) = tokio::join!(
+            shared_succeeded(
+                b.rdma_get_shared(key_a.as_bytes(), &region, 2 * N, N),
+                "GET a",
+            ),
+            shared_succeeded(
+                a.rdma_get_shared(key_b.as_bytes(), &region, 3 * N, N),
+                "GET b",
+            )
+        );
         assert_eq!(read_a.unwrap().bytes_written, N);
         assert_eq!(read_b.unwrap().bytes_written, N);
         // SAFETY: both reads completed; this test owns the live region and has no other transfers.
@@ -153,6 +165,17 @@ mod remote_dma_tests {
         assert!(landed[3 * N..].iter().all(|&byte| byte == 0xa3));
         run(&mut a, &["DEL", &key_a]).await;
         run(&mut b, &["DEL", &key_b]).await;
+    }
+
+    async fn shared_succeeded<T>(
+        transfer: impl std::future::Future<Output = RdmaSharedOutcome<T>>,
+        what: &str,
+    ) -> T {
+        match transfer.await {
+            RdmaSharedOutcome::Settled(Ok(value)) => value,
+            RdmaSharedOutcome::Settled(Err(error)) => panic!("{what}: {error}"),
+            RdmaSharedOutcome::Recalled(error) => panic!("{what}: recalled: {error}"),
+        }
     }
 
     /// Unwrap a transfer that must succeed, and the buffer it hands back.

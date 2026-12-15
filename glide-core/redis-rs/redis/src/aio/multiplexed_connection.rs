@@ -933,11 +933,14 @@ where
         let permit = match self.sender.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Closed(())) => {
-                return Err(RedisError::from((
+                let error = RedisError::from((
                     crate::ErrorKind::FatalSendError,
                     "Failed to send the request to the server",
                     "the pipeline writer task has terminated".to_string(),
-                )));
+                ));
+                #[cfg(feature = "rdma")]
+                let error = error.with_command_not_sent();
+                return Err(error);
             }
             // Channel full: fall back to the liveness-aware slow path (unchanged).
             Err(mpsc::error::TrySendError::Full(())) => loop {
@@ -945,11 +948,14 @@ where
                 match tokio::time::timeout(liveness_tick, self.sender.reserve()).await {
                     Ok(Ok(permit)) => break permit,
                     Ok(Err(_closed)) => {
-                        return Err(RedisError::from((
+                        let error = RedisError::from((
                             crate::ErrorKind::FatalSendError,
                             "Failed to send the request to the server",
                             "the pipeline writer task has terminated".to_string(),
-                        )));
+                        ));
+                        #[cfg(feature = "rdma")]
+                        let error = error.with_command_not_sent();
+                        return Err(error);
                     }
                     Err(_elapsed) => {
                         if send_start.elapsed() >= timeout {
@@ -967,10 +973,13 @@ where
                             if no_progress_ticks >= DEAD_TICKS {
                                 // No progress across consecutive ticks while the channel
                                 // stays full: the writer is stuck, not merely slow.
-                                return Err(RedisError::from((
+                                let error = RedisError::from((
                                     crate::ErrorKind::FatalSendError,
                                     "Pipeline channel full — connection likely dead",
-                                )));
+                                ));
+                                #[cfg(feature = "rdma")]
+                                let error = error.with_command_not_sent();
+                                return Err(error);
                             }
                         } else {
                             // A slot freed or a response arrived: backpressure, not
@@ -2575,6 +2584,9 @@ mod tests {
             "dead connection must fail fast via the no-progress dead path, got: {:?}",
             err.kind()
         );
+        #[cfg(feature = "rdma")]
+        assert!(err.is_command_not_sent());
+        assert!(!err.is_server_reply());
         assert!(
             elapsed < Duration::from_secs(1),
             "Send took {:?}, expected to fail fast (~2 liveness ticks), well under \
@@ -3002,6 +3014,9 @@ mod tests {
             "got: {:?}",
             err.kind()
         );
+        #[cfg(feature = "rdma")]
+        assert!(err.is_command_not_sent());
+        assert!(!err.is_server_reply());
         // Prove it took the closed-channel branch (`reserve()` returns Err
         // immediately) rather than the no-progress dead path, which only trips
         // after DEAD_TICKS liveness ticks (~200ms). Both return FatalSendError,
@@ -3011,6 +3026,39 @@ mod tests {
             "closed channel must fail immediately, not via the ~200ms no-progress \
              path; took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_writer_termination_distinguishes_waiting_from_enqueued_commands() {
+        let (sink, _server) = MockServerSink::new(Duration::ZERO, usize::MAX);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let mut enqueued = Box::pin(pipeline.send_single(
+            crate::cmd("PING").get_packed_command(),
+            Duration::from_secs(5),
+            false,
+            false,
+        ));
+        assert!(futures::poll!(enqueued.as_mut()).is_pending());
+        assert_eq!(pipeline.sender.capacity(), 0);
+        let mut waiting = Box::pin(pipeline.send_single(
+            crate::cmd("GET").arg("key").get_packed_command(),
+            Duration::from_secs(5),
+            false,
+            false,
+        ));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(driver);
+
+        let before_enqueue = waiting.await.unwrap_err();
+        assert_eq!(before_enqueue.kind(), crate::ErrorKind::FatalSendError);
+        assert!(!before_enqueue.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(before_enqueue.is_command_not_sent());
+        let after_enqueue = enqueued.await.unwrap_err();
+        assert_eq!(after_enqueue.kind(), crate::ErrorKind::FatalReceiveError);
+        assert!(!after_enqueue.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(!after_enqueue.is_command_not_sent());
     }
 
     #[tokio::test]
