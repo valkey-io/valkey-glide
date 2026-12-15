@@ -14,11 +14,10 @@ use super::protocol;
 /// start against a client that has been closed.
 #[derive(Debug)]
 pub(crate) struct Regions {
-    /// A revoker for every region registered and not yet revoked. A close holds
-    /// this for its whole run, so a second close waits for the first to finish.
+    /// Covers registrations still waiting to pin memory as well as live regions.
     revokers: std::sync::Mutex<Vec<glide_rdma::RdmaRevoker>>,
-    /// Kept apart from the list so that reading it never waits on a
-    /// registration, which holds the list while it registers memory.
+    /// A second close waits for the first to finish and report any failed revokes.
+    close_lock: std::sync::Mutex<()>,
     state: tokio::sync::watch::Sender<CloseState>,
 }
 
@@ -36,27 +35,37 @@ impl Default for Regions {
     fn default() -> Self {
         Self {
             revokers: Default::default(),
+            close_lock: Default::default(),
             state: tokio::sync::watch::channel(CloseState::Open).0,
         }
     }
 }
 
 impl Regions {
-    /// Run `register` and record the region it returns.
+    /// Track the registration before it can pin memory or wait for a closing owner.
     pub fn register<M: glide_rdma::MemoryKind>(
         &self,
-        register: impl FnOnce() -> Result<glide_rdma::RdmaBuffer<M>, glide_rdma::RdmaError>,
+        fabric: &glide_rdma::RdmaFabric,
+        register: impl FnOnce(
+            glide_rdma::PendingRegistration<'_>,
+        ) -> Result<glide_rdma::RdmaBuffer<M>, glide_rdma::RdmaError>,
     ) -> Result<glide_rdma::RdmaBuffer<M>, redis::RedisError> {
-        let mut revokers = self.lock();
-        if self.is_closed() {
-            return Err(protocol::cancelled(
-                "the client is closed, so it cannot register memory",
-            ));
-        }
-        let buffer = register().map_err(protocol::as_redis_error)?;
-        revokers.retain(|revoker| !revoker.is_released());
-        revokers.push(buffer.revoker());
-        Ok(buffer)
+        let closed = || protocol::cancelled("the client is closed, so it cannot register memory");
+        let pending = {
+            let mut revokers = self.lock();
+            if self.is_closed() {
+                return Err(closed());
+            }
+            let pending = fabric.pending_registration();
+            revokers.push(pending.revoker());
+            pending
+        };
+        let result = register(pending);
+        self.lock().retain(|revoker| !revoker.is_released());
+        result.map_err(|error| match error {
+            glide_rdma::RdmaError::Revoked => closed(),
+            other => protocol::as_redis_error(other),
+        })
     }
 
     /// Revoke every region and refuse whatever comes after.
@@ -75,15 +84,17 @@ impl Regions {
         &self,
         revoke: impl Fn(&glide_rdma::RdmaRevoker) -> Result<(), glide_rdma::RdmaError>,
     ) -> Result<(), redis::RedisError> {
-        let mut revokers = self.lock();
-        // A second close finds the first already `Closed` and leaves it.
-        self.state.send_if_modified(|state| {
-            let opening_close = *state == CloseState::Open;
-            if opening_close {
-                *state = CloseState::Closing;
+        let _closing = self
+            .close_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut revokers = {
+            let mut list = self.lock();
+            if !self.is_closed() {
+                self.state.send_replace(CloseState::Closing);
             }
-            opening_close
-        });
+            std::mem::take(&mut *list)
+        };
         let mut first_failure = None;
         revokers.retain(|revoker| match revoke(revoker) {
             Ok(()) => false,
@@ -92,6 +103,7 @@ impl Regions {
                 true
             }
         });
+        *self.lock() = revokers;
         self.state.send_replace(CloseState::Closed);
         first_failure.map_or(Ok(()), Err)
     }
@@ -124,7 +136,7 @@ impl Regions {
 /// What cancelled a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CancelCause {
-    /// The client was closed, which revokes every region.
+    /// The client's close finished and the transfer's region was revoked.
     ClientClosed,
     /// The transfer's own region was revoked.
     RegionRevoked,
@@ -133,7 +145,7 @@ pub(crate) enum CancelCause {
 impl std::fmt::Display for CancelCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::ClientClosed => "the client was closed",
+            Self::ClientClosed => "its region was revoked and the client was closed",
             Self::RegionRevoked => "its region was revoked",
         })
     }
@@ -184,8 +196,12 @@ mod tests {
     fn closing_revokes_every_registered_region() {
         let fabric = tcp_fabric();
         let regions = Regions::default();
-        let first = regions.register(|| fabric.register(vec![0u8; 64])).unwrap();
-        let second = regions.register(|| fabric.register(vec![0u8; 64])).unwrap();
+        let first = regions
+            .register(&fabric, |pending| pending.register(vec![0u8; 64]))
+            .unwrap();
+        let second = regions
+            .register(&fabric, |pending| pending.register(vec![0u8; 64]))
+            .unwrap();
 
         regions.close().expect("both regions close");
 
@@ -203,9 +219,9 @@ mod tests {
 
         let mut called = false;
         let refused = regions
-            .register(|| {
+            .register(&fabric, |pending| {
                 called = true;
-                fabric.register(vec![0u8; 64])
+                pending.register(vec![0u8; 64])
             })
             .expect_err("registration after close is refused");
 
@@ -218,9 +234,15 @@ mod tests {
         let fabric = tcp_fabric();
         let regions = Regions::default();
         for _ in 0..10 {
-            drop(regions.register(|| fabric.register(vec![0u8; 64])).unwrap());
+            drop(
+                regions
+                    .register(&fabric, |pending| pending.register(vec![0u8; 64]))
+                    .unwrap(),
+            );
         }
-        let _kept = regions.register(|| fabric.register(vec![0u8; 64])).unwrap();
+        let _kept = regions
+            .register(&fabric, |pending| pending.register(vec![0u8; 64]))
+            .unwrap();
 
         assert_eq!(regions.tracked(), 1);
     }
@@ -231,7 +253,7 @@ mod tests {
         let regions = Regions::default();
 
         regions
-            .register(|| fabric.register(Vec::<u8>::new()))
+            .register(&fabric, |pending| pending.register(Vec::<u8>::new()))
             .expect_err("0 bytes cannot be registered");
 
         assert_eq!(regions.tracked(), 0);
@@ -290,7 +312,9 @@ mod tests {
     async fn a_close_is_finished_once_every_region_was_tried() {
         let fabric = tcp_fabric();
         let regions = Regions::default();
-        let _region = regions.register(|| fabric.register(vec![0u8; 64])).unwrap();
+        let _region = regions
+            .register(&fabric, |pending| pending.register(vec![0u8; 64]))
+            .unwrap();
 
         let waiting = tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -313,7 +337,9 @@ mod tests {
     fn a_region_that_failed_to_close_stays_on_the_list_and_keeps_failing() {
         let fabric = tcp_fabric();
         let regions = Regions::default();
-        let region = regions.register(|| fabric.register(vec![0u8; 64])).unwrap();
+        let region = regions
+            .register(&fabric, |pending| pending.register(vec![0u8; 64]))
+            .unwrap();
         let attempts = std::sync::atomic::AtomicUsize::new(0);
         let failing_close = |_: &glide_rdma::RdmaRevoker| {
             attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -344,7 +370,9 @@ mod tests {
     fn a_second_close_waits_for_the_first_to_finish() {
         let fabric = tcp_fabric();
         let regions = std::sync::Arc::new(Regions::default());
-        let region = regions.register(|| fabric.register(vec![0u8; 64])).unwrap();
+        let region = regions
+            .register(&fabric, |pending| pending.register(vec![0u8; 64]))
+            .unwrap();
 
         let (started, first_is_revoking) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
