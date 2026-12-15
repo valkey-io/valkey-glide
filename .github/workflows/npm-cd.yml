@@ -292,8 +292,9 @@ jobs:
         environment: AWS_ACTIONS
         if: github.repository_owner == 'valkey-io' && needs.get-build-parameters.outputs.should_publish == 'true'
         needs: [get-build-parameters, build-native-modules]
-        # One publish at a time across all release lines, queued in order and never cancelled, so the tag picked
-        # below cannot be overtaken by another release publishing at the same moment.
+        # Publishes from the release lines that share this group (release-2.6, release-2.7 and main) run one at a time,
+        # queued in order and never cancelled. Each job keeps the slot until npm serves its new tag, so the next
+        # release reads the tag after it.
         concurrency:
             group: npm-publish
             cancel-in-progress: false
@@ -433,7 +434,9 @@ jobs:
                   else
                     BASE_TAG="latest"
                   fi
-                  if ! CURRENT=$(npm view @valkey/valkey-glide "dist-tags.${BASE_TAG}") || [[ -z "$CURRENT" ]]; then
+                  # Read the dist-tags endpoint, which npm does not cache; `npm view` reads a copy cached for up to 5 minutes
+                  if ! DIST_TAGS=$(curl -fsS "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags") \
+                    || ! CURRENT=$(jq -r --arg tag "$BASE_TAG" '.[$tag] // empty' <<<"$DIST_TAGS") || [[ -z "$CURRENT" ]]; then
                     echo "::error::Could not read dist-tags.${BASE_TAG} of @valkey/valkey-glide from npm"; exit 1
                   fi
                   echo "Published ${BASE_TAG}: $CURRENT"
@@ -487,6 +490,24 @@ jobs:
                   fi
 
                   echo "Packages published successfully"
+
+            # Keep the npm-publish slot until npm serves the new tag, so the next queued release reads it.
+            # Warn instead of failing on timeout: the packages are already published.
+            - name: Wait for npm to serve the new tag
+              if: ${{ needs.get-build-parameters.outputs.should_publish == 'true' }}
+              shell: bash
+              env:
+                  NPM_TAG: ${{ steps.determine-npm-tag.outputs.npm_tag }}
+                  RELEASE: ${{ needs.get-build-parameters.outputs.release_version }}
+              run: |
+                  deadline=$(( $(date +%s) + 900 ))
+                  until [[ "$(curl -fsS "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags" | jq -r --arg tag "$NPM_TAG" '.[$tag] // empty')" == "$RELEASE" ]]; do
+                    if (( $(date +%s) >= deadline )); then
+                      echo "::warning::npm does not show ${NPM_TAG}=${RELEASE} after 15 minutes"; exit 0
+                    fi
+                    sleep 15
+                  done
+                  echo "npm serves ${NPM_TAG}=${RELEASE}"
 
     test-published-release:
         needs: [get-build-parameters, prepare-and-publish]
