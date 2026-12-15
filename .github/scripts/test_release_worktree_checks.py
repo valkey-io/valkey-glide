@@ -62,15 +62,44 @@ ATTRIBUTIONS = {
     "JAVA_ATTRIBUTIONS": "java/THIRD_PARTY_LICENSES_JAVA",
     "GO_ATTRIBUTIONS": "go/THIRD_PARTY_LICENSES_GO",
 }
+PYPROJECTS = [
+    "python/glide-async/pyproject.toml",
+    "python/glide-shared/pyproject.toml",
+    "python/glide-sync/pyproject.toml",
+]
+# Every allowlist entry, with one concrete path standing in for each pattern entry.
 ALLOWED_TRACKED = {
-    "pypi-binary": "ffi/.cargo/config.toml",
-    "pypi-async": "python/glide-async/pyproject.toml",
-    "pypi-sync": "python/glide-sync/pyproject.toml",
-    "npm-assembly": "node/npm/linux-x64-gnu/package.json",
-    "npm-rc": "utils/release-candidate-testing/node/package.json",
-    "ort": ATTRIBUTIONS["NODE_ATTRIBUTIONS"],
-    "go-benchmark": "go/benchmarks/go.mod",
-    "go-release": "go/internal/protobuf/fixture.txt",
+    "pypi-binary": [
+        "ffi/.cargo/config.toml",
+        "python/.gitignore",
+        "python/glide-async/.cargo/config.toml",
+        *PYPROJECTS,
+        "python/glide-shared/glide_shared/protobuf/response_pb2.py",
+        "python/glide-shared/glide_shared/protobuf/response_pb2.pyi",
+        "python/glide-async/.gitignore",
+        "python/glide-sync/.gitignore",
+    ],
+    "pypi-async": PYPROJECTS,
+    "pypi-sync": PYPROJECTS,
+    "npm-assembly": [
+        "node/npm/glide/package.json",
+        "node/npm/linux-x64-gnu/package.json",
+        "node/npm/linux-x64-gnu/README.md",
+        "node/npm/linux-x64-gnu/LICENSE",
+    ],
+    "npm-rc": [
+        "utils/release-candidate-testing/node/package.json",
+        "utils/release-candidate-testing/node/package-lock.json",
+    ],
+    "ort": list(ATTRIBUTIONS.values()),
+    "go-benchmark": ["go/benchmarks/go.mod", "go/benchmarks/go.sum"],
+    "go-release": [
+        "go/.gitignore",
+        "go/lib.h",
+        "go/tools.go",
+        "go/internal/protobuf/response.pb.go",
+        "go/rustbin/x86_64-unknown-linux-gnu/libglide_ffi.a",
+    ],
 }
 
 
@@ -84,7 +113,14 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
             "go/.gitignore",
             ".github/scripts/changed-paths.sh",
         )
-        for name in set(ALLOWED_TRACKED.values()):
+        for name in (
+            "ffi/.cargo/config.toml",
+            "python/glide-async/.cargo/config.toml",
+            *PYPROJECTS,
+            "utils/release-candidate-testing/node/package.json",
+            "go/benchmarks/go.mod",
+            *ATTRIBUTIONS.values(),
+        ):
             self.write(name, "original\n")
         self.write("unrelated-source.txt", "original\n")
 
@@ -109,11 +145,22 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
                 self.validate(policy)
 
     def test_expected_tracked_changes_pass(self):
-        for policy, path in ALLOWED_TRACKED.items():
-            with self.subTest(policy=policy):
-                self.write(path, "changed\n")
-                self.validate(policy)
-                self.git("restore", path)
+        tracked = set(self.git("ls-files").splitlines())
+        for policy, paths in ALLOWED_TRACKED.items():
+            for path in paths:
+                with self.subTest(policy=policy, path=path):
+                    # The release steps force-add gitignored outputs, so stage each one.
+                    self.write(path, "changed\n")
+                    self.git("add", "-f", path)
+                    try:
+                        self.assertIn(path, self.status())
+                        self.validate(policy)
+                    finally:
+                        self.git("reset", "-q", "--", path)
+                        if path in tracked:
+                            self.git("restore", path)
+                        else:
+                            (self.repo / path).unlink()
 
     def test_unrelated_tracked_changes_fail(self):
         self.write("unrelated-source.txt", "changed\n")
