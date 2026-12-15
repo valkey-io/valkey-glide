@@ -7,6 +7,7 @@ on:
         paths:
             - .github/json_matrices/**
             - .github/workflows/npm-cd.yml
+            - .github/actions/install-protoc/action.yml
     push:
         tags:
             - "v*.*.*" # e.g. v1.2.3, v1.2.3-rc1
@@ -213,10 +214,10 @@ jobs:
                   targets: ${{ matrix.TARGET }}
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "25.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Install platform dependencies
               if: ${{ contains(matrix.TARGET, 'linux') }}

@@ -12,6 +12,7 @@ import static glide.TestUtilities.assertClientTrackingInfo;
 import static glide.TestUtilities.assertDeepEquals;
 import static glide.TestUtilities.assertMemoryStatsDbEntry;
 import static glide.TestUtilities.assertMemoryStatsFields;
+import static glide.TestUtilities.assertMigrateIoError;
 import static glide.TestUtilities.checkFunctionListResponse;
 import static glide.TestUtilities.checkFunctionListResponseBinary;
 import static glide.TestUtilities.checkFunctionStatsBinaryResponse;
@@ -24,6 +25,7 @@ import static glide.TestUtilities.generateLuaLibCode;
 import static glide.TestUtilities.generateLuaLibCodeBinary;
 import static glide.TestUtilities.getFirstEntryFromMultiValue;
 import static glide.TestUtilities.getFirstKeyFromMultiValue;
+import static glide.TestUtilities.getFreePort;
 import static glide.TestUtilities.getInfo;
 import static glide.TestUtilities.getReplicaCount;
 import static glide.TestUtilities.getUnixSeconds;
@@ -809,23 +811,23 @@ public class CommandTests {
     @MethodSource("getClients")
     @SneakyThrows
     public void config_reset_stat(GlideClusterClient clusterClient) {
-        // Ensure some network activity has occurred to guarantee valueBefore > 0
-        clusterClient.info(new Section[] {STATS}).get();
-        clusterClient.info(new Section[] {STATS}).get();
-
+        // Other clients keep adding to the stats after the reset, such as a replica sending
+        // REPLCONF ACK every second. Pin one node and count commands so 100 PINGs outweigh them.
         ClusterValue<String> data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        final String firstNodeAddress = getFirstKeyFromMultiValue(data);
-        String firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueBefore = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        final ByAddressRoute route = new ByAddressRoute(getFirstKeyFromMultiValue(data));
 
-        String result = clusterClient.configResetStat().get();
+        for (int i = 0; i < 100; i++) {
+            clusterClient.ping(route).get();
+        }
+
+        String firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueBefore = getValueFromInfo(firstNodeInfo, "total_commands_processed");
+
+        String result = clusterClient.configResetStat(route).get();
         assertEquals(OK, result);
 
-        data = clusterClient.info(new Section[] {STATS}).get();
-        // always use the same node address for before and after
-        firstNodeInfo = data.getMultiValue().get(firstNodeAddress);
-        long valueAfter = getValueFromInfo(firstNodeInfo, "total_net_input_bytes");
+        firstNodeInfo = clusterClient.info(new Section[] {STATS}, route).get().getSingleValue();
+        long valueAfter = getValueFromInfo(firstNodeInfo, "total_commands_processed");
 
         assertTrue(
                 valueAfter < valueBefore,
@@ -4397,9 +4399,8 @@ public class CommandTests {
     public void migrate_cluster_mode_basic() {
         // Note: This test verifies the command works in cluster mode
         // Full MIGRATE testing requires a second cluster which is complex to set up
-        // Use a generous requestTimeout because the MIGRATE command blocks server-side
-        // while resolving the destination host, and the default client timeout (250ms)
-        // can fire before the server responds under CI load (see #5728).
+        // Use a generous requestTimeout so the client timer cannot fire before the server's
+        // MIGRATE reply under CI load (see #5728).
         GlideClusterClient client =
                 GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(10000).build())
                         .get();
@@ -4411,44 +4412,15 @@ public class CommandTests {
             // Set a key
             assertEquals(OK, client.set(key, value).get());
 
-            // Attempt to migrate to a non-existent destination
+            // Attempt to migrate to a local port with no listener
             // This will fail but verifies the command is properly routed in cluster mode.
-            // Use a short server-side timeout (500ms) since we only need DNS resolution
-            // to fail; a long timeout increases the chance of client-side timeout firing first.
             ExecutionException exception =
                     assertThrows(
                             ExecutionException.class,
-                            () -> client.migrate("nonexistent.host", 6379, key, 0, 500).get());
+                            () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000).get());
 
             // The error should be about connection, not about the command being unsupported
-            assertNotNull(exception.getCause(), "Exception should have a cause");
-            // A client-side timeout means the server never replied, so it must not count as the
-            // expected connection error.
-            assertInstanceOf(
-                    RequestException.class,
-                    exception.getCause(),
-                    "Expected a server error but got: " + exception.getCause());
-            String errorMessage = exception.getCause().getMessage();
-            assertNotNull(errorMessage, "Error message should not be null");
-
-            // Check for various connection-related error messages
-            boolean isConnectionError =
-                    errorMessage.contains("Connection refused")
-                            || errorMessage.contains("Name or service not known")
-                            || errorMessage.contains("nodename nor servname provided")
-                            || errorMessage.contains("Temporary failure")
-                            || errorMessage.contains("IOERR")
-                            || errorMessage.contains("timed out")
-                            || errorMessage.toLowerCase().contains("timeout")
-                            || errorMessage.toLowerCase().contains("error");
-
-            // If not a connection error, print the actual message for debugging
-            if (!isConnectionError) {
-                System.err.println("Unexpected error message: " + errorMessage);
-                System.err.println("Exception type: " + exception.getCause().getClass().getName());
-            }
-
-            assertTrue(isConnectionError, "Expected connection error but got: " + errorMessage);
+            assertMigrateIoError(exception);
 
             // Clean up
             client.del(new String[] {key}).get();

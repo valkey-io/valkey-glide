@@ -88,3 +88,8 @@ copilot-instructions.md
 __pycache__/
 test-report*.html
 node/test-report*.html
+
+# Endpoints written by utils/start-falkordb-docker.sh outside CI
+utils/.falkordb-endpoints.env
+# Valkey server binary copied by utils/start-falkordb-docker.sh (VALKEY_IMAGE)
+utils/.falkordb-valkey-bin/
