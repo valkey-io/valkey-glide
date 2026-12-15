@@ -2738,18 +2738,25 @@ where
         // that resolved to several addresses) and didn't finish in time, or was later dropped as
         // unhealthy; no other periodic check restores it while the topology is unchanged. Nodes
         // already queued above are skipped: an `AllConnections` refresh adds the management
-        // connection too.
-        let management_candidates: Vec<(String, AsyncClusterNode<C>)> = {
-            let connections_container = inner.conn_lock.read();
-            connections_container
-                .nodes_without_management_connection()
-                .into_iter()
-                .filter(|(addr, _)| {
-                    all_nodes_with_slots.contains(addr)
-                        && !addrs_to_refresh.contains(&ClusterAddress::ReadyToDial(addr.clone()))
-                })
-                .collect()
-        };
+        // connection too. With `disable_management_connections`, every node is user-only by design
+        // and a dial could open nothing, so there are no candidates.
+        let disable_management_connections =
+            inner.get_cluster_param(|p| p.disable_management_connections);
+        let management_candidates: Vec<(String, AsyncClusterNode<C>)> =
+            if disable_management_connections {
+                Vec::new()
+            } else {
+                let connections_container = inner.conn_lock.read();
+                connections_container
+                    .nodes_without_management_connection()
+                    .into_iter()
+                    .filter(|(addr, _)| {
+                        all_nodes_with_slots.contains(addr)
+                            && !addrs_to_refresh
+                                .contains(&ClusterAddress::ReadyToDial(addr.clone()))
+                    })
+                    .collect()
+            };
 
         if !addrs_to_refresh.is_empty() {
             // don't try existing nodes since we know a. it does not exist. b. exist but its connection is closed
@@ -8091,6 +8098,30 @@ pub(super) mod refresh_task_resolution_tests {
         // its management connection.
         assert!(!validate_and_finish_management_dial(&core, addr).await);
         assert_eq!(management_dial_backoff(&core, addr), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_validation_dials_no_management_connection_when_they_are_disabled() {
+        // With `disable_management_connections`, every node is user-only by design. A connection
+        // check must start no management dial for it and record no backoff, however often it runs.
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        core.cluster_params.write().disable_management_connections = true;
+
+        for check in 0..3 {
+            assert!(
+                !validate_and_finish_management_dial(&core, addr).await,
+                "check {check} started a management dial"
+            );
+            assert!(core.conn_lock.read().management_completion_tasks.is_empty());
+            assert_eq!(management_dial_backoff(&core, addr), None, "check {check}");
+            tokio::time::advance(MANAGEMENT_DIAL_BACKOFF_MAX).await;
+        }
+
+        // The node keeps serving on its user connection, with no management connection.
+        let node = core.conn_lock.read().node_for_address(addr).unwrap();
+        assert!(node.management_connection.is_none());
+        assert_eq!(node.user_connection.conn.await.port, 1234);
     }
 
     impl ConnectionLike for RecordingConnection {
