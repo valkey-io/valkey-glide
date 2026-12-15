@@ -2,6 +2,7 @@
 
 import struct
 from datetime import datetime, timedelta, timezone
+from decimal import Inexact, localcontext
 from typing import Mapping
 
 import pytest
@@ -355,6 +356,13 @@ class TestFtAggregateReducerUnitTests:
     def test_quantile_is_emitted_as_plain_decimal(self, quantile, expected):
         reducer = FtAggregateReducer.quantile("@latency", quantile)
         assert reducer.to_args()[4] == expected
+
+    def test_quantile_ignores_decimal_context(self):
+        with localcontext() as ctx:
+            ctx.prec = 1
+            ctx.traps[Inexact] = True
+            reducer = FtAggregateReducer.quantile("@latency", 0.95)
+        assert reducer.to_args()[4] == "0.95"
 
     @pytest.mark.parametrize("quantile", [-0.1, 1.1, float("nan")])
     def test_quantile_out_of_range_raises(self, quantile):

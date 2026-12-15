@@ -284,7 +284,10 @@ class FtAggregateReducer:
             raise ValueError("quantile: quantile must be between 0 and 1.")
         # Plain decimal (no exponent, no trailing ".0"), matching the other clients, so the
         # server-generated default reducer name is the same across languages.
-        quantile_arg = format(Decimal(repr(float(quantile))).normalize(), "f")
+        # Fixed-point formatting does not depend on the caller's Decimal context.
+        quantile_arg = format(Decimal(repr(float(quantile))), "f")
+        if "." in quantile_arg:
+            quantile_arg = quantile_arg.rstrip("0").rstrip(".")
         return cls(FtAggregateReducerKeywords.QUANTILE, [field, quantile_arg], name)
 
 
