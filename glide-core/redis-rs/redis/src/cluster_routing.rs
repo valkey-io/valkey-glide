@@ -182,9 +182,10 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
     let initial_value = match op {
         LogicalAggregateOp::And => true,
     };
-    let results = values.into_iter().try_fold(Vec::new(), |acc, curr| {
-        let values = match curr {
-            Value::Array(values) => values,
+    let no_results: Option<Vec<bool>> = None;
+    let results = values.into_iter().try_fold(no_results, |acc, curr| {
+        let shard_values = match curr {
+            Value::Array(shard_values) => shard_values,
             _ => {
                 return RedisResult::Err(
                     (
@@ -195,18 +196,18 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
                 );
             }
         };
-        let mut acc = if acc.is_empty() {
-            vec![initial_value; values.len()]
-        } else if values.len() != acc.len() {
-            return Err((
-                ErrorKind::ResponseError,
-                "expected all shards to return the same number of results",
-            )
-                .into());
-        } else {
-            acc
+        let mut acc = match acc {
+            None => vec![initial_value; shard_values.len()],
+            Some(acc) if acc.len() != shard_values.len() => {
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected all shards to return the same number of results",
+                )
+                    .into());
+            }
+            Some(acc) => acc,
         };
-        for (index, value) in values.into_iter().enumerate() {
+        for (index, value) in shard_values.into_iter().enumerate() {
             let int = match value {
                 Value::Int(int) => int,
                 _ => {
@@ -221,10 +222,11 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
                 LogicalAggregateOp::And => acc[index] && (int > 0),
             };
         }
-        Ok(acc)
+        Ok(Some(acc))
     })?;
     Ok(Value::Array(
         results
+            .unwrap_or_default()
             .into_iter()
             .map(|result| Value::Int(result as i64))
             .collect(),
@@ -236,9 +238,10 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
     let initial_value = match op {
         ArrayAggregateOp::Min => i64::MAX,
     };
-    let results = values.into_iter().try_fold(Vec::new(), |acc, curr| {
-        let values = match curr {
-            Value::Array(values) => values,
+    let no_results: Option<Vec<i64>> = None;
+    let results = values.into_iter().try_fold(no_results, |acc, curr| {
+        let shard_values = match curr {
+            Value::Array(shard_values) => shard_values,
             _ => {
                 return RedisResult::Err(
                     (
@@ -249,18 +252,18 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
                 );
             }
         };
-        let mut acc = if acc.is_empty() {
-            vec![initial_value; values.len()]
-        } else if values.len() != acc.len() {
-            return Err((
-                ErrorKind::ResponseError,
-                "expected all shards to return the same number of results",
-            )
-                .into());
-        } else {
-            acc
+        let mut acc = match acc {
+            None => vec![initial_value; shard_values.len()],
+            Some(acc) if acc.len() != shard_values.len() => {
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected all shards to return the same number of results",
+                )
+                    .into());
+            }
+            Some(acc) => acc,
         };
-        for (index, value) in values.into_iter().enumerate() {
+        for (index, value) in shard_values.into_iter().enumerate() {
             let int = match value {
                 Value::Int(int) => int,
                 _ => {
@@ -275,9 +278,15 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
                 ArrayAggregateOp::Min => min(acc[index], int),
             };
         }
-        Ok(acc)
+        Ok(Some(acc))
     })?;
-    Ok(Value::Array(results.into_iter().map(Value::Int).collect()))
+    Ok(Value::Array(
+        results
+            .unwrap_or_default()
+            .into_iter()
+            .map(Value::Int)
+            .collect(),
+    ))
 }
 /// Aggregate array responses into a single map.
 // TODO #7689: Count each channel once per node reply before summing across nodes.
@@ -2591,6 +2600,18 @@ mod tests_routing {
     }
 
     #[test]
+    fn test_logical_aggregate_shards_with_empty_first_response() {
+        // For example, `SCRIPT EXISTS sha1` where the first shard returns no values
+        let results = super::logical_aggregate(
+            vec![Value::Array(vec![]), Value::Array(vec![Value::Int(1)])],
+            LogicalAggregateOp::And,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
     fn test_aggregate_array() {
         // For example, `WAITAOF 1 1 0` where the second shard has fewer local and replica fsyncs
         let results = super::aggregate_array(
@@ -2612,6 +2633,21 @@ mod tests_routing {
             vec![
                 Value::Array(vec![Value::Int(1), Value::Int(1)]),
                 Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_aggregate_array_shards_with_empty_first_response() {
+        // For example, `WAITAOF 1 1 0` where the first shard returns no values
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
             ],
             ArrayAggregateOp::Min,
         );
