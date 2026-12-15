@@ -188,7 +188,10 @@ fn create_pool_client(
         connection_request_bytes,
         client_type,
         None, // no pubsub callback for pooled clients (managed at pool level)
-        None, // no address resolver (uses the one in ConnectionRequest if any)
+        // shortcut: pooled clients get no address resolver, because the pool FFI has no
+        // resolver argument and the Python pools never pass one. A resolver set by
+        // the caller is ignored. Add one to the pool create calls if a binding needs it.
+        None,
         credential_provider,
         callback_id,
         client_id as u64,
@@ -263,8 +266,11 @@ pub unsafe extern "C" fn glide_pool_create(
 ///
 /// The connection request must contain IAM credentials. A request with a
 /// `credential_provider_key`, or a provider without IAM credentials, is
-/// rejected (`-3` and `-1`). The callback and its owner must stay valid until
-/// [`glide_pool_destroy`] has returned for this pool.
+/// rejected (`-3` and `-1`). The function pointer must stay valid for the life
+/// of the process: background create threads and detached callbacks can still
+/// run after [`glide_pool_destroy`] returns. What `credential_provider_id`
+/// refers to may be closed after destroy, as long as the callback then returns
+/// failure instead of touching freed memory.
 ///
 /// Returns pool_id (positive) on success, -1 on invalid config, -2 on other errors, -3 on
 /// an unsupported config.
@@ -532,8 +538,10 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
         pool.total_count += 1;
         let pool_clone = pool_arc.clone();
         let bytes = pool.config.connection_request.clone();
-        drop(pool);
+        // Read under the pool lock: destroy closes the pool before it removes the
+        // provider, so a Running pool still has its provider.
         let provider = pool_credential_provider(pool_id);
+        drop(pool);
         std::thread::spawn(move || {
             let pre_cid = glide_core::pool::allocate_client_id() as usize;
             let bg_ct = get_pool_client_types()
@@ -618,8 +626,10 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
                 pool.total_count += 1;
                 let pool_clone = pool_arc.clone();
                 let bytes = pool.config.connection_request.clone();
-                drop(pool);
+                // Read under the pool lock: destroy closes the pool before it removes the
+                // provider, so a Running pool still has its provider.
                 let provider = pool_credential_provider(pool_id);
+                drop(pool);
                 std::thread::spawn(move || {
                     let pre_cid = glide_core::pool::allocate_client_id() as usize;
                     let bg_ct = get_pool_client_types()
