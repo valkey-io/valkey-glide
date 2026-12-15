@@ -2436,7 +2436,7 @@ describe("GlideClient", () => {
     );
 
     it(
-        "connectInBackground creates the client and fails commands with ConnectionError",
+        "connectInBackground fails commands with ConnectionError until connected",
         async () => {
             // Nothing listens on the port, so creation would fail without the option.
             const server = createServer();
