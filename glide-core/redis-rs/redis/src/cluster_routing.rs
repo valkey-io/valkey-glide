@@ -161,7 +161,7 @@ pub fn aggregate(values: Vec<Value>, op: AggregateOp) -> RedisResult<Value> {
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
@@ -189,7 +189,7 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
@@ -212,7 +212,7 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
                 Value::Int(int) => int,
                 _ => {
                     return Err((
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into());
@@ -245,7 +245,7 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
@@ -268,7 +268,7 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
                 Value::Int(int) => int,
                 _ => {
                     return Err((
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into());
@@ -303,15 +303,19 @@ pub fn combine_map_results(values: Vec<Value>) -> RedisResult<Value> {
                         if let Some(Value::Int(value)) = iter.next() {
                             *map.entry(key_bytes).or_insert(0) += value;
                         } else {
-                            return Err((ErrorKind::TypeError, "expected integer value").into());
+                            return Err((ErrorKind::ResponseError, "expected integer value").into());
                         }
                     } else {
-                        return Err((ErrorKind::TypeError, "expected string key").into());
+                        return Err((ErrorKind::ResponseError, "expected string key").into());
                     }
                 }
             }
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -332,7 +336,11 @@ pub fn combine_array_results(values: Vec<Value>) -> RedisResult<Value> {
         match value {
             Value::Array(values) => results.extend(values),
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
