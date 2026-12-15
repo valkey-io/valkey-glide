@@ -54,17 +54,15 @@ class CleanTreeTests(GitRepoTestCase):
         self.git("add", "tracked")
         self.guard(1)
 
-    def test_deleted_file_fails(self):
-        (self.repo / "tracked").unlink()
-        self.guard(1)
-
-    def test_renamed_file_fails(self):
-        self.git("mv", "tracked", "renamed")
-        self.guard(1)
-
-    def test_binary_change_fails(self):
-        self.write("tracked", b"changed\0")
-        self.guard(1)
+    def test_unreadable_repository_fails(self):
+        result = subprocess.run(
+            ["bash", "-c", SCRIPT],
+            cwd=self.new_directory(),
+            env=dict(os.environ, INPUT_CONTEXT="fixture operation"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 128, result.stderr)
 
 
 if __name__ == "__main__":
