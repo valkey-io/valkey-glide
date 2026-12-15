@@ -247,7 +247,7 @@ jobs:
 
 ### install-protoc
 
-Installs the protobuf compiler (protoc).
+Installs the protobuf compiler (protoc), retrying twice if the GitHub release lookup or download fails.
 
 **Location:** `.github/actions/install-protoc/action.yml`
 
@@ -256,6 +256,7 @@ Installs the protobuf compiler (protoc).
 | Name | Required | Default | Description |
 |------|----------|---------|-------------|
 | `github-token` | Yes | - | GitHub token for downloading protoc release (typically `${{ secrets.GITHUB_TOKEN }}`) |
+| `version` | No | `25.1` | protoc release to install |
 
 #### Example Usage
 

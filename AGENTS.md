@@ -261,11 +261,11 @@ Use conventional commit format for all commit messages:
 [optional footer(s)]
 ```
 
-**Common types:** `feat`, `fix`, `perf`, `docs`, `style`, `refactor`, `test`, `chore`
+**Types:** `feat`, `fix`, `perf`, `revert`, `docs`, `style`, `refactor`, `test`, `build`, `ci`, `chore`
 
 **Example:** `feat(java): add cluster scan support for Java client`
 
-The PR title uses the same format with a lowercase type; it is checked and becomes the release notes entry. A backport keeps the original PR's type, e.g. `fix(core): ... (backport #123)`; porting already-released fixes to `main` is `chore:`.
+The PR title uses the same format with a lowercase type; it is checked and becomes the release notes entry. Do not update CHANGELOG.md; it is no longer maintained. See [PR titles and release notes](SUBMITTING_PRS.md#pr-titles-and-release-notes) for which types are listed and how to title backports.
 
 ## Guardrails & Policies
 
