@@ -35,7 +35,6 @@ jobs:
         environment: AWS_ACTIONS
         outputs:
             release_version: ${{ steps.get-params.outputs.release_version }}
-            npm_tag: ${{ steps.get-params.outputs.npm_tag }}
             platform_matrix: ${{ steps.load-platform-matrix.outputs.platform_matrix }}
             should_publish: ${{ steps.get-params.outputs.should_publish }}
         steps:
@@ -106,49 +105,20 @@ jobs:
                     echo "::error::Invalid tag format. Expected vX.Y.Z or vX.Y.Z-rcN"; exit 1
                   fi
 
-            - name: Determine npm tag
-              id: determine-npm-tag
-              shell: bash
-              env:
-                  RELEASE: ${{ steps.pull-request-params.outputs.release_version || steps.workflow-dispatch-params.outputs.release_version || steps.tag-push-params.outputs.release_version }}
-              run: |
-                  if [[ "$RELEASE" == *-rc* ]]; then
-                    # RC versions always get "next"
-                    TAG="next"
-                  else
-                    # Check if a newer version is already published as "latest"
-                    if ! CURRENT_LATEST=$(npm view @valkey/valkey-glide dist-tags.latest) || [[ -z "$CURRENT_LATEST" ]]; then
-                      echo "::error::Could not read dist-tags.latest of @valkey/valkey-glide from npm"; exit 1
-                    fi
-                    LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT_LATEST" | sort -V | head -n1)
-                    if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT_LATEST" ]]; then
-                      # RELEASE is older than current latest - tag as latest-MAJOR.MINOR
-                      MINOR=$(echo "$RELEASE" | cut -d. -f1-2)
-                      TAG="latest-${MINOR}"
-                    else
-                      TAG="latest"
-                    fi
-                  fi
-                  echo "Using npm tag: $TAG"
-                  echo "npm_tag=$TAG" >> "$GITHUB_OUTPUT"
-
             - name: Consolidate build parameters
               id: get-params
               shell: bash
               env:
                   RELEASE_VERSION: ${{ steps.pull-request-params.outputs.release_version || steps.workflow-dispatch-params.outputs.release_version || steps.tag-push-params.outputs.release_version }}
-                  NPM_TAG: ${{ steps.determine-npm-tag.outputs.npm_tag }}
                   SHOULD_PUBLISH: ${{ steps.pull-request-params.outputs.should_publish || steps.workflow-dispatch-params.outputs.should_publish || steps.tag-push-params.outputs.should_publish }}
               run: |
                   {
                       echo "release_version=$RELEASE_VERSION"
-                      echo "npm_tag=$NPM_TAG"
                       echo "should_publish=$SHOULD_PUBLISH"
                   } >> "$GITHUB_OUTPUT"
 
                   echo "Final build parameters:"
                   echo "- Version: $RELEASE_VERSION"
-                  echo "- NPM Tag: $NPM_TAG"
                   echo "- Publish: $SHOULD_PUBLISH"
 
             - name: Load Platform Matrix
@@ -440,6 +410,35 @@ jobs:
                   sed -i 's/"version": "0\.0\.0"/"version": "'"${NAPI_RS_VERSION_FROM_TAG}"'"/' package.json
                   echo "Base package version is now: $(jq -r .version package.json)"
 
+            # Pick the dist-tag right before publishing, not when the run starts, so a newer release
+            # that published while this run was building is compared against.
+            - name: Determine npm tag
+              id: determine-npm-tag
+              if: ${{ needs.get-build-parameters.outputs.should_publish == 'true' }}
+              shell: bash
+              env:
+                  RELEASE: ${{ needs.get-build-parameters.outputs.release_version }}
+              run: |
+                  if [[ "$RELEASE" == *-rc* ]]; then
+                    # RC versions always get "next"
+                    TAG="next"
+                  else
+                    # Check if a newer version is already published as "latest"
+                    if ! CURRENT_LATEST=$(npm view @valkey/valkey-glide dist-tags.latest) || [[ -z "$CURRENT_LATEST" ]]; then
+                      echo "::error::Could not read dist-tags.latest of @valkey/valkey-glide from npm"; exit 1
+                    fi
+                    LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT_LATEST" | sort -V | head -n1)
+                    if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT_LATEST" ]]; then
+                      # RELEASE is older than current latest - tag as latest-MAJOR.MINOR
+                      MINOR=$(echo "$RELEASE" | cut -d. -f1-2)
+                      TAG="latest-${MINOR}"
+                    else
+                      TAG="latest"
+                    fi
+                  fi
+                  echo "Using npm tag: $TAG"
+                  echo "npm_tag=$TAG" >> "$GITHUB_OUTPUT"
+
             # Run napi prepublish explicitly from node/ before npm publish.
             # This must run from the project root (node/) — not from node/npm/glide/ —
             # because napi v3 enforces a workspace boundary check that requires a
@@ -454,7 +453,7 @@ jobs:
               env:
                   NAPI_RS_VERSION_FROM_TAG: ${{ needs.get-build-parameters.outputs.release_version }}
                   # napi prepublish has no --tag flag; set the dist-tag via npm config env instead.
-                  npm_config_tag: ${{ needs.get-build-parameters.outputs.npm_tag }}
+                  npm_config_tag: ${{ steps.determine-npm-tag.outputs.npm_tag }}
               run: |
                   node_modules/.bin/napi prepublish \
                     --package-json-path npm/glide/package.json \
@@ -469,7 +468,7 @@ jobs:
               shell: bash
               working-directory: ./node/npm/glide
               env:
-                  NPM_TAG: ${{ needs.get-build-parameters.outputs.npm_tag }}
+                  NPM_TAG: ${{ steps.determine-npm-tag.outputs.npm_tag }}
                   NPM_CONFIG_PROVENANCE: true
               run: |
                   package_name=$(jq -r .name package.json)
