@@ -127,7 +127,7 @@ public class ConfigurationMapper {
         }
 
         // Handle SSL/TLS
-        if (jedisConfig.isSsl()) {
+        if (isTlsRequested(jedisConfig)) {
             builder.useTLS(true);
 
             if (credentialsBuilder == null) {
@@ -277,6 +277,18 @@ public class ConfigurationMapper {
         }
 
         return false;
+    }
+
+    /**
+     * Whether the Jedis configuration asks for TLS. As in Jedis, setting {@link
+     * JedisClientConfig#getSslOptions()} requests TLS even when {@link JedisClientConfig#isSsl()} is
+     * {@code false}.
+     *
+     * @param jedisConfig the Jedis configuration
+     * @return {@code true} if the connection must use TLS
+     */
+    static boolean isTlsRequested(JedisClientConfig jedisConfig) {
+        return jedisConfig.isSsl() || jedisConfig.getSslOptions() != null;
     }
 
     /** Maps advanced settings from Jedis to GLIDE configuration. */

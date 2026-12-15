@@ -18,6 +18,7 @@ on:
             - go/servermodules/**
             - go/options/json_options.go
             - .github/workflows/go-modules.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -31,6 +32,7 @@ on:
             - go/servermodules/**
             - go/options/json_options.go
             - .github/workflows/go-modules.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml

@@ -79,10 +79,6 @@ type CallbackResult = Result<ServerValue, ServerError>;
 pub static JVM: std::sync::OnceLock<Arc<JavaVM>> = std::sync::OnceLock::new();
 static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 
-// Defaults for runtime and callback workers
-// NOTE: minimum 2 worker threads required for MultiplexedConnection (scope feature).
-// The connection's internal reader task must run concurrently with command sends.
-const DEFAULT_RUNTIME_WORKER_THREADS: usize = 1;
 const DEFAULT_CALLBACK_WORKER_THREADS: usize = 2;
 
 // =========================
@@ -131,13 +127,7 @@ fn take_timed_out_callback(callback_id: jlong) -> bool {
 /// Initialize or return the shared Tokio runtime.
 pub(crate) fn get_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
-        let worker_threads = if let Ok(threads_str) = std::env::var("GLIDE_TOKIO_WORKER_THREADS") {
-            threads_str
-                .parse::<usize>()
-                .unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS)
-        } else {
-            DEFAULT_RUNTIME_WORKER_THREADS
-        };
+        let worker_threads = glide_core::worker_pool::tokio_worker_threads();
 
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)

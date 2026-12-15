@@ -40,9 +40,9 @@ try:
 except ImportError:
     HAS_TRIO = False
 
+from glide._ffi_instance import _ASYNC_FFI
 from glide._ffi_wrappers import ClusterScanCursor
 from glide_shared._fast_response import parse_response as _c_parse_response
-from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.commands.command_args import ObjectType
 from glide_shared.commands.core_options import PubSubMsg
 from glide_shared.config import (
@@ -85,9 +85,6 @@ from .logger import Level as LogLevel
 from .logger import Logger as ClientLogger
 from .opentelemetry import OpenTelemetry
 
-_ASYNC_FFI = _GlideFFI()  # Async client's own FFI instance
-
-
 if sys.version_info >= (3, 11):
     from typing import Self
 else:
@@ -96,8 +93,8 @@ else:
 
 # Pre-allocated null-terminated span name for the EVALSHA (`_execute_script`)
 # path. Kept at module scope so we do not re-allocate a `char[]` per sampled
-# call. `_ASYNC_FFI.ffi` is a process-wide singleton so this buffer is safe to
-# share across clients.
+# call. Every async client uses `_ASYNC_FFI`, so this buffer is safe to share
+# across clients.
 _EVALSHA_SPAN_NAME = _ASYNC_FFI.ffi.new("char[]", b"EVALSHA")
 
 
@@ -114,6 +111,8 @@ class _CompatFuture:
     time so completions arriving on another thread are trampolined back onto
     the trio thread via ``run_sync_soon``.
     """
+
+    __slots__ = ("_is_done", "_result", "_exception", "_token")
 
     def __init__(self) -> None:
         if not HAS_ANYIO:

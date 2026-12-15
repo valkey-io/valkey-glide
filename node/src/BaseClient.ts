@@ -291,6 +291,7 @@ import {
     createZUnion,
     createZUnionStore,
     dropOtelSpan,
+    freeLeakedValue,
     getStatistics,
     compressionConfigToProtobuf,
     toClientCreationError,
@@ -2501,21 +2502,6 @@ export class BaseClient {
                         pattern: null,
                     };
                 }
-            } else if (
-                messageKind === "PSubscribe" ||
-                messageKind === "Subscribe" ||
-                messageKind === "SSubscribe" ||
-                messageKind === "Unsubscribe" ||
-                messageKind === "SUnsubscribe" ||
-                messageKind === "PUnsubscribe"
-            ) {
-                // pass
-            } else {
-                Logger.log(
-                    "error",
-                    "unknown notification",
-                    `Unknown notification: '${messageKind}'`,
-                );
             }
         }
 
@@ -10480,20 +10466,34 @@ export class BaseClient {
     }
 
     /**
+     * @internal
+     * Rejects every pending call with a {@link ClosingError}. Settled slots are no-ops.
+     */
+    public rejectPendingCalls(errorMessage?: string): void {
+        this.promiseCallbackFunctions.forEach(([, reject]) => {
+            reject(new ClosingError(errorMessage || ""));
+        });
+    }
+
+    /**
      *  Terminate the client by closing all associated resources and any active promises.
      *  All open promises will be closed with an exception.
      * @param errorMessage - If defined, this error message will be passed along with the exceptions when closing all open promises.
      */
     public close(errorMessage?: string): void {
         this.isClosed = true;
-        this.promiseCallbackFunctions.forEach(([, reject]) => {
-            reject(new ClosingError(errorMessage || ""));
-        });
+        this.rejectPendingCalls(errorMessage);
 
         // Handle pubsub futures
         this.pubsubFutures.forEach(([, reject]) => {
             reject(new ClosingError(errorMessage || ""));
         });
+
+        // Free the native values of pushes that were never read.
+        for (const { respPointer } of this.pendingPushNotification.splice(0)) {
+            const { high, low } = respPointer as { high: number; low: number };
+            freeLeakedValue(high, low);
+        }
 
         // Drop the cached connection request so its credentials do not outlive
         // the client.
