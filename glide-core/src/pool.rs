@@ -1827,9 +1827,176 @@ impl ScopePool {
     }
 }
 
+/// Lock-free mirror of a borrowed scope's `MULTI` lifecycle and any pending
+/// compression rejection for the active transaction.
+///
+/// Packs a 62-bit transaction generation in the upper bits and a 2-bit status in
+/// the lower bits:
+/// - `INACTIVE` (0): no `MULTI` is open.
+/// - `ACTIVE` (1): `MULTI` is open with no compression rejection yet.
+/// - `REJECTION_PENDING` (2): a compression rejection was published before
+///   waiting on the connection lock and has not yet been confirmed by the server.
+/// - `REJECTION_CONFIRMED` (3): the server rejected the keyless `GET` probe for
+///   this transaction, so the server itself will abort `EXEC`.
+///
+/// Bumping the generation on every `INACTIVE -> ACTIVE` transition ensures a
+/// stale rejection waiter from an earlier transaction cannot affect a later one
+/// after `DISCARD` or `EXEC`.
+pub(crate) struct ScopeMultiState(AtomicU64);
+
+impl ScopeMultiState {
+    const STATUS_MASK: u64 = 0b11;
+    const GEN_SHIFT: u32 = 2;
+    const GEN_MASK: u64 = u64::MAX >> Self::GEN_SHIFT;
+
+    const INACTIVE: u64 = 0;
+    const ACTIVE: u64 = 1;
+    const REJECTION_PENDING: u64 = 2;
+    const REJECTION_CONFIRMED: u64 = 3;
+
+    #[inline]
+    fn pack(generation: u64, status: u64) -> u64 {
+        ((generation & Self::GEN_MASK) << Self::GEN_SHIFT) | (status & Self::STATUS_MASK)
+    }
+
+    pub(crate) fn new(multi_active: bool) -> Self {
+        let initial = if multi_active {
+            Self::pack(1, Self::ACTIVE)
+        } else {
+            Self::pack(0, Self::INACTIVE)
+        };
+        Self(AtomicU64::new(initial))
+    }
+
+    /// Record entry into `MULTI` (under the connection lock). A nested `MULTI`
+    /// while already active is a no-op so it cannot clear a pending rejection.
+    pub(crate) fn enter_multi(&self) {
+        let mut current = self.0.load(Ordering::Acquire);
+        loop {
+            if (current & Self::STATUS_MASK) != Self::INACTIVE {
+                return;
+            }
+            let next_generation = (current >> Self::GEN_SHIFT).wrapping_add(1) & Self::GEN_MASK;
+            let next = Self::pack(next_generation, Self::ACTIVE);
+            match self
+                .0
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Lock-free pre-lock check for a locally rejected compression command.
+    ///
+    /// Returns `None` outside an active `MULTI` or once the current transaction's
+    /// rejection is already confirmed on the server, allowing the caller to return
+    /// immediately without waiting on the connection lock. Inside an active
+    /// `MULTI`, publishes `REJECTION_PENDING` before the caller awaits the lock
+    /// and returns the transaction generation to confirm.
+    pub(crate) fn publish_compression_rejection(&self) -> Option<u64> {
+        let mut current = self.0.load(Ordering::Acquire);
+        loop {
+            let status = current & Self::STATUS_MASK;
+            let generation = current >> Self::GEN_SHIFT;
+            match status {
+                Self::INACTIVE | Self::REJECTION_CONFIRMED => return None,
+                Self::REJECTION_PENDING => return Some(generation),
+                Self::ACTIVE => {
+                    let next = Self::pack(generation, Self::REJECTION_PENDING);
+                    match self.0.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Some(generation),
+                        Err(actual) => current = actual,
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Whether `generation` still has an unconfirmed compression rejection.
+    pub(crate) fn is_rejection_pending_for(&self, generation: u64) -> bool {
+        self.0.load(Ordering::Acquire) == Self::pack(generation, Self::REJECTION_PENDING)
+    }
+
+    /// Mark `generation`'s pending compression rejection confirmed by the server
+    /// (called under the connection lock after the keyless `GET` arity reply).
+    pub(crate) fn confirm_rejection(&self, generation: u64) {
+        let _ = self.0.compare_exchange(
+            Self::pack(generation, Self::REJECTION_PENDING),
+            Self::pack(generation, Self::REJECTION_CONFIRMED),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Atomically transition out of `MULTI` for `EXEC` or `DISCARD`, unless an
+    /// unconfirmed compression rejection is pending.
+    ///
+    /// Returns `false` (leaving `REJECTION_PENDING` intact) when an unconfirmed
+    /// rejection is present so `EXEC` is prevented and `DISCARD` can defer state
+    /// clearing until the server confirms it.
+    pub(crate) fn try_leave_multi_unless_pending(&self) -> bool {
+        let mut current = self.0.load(Ordering::Acquire);
+        loop {
+            let status = current & Self::STATUS_MASK;
+            match status {
+                Self::REJECTION_PENDING => return false,
+                Self::INACTIVE => return true,
+                Self::ACTIVE | Self::REJECTION_CONFIRMED => {
+                    let next = Self::pack(current >> Self::GEN_SHIFT, Self::INACTIVE);
+                    match self.0.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => current = actual,
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Transition out of `MULTI` unconditionally (called under the connection
+    /// lock after the server confirms `DISCARD`).
+    pub(crate) fn leave_multi(&self) {
+        let mut current = self.0.load(Ordering::Acquire);
+        loop {
+            if (current & Self::STATUS_MASK) == Self::INACTIVE {
+                return;
+            }
+            let next = Self::pack(current >> Self::GEN_SHIFT, Self::INACTIVE);
+            match self
+                .0
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_unconfirmed_rejection(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & Self::STATUS_MASK) == Self::REJECTION_PENDING
+    }
+}
+
 /// Entry in the global scope registry for command routing.
 pub struct ScopeEntry {
     pub connection: Arc<TokioMutex<ScopedConnection>>,
+    /// Lock-free mirror of the scope's active `MULTI` transaction and pending
+    /// compression rejection state.
+    pub(crate) multi_state: Arc<ScopeMultiState>,
     /// The client whose scope pool owns this scope, recorded at acquire time.
     ///
     /// Resolving the parent by scanning the scope pools instead means a contended
@@ -1847,9 +2014,11 @@ pub struct ScopeEntry {
 
 impl ScopeEntry {
     pub(crate) fn new(conn: ScopedConnection, parent_client_id: u64) -> Self {
+        let multi_state = Arc::new(ScopeMultiState::new(conn.state.multi_active));
         Self {
             kill_handle: conn.connection.clone(),
             connection: Arc::new(TokioMutex::new(conn)),
+            multi_state,
             parent_client_id,
         }
     }

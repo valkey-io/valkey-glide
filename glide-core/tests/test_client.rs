@@ -2076,6 +2076,154 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_compression_rejection_lock_and_cancellation() {
+        use futures::FutureExt as _;
+        use glide_core::compression::{CompressionBackendType, CompressionConfig};
+        use protobuf::Message as _;
+        use std::future::Future as _;
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Waker};
+
+        block_on_all(async move {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut checker = setup_test_basics(false, config.clone()).await;
+            let bytes = scope_request_bytes(&checker.server, &config);
+            let mut request: glide_core::client::ConnectionRequest =
+                glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes)
+                    .unwrap()
+                    .into();
+            request.compression_config = Some(CompressionConfig::new(CompressionBackendType::Zstd));
+            let parent = Client::new(request, None).await.unwrap();
+            let scope = ScopeHandle::setup(parent, bytes, 0).await;
+            let connection = glide_core::pool::get_scope_registry()
+                .get(&scope.scope_id)
+                .unwrap()
+                .connection
+                .clone();
+
+            let prefix = generate_random_string(16);
+            let first = format!("{prefix}:first");
+            let second = format!("{prefix}:second");
+            let third = format!("{prefix}:third");
+            let counter = format!("{prefix}:counter");
+            let incr_args = || [counter.as_bytes().to_vec()];
+            let set_args = |key: &str| [key.as_bytes().to_vec(), b"value".to_vec()];
+            let queued = Ok(Value::SimpleString("QUEUED".into()));
+
+            // 1. Outside MULTI: local compression rejection returns immediately
+            // even while the connection lock is held.
+            {
+                let _held = connection.lock().await;
+                let mut args = incr_args();
+                let err = scope
+                    .send("INCR", &mut args)
+                    .now_or_never()
+                    .expect("outside MULTI rejection must not wait on connection lock")
+                    .unwrap_err();
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            }
+
+            // 2. Inside MULTI while lock held, not cancelled: confirms on Valkey
+            // once the lock releases, preserves queueing, and EXEC gets EXECABORT.
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&first)).await, queued);
+            {
+                let held = connection.lock().await;
+                let mut args = incr_args();
+                let mut rejected = std::pin::pin!(scope.send("INCR", &mut args));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(rejected.as_mut().poll(&mut cx).is_pending());
+                drop(held);
+                assert_eq!(
+                    rejected.await.unwrap_err().kind(),
+                    redis::ErrorKind::ClientError
+                );
+            }
+            assert_eq!(scope.send("SET", &mut set_args(&second)).await, queued);
+            let abort = scope.send("EXEC", &mut []).await.unwrap_err();
+            assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError);
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&first).arg(&second), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+
+            // 3. Inside MULTI while lock held, cancelled before acquiring lock:
+            // DISCARD cleanly aborts and restores the connection for reuse.
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&first)).await, queued);
+            {
+                let held = connection.lock().await;
+                let mut args = incr_args();
+                {
+                    let mut rejected = std::pin::pin!(scope.send("INCR", &mut args));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(rejected.as_mut().poll(&mut cx).is_pending());
+                }
+                drop(held);
+            }
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&second)).await, queued);
+            assert_eq!(
+                scope.send("EXEC", &mut []).await,
+                Ok(Value::Array(vec![Value::Okay]))
+            );
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&first), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+            assert_eq!(
+                send_get(&mut checker.client, &second).await,
+                Ok(response_option_string("value"))
+            );
+
+            // 4. Inside MULTI while lock held, cancelled before acquiring lock:
+            // EXEC is prevented and nothing in the transaction commits.
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&third)).await, queued);
+            {
+                let held = connection.lock().await;
+                let mut args = incr_args();
+                {
+                    let mut rejected = std::pin::pin!(scope.send("INCR", &mut args));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(rejected.as_mut().poll(&mut cx).is_pending());
+                }
+                drop(held);
+            }
+            let err = scope
+                .send("EXEC", &mut [])
+                .await
+                .expect_err("cancelled unconfirmed rejection must prevent EXEC");
+            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&third), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+
+            let pool = scope.pool.clone();
+            drop(connection);
+            scope.release();
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+        });
+    }
+
     /// A scope on a read-only standalone client, its parent's error for a `SET`
     /// of `key`, and a normal client on the same server.
     async fn read_only_scope(key: &str) -> (ScopeHandle, redis::RedisError, TestBasics) {
