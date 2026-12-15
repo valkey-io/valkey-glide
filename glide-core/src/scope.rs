@@ -445,7 +445,10 @@ pub async fn execute_scope_command(
 /// commit the rest of the queue. The scope sends a GET with no key in its place:
 /// the server refuses it before queueing it, and that refusal flags the transaction,
 /// so EXEC fails with the server's own EXECABORT, as if it had refused the write.
-/// Outside a transaction that refusal changes nothing.
+/// If the refusal is not confirmed by the server (e.g., timeout, cancellation, or
+/// an unexpected reply), [`confirm_multi_rejection_on_locked_conn`] kills the
+/// connection and marks it for discard so EXEC cannot commit the queue.
+/// Outside a transaction no probe is sent.
 async fn reject_write_in_read_only_scope(
     client: &Client,
     conn: &mut ScopedConnection,
@@ -462,18 +465,7 @@ async fn reject_write_in_read_only_scope(
         return Ok(());
     };
     if conn.state.multi_active {
-        let ScopedConnection {
-            connection,
-            last_auth_generation,
-            ..
-        } = conn;
-        // The reply is the refusal. A GET the connection has written stays ahead of any
-        // EXEC, so even unanswered it flags the transaction first; one still unwritten
-        // when its request times out is dropped, and EXEC then commits the queue.
-        // Re-AUTH is deferred: inside the MULTI the server would only queue it.
-        let _ = client
-            .send_command_on_connection(&redis::cmd("GET"), connection, last_auth_generation, true)
-            .await;
+        let _ = confirm_multi_rejection_on_locked_conn(client, conn).await;
     }
     Err(rejected)
 }
@@ -515,6 +507,51 @@ impl Drop for KillUnlessConfirmed<'_> {
     }
 }
 
+/// Send a keyless `GET` probe on an already-locked scoped connection inside an
+/// active `MULTI` so the server flags the transaction for `EXECABORT` without
+/// leaving `MULTI`.
+///
+/// Returns `true` only when the server explicitly replies with the expected
+/// arity error. On timeout, cancellation (drop), closed socket, or any other
+/// response, [`KillUnlessConfirmed`] kills the socket and marks the connection
+/// for discard before releasing the lock so `EXEC` cannot commit the queue.
+async fn confirm_multi_rejection_on_locked_conn(
+    client: &Client,
+    conn: &mut ScopedConnection,
+) -> bool {
+    // Cancellation or a timeout can drop the GET before it reaches the server.
+    // Kill the socket under the lock so even the current borrower cannot EXEC.
+    let mut guard = KillUnlessConfirmed {
+        conn,
+        confirmed: false,
+    };
+    if redis::aio::ConnectionLike::is_closed(&guard.conn.connection) {
+        return false;
+    }
+    // A keyless GET fails the server's arity check at queue time. Defer AUTH
+    // because it too would be queued inside MULTI.
+    let result = client
+        .send_command_on_connection(
+            &redis::cmd("GET"),
+            &mut guard.conn.connection,
+            &mut guard.conn.last_auth_generation,
+            true,
+        )
+        .await;
+    if result.is_err_and(|err| {
+        err.is_server_reply()
+            && err.kind() == redis::ErrorKind::ResponseError
+            && err
+                .detail()
+                .is_some_and(|s| s.starts_with("wrong number of arguments"))
+    }) {
+        guard.confirmed = true;
+        true
+    } else {
+        false
+    }
+}
+
 /// Make the server reject the queue without ending MULTI, so subsequent writes
 /// still queue until the caller sends EXEC or DISCARD.
 async fn abort_multi_on_compression_error(scope_id: u64, client: &Client) {
@@ -537,33 +574,7 @@ async fn abort_multi_on_compression_error(scope_id: u64, client: &Client) {
         return;
     }
 
-    // Cancellation or a timeout can drop the GET before it reaches the server.
-    // Kill the socket under the lock so even the current borrower cannot EXEC.
-    let mut guard = KillUnlessConfirmed {
-        conn: &mut conn,
-        confirmed: false,
-    };
-    if redis::aio::ConnectionLike::is_closed(&guard.conn.connection) {
-        return;
-    }
-    // A keyless GET fails the server's arity check at queue time. Defer AUTH
-    // because it too would be queued inside MULTI.
-    let result = client
-        .send_command_on_connection(
-            &redis::cmd("GET"),
-            &mut guard.conn.connection,
-            &mut guard.conn.last_auth_generation,
-            true,
-        )
-        .await;
-    if result.is_err_and(|err| {
-        err.is_server_reply()
-            && err.kind() == redis::ErrorKind::ResponseError
-            && err
-                .detail()
-                .is_some_and(|s| s.starts_with("wrong number of arguments"))
-    }) {
-        guard.confirmed = true;
+    if confirm_multi_rejection_on_locked_conn(client, &mut conn).await {
         multi_state.confirm_rejection(tx_gen);
     }
 }
@@ -3775,6 +3786,193 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    async fn read_only_test_parent(request_timeout_ms: u32) -> Client {
+        Client::new(
+            ClientRequest {
+                addresses: vec![ClientAddress {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    unix_socket_path: None,
+                }],
+                lazy_connect: true,
+                read_only: true,
+                request_timeout: Some(request_timeout_ms),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn confirmed_scope_read_only_rejection_aborts_transaction_and_reuses_connection() {
+        let parent = read_only_test_parent(5000).await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
+            b"+OK\r\n",
+            b"-ERR wrong number of arguments for 'get' command\r\n",
+            b"+QUEUED\r\n",
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n",
+        ])
+        .await;
+        let registry = get_scope_registry();
+
+        // Outside MULTI: rejected with ReadOnly and sends no keyless GET probe.
+        let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+        let err = super::send_scope_command(scope_id, "SET", &mut set_args, &parent)
+            .await
+            .expect_err("read-only scope rejects SET outside MULTI");
+        assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "outside MULTI rejection must not send a probe"
+        );
+        {
+            let connection = registry.get(&scope_id).unwrap().connection.clone();
+            assert!(!connection.lock().await.state.must_discard);
+        }
+
+        // Inside MULTI: keyless GET probe confirmed by server arity error keeps
+        // the connection healthy, preserves ReadOnly, and yields EXECABORT.
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+        let err = super::send_scope_command(scope_id, "SET", &mut set_args, &parent)
+            .await
+            .expect_err("read-only scope rejects SET inside MULTI");
+        assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
+        {
+            let recorded = received.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[1], b"*1\r\n$3\r\nGET\r\n");
+        }
+        {
+            let connection = registry.get(&scope_id).unwrap().connection.clone();
+            assert!(!connection.lock().await.state.must_discard);
+        }
+
+        let mut get_args = [b"k".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "GET", &mut get_args, &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+        let abort = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("confirmed probe must lead to EXECABORT");
+        assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError, "{abort}");
+
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_scope_read_only_rejection_kills_connection() {
+        let parent = read_only_test_parent(5000).await;
+        let registry = get_scope_registry();
+
+        // 1. Cancelled unanswered probe (replies=1) and unexpected +OK reply (replies=2).
+        for replies in [1, 2] {
+            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(replies).await;
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+                Ok(Value::Okay)
+            );
+            let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+            let rejected = super::send_scope_command(scope_id, "SET", &mut set_args, &parent);
+            if replies == 1 {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), rejected)
+                        .await
+                        .is_err()
+                );
+            } else {
+                let err = rejected
+                    .await
+                    .expect_err("read-only scope still returns ReadOnly");
+                assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
+            }
+
+            {
+                let connection = registry.get(&scope_id).unwrap().connection.clone();
+                assert!(connection.lock().await.state.must_discard);
+            }
+            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+                .await
+                .expect_err("the current borrower must not be able to commit");
+            assert!(err.is_connection_dropped(), "{err}");
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            tokio::task::yield_now().await;
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        // 2. Unexpected non-arity server error still returns ReadOnly and kills socket.
+        {
+            let (pool, scope_id, _received, shutdown_sender, server) =
+                borrowed_scripted_scope(vec![b"+OK\r\n", b"-ERR unexpected\r\n"]).await;
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+                Ok(Value::Okay)
+            );
+            let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+            let err = super::send_scope_command(scope_id, "SET", &mut set_args, &parent)
+                .await
+                .expect_err("read-only scope still returns ReadOnly");
+            assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
+            {
+                let connection = registry.get(&scope_id).unwrap().connection.clone();
+                assert!(connection.lock().await.state.must_discard);
+            }
+            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+                .await
+                .expect_err("unexpected probe reply must prevent EXEC");
+            assert!(err.is_connection_dropped(), "{err}");
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            tokio::task::yield_now().await;
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        // 3. Request timeout on the keyless GET probe still returns ReadOnly and kills socket.
+        {
+            let short_timeout_parent = read_only_test_parent(50).await;
+            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(1).await;
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &short_timeout_parent).await,
+                Ok(Value::Okay)
+            );
+            let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+            let err =
+                super::send_scope_command(scope_id, "SET", &mut set_args, &short_timeout_parent)
+                    .await
+                    .expect_err("read-only scope still returns ReadOnly on probe timeout");
+            assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
+            {
+                let connection = registry.get(&scope_id).unwrap().connection.clone();
+                assert!(connection.lock().await.state.must_discard);
+            }
+            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &short_timeout_parent)
+                .await
+                .expect_err("timed-out probe must prevent EXEC");
+            assert!(err.is_connection_dropped(), "{err}");
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            tokio::task::yield_now().await;
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test]

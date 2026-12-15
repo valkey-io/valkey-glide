@@ -2343,14 +2343,18 @@ pub(crate) mod shared_client_tests {
     }
 
     /// A write rejected inside MULTI fails with the parent's error and aborts the
-    /// transaction the way the server does for a command it refuses to queue:
-    /// later commands still queue, and EXEC fails with the server's own EXECABORT.
-    /// `unanswered` holds the scope's GET behind a read on a paused server, and the
-    /// write must still fail within the request timeout.
+    /// transaction. When the server confirms the keyless `GET` probe (`!unanswered`),
+    /// later commands still queue, `EXEC` fails with the server's own `EXECABORT`,
+    /// and the connection stays reusable. When the probe goes unanswered behind a
+    /// paused command (`unanswered`), the write still fails within the request timeout
+    /// with the parent's error, and the unconfirmed probe kills and discards the
+    /// connection so `EXEC` cannot commit the queue.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_scope_write_aborts_transaction(#[values(false, true)] unanswered: bool) {
+        use std::sync::atomic::Ordering;
+
         block_on_all(async move {
             let key = generate_random_string(10);
             let config = TestConfiguration {
@@ -2381,29 +2385,52 @@ pub(crate) mod shared_client_tests {
                 async move { client.send_command(&mut cmd("PING"), None).await.ok() }
             })
             .await;
-            assert_eq!(
-                scope
-                    .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
-                    .await,
-                Ok(Value::SimpleString("QUEUED".to_string()))
-            );
-            let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
 
-            // The server's own EXECABORT, for a command it refused to queue.
-            checker
-                .client
-                .send_command(&mut cmd("MULTI"), None)
-                .await
-                .unwrap();
-            let _ = checker.client.send_command(&mut cmd("GET"), None).await;
-            let server_err = checker
-                .client
-                .send_command(&mut cmd("EXEC"), None)
-                .await
-                .expect_err("the server aborts the transaction");
-            assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
-            assert_eq!(err.to_string(), server_err.to_string());
-            scope.release();
+            let pool = scope.pool.clone();
+            if unanswered {
+                let err = scope
+                    .send("exec", &mut [])
+                    .await
+                    .expect_err("unconfirmed read-only rejection must prevent EXEC");
+                assert!(err.is_connection_dropped(), "got: {err}");
+                scope.release();
+                assert!(pool.lock().idle.is_empty());
+                assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            } else {
+                assert_eq!(
+                    scope
+                        .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
+                        .await,
+                    Ok(Value::SimpleString("QUEUED".to_string()))
+                );
+                let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
+
+                // The server's own EXECABORT, for a command it refused to queue.
+                checker
+                    .client
+                    .send_command(&mut cmd("MULTI"), None)
+                    .await
+                    .unwrap();
+                let _ = checker.client.send_command(&mut cmd("GET"), None).await;
+                let server_err = checker
+                    .client
+                    .send_command(&mut cmd("EXEC"), None)
+                    .await
+                    .expect_err("the server aborts the transaction");
+                assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
+                assert_eq!(err.to_string(), server_err.to_string());
+                assert_eq!(
+                    scope.send("PING", &mut []).await,
+                    Ok(Value::SimpleString("PONG".to_string()))
+                );
+                scope.release();
+                retry(|| {
+                    let pool = pool.clone();
+                    async move { (pool.lock().idle.len() == 1).then_some(()) }
+                })
+                .await;
+                assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+            }
         });
     }
 
