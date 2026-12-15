@@ -97,10 +97,16 @@ runs:
               target: ${{ inputs.target }}
 
         - name: Install protoc
-          if: "${{ inputs.protoc-version || !contains(inputs.target, 'musl') }}"
+          if: "${{ !inputs.protoc-version && !contains(inputs.target, 'musl') }}"
           uses: ./.github/actions/install-protoc
           with:
-              version: ${{ inputs.protoc-version || '25.1' }}
+              github-token: ${{ inputs.github-token }}
+
+        - name: Install protoc
+          if: "${{ inputs.protoc-version }}"
+          uses: ./.github/actions/install-protoc
+          with:
+              version: ${{ inputs.protoc-version }}
               github-token: ${{ inputs.github-token }}
 
         - name: Install engine

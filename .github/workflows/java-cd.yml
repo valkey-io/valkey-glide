@@ -118,17 +118,12 @@ jobs:
                   target: ${{ matrix.host.CD_TARGET || matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   language: java
+                  protoc-version: "29.1"
 
             - name: Run rustup with correct target
               if: ${{ contains(matrix.host.TARGET, 'musl') }}
               run: |
                   rustup target add ${{ matrix.host.TARGET }}
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Cache Gradle dependencies
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -676,12 +671,7 @@ jobs:
                   engine-version: "7.2"
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
+                  protoc-version: "29.1"
 
             - name: Cache Gradle dependencies
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

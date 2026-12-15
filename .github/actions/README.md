@@ -50,7 +50,7 @@ Installs platform-specific dependencies for valkey-glide builds. This is the pri
 | `target` | No | `x86_64-unknown-linux-gnu` | Build target (e.g., `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) |
 | `engine-version` | No | `''` | Valkey engine version to install (optional) |
 | `language` | No | - | The language being built (optional, for language-specific setup) |
-| `protoc-version` | No | `25.1` on non-musl targets | Request a specific protoc release. On musl, set this input to run the installer. |
+| `protoc-version` | No | `install-protoc`'s default on non-musl targets | Request a specific protoc release. On musl, set this input to run the installer. |
 | `github-token` | Yes | - | GitHub token for API access (typically `${{ secrets.GITHUB_TOKEN }}`) |
 
 #### Behavior

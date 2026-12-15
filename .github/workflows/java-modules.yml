@@ -73,12 +73,7 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: "9.0"
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
+                  protoc-version: "29.1"
 
             - name: Start module servers via Docker
               uses: ./.github/actions/start-valkey-docker
