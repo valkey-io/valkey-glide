@@ -384,16 +384,13 @@ public class FTSearchAggregateOptionsSerializationTest {
                 FTAggregateOptions.GroupBy.Reducer.quantile("@p", quantile, "q").toArgs());
     }
 
-    @Test
-    public void testReducer_quantileOutOfRangeThrows() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", -0.1, "q"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", 1.1, "q"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", Double.NaN, "q"));
+    @ParameterizedTest
+    @CsvSource({"-0.1", "1.1", "NaN"})
+    public void testReducer_quantileOutOfRangeThrows(double quantile) {
+        IllegalArgumentException e =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", quantile, "q"));
+        assertEquals("quantile: value must be between 0 and 1.", e.getMessage());
     }
 }
