@@ -813,17 +813,22 @@ pub(crate) mod shared_client_tests {
             let client = Client::new(request.into(), None).await.unwrap();
             // Every attempt fails AUTH, so commands keep failing fast. Once one attempt
             // has failed, the error carries the server's reply, WRONGPASS.
-            retry_until_timeout(
+            let err = retry_until_timeout(
                 || {
                     let mut client = client.clone();
                     async move {
                         let err = send_get(&mut client, "foo").await.unwrap_err();
-                        err.to_string().contains("WRONGPASS").then_some(())
+                        err.to_string().contains("WRONGPASS").then_some(err)
                     }
                 },
                 std::time::Duration::from_secs(10),
             )
             .await;
+            assert_eq!(
+                glide_core::errors::error_type(&err),
+                glide_core::errors::RequestErrorType::Disconnect,
+                "expected a connection error, got: {err}"
+            );
         });
     }
 
