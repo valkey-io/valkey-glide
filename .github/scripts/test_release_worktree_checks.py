@@ -144,7 +144,8 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         for policy, paths in ALLOWED_TRACKED.items():
             for path in paths:
                 with self.subTest(policy=policy, path=path):
-                    # The release steps force-add gitignored outputs, so stage each one.
+                    # Some allowed paths are gitignored in this fixture, so force-stage
+                    # each one to make the collector list it.
                     self.write(path, "changed\n")
                     self.git("add", "-f", path)
                     try:
