@@ -1650,6 +1650,15 @@ impl Client {
             };
             (lazy.config.clone(), lazy.push_sender.clone())
         };
+        if let Some(manager) = &self.iam_token_manager {
+            manager.ensure_token().await.map_err(|error| {
+                RedisError::from((
+                    ErrorKind::ClientError,
+                    "IAM token fetch failed",
+                    error.to_string(),
+                ))
+            })?;
+        }
         let password = background_password(&config);
         let (mut wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
         // Read-only and static discovery build a client even when every node failed.
@@ -3269,9 +3278,11 @@ impl Client {
     /// Reject an IAM-configured client when TLS is disabled before the manager (and
     /// thus any token) is created, so initial AUTH, background refresh, and reconnect
     /// all fail closed rather than leaking the token in a cleartext `AUTH`.
+    /// With `connect_in_background`, the background attempt fetches the first token.
     async fn create_iam_token_manager(
         auth_info: &crate::client::types::AuthenticationInfo,
         tls_mode: TlsMode,
+        connect_in_background: bool,
     ) -> Result<Option<std::sync::Arc<crate::iam::IAMTokenManager>>, ConnectionError> {
         if let Some(iam_config) = &auth_info.iam_config {
             // TODO #7707: Also reject IAM authentication with `TlsMode::InsecureTls`.
@@ -3295,7 +3306,9 @@ impl Client {
                 ));
             }
             if let Some(username) = &auth_info.username {
-                match crate::iam::IAMTokenManager::new(
+                let iam_error =
+                    |e: crate::iam::GlideIAMError| ConnectionError::IAMError(e.to_string());
+                let mut token_manager = crate::iam::IAMTokenManager::new_without_token(
                     iam_config.cluster_name.clone(),
                     username.clone(),
                     iam_config.region.clone(),
@@ -3303,14 +3316,12 @@ impl Client {
                     iam_config.refresh_interval_seconds,
                     iam_config.credentials_provider.clone(),
                 )
-                .await
-                {
-                    Ok(mut token_manager) => {
-                        token_manager.start_refresh_task();
-                        Ok(Some(std::sync::Arc::new(token_manager)))
-                    }
-                    Err(e) => Err(ConnectionError::IAMError(e.to_string())),
+                .map_err(iam_error)?;
+                if !connect_in_background {
+                    token_manager.ensure_token().await.map_err(iam_error)?;
                 }
+                token_manager.start_refresh_task();
+                Ok(Some(std::sync::Arc::new(token_manager)))
             } else {
                 Err(ConnectionError::IAMError(
                     "IAM authentication requires a username".to_string(),
@@ -4246,8 +4257,12 @@ impl Client {
             // TODO #7707: Warn once when a password is configured with `TlsMode::NoTls`.
             // Create IAM token manager if needed
             let iam_token_manager = if let Some(auth_info) = &request.authentication_info {
-                Self::create_iam_token_manager(auth_info, request.tls_mode.unwrap_or_default())
-                    .await?
+                Self::create_iam_token_manager(
+                    auth_info,
+                    request.tls_mode.unwrap_or_default(),
+                    request.connect_in_background,
+                )
+                .await?
             } else {
                 None
             };
@@ -8169,6 +8184,46 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the task kept the client"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_fetches_the_iam_token_after_creation() {
+        // The provider answers only once creation has returned.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let provider: crate::iam::CredentialsProvider = Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let request = ConnectionRequest {
+            tls_mode: Some(TlsMode::SecureTls),
+            authentication_info: Some(crate::client::types::AuthenticationInfo {
+                username: Some("iam-test-user".to_string()),
+                password: None,
+                iam_config: Some(crate::client::types::IamAuthenticationConfig {
+                    cluster_name: "test-cluster".to_string(),
+                    region: "us-east-1".to_string(),
+                    service_type: crate::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds: None,
+                    credentials_provider: Some(provider),
+                }),
+            }),
+            ..refused_background_request()
+        };
+        let client = Client::new(request, None)
+            .await
+            .expect("creation does not wait for the IAM token");
+        release.send(()).unwrap();
+        let manager = client.iam_token_manager().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while manager.get_token().await.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no background token fetch"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

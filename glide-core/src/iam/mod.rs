@@ -306,6 +306,28 @@ impl IAMTokenManager {
         refresh_interval_seconds: Option<u32>,
         credentials_provider: Option<CredentialsProvider>,
     ) -> Result<Self, GlideIAMError> {
+        let manager = Self::new_without_token(
+            cluster_name,
+            username,
+            region,
+            service_type,
+            refresh_interval_seconds,
+            credentials_provider,
+        )?;
+        manager.ensure_token().await?;
+        Ok(manager)
+    }
+
+    /// [`Self::new`] without the first token, which [`Self::ensure_token`] fetches
+    /// later, so creating the manager does not call the credentials provider.
+    pub(crate) fn new_without_token(
+        cluster_name: String,
+        username: String,
+        region: String,
+        service_type: ServiceType,
+        refresh_interval_seconds: Option<u32>,
+        credentials_provider: Option<CredentialsProvider>,
+    ) -> Result<Self, GlideIAMError> {
         let validated_refresh_interval = validate_refresh_interval(refresh_interval_seconds)?;
 
         let state = IamTokenState {
@@ -318,11 +340,8 @@ impl IAMTokenManager {
             credentials_provider,
         };
 
-        // Generate initial token using the state
-        let initial_token = Self::generate_token_with_backoff(&state).await?;
-
         Ok(Self {
-            cached_token: Arc::new(RwLock::new(initial_token)),
+            cached_token: Arc::new(RwLock::new(String::new())),
             token_created_at: Arc::new(RwLock::new(tokio::time::Instant::now())),
             iam_token_state: state,
             refresh_task: None,
@@ -333,6 +352,17 @@ impl IAMTokenManager {
             // initial token, mirroring token_changed's "initially true" behavior.
             token_generation: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    /// Fetches the first token, unless the manager already has one.
+    pub(crate) async fn ensure_token(&self) -> Result<(), GlideIAMError> {
+        if !self.cached_token.read().await.is_empty() {
+            return Ok(());
+        }
+        let token = Self::generate_token_with_backoff(&self.iam_token_state).await?;
+        Self::set_cached_token_static(&self.cached_token, token).await;
+        *self.token_created_at.write().await = tokio::time::Instant::now();
+        Ok(())
     }
 
     /// Start the background token refresh task
