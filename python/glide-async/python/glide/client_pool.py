@@ -65,7 +65,12 @@ class PoolConfig:
 
 
 class AsyncClientPool:
-    """FFI-based async client pool. Same Rust pool as all other languages."""
+    """FFI-based async client pool. Same Rust pool as all other languages.
+
+    An async credential provider runs on the event loop that created the pool,
+    which the pool holds by weak reference. If that loop is closed while the
+    pool is open, every credential refresh fails until the pool is closed.
+    """
 
     __slots__ = (
         "_ffi",

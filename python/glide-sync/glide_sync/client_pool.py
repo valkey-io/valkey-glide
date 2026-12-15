@@ -83,6 +83,11 @@ class ClientPool:
     - acquire-with-timeout retry loop (exponential backoff)
     - One GlideClient wrapper per borrow, failing once that borrow ends
     - Zero-overhead borrow() context manager
+
+    A custom credential provider must be a plain callable that returns
+    credentials. Only ``async def`` providers are rejected at construction. A
+    callable that returns an awaitable passes that check but fails on every
+    fetch, so the pool then fails to create clients.
     """
 
     __slots__ = (
