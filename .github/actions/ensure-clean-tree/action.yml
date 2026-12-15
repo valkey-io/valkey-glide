@@ -17,7 +17,7 @@ runs:
           run: |
               set -euo pipefail
 
-              worktree_status="$(git status --porcelain=v1 --untracked-files=all)"
+              worktree_status="$(git --no-optional-locks status --porcelain=v1 --untracked-files=all)"
               if [[ -z "${worktree_status}" ]]; then
                   exit 0
               fi
@@ -28,7 +28,7 @@ runs:
               fi
 
               echo "::group::Worktree status, including untracked files (first 200 entries)"
-              git -P status --short --untracked-files=all | sed -n '1,200p'
+              git -P --no-optional-locks status --short --untracked-files=all | sed -n '1,200p'
               echo "::endgroup::"
 
               echo "Modified or deleted tracked files: reproduce the operation locally and commit the regenerated files or lockfiles intentionally."

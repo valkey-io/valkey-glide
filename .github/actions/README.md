@@ -323,11 +323,13 @@ Fails the job if the git worktree is not clean. Place it immediately after any s
 
 #### Behavior
 
-- Runs `git status --porcelain=v1 --untracked-files=all` from the workspace root
+- Runs `git --no-optional-locks status --porcelain=v1 --untracked-files=all` from the workspace root
 - Passes silently if the output is empty
 - Otherwise prints the `context` (if provided), the first 200 lines of `git status --short`, and remediation hints, then exits `1`
+- Exits non-zero (git's own `128`) when git cannot read the repository, so a missing `.git` or an ownership refusal fails the step instead of passing it
 - **Untracked files count as dirty.** Any file created by the preceding steps must either be gitignored or live outside the repository (e.g. `$RUNNER_TEMP`), or the check will fail. Modified, deleted, and staged tracked files also fail the check.
-- Read-only: never modifies the worktree or index
+- Read-only: never modifies the worktree or index (`--no-optional-locks` stops `git status` from refreshing `.git/index`)
+- In a container job that runs as root, install git before `actions/checkout` so the checkout has a `.git` directory, and run `git config --global --add safe.directory "$GITHUB_WORKSPACE"` so git does not refuse the workspace as owned by another user
 
 #### When to Use
 
