@@ -848,6 +848,47 @@ impl<C> Connections<C> {
         self.management_dial_backoff
             .retain(|address, _| keep(address));
     }
+
+    #[cfg(feature = "rdma")]
+    fn reconcile_closed_refresh_results(
+        &mut self,
+        new_connections: &ConnectionMap<C>,
+    ) -> HashSet<ClusterAddress>
+    where
+        C: ConnectionLike + Clone,
+    {
+        let is_closed = |node: &AsyncClusterNode<C>| {
+            node.user_connection
+                .conn
+                .peek()
+                .is_some_and(|conn| conn.is_closed())
+        };
+        let mut retry = HashSet::new();
+        new_connections.0.retain(|address, node| {
+            if !is_closed(node) {
+                return true;
+            }
+            if let Some(current) = self
+                .node_for_address(address)
+                .filter(|node| !is_closed(node))
+            {
+                *node = current;
+                return true;
+            }
+            let tasks = &mut self.refresh_conn_state.refresh_address_in_progress;
+            if tasks
+                .get(address)
+                .is_some_and(|task| task.handle.is_finished())
+            {
+                tasks.remove(address);
+            }
+            if !tasks.contains_key(address) {
+                retry.insert(ClusterAddress::ReadyToDial(address.clone()));
+            }
+            false
+        });
+        retry
+    }
 }
 
 impl<C> std::ops::Deref for Connections<C> {
@@ -3922,14 +3963,9 @@ where
         // Await all connection futures, this is bounded by `connection_timeout`.
         let results = futures::future::join_all(connection_futures).await;
 
-        // Collect successful connections and extract resolved IPs for reverse lookup.
         let new_connections = ConnectionsMap(DashMap::with_capacity(nodes_len));
-        let mut resolved_ips: Vec<(String, IpAddr)> = Vec::new();
         for (addr, result) in results {
             if let Ok(node) = result {
-                if let Some(ip) = node.user_connection.ip {
-                    resolved_ips.push((addr.clone(), ip));
-                }
                 new_connections.0.insert(addr, node);
             }
         }
@@ -3938,40 +3974,60 @@ where
             "cluster",
             format!("refresh_slots found nodes:\n{new_connections}")
         );
-        // Populate IP→address reverse lookup from DNS-resolved IPs,
-        // then carry over any IPs from the previous slot map that weren't re-resolved.
-        new_slots.populate_ips(resolved_ips);
+        #[cfg(feature = "rdma")]
+        let retry;
+        {
+            // Reset the current slot map and connection vector with the new ones
+            let mut write_guard = inner.conn_lock.write();
+            let old_topology_hash = write_guard.get_current_topology_hash();
+            #[cfg(feature = "rdma")]
+            {
+                retry = write_guard.reconcile_closed_refresh_results(&new_connections);
+            }
+            let resolved_ips = new_connections
+                .0
+                .iter()
+                .filter_map(|entry| entry.user_connection.ip.map(|ip| (entry.key().clone(), ip)))
+                .collect();
+            new_slots.populate_ips(resolved_ips);
+            let reconnecting =
+                std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
+            new_slots.carry_over_ips_from(&write_guard.slot_map);
+            let read_from_replicas =
+                inner.get_cluster_param(|params| params.read_from_replicas.clone());
+            write_guard.container = ConnectionsContainer::new(
+                new_slots,
+                new_connections,
+                read_from_replicas,
+                topology_hash,
+            );
+            write_guard.adopt_reconnect_tasks(reconnecting);
 
-        // Reset the current slot map and connection vector with the new ones
-        let mut write_guard = inner.conn_lock.write();
-        let old_topology_hash = write_guard.get_current_topology_hash();
-        let reconnecting =
-            std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
-        new_slots.carry_over_ips_from(&write_guard.slot_map);
-        let read_from_replicas =
-            inner.get_cluster_param(|params| params.read_from_replicas.clone());
-        write_guard.container = ConnectionsContainer::new(
-            new_slots,
-            new_connections,
-            read_from_replicas,
-            topology_hash,
-        );
-        write_guard.adopt_reconnect_tasks(reconnecting);
+            // Notify the PubSub synchronizer about the new topology (using same lock)
+            // Since handle_topology_refresh is sync, no other task can benefit from us
+            // holding a read lock instead - hence, we continue with the write lock.
+            if let Some(sync) = &inner.glide_connection_options.pubsub_synchronizer {
+                sync.handle_topology_refresh(&write_guard.slot_map);
+            }
 
-        // Notify the PubSub synchronizer about the new topology (using same lock)
-        // Since handle_topology_refresh is sync, no other task can benefit from us
-        // holding a read lock instead - hence, we continue with the write lock.
-        if let Some(sync) = &inner.glide_connection_options.pubsub_synchronizer {
-            sync.handle_topology_refresh(&write_guard.slot_map);
+            log_info_lazy!(
+                "slot_refresh",
+                format!(
+                    "ConnectionsContainer replaced: old_topology_hash={:?}, new_topology_hash={:?}",
+                    old_topology_hash, topology_hash
+                )
+            );
         }
-
-        log_info_lazy!(
-            "slot_refresh",
-            format!(
-                "ConnectionsContainer replaced: old_topology_hash={:?}, new_topology_hash={:?}",
-                old_topology_hash, topology_hash
+        #[cfg(feature = "rdma")]
+        if !retry.is_empty() {
+            Self::trigger_refresh_connection_tasks(
+                inner,
+                retry,
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::Ignore,
             )
-        );
+            .await;
+        }
         Ok(())
     }
 
@@ -9354,6 +9410,199 @@ pub(super) mod refresh_task_resolution_tests {
             core.clone(),
             None,
         ))
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn deferred_management_does_not_republish_an_abandoned_user() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Recovery {
+            Pending,
+            Completed,
+            Superseded,
+            Absent,
+            Finished,
+        }
+        for recovery in [
+            Recovery::Pending,
+            Recovery::Completed,
+            Recovery::Superseded,
+            Recovery::Absent,
+            Recovery::Finished,
+        ] {
+            let address = format!("127.0.0.1:{HANGING_CONNECT_PORT}");
+            let old_ip: IpAddr = "127.0.0.1".parse().unwrap();
+            let replacement_ip: IpAddr = "127.0.0.2".parse().unwrap();
+            let mut node = recording_node(6379);
+            node.user_connection.ip = Some(old_ip);
+            node.management_connection = None;
+            let old_user = node.user_connection.conn.clone().await;
+            let core = core_with_single_node(HANGING_CONNECT_PORT, node);
+            let mut params = core.get_cluster_param(|params| params.clone());
+            params.connection_timeout = Duration::from_millis(100);
+            *core.cluster_params.write() = params.clone();
+            let mut refresh = Box::pin(ClusterConnInner::refresh_node_connections(
+                core.clone(),
+                address.clone(),
+                params,
+                GlideConnectionOptions::default(),
+            ));
+            assert!(futures::poll!(refresh.as_mut()).is_pending());
+            let (caller, guard) = tokio::sync::watch::channel(());
+            let mut transfer = crate::cmd("BLOB.RDMA_GET");
+            transfer.cluster_caller = Some(caller);
+            let mut attempt = Box::pin(ClusterConnInner::try_cmd_request(
+                Arc::new(transfer),
+                InternalSingleNodeRouting::ByAddress(address.clone()).into(),
+                None,
+                core.clone(),
+            ));
+            assert!(futures::poll!(attempt.as_mut()).is_pending());
+            drop(guard);
+            assert!(attempt.await.unwrap_err().1.is_command_not_sent());
+            assert!(old_user.is_closed());
+            assert!(core
+                .conn_lock
+                .read()
+                .notifier_for_address(&address)
+                .is_some());
+            tokio::time::advance(Duration::from_millis(101)).await;
+            let node = refresh.await.1.expect("refresh returns a user connection");
+
+            match recovery {
+                Recovery::Completed => {
+                    complete_refresh(&core, &address, 6391);
+                    let mut replacement = core.conn_lock.read().node_for_address(&address).unwrap();
+                    replacement.user_connection.ip = Some(replacement_ip);
+                    core.conn_lock
+                        .read()
+                        .replace_or_add_connection_for_address(&address, replacement);
+                }
+                Recovery::Superseded => {
+                    ClusterConnInner::trigger_refresh_connection_tasks(
+                        core.clone(),
+                        HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+                        RefreshConnectionType::AllConnections,
+                        ExistingConnection::Replace,
+                    )
+                    .await;
+                }
+                Recovery::Absent => {
+                    core.conn_lock
+                        .write()
+                        .refresh_conn_state
+                        .clear_refresh_state();
+                }
+                Recovery::Finished => {
+                    let mut handle = tokio::spawn(async {});
+                    (&mut handle).await.unwrap();
+                    let state = RefreshTaskState::new(
+                        handle,
+                        RefreshTaskNotifier::new(),
+                        Arc::new(()),
+                        false,
+                    );
+                    core.conn_lock
+                        .write()
+                        .refresh_conn_state
+                        .refresh_address_in_progress
+                        .insert(address.clone(), state);
+                }
+                Recovery::Pending => {}
+            }
+            let before_publication = core
+                .conn_lock
+                .read()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .get(&address)
+                .map(|state| state.identity.clone());
+
+            let new_connections = ConnectionsMap(DashMap::new());
+            new_connections.0.insert(address.clone(), node);
+            let retry;
+            {
+                let mut connections = core.conn_lock.write();
+                retry = connections.reconcile_closed_refresh_results(&new_connections);
+                let reconnecting =
+                    std::mem::take(&mut connections.refresh_conn_state.refresh_address_in_progress);
+                let slots = SlotMap::new(
+                    vec![Slot::new(0, 16383, address.clone(), vec![])],
+                    HashMap::new(),
+                    ReadFromReplicaStrategy::AlwaysFromPrimary,
+                );
+                slots.populate_ips(
+                    new_connections
+                        .0
+                        .iter()
+                        .filter_map(|entry| {
+                            entry.user_connection.ip.map(|ip| (entry.key().clone(), ip))
+                        })
+                        .collect(),
+                );
+                connections.container = ConnectionsContainer::new(
+                    slots,
+                    new_connections,
+                    ReadFromReplicaStrategy::AlwaysFromPrimary,
+                    1,
+                );
+                connections.adopt_reconnect_tasks(reconnecting);
+            }
+            if !retry.is_empty() {
+                ClusterConnInner::trigger_refresh_connection_tasks(
+                    core.clone(),
+                    retry,
+                    RefreshConnectionType::AllConnections,
+                    ExistingConnection::Ignore,
+                )
+                .await;
+            }
+            let published = core.conn_lock.read().node_for_address(&address);
+            let published_user = match published {
+                Some(node) => Some(node.user_connection.conn.await),
+                None => None,
+            };
+            let retained = core
+                .conn_lock
+                .read()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .get(&address)
+                .map(|state| (state.identity.clone(), !state.handle.is_finished()));
+            core.conn_lock
+                .write()
+                .refresh_conn_state
+                .clear_refresh_state();
+            assert!(
+                published_user
+                    .as_ref()
+                    .map_or(true, |user| !user.is_closed()),
+                "published user must be open; recovery={recovery:?}"
+            );
+            if recovery == Recovery::Completed {
+                assert_eq!(published_user.unwrap().port, 6391);
+                let connections = core.conn_lock.read();
+                assert_eq!(connections.slot_map.node_address_for_ip(old_ip), None);
+                assert_eq!(
+                    connections
+                        .slot_map
+                        .node_address_for_ip(replacement_ip)
+                        .unwrap()
+                        .as_str(),
+                    address
+                );
+                assert!(retained.is_none());
+            } else {
+                assert!(published_user.is_none());
+                let (identity, running) = retained.expect("an absent node must keep its recovery");
+                assert!(running);
+                if matches!(recovery, Recovery::Pending | Recovery::Superseded) {
+                    assert!(Arc::ptr_eq(&identity, &before_publication.unwrap()));
+                } else if let Some(old_identity) = before_publication {
+                    assert!(!Arc::ptr_eq(&identity, &old_identity));
+                }
+            }
+        }
     }
 
     #[cfg(feature = "rdma")]

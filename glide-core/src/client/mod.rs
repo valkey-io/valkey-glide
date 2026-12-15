@@ -7921,11 +7921,18 @@ mod tests {
 
     #[cfg(feature = "rdma-tcp-dev")]
     async fn shared_rdma_test_client() -> (Client, glide_rdma::RdmaSharedBuffer) {
+        shared_rdma_test_client_holding(None).await
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    async fn shared_rdma_test_client_holding(
+        held: Option<HeldReply>,
+    ) -> (Client, glide_rdma::RdmaSharedBuffer) {
         use crate::rdma::{FabricConfig, Provider, RdmaSetting};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_as_a_primary(listener));
+        tokio::spawn(serve_as_a_primary_holding(listener, held));
         let request = ConnectionRequest {
             addresses: vec![NodeAddress {
                 host: "127.0.0.1".to_string(),
@@ -8218,6 +8225,121 @@ mod tests {
         };
         assert!(result.unwrap_err().is_timeout());
         assert!(!buffer.is_revoked());
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[rstest::rstest]
+    #[case::get(false)]
+    #[case::set(true)]
+    #[tokio::test]
+    async fn pooled_shared_transfers_reauthenticate_before_lending(#[case] set: bool) {
+        use std::sync::atomic::Ordering;
+
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, region) = shared_rdma_test_client_holding(Some(HeldReply {
+            name: b"AUTH",
+            received: received.clone(),
+            release: release.clone(),
+        }))
+        .await;
+        let manager = test_iam_manager().await;
+        let generation = manager.token_generation();
+        let mut client = attach_iam(client, manager.clone(), generation);
+        client.mark_pool_managed();
+        manager.refresh_token().await.unwrap();
+        let last_generation = client.last_iam_generation.clone();
+
+        let transfer = async {
+            if set {
+                client
+                    .rdma_set_shared(b"key", &region, 0, 8, glide_rdma::SetChecksum::Skip)
+                    .await
+            } else {
+                client
+                    .rdma_get_shared(b"key", &region, 0, 8)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        tokio::pin!(transfer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                outcome = &mut transfer => panic!("the transfer must await re-AUTH before lending: {outcome:?}"),
+                () = received.notified() => {}
+            }
+        })
+        .await
+        .expect("the server receives the borrow-time AUTH");
+        assert_eq!(last_generation.load(Ordering::Acquire), generation);
+        let (_, loan) = region
+            .lend_for_get(b"probe", 0, 8)
+            .expect("AUTH has not lent the transfer window");
+        // SAFETY: the probe command is never dispatched.
+        unsafe { loan.cancel_unsent() };
+
+        release.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), transfer)
+            .await
+            .expect("the transfer resumes after AUTH");
+        let super::RdmaSharedOutcome::Settled(Err(error)) = outcome else {
+            panic!("the mock's malformed handshake must settle the unsent transfer: {outcome:?}");
+        };
+        assert!(error.to_string().contains("blob.rdma_hello"), "{error}");
+        assert_eq!(
+            last_generation.load(Ordering::Acquire),
+            manager.token_generation()
+        );
+        assert!(!manager.token_changed());
+        assert!(!region.is_closed());
+    }
+
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[tokio::test]
+    async fn revoking_during_pooled_shared_reauth_preserves_the_pending_generation() {
+        use std::sync::atomic::Ordering;
+
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (client, region) = shared_rdma_test_client_holding(Some(HeldReply {
+            name: b"AUTH",
+            received: received.clone(),
+            release: release.clone(),
+        }))
+        .await;
+        let manager = test_iam_manager().await;
+        let generation = manager.token_generation();
+        let mut client = attach_iam(client, manager.clone(), generation);
+        client.mark_pool_managed();
+        manager.refresh_token().await.unwrap();
+        let last_generation = client.last_iam_generation.clone();
+        let transfer = client.rdma_get_shared(b"key", &region, 0, 8);
+        tokio::pin!(transfer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                outcome = &mut transfer => panic!("the transfer must await re-AUTH before lending: {outcome:?}"),
+                () = received.notified() => {}
+            }
+        })
+        .await
+        .expect("the server receives the borrow-time AUTH");
+
+        region.revoke().unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), transfer)
+            .await
+            .expect("revocation interrupts re-AUTH before lending");
+        let super::RdmaSharedOutcome::Settled(Err(error)) = outcome else {
+            panic!("revocation before lending must settle the refusal: {outcome:?}");
+        };
+        assert!(error.to_string().contains("region was revoked"), "{error}");
+        assert_eq!(last_generation.load(Ordering::Acquire), generation);
+        assert!(
+            manager.token_changed(),
+            "cancelled re-AUTH must keep the rotation pending"
+        );
+        release.notify_one();
     }
 
     #[cfg(feature = "rdma-tcp-dev")]
