@@ -1006,9 +1006,10 @@ pub struct ConnectionState {
     /// server-side waiter armed. A still-set connection is discarded on release;
     /// clean protocol errors clear it so the connection is reused.
     pub blocking_in_flight: bool,
-    /// Set after failed reauthentication or when a transaction rejection could
-    /// not be confirmed. Reuse would retry a failed AUTH or return a connection
-    /// closed to prevent a partial commit.
+    /// Set after failed reauthentication, an unconfirmed `MULTI` entry, or when
+    /// a transaction rejection could not be confirmed. Reuse would retry a
+    /// failed AUTH or return a connection closed to prevent an untracked
+    /// transaction or a partial commit.
     pub must_discard: bool,
 }
 
@@ -1645,8 +1646,8 @@ impl ScopePool {
             };
             self.idle.push_back(idle_conn);
         } else {
-            // Cleanup cannot recover an armed waiter, a failed re-auth or a
-            // socket closed after an unconfirmed transaction rejection.
+            // Cleanup cannot recover an armed waiter, a failed re-auth, or a
+            // socket closed after an unconfirmed transaction transition.
             if conn.state.blocking_in_flight || conn.state.must_discard {
                 conn.connection.kill();
                 saturating_dec(&self.total_count);
@@ -1983,6 +1984,11 @@ impl ScopeMultiState {
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        (self.0.load(Ordering::Acquire) & Self::STATUS_MASK) != Self::INACTIVE
     }
 
     #[cfg(test)]

@@ -313,11 +313,14 @@ pub async fn execute_scope_command(
         defer_discard_state_clear = true;
     }
 
-    if !defer_discard_state_clear {
+    // Enter MULTI transaction state and its lock-free mirror only after the
+    // server confirms OK under this lock, so a rejected MULTI (e.g. malformed
+    // `MULTI extra`) cannot leave them active. A nested MULTI while already
+    // active preserves the existing transaction state and mirror.
+    let defer_multi_state_enter = is_multi && !multi_active_before_command;
+
+    if !defer_discard_state_clear && !defer_multi_state_enter {
         update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
-        if is_multi && !multi_active_before_command {
-            multi_state.enter_multi();
-        }
     }
 
     // Cluster mode: validate slot consistency (skip in standalone — no slots).
@@ -400,6 +403,36 @@ pub async fn execute_scope_command(
             guard.confirmed = true;
             update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
             multi_state.leave_multi();
+        }
+        result
+    } else if defer_multi_state_enter {
+        // Entering MULTI: record transaction state and lock-free mirror only
+        // after the server confirms OK. A confirmed server error reply (e.g.
+        // malformed `MULTI extra`) proves no transaction opened, keeping the
+        // connection reusable; cancellation, transport failure, or any
+        // unexpected reply could leave an untracked open server transaction, so
+        // kill and discard the connection.
+        let mut guard = KillUnlessConfirmed {
+            conn: &mut conn,
+            confirmed: false,
+        };
+        let result = dispatch_scope_command(
+            guard.conn,
+            &cmd,
+            client,
+            multi_active_before_command || subscribed_before_command,
+        )
+        .await;
+        match &result {
+            Ok(Value::Okay) => {
+                guard.confirmed = true;
+                update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
+                multi_state.enter_multi();
+            }
+            Err(err) if err.is_server_reply() => {
+                guard.confirmed = true;
+            }
+            _ => {}
         }
         result
     } else {
@@ -491,8 +524,9 @@ async fn dispatch_scope_command(
 }
 
 /// Kills the socket and marks the connection for discard on drop unless
-/// `confirmed` is set. Used when a transaction's abort/discard must be
-/// confirmed by the server before releasing the connection lock.
+/// `confirmed` is set. Used when a transaction state transition (`MULTI` entry,
+/// rejection probe, or `DISCARD` after a pending rejection) must be confirmed
+/// by the server before releasing the connection lock.
 struct KillUnlessConfirmed<'a> {
     conn: &'a mut ScopedConnection,
     confirmed: bool,
@@ -3768,6 +3802,10 @@ mod tests {
     }
 
     async fn compression_test_parent() -> Client {
+        compression_test_parent_with_timeout(5000).await
+    }
+
+    async fn compression_test_parent_with_timeout(request_timeout_ms: u32) -> Client {
         use crate::compression::{CompressionBackendType, CompressionConfig};
 
         Client::new(
@@ -3778,7 +3816,7 @@ mod tests {
                     unix_socket_path: None,
                 }],
                 lazy_connect: true,
-                request_timeout: Some(5000),
+                request_timeout: Some(request_timeout_ms),
                 compression_config: Some(CompressionConfig::new(CompressionBackendType::Zstd)),
                 ..Default::default()
             },
@@ -4375,6 +4413,416 @@ mod tests {
         assert!(!state.has_unconfirmed_rejection());
         assert_eq!(state.publish_compression_rejection(), None);
         assert!(state.try_leave_multi_unless_pending());
+    }
+
+    #[tokio::test]
+    async fn malformed_multi_does_not_enter_transaction_state_or_mirror() {
+        use futures::FutureExt as _;
+
+        let parent = compression_test_parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
+            b"-ERR wrong number of arguments for 'multi' command\r\n", // malformed MULTI
+            b"+OK\r\n",                                                // valid MULTI
+            b"+QUEUED\r\n",                                            // SET first value
+            b"-ERR wrong number of arguments for 'get' command\r\n",   // keyless GET probe
+            b"+QUEUED\r\n",                                            // SET last value
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
+        ])
+        .await;
+        let registry = get_scope_registry();
+        let (connection, multi_state) = {
+            let entry = registry.get(&scope_id).unwrap();
+            (entry.connection.clone(), entry.multi_state.clone())
+        };
+
+        // 1. Malformed MULTI is rejected by the server and must leave both
+        // transaction state and mirror inactive, keeping the connection clean.
+        let mut extra = [b"extra".to_vec()];
+        let err = super::send_scope_command(scope_id, "MULTI", &mut extra, &parent)
+            .await
+            .expect_err("malformed MULTI must return the server error");
+        assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
+        assert!(!multi_state.is_active());
+        {
+            let conn = connection.lock().await;
+            assert!(!conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+
+            // 2. Compression rejection outside MULTI returns immediately without
+            // waiting on the lock, sending a probe, or poisoning the mirror.
+            let mut incr_args = [b"counter".to_vec()];
+            let comp_err = super::send_scope_command(scope_id, "INCR", &mut incr_args, &parent)
+                .now_or_never()
+                .expect("rejection after malformed MULTI must not wait on lock")
+                .unwrap_err();
+            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
+        }
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "outside-MULTI rejection must not send a keyless GET probe"
+        );
+        assert!(!multi_state.is_active());
+
+        // 3. Valid MULTI enters both transaction state and mirror after OK.
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        assert!(multi_state.is_active());
+        assert!(connection.lock().await.state.multi_active);
+
+        // 4. Queued writes followed by a second compression rejection send the
+        // keyless GET probe and abort EXEC cleanly.
+        let mut set_first = [b"first".to_vec(), b"value".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "SET", &mut set_first, &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+        let mut incr_args = [b"counter".to_vec()];
+        let comp_err = super::send_scope_command(scope_id, "INCR", &mut incr_args, &parent)
+            .await
+            .unwrap_err();
+        assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
+        {
+            let recorded = received.lock().unwrap();
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[3], b"*1\r\n$3\r\nGET\r\n");
+        }
+        let mut set_last = [b"last".to_vec(), b"value".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "SET", &mut set_last, &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+        let abort = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("EXEC must fail with EXECABORT");
+        assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError, "{abort}");
+        assert!(!multi_state.is_active());
+        assert!(!connection.lock().await.state.multi_active);
+        assert!(!connection.lock().await.state.must_discard);
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_nested_multi_preserves_active_transaction() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let parent = compression_test_parent().await;
+        let registry = get_scope_registry();
+
+        // 1. Rejected nested MULTI (normal and malformed) while active preserves
+        // transaction state, mirror, and connection health, and subsequent
+        // compression rejection still flags the active transaction.
+        {
+            let (pool, scope_id, received, shutdown_sender, server) =
+                borrowed_scripted_scope(vec![
+                    b"+OK\r\n",                                                // MULTI
+                    b"-ERR MULTI calls can not be nested\r\n",                 // nested MULTI
+                    b"-ERR wrong number of arguments for 'multi' command\r\n", // nested MULTI extra
+                    b"-ERR wrong number of arguments for 'get' command\r\n",   // keyless GET probe
+                    b"+OK\r\n",                                                // DISCARD
+                ])
+                .await;
+            let (connection, multi_state) = {
+                let entry = registry.get(&scope_id).unwrap();
+                (entry.connection.clone(), entry.multi_state.clone())
+            };
+
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+                Ok(Value::Okay)
+            );
+            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &parent)
+                .await
+                .expect_err("nested MULTI must return server error");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
+            assert!(multi_state.is_active());
+            {
+                let conn = connection.lock().await;
+                assert!(conn.state.multi_active);
+                assert!(!conn.state.must_discard);
+            }
+
+            let mut extra = [b"extra".to_vec()];
+            let err = super::send_scope_command(scope_id, "MULTI", &mut extra, &parent)
+                .await
+                .expect_err("malformed nested MULTI must return server error");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
+            assert!(multi_state.is_active());
+            {
+                let conn = connection.lock().await;
+                assert!(conn.state.multi_active);
+                assert!(!conn.state.must_discard);
+            }
+
+            // Active transaction mirror still triggers the keyless GET probe.
+            let mut incr_args = [b"counter".to_vec()];
+            let comp_err = super::send_scope_command(scope_id, "INCR", &mut incr_args, &parent)
+                .await
+                .unwrap_err();
+            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
+            {
+                let recorded = received.lock().unwrap();
+                assert_eq!(recorded.len(), 4);
+                assert_eq!(recorded[3], b"*1\r\n$3\r\nGET\r\n");
+            }
+
+            assert_eq!(
+                super::send_scope_command(scope_id, "DISCARD", &mut [], &parent).await,
+                Ok(Value::Okay)
+            );
+            assert!(!multi_state.is_active());
+            assert!(!connection.lock().await.state.multi_active);
+            assert!(!connection.lock().await.state.must_discard);
+
+            drop(connection);
+            assert!(pool.lock().release(scope_id, registry));
+            assert_eq!(pool.lock().idle.len(), 1);
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        // 2. Rejected nested MULTI while a compression rejection is still
+        // pending preserves REJECTION_PENDING so EXEC remains blocked.
+        {
+            let (pool, scope_id, received, shutdown_sender, server) =
+                borrowed_scripted_scope(vec![
+                    b"+OK\r\n",                                // MULTI
+                    b"-ERR MULTI calls can not be nested\r\n", // nested MULTI
+                    b"+OK\r\n",                                // unused EXEC reply
+                ])
+                .await;
+            let (connection, multi_state) = {
+                let entry = registry.get(&scope_id).unwrap();
+                (entry.connection.clone(), entry.multi_state.clone())
+            };
+
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+                Ok(Value::Okay)
+            );
+            let held = connection.lock().await;
+            let mut incr_args = [b"counter".to_vec()];
+            {
+                let mut rejected = std::pin::pin!(super::send_scope_command(
+                    scope_id,
+                    "INCR",
+                    &mut incr_args,
+                    &parent
+                ));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(rejected.as_mut().poll(&mut cx).is_pending());
+                assert!(multi_state.has_unconfirmed_rejection());
+            }
+            drop(held);
+
+            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &parent)
+                .await
+                .expect_err("nested MULTI returns server error");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
+            assert!(multi_state.has_unconfirmed_rejection());
+            assert!(connection.lock().await.state.multi_active);
+            assert!(!connection.lock().await.state.must_discard);
+
+            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+                .await
+                .expect_err("pending rejection must still block EXEC after nested MULTI");
+            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(received.lock().unwrap().len(), 2);
+
+            drop(connection);
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            tokio::task::yield_now().await;
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_ambiguous_multi_kills_and_discards_connection() {
+        let parent = compression_test_parent().await;
+        let registry = get_scope_registry();
+
+        // 1. Mid-flight cancellation while MULTI is awaiting server reply:
+        // must kill socket and mark must_discard so no untracked server
+        // transaction can survive on the connection or re-enter the pool.
+        {
+            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
+            let (connection, multi_state) = {
+                let entry = registry.get(&scope_id).unwrap();
+                (entry.connection.clone(), entry.multi_state.clone())
+            };
+
+            let multi = super::send_scope_command(scope_id, "MULTI", &mut [], &parent);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), multi)
+                    .await
+                    .is_err()
+            );
+            assert!(!multi_state.is_active());
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(conn.state.must_discard);
+            }
+            let err = super::send_scope_command(scope_id, "PING", &mut [], &parent)
+                .await
+                .expect_err("killed connection must not accept subsequent commands");
+            assert!(err.is_connection_dropped(), "{err}");
+
+            drop(connection);
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            tokio::task::yield_now().await;
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        // 2. Request timeout on MULTI (ambiguous transport failure):
+        // server may have opened MULTI, so socket must be killed and discarded.
+        {
+            let short_timeout_parent = compression_test_parent_with_timeout(50).await;
+            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
+            let (connection, multi_state) = {
+                let entry = registry.get(&scope_id).unwrap();
+                (entry.connection.clone(), entry.multi_state.clone())
+            };
+
+            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &short_timeout_parent)
+                .await
+                .expect_err("timed-out MULTI must return timeout error");
+            assert!(err.is_timeout(), "{err}");
+            assert!(!multi_state.is_active());
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(conn.state.must_discard);
+            }
+            let err = super::send_scope_command(scope_id, "PING", &mut [], &short_timeout_parent)
+                .await
+                .expect_err("killed connection must not accept subsequent commands");
+            assert!(err.is_connection_dropped(), "{err}");
+
+            drop(connection);
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            tokio::task::yield_now().await;
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        // 3. Unexpected non-OK reply to MULTI (protocol desync):
+        // do not enter transaction state; kill and discard the connection.
+        {
+            let (pool, scope_id, _received, shutdown_sender, server) =
+                borrowed_scripted_scope(vec![b"+QUEUED\r\n"]).await;
+            let (connection, multi_state) = {
+                let entry = registry.get(&scope_id).unwrap();
+                (entry.connection.clone(), entry.multi_state.clone())
+            };
+
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+                Ok(Value::SimpleString("QUEUED".into()))
+            );
+            assert!(!multi_state.is_active());
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(conn.state.must_discard);
+            }
+            let err = super::send_scope_command(scope_id, "PING", &mut [], &parent)
+                .await
+                .expect_err("desynced connection must be killed");
+            assert!(err.is_connection_dropped(), "{err}");
+
+            drop(connection);
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            tokio::task::yield_now().await;
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
+
+        // 4. Transport error / EOF after MULTI is read by the server:
+        // do not enter transaction state; kill and discard the connection.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+            let port = listener.local_addr().expect("listener address").port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept scope connection");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .expect("set read timeout");
+                let mut buf = [0_u8; 1024];
+                assert!(stream.read(&mut buf).expect("read startup") > 0);
+                stream
+                    .write_all(b"+OK\r\n+OK\r\n")
+                    .expect("respond to startup");
+                // Read MULTI and drop the stream without replying (EOF).
+                assert!(stream.read(&mut buf).expect("read MULTI") > 0);
+            });
+
+            let req_bytes = request_bytes("", port);
+            let pool = ScopePool::new(
+                ScopePoolConfig::default(),
+                req_bytes.clone(),
+                next_isolated_scope_client_id(),
+            );
+            pool.total_count.store(1, Ordering::Release);
+            let pool = Arc::new(ScopeMutex::new(pool));
+            let reservation = reservation_for(&pool).await;
+            create_scope_connection(
+                pool.clone(),
+                None,
+                &req_bytes,
+                ScopeTarget::Standalone,
+                reservation,
+            )
+            .await
+            .expect("seat connection");
+            let scope_id = reused_scope_id(pool.lock().try_acquire(
+                registry,
+                ScopeTarget::Standalone,
+                0,
+                None,
+            ));
+            let (connection, multi_state) = {
+                let entry = registry.get(&scope_id).unwrap();
+                (entry.connection.clone(), entry.multi_state.clone())
+            };
+
+            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &parent)
+                .await
+                .expect_err("EOF during MULTI must return transport error");
+            assert!(!err.is_server_reply(), "{err}");
+            assert!(!multi_state.is_active());
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(conn.state.must_discard);
+            }
+
+            drop(connection);
+            assert!(pool.lock().release(scope_id, registry));
+            assert!(pool.lock().idle.is_empty());
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            server.join().unwrap();
+        }
     }
 
     async fn assert_released_promptly(command: tokio::task::JoinHandle<RedisResult<Value>>) {
