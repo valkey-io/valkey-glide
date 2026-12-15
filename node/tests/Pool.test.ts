@@ -744,6 +744,7 @@ describe("ClientPool", () => {
                     pool.close();
 
                     await expect(set).rejects.toThrow(ClosingError);
+                    await expect(set).rejects.toThrow("Pool was closed");
                 } finally {
                     await observer.customCommand(["CLIENT", "UNPAUSE"]);
                     await observer.del([key]);

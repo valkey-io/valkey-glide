@@ -347,9 +347,7 @@ export class ClientPool {
             poolDestroy(this.poolId);
 
             for (const client of this.activeClients) {
-                client.rejectPendingCalls(
-                    "Pooled client was returned to the pool",
-                );
+                client.rejectPendingCalls("Pool was closed");
                 // `closed` is set, so the close() override runs BaseClient.close().
                 void client.close();
             }
