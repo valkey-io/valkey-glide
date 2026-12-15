@@ -4622,6 +4622,14 @@ impl Client {
         {
             let current_token = iam_manager.get_token().await;
             if current_token.is_empty() {
+                // The background attempt fetches the first token, so until then the
+                // command fails as not connected.
+                if self
+                    .background_placeholder(&*self.internal_client.read().await)
+                    .is_some()
+                {
+                    return Ok(());
+                }
                 return Err(RedisError::from((
                     ErrorKind::ClientError,
                     "IAM token not available",
@@ -8264,6 +8272,30 @@ mod tests {
             1,
             "an attempt called the provider again"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_reports_a_failed_iam_token_fetch() {
+        let provider: crate::iam::CredentialsProvider = Arc::new(|| {
+            Err(crate::iam::GlideIAMError::CredentialsError(
+                "provider down".to_string(),
+            ))
+        });
+        let mut client = Client::new(iam_background_request(provider), None)
+            .await
+            .unwrap();
+        wait_for_failed_attempt(&mut client).await;
+        let err = client
+            .send_command(&mut redis::cmd("PING"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            redis::ErrorKind::AllConnectionsUnavailable,
+            "{err}"
+        );
+        assert!(err.to_string().contains("IAM token fetch failed"), "{err}");
     }
 
     #[test]
