@@ -424,7 +424,10 @@ mod direct_completion_tests {
         });
     }
 
+    // Serial with the watchdog tests: while they stop the global watchdog, a direct send takes
+    // the usual path, and an ordering check would pass without the direct queue.
     #[rstest]
+    #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
     fn test_direct_completion_applies_unawaited_commands_in_order() {
         block_on_all(async {
@@ -658,6 +661,167 @@ mod direct_completion_tests {
         });
     }
 
+    /// A payload that records when its memory is freed.
+    struct TrackedPayload {
+        data: Vec<u8>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for TrackedPayload {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for TrackedPayload {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A 32 KiB argument stored by reference (above `SHARED_ARG_INLINE_MAX`), and the flag its
+    /// drop sets.
+    fn tracked_payload() -> (bytes::Bytes, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let payload = bytes::Bytes::from_owner(TrackedPayload {
+            data: vec![b'x'; 32 * 1024],
+            dropped: dropped.clone(),
+        });
+        (payload, dropped)
+    }
+
+    /// Waits up to `limit` for `flag`; whether it was set.
+    async fn set_within(flag: &std::sync::atomic::AtomicBool, limit: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A written direct command that times out on a server that reads it but does not reply
+    /// frees its payload at the timeout, not when the server replies: what the connection
+    /// keeps for the late reply does not hold the command.
+    #[rstest]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_timed_out_write_frees_its_payload_standalone() {
+        block_on_all(async {
+            let server = RedisServer::new(standalone_server_type(false));
+            let addr = server.get_client_addr();
+            wait_for_server_to_become_ready(&addr).await;
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Disabled,
+                request_timeout: Some(200),
+                ..Default::default()
+            };
+            let mut request =
+                create_connection_request(std::slice::from_ref(&addr), &configuration);
+            request.direct_completion = true;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            let admin_request = create_connection_request(
+                &[addr],
+                &TestConfiguration {
+                    cluster_mode: ClusterMode::Disabled,
+                    request_timeout: Some(2000),
+                    ..Default::default()
+                },
+            );
+            let mut admin = Client::new(admin_request.into(), None).await.unwrap();
+            usual(&mut client, &["SET", "dc:warm", "x"]).await.unwrap();
+            usual(&mut admin, &["CLIENT", "PAUSE", "3000", "ALL"])
+                .await
+                .unwrap();
+            let paused_at = Instant::now();
+            let (payload, dropped) = tracked_payload();
+            let mut set = redis::cmd("SET");
+            set.arg("dc:big").arg_shared(payload);
+            let e = direct(&client, set)
+                .await
+                .expect("goes direct")
+                .unwrap_err();
+            assert!(e.is_timeout(), "{e}");
+            assert!(
+                set_within(&dropped, Duration::from_millis(1000)).await,
+                "the payload is still held after the timeout"
+            );
+            assert!(
+                paused_at.elapsed() < Duration::from_millis(2500),
+                "freed only when the server replied: {:?}",
+                paused_at.elapsed()
+            );
+            while usual(&mut admin, &["PING"]).await.is_err() {}
+            tokio::time::sleep(Duration::from_millis(3100).saturating_sub(paused_at.elapsed()))
+                .await;
+        });
+    }
+
+    /// The same for a multi-slot command: once it times out on a paused node, neither the
+    /// command nor the parts' state keeps its payload until that node replies.
+    #[rstest]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_timed_out_multi_slot_frees_its_payload() {
+        block_on_all(async {
+            let cluster = RedisCluster::new(false, &None, None, None);
+            let mut client = new_client(&cluster, true, 200).await;
+            let mut admin = new_client(&cluster, false, 2000).await;
+            warm(&mut client).await;
+            let nodes = primaries(&mut admin, &cluster).await;
+            let mut picked: Vec<(String, (String, u16))> = Vec::new();
+            for i in 0..200 {
+                let k = format!("dc:payload:{{t{i}}}");
+                let slot = keyslot(&mut admin, &k).await;
+                let (_, addr) = owner(&mut admin, &nodes[0], slot).await;
+                let node = nodes
+                    .iter()
+                    .find(|n| format!("{}:{}", n.0, n.1) == addr)
+                    .unwrap()
+                    .clone();
+                if !picked.iter().any(|(_, n)| *n == node) {
+                    picked.push((k, node));
+                }
+                if picked.len() == 2 {
+                    break;
+                }
+            }
+            let (stalled_key, stalled_node) = picked[0].clone();
+            let healthy_key = picked[1].0.clone();
+            on_node(
+                &mut admin,
+                &stalled_node,
+                &["CLIENT", "PAUSE", "3000", "ALL"],
+            )
+            .await;
+            let paused_at = Instant::now();
+            let (payload, dropped) = tracked_payload();
+            let mut mset = redis::cmd("MSET");
+            mset.arg(&stalled_key)
+                .arg_shared(payload)
+                .arg(&healthy_key)
+                .arg("v");
+            let e = direct(&client, mset)
+                .await
+                .expect("goes direct")
+                .unwrap_err();
+            assert!(e.is_timeout(), "{e}");
+            assert!(
+                set_within(&dropped, Duration::from_millis(1000)).await,
+                "the payload is still held after the timeout"
+            );
+            assert!(
+                paused_at.elapsed() < Duration::from_millis(2500),
+                "freed only when the node replied: {:?}",
+                paused_at.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(3100).saturating_sub(paused_at.elapsed()))
+                .await;
+            wait_for_pause_to_end(&mut admin).await;
+        });
+    }
+
     /// Installs a live global watchdog again however the test ends.
     struct ReviveWatchdog;
 
@@ -770,7 +934,9 @@ mod direct_completion_tests {
         });
     }
 
+    // Serial with the watchdog tests, as the cluster ordering test above.
     #[rstest]
+    #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
     fn test_direct_completion_standalone() {
         block_on_all(async {

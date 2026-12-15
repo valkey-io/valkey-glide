@@ -1007,12 +1007,10 @@ struct DirectRequest {
     /// Set when answered: the connection then drops the command unsent if it has not written it
     /// (`DirectRequestState`).
     answered: AtomicBool,
-    /// The in-flight slot while the request's own work holds it: released when the request is
-    /// answered by that work, or when the last reference to the request goes (the connection
-    /// dropped or answered its queued message, the hand-off ended). A hand-off to the cluster
-    /// event loop moves it onto the command it hands over (`Cmd::set_inflight_tracker`), and a
-    /// multi-slot command onto its parts' state, so a request that timed out keeps its slot
-    /// for as long as any of its work is retained.
+    /// The in-flight slot until the request is answered: `finish` releases it, whatever
+    /// answered the request. A hand-off to the cluster event loop moves it onto the command it
+    /// hands over (`Cmd::set_inflight_tracker`), and a multi-slot command onto its parts'
+    /// state, which releases it when the request is answered.
     slot: std::sync::Mutex<Option<redis::cluster_async::InflightSlot>>,
     /// The slot as a shared tracker, once it is one (a multi-slot command that sent nothing).
     tracker: std::sync::Mutex<Option<redis::cluster_async::InflightRequestTracker>>,
@@ -1061,9 +1059,13 @@ impl DirectRequest {
     }
 
     /// Keeps `deadline` until the request is answered. A deadline that fired before it was
-    /// stored (its wake found nothing to check) answers the request now; a watchdog that went
-    /// away meanwhile leaves a fallback timer.
-    fn set_deadline(self: &Arc<Self>, mut deadline: crate::timeout_watchdog::TimeoutReceiver) {
+    /// stored (its wake found nothing to check) answers the request with a timeout on the
+    /// request's runtime and returns `true`: the caller must then not send the command. A
+    /// watchdog that went away meanwhile leaves a fallback timer.
+    fn set_deadline(
+        self: &Arc<Self>,
+        mut deadline: crate::timeout_watchdog::TimeoutReceiver,
+    ) -> bool {
         let check = {
             let mut state = self.lock_state();
             match state.as_mut() {
@@ -1078,10 +1080,22 @@ impl DirectRequest {
             }
         };
         match check {
-            Ok(()) => self.time_out(),
+            Ok(()) => {
+                self.time_out_on_runtime();
+                return true;
+            }
             Err(crate::timeout_watchdog::TryRecvError::Closed) => self.arm_fallback_timer(),
             Err(crate::timeout_watchdog::TryRecvError::Empty) => {}
         }
+        false
+    }
+
+    /// Answers the request with a timeout on the request's runtime, not on the calling thread
+    /// (an FFI or JNI caller, or the watchdog thread), so the caller's callback always runs on
+    /// the runtime.
+    fn time_out_on_runtime(self: &Arc<Self>) {
+        let req = self.clone();
+        self.handle.spawn(async move { req.time_out() });
     }
 
     /// The watchdog went away after the request registered: a timer on the runtime answers it
@@ -3207,13 +3221,18 @@ impl Client {
     ///   command is sent the usual way (`route_command`).
     ///
     /// Every hand-off, the timeout's completion and any fallback timer run on `handle`, so the
-    /// caller's thread may be outside the runtime. A deadline that has already fired when the
-    /// command is admitted answers it without sending it; a watchdog that is gone sends it the
-    /// usual way, whose receive timers bound it, and one that goes away later leaves a timer on
-    /// `handle` for the remaining time. A request answered at its deadline leaves no work
-    /// behind: its hand-off is aborted (the event loop sees the receiver closed and sheds it),
-    /// a message not yet written is dropped unsent, and the in-flight slot stays with whatever
-    /// is still retained until it is gone.
+    /// caller's thread may be outside the runtime and `on_done` never runs on it. A deadline
+    /// that has already fired when the command is admitted answers it on `handle` without
+    /// sending it. A watchdog that is gone sends it the usual way under a timer on `handle` for
+    /// its deadline, and one that goes away later leaves such a timer for the remaining time.
+    /// When the request is answered, `finish` releases its in-flight slot (a hand-off to the
+    /// cluster event loop carries the slot on its command, as `dispatch` does), aborts its
+    /// hand-off (the event loop sees the receiver closed and sheds it), and a message not yet
+    /// written is dropped unsent. A written command still awaiting its reply keeps only its
+    /// completion on the connection, which holds the request weakly, so the command, its
+    /// payload and the client are freed when the request is answered. A timeout, here as on
+    /// the usual path, does not mean the command did not run: one the connection had started
+    /// writing, or a hand-off already submitting it, still reaches the server.
     ///
     /// Latency, timeout metrics and the circuit breaker are recorded as in `dispatch`.
     // The declined command comes back by value, unchanged, for `send_command`.
@@ -3383,11 +3402,18 @@ impl Client {
         let waker = std::task::Waker::from(req.clone());
         let mut cx = std::task::Context::from_waker(&waker);
         match std::pin::Pin::new(&mut deadline).poll(&mut cx) {
-            std::task::Poll::Pending => req.set_deadline(deadline),
-            // The deadline already fired (the caller was descheduled): a timeout, nothing sent.
+            // A deadline that fires before the receiver is stored answers the request the same
+            // way as one already fired here: on `handle`, nothing sent.
+            std::task::Poll::Pending => {
+                if req.set_deadline(deadline) {
+                    return Ok(());
+                }
+            }
+            // The deadline already fired (the caller was descheduled): a timeout on `handle`,
+            // nothing sent.
             std::task::Poll::Ready(Ok(())) => {
                 drop(deadline);
-                req.time_out();
+                req.time_out_on_runtime();
                 return Ok(());
             }
             // The watchdog is gone: the usual path, bounded by a timer on the runtime for the
@@ -3404,12 +3430,22 @@ impl Client {
                 return Ok(());
             }
         }
+        // The completion holds the request weakly: while the request is pending its watchdog
+        // registration (or fallback timer, or hand-off) keeps it alive; once it is answered, a
+        // written command awaiting a late reply retains only this completion on the connection,
+        // not the command (its payload), the client or the connection the request used. A late
+        // reply then finds the request gone and is discarded.
+        let weak_req = Arc::downgrade(&req);
         let completion = redis::aio::DirectCompletion::with_state(
             {
-                let req = req.clone();
-                move |result| DirectRequest::on_reply(req, result)
+                let req = weak_req.clone();
+                move |result| {
+                    if let Some(req) = req.upgrade() {
+                        DirectRequest::on_reply(req, result)
+                    }
+                }
             },
-            req.clone(),
+            weak_req.clone() as std::sync::Weak<dyn redis::aio::DirectRequestState>,
         );
         let sent = match &direct {
             DirectTarget::Single(d) => d.send(&req.address, &req.cmd, completion),
@@ -3425,7 +3461,7 @@ impl Client {
                     completion,
                     handle,
                     tracker,
-                    Some(req.clone()),
+                    Some(weak_req as std::sync::Weak<dyn redis::aio::DirectRequestState>),
                 ) {
                     Ok(parts) => {
                         let mut state = req.lock_state();

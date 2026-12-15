@@ -286,7 +286,10 @@ pub trait DirectRequestState: Send + Sync {
 pub struct DirectCompletion {
     f: Option<Box<dyn FnOnce(RedisResult<Value>) + Send>>,
     /// The request's answered-once state (see [`DirectRequestState`]); `None`: always needed.
-    state: Option<Arc<dyn DirectRequestState>>,
+    /// Held weakly: a completion the connection keeps for a late reply does not keep the
+    /// request (its command, its client) alive once the request is answered and dropped; a
+    /// request that is gone counts as answered.
+    state: Option<std::sync::Weak<dyn DirectRequestState>>,
     /// A RESP3 connection's push manager: a dropped-connection error is reported to it as a
     /// `PushKind::Disconnection`, as `MultiplexedConnection::send_packed_command` does.
     disconnect_push: Option<Arc<ArcSwap<PushManager>>>,
@@ -303,10 +306,12 @@ impl DirectCompletion {
     }
 
     /// Wraps `f` for a request whose answered-once state is `state`: the connection drops the
-    /// request unsent, without running `f`, once `state` says it is answered.
+    /// request unsent, without running `f`, once `state` says it is answered or `state` is gone.
+    /// `f` should hold the request weakly too, so that a written request awaiting a late reply
+    /// retains only this completion once its caller has its answer.
     pub fn with_state(
         f: impl FnOnce(RedisResult<Value>) + Send + 'static,
-        state: Arc<dyn DirectRequestState>,
+        state: std::sync::Weak<dyn DirectRequestState>,
     ) -> Self {
         DirectCompletion {
             f: Some(Box::new(f)),
@@ -322,7 +327,9 @@ impl DirectCompletion {
 
     /// Whether the request is already answered (see [`DirectRequestState`]).
     pub fn is_answered(&self) -> bool {
-        self.state.as_ref().is_some_and(|state| state.is_answered())
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.upgrade().map_or(true, |state| state.is_answered()))
     }
 
     fn push_disconnection(&self, result: &RedisResult<Value>) {
@@ -3461,7 +3468,7 @@ mod tests {
                 format!("timed-out-{i}").into_bytes(),
                 DirectCompletion::with_state(
                     move |result| answers.lock().unwrap().push((i, result)),
-                    state.clone(),
+                    Arc::downgrade(state) as std::sync::Weak<dyn DirectRequestState>,
                 ),
             );
             assert!(sent.is_ok());

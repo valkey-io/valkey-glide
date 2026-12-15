@@ -259,7 +259,7 @@ struct MultiSlotDirect<C> {
     /// answered, the parts behave as if this request were (see [`Self::is_answered_now`]). It is
     /// known before the first part is queued, so a caller that times out before it holds the
     /// [`MultiSlotRequest`] still stops every part not yet written.
-    request: Option<Arc<dyn crate::aio::DirectRequestState>>,
+    request: Option<std::sync::Weak<dyn crate::aio::DirectRequestState>>,
     /// The event-loop hand-offs of the parts, aborted when the request is answered.
     tasks: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
     /// The request's in-flight slot: held until the request is answered, and attached to a part
@@ -289,7 +289,10 @@ impl<C> MultiSlotDirect<C> {
     /// This request, or the caller's request it serves, is answered.
     fn is_answered_now(&self) -> bool {
         self.answered.load(Ordering::Acquire)
-            || self.request.as_ref().is_some_and(|r| r.is_answered())
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|r| r.upgrade().map_or(true, |r| r.is_answered()))
     }
 }
 
@@ -708,7 +711,7 @@ where
         completion: crate::aio::DirectCompletion,
         handle: &tokio::runtime::Handle,
         slot: Option<InflightRequestTracker>,
-        request: Option<Arc<dyn crate::aio::DirectRequestState>>,
+        request: Option<std::sync::Weak<dyn crate::aio::DirectRequestState>>,
     ) -> Result<MultiSlotRequest<C>, (crate::aio::DirectCompletion, Option<InflightRequestTracker>)>
     {
         let cluster_routing::RoutingInfo::MultiNode((
@@ -757,18 +760,36 @@ where
             tasks: std::sync::Mutex::new(Vec::new()),
             slot: std::sync::Mutex::new(slot),
         });
+        // Each part's completion holds the parts' state weakly: the returned
+        // `MultiSlotRequest` keeps it, so once the request is answered and that handle is
+        // dropped, parts still awaiting a late reply retain only their completions, not the
+        // parts' commands, the other parts' results or this cluster connection.
+        let mut accepted = false;
         for (j, (conn, _, part)) in parts.into_iter().enumerate() {
-            let st = state.clone();
+            let st = Arc::downgrade(&state);
             let part_done = crate::aio::DirectCompletion::with_state(
-                move |r| MultiSlotDirect::<C>::direct_reply(st, j, r),
-                state.clone(),
+                move |r| {
+                    if let Some(st) = st.upgrade() {
+                        MultiSlotDirect::<C>::direct_reply(st, j, r)
+                    }
+                },
+                Arc::downgrade(&state) as std::sync::Weak<dyn crate::aio::DirectRequestState>,
             );
-            if let Err(part_done) = conn.send(&conn.address, &part, part_done) {
-                // Not taken (closing connection): the event loop sends this part, as a first
-                // attempt.
-                part_done.cancel();
-                MultiSlotDirect::send_on_event_loop(&state, j);
+            match conn.send(&conn.address, &part, part_done) {
+                Ok(()) => accepted = true,
+                Err(part_done) => {
+                    // Not taken (closing connection): the event loop sends this part, as a
+                    // first attempt.
+                    part_done.cancel();
+                    MultiSlotDirect::send_on_event_loop(&state, j);
+                }
             }
+        }
+        if accepted {
+            // The command's own phase, which its timeout diagnostics read: a part is on a node's
+            // connection, as for a single-node direct send.
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, Ordering::Release);
         }
         Ok(MultiSlotRequest(state))
     }
