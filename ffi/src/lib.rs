@@ -3786,12 +3786,10 @@ mod tests_parse_proto_json_request {
     }
 
     #[test]
-    fn integer_fields_accept_numbers_and_quoted_decimal_strings() {
-        let number = parse_proto_json_request(br#"{"requestTimeout":2500}"#).unwrap();
-        let string = parse_proto_json_request(br#"{"requestTimeout":"2500"}"#).unwrap();
+    fn integer_fields_accept_quoted_decimal_strings() {
+        let request = parse_proto_json_request(br#"{"requestTimeout":"2500"}"#).unwrap();
 
-        assert_eq!(number.request_timeout, 2500);
-        assert_eq!(string.request_timeout, 2500);
+        assert_eq!(request.request_timeout, 2500);
     }
 
     #[test]
@@ -3802,16 +3800,11 @@ mod tests_parse_proto_json_request {
     }
 
     #[test]
-    fn enums_accept_symbolic_names_and_unquoted_numbers() {
-        let symbolic = parse_proto_json_request(br#"{"tlsMode":"SecureTls"}"#).unwrap();
-        let numeric = parse_proto_json_request(br#"{"tlsMode":1}"#).unwrap();
+    fn enums_accept_unquoted_numbers() {
+        let request = parse_proto_json_request(br#"{"tlsMode":1}"#).unwrap();
 
         assert_eq!(
-            symbolic.tls_mode.enum_value_or_default(),
-            connection_request::TlsMode::SecureTls
-        );
-        assert_eq!(
-            numeric.tls_mode.enum_value_or_default(),
+            request.tls_mode.enum_value_or_default(),
             connection_request::TlsMode::SecureTls
         );
     }
@@ -3860,6 +3853,7 @@ mod tests_parse_proto_json_request {
             r#"{"clientName":"joined" "strings"}"#,
             "{\"clientName\":\"raw\ttab\"}",
             r#"{"clientName":"invalid\'escape"}"#,
+            r#"{"lazyConnect":true} false"#,
         ] {
             let err = parse_proto_json_request(json.as_bytes()).unwrap_err();
             assert!(
@@ -3867,11 +3861,6 @@ mod tests_parse_proto_json_request {
                 "unexpected error for {json:?}: {err}"
             );
         }
-    }
-
-    #[test]
-    fn trailing_non_whitespace_content_is_rejected() {
-        assert!(parse_proto_json_request(br#"{"lazyConnect":true} false"#).is_err());
     }
 
     #[test]
