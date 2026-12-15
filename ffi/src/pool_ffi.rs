@@ -147,6 +147,25 @@ fn get_pool_client_types() -> &'static dashmap::DashMap<u64, ClientType> {
     POOL_CLIENT_TYPES.get_or_init(dashmap::DashMap::new)
 }
 
+/// The credential provider shared by every client of a pool: the callback and
+/// the id it receives as `client_id`.
+type PoolCredentialProvider = (NonNullCredentialProviderCallback, usize);
+
+/// Maps pool_id → credential provider, for pools created with
+/// [`glide_pool_create_with_credential_provider`]. Removed by [`glide_pool_destroy`].
+static POOL_CREDENTIAL_PROVIDERS: ForkSlot<dashmap::DashMap<u64, PoolCredentialProvider>> =
+    ForkSlot::new();
+
+fn get_pool_credential_providers() -> &'static dashmap::DashMap<u64, PoolCredentialProvider> {
+    POOL_CREDENTIAL_PROVIDERS.get_or_init(dashmap::DashMap::new)
+}
+
+fn pool_credential_provider(pool_id: u64) -> Option<PoolCredentialProvider> {
+    get_pool_credential_providers()
+        .get(&pool_id)
+        .map(|e| *e.value())
+}
+
 /// Create a GlideClient + ClientAdapter for the pool.
 /// Runs on a dedicated thread (not inside an existing runtime) to avoid nesting.
 /// Create a pool client using the standard create_client_internal path.
@@ -158,14 +177,20 @@ fn create_pool_client(
     connection_request_bytes: &[u8],
     client_type: ClientType,
     client_id: usize,
+    provider: Option<PoolCredentialProvider>,
 ) -> Result<(usize, glide_core::client::Client), String> {
+    // Pooled clients share the pool's provider id; each keeps its own pipe id.
+    let (credential_provider, callback_id) = match provider {
+        Some((callback, provider_id)) => (Some(callback), provider_id),
+        None => (None, client_id),
+    };
     let adapter_ptr = create_client_internal(
         connection_request_bytes,
         client_type,
         None, // no pubsub callback for pooled clients (managed at pool level)
         None, // no address resolver (uses the one in ConnectionRequest if any)
-        None, // custom credential providers are rejected by glide_pool_create
-        client_id,
+        credential_provider,
+        callback_id,
         client_id as u64,
     )
     .map_err(|err| err.message)?;
@@ -211,6 +236,87 @@ pub unsafe extern "C" fn glide_pool_create(
     connection_request_len: usize,
     client_type: *const ClientType,
 ) -> i64 {
+    unsafe {
+        pool_create_impl(
+            max_size,
+            min_idle,
+            idle_timeout_ms,
+            request_timeout_ms,
+            abandon_timeout_ms,
+            connection_request_ptr,
+            connection_request_len,
+            client_type,
+            None,
+        )
+    }
+}
+
+/// Create a client-instance pool whose clients share one custom AWS credential
+/// provider.
+///
+/// Same as [`glide_pool_create`], plus `credential_provider` and
+/// `credential_provider_id`. Every pooled client calls `credential_provider`
+/// with `credential_provider_id` as its `client_id` argument (see
+/// [`CredentialProviderCallback`]), so one provider serves the whole pool and
+/// must be safe to call from several threads at once. A NULL
+/// `credential_provider` behaves exactly like [`glide_pool_create`].
+///
+/// The connection request must contain IAM credentials. A request with a
+/// `credential_provider_key`, or a provider without IAM credentials, is
+/// rejected (`-3` and `-1`). The callback and its owner must stay valid until
+/// [`glide_pool_destroy`] has returned for this pool.
+///
+/// Returns pool_id (positive) on success, -1 on invalid config, -2 on other errors, -3 on
+/// an unsupported config.
+///
+/// # Safety
+/// The [`glide_pool_create`] contract applies. `credential_provider` must meet the
+/// contract of [`CredentialProviderCallback`] for every client of the pool.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glide_pool_create_with_credential_provider(
+    max_size: u32,
+    min_idle: u32,
+    idle_timeout_ms: u64,
+    request_timeout_ms: u64,
+    abandon_timeout_ms: u64,
+    connection_request_ptr: *const u8,
+    connection_request_len: usize,
+    client_type: *const ClientType,
+    credential_provider: CredentialProviderCallback,
+    credential_provider_id: usize,
+) -> i64 {
+    unsafe {
+        pool_create_impl(
+            max_size,
+            min_idle,
+            idle_timeout_ms,
+            request_timeout_ms,
+            abandon_timeout_ms,
+            connection_request_ptr,
+            connection_request_len,
+            client_type,
+            credential_provider.map(|callback| (callback, credential_provider_id)),
+        )
+    }
+}
+
+/// Shared body of the pool create entry points.
+///
+/// # Safety
+/// The [`glide_pool_create`] contract applies.
+// Mirrors the C entry points' argument lists, which cannot be grouped.
+#[allow(clippy::too_many_arguments)]
+unsafe fn pool_create_impl(
+    max_size: u32,
+    min_idle: u32,
+    idle_timeout_ms: u64,
+    request_timeout_ms: u64,
+    abandon_timeout_ms: u64,
+    connection_request_ptr: *const u8,
+    connection_request_len: usize,
+    client_type: *const ClientType,
+    credential_provider: Option<PoolCredentialProvider>,
+) -> i64 {
     let connection_request = if connection_request_ptr.is_null() || connection_request_len == 0 {
         Vec::new()
     } else {
@@ -238,6 +344,18 @@ pub unsafe extern "C" fn glide_pool_create(
                      providers are not supported for pools.",
                 );
                 return POOL_ERROR_UNSUPPORTED_CONFIG;
+            }
+            if credential_provider.is_some()
+                && r.authentication_info
+                    .as_ref()
+                    .is_none_or(|auth| auth.iam_credentials.is_none())
+            {
+                glide_logger::log_error(
+                    "pool",
+                    "A credential provider was supplied but the pool's connection request \
+                     contains no IAM configuration.",
+                );
+                return POOL_ERROR_INVALID_CONFIG;
             }
             // Reject pubsub subscriptions in pool config — pool state reset on release
             // sends DISCARD + SELECT to clean connection state, but cannot UNSUBSCRIBE
@@ -295,6 +413,9 @@ pub unsafe extern "C" fn glide_pool_create(
 
     // Store the ClientType for background creation
     get_pool_client_types().insert(pool_id, ct.clone());
+    if let Some(provider) = credential_provider {
+        get_pool_credential_providers().insert(pool_id, provider);
+    }
 
     // Reserve the warmup slots up front so should_create() reads the pool as full
     // while these connections are still in flight; see ClientPool::reserve_warmup_slots.
@@ -307,7 +428,7 @@ pub unsafe extern "C" fn glide_pool_create(
             let ct_clone = ct.clone();
             std::thread::spawn(move || {
                 let pre_cid = glide_core::pool::allocate_client_id() as usize;
-                match create_pool_client(&bytes, ct_clone, pre_cid) {
+                match create_pool_client(&bytes, ct_clone, pre_cid, credential_provider) {
                     Ok((adapter_ptr, client)) => {
                         let mut pool = pool_clone.lock();
                         if pool.state != PoolState::Running {
@@ -412,13 +533,14 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
         let pool_clone = pool_arc.clone();
         let bytes = pool.config.connection_request.clone();
         drop(pool);
+        let provider = pool_credential_provider(pool_id);
         std::thread::spawn(move || {
             let pre_cid = glide_core::pool::allocate_client_id() as usize;
             let bg_ct = get_pool_client_types()
                 .get(&pool_id)
                 .map(|e| e.value().clone())
                 .unwrap_or(ClientType::SyncClient);
-            match create_pool_client(&bytes, bg_ct, pre_cid) {
+            match create_pool_client(&bytes, bg_ct, pre_cid, provider) {
                 Ok((adapter_ptr, client)) => {
                     let mut pool = pool_clone.lock();
                     if pool.state != PoolState::Running {
@@ -497,13 +619,14 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
                 let pool_clone = pool_arc.clone();
                 let bytes = pool.config.connection_request.clone();
                 drop(pool);
+                let provider = pool_credential_provider(pool_id);
                 std::thread::spawn(move || {
                     let pre_cid = glide_core::pool::allocate_client_id() as usize;
                     let bg_ct = get_pool_client_types()
                         .get(&pool_id)
                         .map(|e| e.value().clone())
                         .unwrap_or(ClientType::SyncClient);
-                    match create_pool_client(&bytes, bg_ct, pre_cid) {
+                    match create_pool_client(&bytes, bg_ct, pre_cid, provider) {
                         Ok((adapter_ptr, client)) => {
                             let mut p = pool_clone.lock();
                             if p.state != PoolState::Running {
@@ -623,6 +746,7 @@ pub extern "C" fn glide_pool_destroy(pool_id: u64) -> i32 {
     release_pool_adapters(adapters);
     // Clean up stored ClientType for this pool
     get_pool_client_types().remove(&pool_id);
+    get_pool_credential_providers().remove(&pool_id);
     0
 }
 
@@ -1287,7 +1411,7 @@ mod adapter_ownership_tests {
         let bytes = request.write_to_bytes().unwrap();
 
         let (ptr, client) =
-            create_pool_client(&bytes, ClientType::SyncClient, 1).expect("lazy client");
+            create_pool_client(&bytes, ClientType::SyncClient, 1, None).expect("lazy client");
         drop(client);
         let adapter = unsafe { Arc::from_raw(ptr as *const ClientAdapter) };
         assert_eq!(Arc::strong_count(&adapter), 1);
@@ -1503,7 +1627,7 @@ mod pool_destroy_tests {
         // Seat one client the way the warmup path does.
         let client_id = glide_core::pool::allocate_client_id();
         let (adapter_ptr, client) =
-            create_pool_client(&bytes, ClientType::SyncClient, client_id as usize)
+            create_pool_client(&bytes, ClientType::SyncClient, client_id as usize, None)
                 .expect("lazy client");
         {
             let mut pool = pool_arc.lock();
@@ -1591,7 +1715,7 @@ mod pool_lease_tests {
         );
         let client_id = glide_core::pool::allocate_client_id();
         let (adapter_ptr, client) =
-            create_pool_client(&bytes, ClientType::SyncClient, client_id as usize)
+            create_pool_client(&bytes, ClientType::SyncClient, client_id as usize, None)
                 .expect("lazy client");
         let pool_arc = pool::get_pool(pool_id).unwrap();
         let mut pool = pool_arc.lock();
@@ -1821,5 +1945,169 @@ mod fork_tests {
         assert_eq!(glide_scope_release(1, scope_client_id), 0);
         glide_pool_destroy(pool_id);
         pool::get_client_scope_pools().remove(&scope_client_id);
+    }
+}
+
+#[cfg(test)]
+mod pool_credential_provider_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PROVIDER_ID: usize = 0xC0DE_0001;
+
+    /// Records the id it was called with and reports failure (`0`).
+    static SEEN_ID: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    unsafe extern "C-unwind" fn recording_provider(
+        client_id: usize,
+        _access_key_id_buf: *mut u8,
+        _access_key_id_buf_len: usize,
+        _access_key_id_len: *mut usize,
+        _secret_access_key_buf: *mut u8,
+        _secret_access_key_buf_len: usize,
+        _secret_access_key_len: *mut usize,
+        _session_token_buf: *mut u8,
+        _session_token_buf_len: usize,
+        _session_token_len: *mut usize,
+        _expires_at_epoch_millis: *mut i64,
+    ) -> u8 {
+        SEEN_ID.store(client_id, Ordering::SeqCst);
+        0
+    }
+
+    fn request(iam: bool, provider_key: bool) -> Vec<u8> {
+        let mut request = connection_request::ConnectionRequest::new();
+        let mut addr = connection_request::NodeAddress::new();
+        addr.host = "127.0.0.1".into();
+        addr.port = 1;
+        request.addresses.push(addr);
+        request.lazy_connect = true;
+        request.tls_mode = connection_request::TlsMode::InsecureTls.into();
+        if iam {
+            let mut iam_credentials = connection_request::IamCredentials::new();
+            iam_credentials.cluster_name = "cluster".into();
+            iam_credentials.region = "us-east-1".into();
+            let mut auth = connection_request::AuthenticationInfo::new();
+            auth.username = "user".into();
+            auth.iam_credentials = Some(iam_credentials).into();
+            request.authentication_info = Some(auth).into();
+        }
+        if provider_key {
+            request.credential_provider_key = Some("key".into());
+        }
+        request.write_to_bytes().unwrap()
+    }
+
+    fn create(bytes: &[u8], provider: CredentialProviderCallback) -> i64 {
+        let client_type = ClientType::SyncClient;
+        unsafe {
+            glide_pool_create_with_credential_provider(
+                2,
+                0,
+                300_000,
+                5_000,
+                0,
+                bytes.as_ptr(),
+                bytes.len(),
+                &client_type,
+                provider,
+                PROVIDER_ID,
+            )
+        }
+    }
+
+    #[test]
+    fn provider_is_stored_for_the_pool_and_removed_on_destroy() {
+        let pool_id = create(&request(true, false), Some(recording_provider));
+        assert!(pool_id > 0, "create returned {pool_id}");
+        let (_, id) = pool_credential_provider(pool_id as u64).expect("provider stored");
+        assert_eq!(id, PROVIDER_ID);
+        assert_eq!(glide_pool_destroy(pool_id as u64), 0);
+        assert!(pool_credential_provider(pool_id as u64).is_none());
+    }
+
+    #[test]
+    fn null_provider_stores_nothing_and_matches_glide_pool_create() {
+        let bytes = request(true, false);
+        let pool_id = create(&bytes, None);
+        assert!(pool_id > 0, "create returned {pool_id}");
+        assert!(pool_credential_provider(pool_id as u64).is_none());
+        glide_pool_destroy(pool_id as u64);
+
+        let client_type = ClientType::SyncClient;
+        let plain = unsafe {
+            glide_pool_create(
+                2,
+                0,
+                300_000,
+                5_000,
+                0,
+                bytes.as_ptr(),
+                bytes.len(),
+                &client_type,
+            )
+        };
+        assert!(plain > 0, "glide_pool_create returned {plain}");
+        assert!(pool_credential_provider(plain as u64).is_none());
+        glide_pool_destroy(plain as u64);
+    }
+
+    #[test]
+    fn provider_with_credential_provider_key_is_rejected() {
+        let result = create(&request(true, true), Some(recording_provider));
+        assert_eq!(result, POOL_ERROR_UNSUPPORTED_CONFIG);
+    }
+
+    #[test]
+    fn glide_pool_create_still_rejects_credential_provider_key() {
+        let bytes = request(true, true);
+        let client_type = ClientType::SyncClient;
+        let result = unsafe {
+            glide_pool_create(
+                2,
+                0,
+                300_000,
+                5_000,
+                0,
+                bytes.as_ptr(),
+                bytes.len(),
+                &client_type,
+            )
+        };
+        assert_eq!(result, POOL_ERROR_UNSUPPORTED_CONFIG);
+    }
+
+    #[test]
+    fn provider_without_iam_config_is_rejected_and_leaves_no_entry() {
+        let result = create(&request(false, false), Some(recording_provider));
+        assert_eq!(result, POOL_ERROR_INVALID_CONFIG);
+    }
+
+    /// The pool's provider id, not the pooled client's own id, reaches the
+    /// callback. The callback fails on purpose, so creation stops at the first
+    /// token and no server is needed.
+    #[test]
+    fn pooled_client_calls_the_provider_with_the_pool_provider_id() {
+        let bytes = request(true, false);
+        let own_id = glide_core::pool::allocate_client_id() as usize;
+        assert_ne!(own_id, PROVIDER_ID);
+        let mut bytes_eager =
+            connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
+        bytes_eager.lazy_connect = false;
+        let bytes_eager = bytes_eager.write_to_bytes().unwrap();
+        let result = create_pool_client(
+            &bytes_eager,
+            ClientType::SyncClient,
+            own_id,
+            Some((recording_provider, PROVIDER_ID)),
+        );
+        let error = result
+            .err()
+            .expect("the failing provider must fail creation");
+        assert_eq!(
+            SEEN_ID.load(Ordering::SeqCst),
+            PROVIDER_ID,
+            "creation failed with: {error}"
+        );
     }
 }
