@@ -757,6 +757,7 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_fails_commands_at_once_while_not_connected() {
         block_on_all(async {
@@ -783,6 +784,7 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_reports_the_last_attempt_error(
         // Static discovery creates a client even when every node failed AUTH.
@@ -826,6 +828,7 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_keeps_a_pool_discarded_client_closed() {
         block_on_all(async {
@@ -860,6 +863,7 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_uses_a_password_updated_before_it_connects() {
         block_on_all(async {
@@ -901,6 +905,7 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_reconnects_with_a_password_updated_during_the_attempt(
         #[values(false, true)] use_cluster: bool,
@@ -1002,6 +1007,7 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_subscribes_once_connected() {
         block_on_all(async {
