@@ -612,7 +612,7 @@ impl ReconnectingConnection {
     }
 
     fn start_reconnect(&self, reason: ReconnectReason, failed: Option<&Arc<GlideConnection>>) {
-        // Before the telemetry decrement: `mark_as_dropped` already made it.
+        // A dropped connection is not redialled.
         if self.is_dropped() {
             return;
         }
