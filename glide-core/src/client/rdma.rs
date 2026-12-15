@@ -76,7 +76,9 @@ pub enum RdmaSharedOutcome<T> {
     Settled(Result<T, redis::RedisError>),
     /// The call ended by recalling the whole region, including when another
     /// actor had already revoked it or its native close failed. Every window
-    /// becomes unavailable for new transfers.
+    /// becomes unavailable for new transfers. Successful revocation wakes existing
+    /// transfers. If native close fails, they may still wait for a reply or
+    /// connection failure.
     ///
     /// Keep the entire allocation untouched until the registration owner drops.
     /// On tcp the fabric
@@ -432,9 +434,10 @@ impl Client {
     ///
     /// Shared regions are not revoked: they belong to the fabric, not this client;
     /// see [`glide_rdma::RdmaSharedBuffer::revoke`]. So transfers through them
-    /// carry on until the server replies. To cancel one, revoke its region, which
-    /// ends every transfer through it. Nor are buffers that another client of the
-    /// same `fabric_group` registered, even when this client transfers through them:
+    /// carry on until the server replies. To cancel one, successfully revoke its
+    /// region, which ends every transfer through it. Nor are buffers that another
+    /// client of the same `fabric_group` registered, even when this client transfers
+    /// through them:
     /// closing that client, or revoking them, cancels such a transfer.
     ///
     /// When libfabric cannot close a region, that region stays registered
@@ -804,8 +807,7 @@ impl Client {
     /// when the window is handed back: the server replied with a result or an
     /// error, or the transfer was never sent, such as when the connection was
     /// lost before it went out. The following cases return
-    /// [`RdmaSharedOutcome::Recalled`] and recall the whole region, ending every
-    /// transfer through it, from any thread or client:
+    /// [`RdmaSharedOutcome::Recalled`] and recall the whole region:
     ///
     /// - A reply that is neither, such as `+QUEUED` from a `MULTI` a clone opened
     ///   on the connection, since the server may still run the transfer.
@@ -813,6 +815,10 @@ impl Client {
     ///   windows.
     /// - A connection lost after the transfer may have gone out.
     /// - A region revoked while the transfer has a lent window.
+    ///
+    /// Successful revocation wakes existing transfers on any thread or client.
+    /// If native close fails, the region refuses new loans, but existing transfers
+    /// may still wait for a reply or connection failure.
     ///
     /// Each variant describes this call. A sibling can revoke the region even
     /// when this call settles. A recalled outcome includes a failed native close;
@@ -994,6 +1000,9 @@ impl Client {
             () = region.revoked() => Err(crate::rdma::cancellation(crate::rdma::CancelCause::RegionRevoked)),
             permit = async {
                 self.check_rdma_transaction()?;
+                if self.is_pool_managed.load(std::sync::atomic::Ordering::Acquire) {
+                    self.prepare_for_borrow().await?;
+                }
                 let permit = DispatchPermit::take(self).await?;
                 self.check_rdma_transaction()?;
                 self.check_rdma_open()?;
