@@ -130,12 +130,13 @@ mod standalone_client_tests {
         NodeNeverConnected,
         CreationCancelled,
         DroppedWhileReconnecting,
+        Reconnected,
     }
 
     /// A connection leaves the telemetry count once, and only if it was counted:
     /// a node that never connected, a creation cancelled after one node connected,
-    /// and a client dropped after its reconnect counted the connection out each end
-    /// where they started.
+    /// a client dropped after its reconnect counted the connection out, and a
+    /// connection that reconnected each end where they started.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -143,7 +144,8 @@ mod standalone_client_tests {
         #[values(
             CountOut::NodeNeverConnected,
             CountOut::CreationCancelled,
-            CountOut::DroppedWhileReconnecting
+            CountOut::DroppedWhileReconnecting,
+            CountOut::Reconnected
         )]
         case: CountOut,
     ) {
@@ -151,7 +153,10 @@ mod standalone_client_tests {
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             wait_for_server_to_become_ready(&server.get_client_addr()).await;
             let mut addresses = vec![server.get_client_addr()];
-            if case != CountOut::DroppedWhileReconnecting {
+            if matches!(
+                case,
+                CountOut::NodeNeverConnected | CountOut::CreationCancelled
+            ) {
                 // Accepts and never answers, so its node never connects and holds
                 // creation open until the connection timeout.
                 let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -196,6 +201,33 @@ mod standalone_client_tests {
                     drop(server);
                     // The reconnect counts the dropped connection out.
                     count_reaches(before).await;
+                    drop(client);
+                }
+                CountOut::Reconnected => {
+                    let mut client = create.await.unwrap().unwrap();
+                    let mut client_id = redis::Cmd::new();
+                    client_id.arg("CLIENT").arg("ID");
+                    let first: i64 = redis::from_owned_redis_value(
+                        client.send_command(&client_id).await.unwrap(),
+                    )
+                    .unwrap();
+                    kill_connection_via_addr(&server.get_client_addr(), None).await;
+                    // A send on the killed connection fails and reconnects.
+                    retry_until_timeout(
+                        || {
+                            let mut client = client.clone();
+                            let client_id = client_id.clone();
+                            async move {
+                                let id = client.send_command(&client_id).await.ok()?;
+                                (redis::from_owned_redis_value::<i64>(id).ok()? != first)
+                                    .then_some(())
+                            }
+                        },
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await;
+                    // The reconnect counted the connection out and in again.
+                    count_reaches(before + 1).await;
                     drop(client);
                 }
             }
