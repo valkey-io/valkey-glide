@@ -1446,6 +1446,19 @@ pub(crate) fn convert_to_expected_type(
             )
                 .into())
         }
+        ExpectedReturnType::FTCursorWrappedReturnType(inner_type)
+            if matches!(
+                inner_type,
+                Some(
+                    ExpectedReturnType::FTSearchReturnType
+                        | ExpectedReturnType::FTSearchWithSortKeysReturnType
+                        | ExpectedReturnType::FTSearchWithScoresReturnType
+                        | ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType
+                )
+            ) =>
+        {
+            convert_ft_search_cursor_reply(value, *inner_type)
+        }
         ExpectedReturnType::FTCursorWrappedReturnType(inner_type) => match value {
             Value::Array(mut array) if array.len() == 2 => {
                 let cursor_id = array.remove(1);
@@ -1745,6 +1758,42 @@ fn convert_flat_array_to_array_of_pairs(
         result.push(Value::Array(pair));
     }
     Ok(Value::Array(result))
+}
+
+fn convert_ft_search_cursor_reply(
+    value: Value,
+    inner_type: Option<ExpectedReturnType<'_>>,
+) -> RedisResult<Value> {
+    let Value::Array(array) = value else {
+        return convert_to_expected_type(value, inner_type);
+    };
+    match <[Value; 3]>::try_from(array) {
+        Ok([total, Value::Array(rows), cursor_id @ Value::Int(_)]) => {
+            let mut flat = Vec::with_capacity(rows.len().saturating_add(1));
+            flat.push(total);
+            for row in rows {
+                let Value::Array(cells) = row else {
+                    return Err((
+                        ErrorKind::TypeError,
+                        "Response couldn't be converted for FT.SEARCH WITHCURSOR",
+                        format!("(row was {:?})", get_value_type(&row)),
+                    )
+                        .into());
+                };
+                flat.extend(cells);
+            }
+            let page = convert_to_expected_type(Value::Array(flat), inner_type)?;
+            Ok(Value::Array(vec![page, cursor_id]))
+        }
+        Ok(other) => convert_to_expected_type(Value::Array(Vec::from(other)), inner_type),
+        Err(array) if array.is_empty() => Err((
+            ErrorKind::TypeError,
+            "Response couldn't be converted for FT.SEARCH WITHCURSOR",
+            "(response was an empty array)".to_string(),
+        )
+            .into()),
+        Err(array) => convert_to_expected_type(Value::Array(array), inner_type),
+    }
 }
 
 fn is_array(val: Value) -> bool {
@@ -2431,14 +2480,26 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
         b"FT.SEARCH" => {
             let has_sort_keys = ft_search_option_tail_contains_flag(cmd, 3, b"WITHSORTKEYS");
             let has_scores = ft_search_option_tail_contains_flag(cmd, 3, b"WITHSCORES");
-            if has_sort_keys && has_scores {
-                Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
-            } else if has_sort_keys {
-                Some(ExpectedReturnType::FTSearchWithSortKeysReturnType)
-            } else if has_scores {
-                Some(ExpectedReturnType::FTSearchWithScoresReturnType)
-            } else {
-                Some(ExpectedReturnType::FTSearchReturnType)
+            let has_cursor = ft_search_option_tail_contains_flag(cmd, 3, b"WITHCURSOR");
+            match (has_cursor, has_sort_keys, has_scores) {
+                (false, true, true) => {
+                    Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
+                }
+                (false, true, false) => Some(ExpectedReturnType::FTSearchWithSortKeysReturnType),
+                (false, false, true) => Some(ExpectedReturnType::FTSearchWithScoresReturnType),
+                (false, false, false) => Some(ExpectedReturnType::FTSearchReturnType),
+                (true, true, true) => Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                    ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType,
+                ))),
+                (true, true, false) => Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                    ExpectedReturnType::FTSearchWithSortKeysReturnType,
+                ))),
+                (true, false, true) => Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                    ExpectedReturnType::FTSearchWithScoresReturnType,
+                ))),
+                (true, false, false) => Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                    ExpectedReturnType::FTSearchReturnType,
+                ))),
             }
         }
         b"FT.PROFILE" => Some(ExpectedReturnType::FTProfileReturnType(
@@ -5956,5 +6017,356 @@ mod tests {
             (Value::BulkString(b"colors".to_vec().into()), tolist_values),
         ])]);
         assert_eq!(result, expected);
+    }
+
+    fn cursor_bulk(text: &str) -> Value {
+        Value::BulkString(text.as_bytes().to_vec().into())
+    }
+
+    fn cursor_row(key: &str, fields: &[(&str, &str)]) -> Value {
+        Value::Array(vec![
+            cursor_bulk(key),
+            Value::Array(
+                fields
+                    .iter()
+                    .flat_map(|(field, value)| [cursor_bulk(field), cursor_bulk(value)])
+                    .collect(),
+            ),
+        ])
+    }
+
+    fn cursor_row_map(fields: &[(&str, &str)]) -> Value {
+        Value::Map(
+            fields
+                .iter()
+                .map(|(field, value)| (cursor_bulk(field), cursor_bulk(value)))
+                .collect(),
+        )
+    }
+
+    fn ft_search_cmd(tail: &[&str]) -> Cmd {
+        let mut cmd = redis::cmd("FT.SEARCH");
+        cmd.arg("idx").arg("*");
+        for token in tail {
+            cmd.arg(*token);
+        }
+        cmd
+    }
+
+    #[test]
+    fn ft_search_withcursor_is_detected_for_every_result_flag_combination() {
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&["WITHCURSOR", "COUNT", "1"])),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchReturnType
+            )))
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&["WITHSCORES", "WITHCURSOR"])),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchWithScoresReturnType
+            )))
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&[
+                "WITHSORTKEYS",
+                "WITHCURSOR",
+                "MAXIDLE",
+                "10"
+            ])),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchWithSortKeysReturnType
+            )))
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&[
+                "WITHCURSOR",
+                "COUNT",
+                "2",
+                "WITHSCORES",
+                "WITHSORTKEYS"
+            ])),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType
+            )))
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&["withcursor"])),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+        ));
+    }
+
+    #[test]
+    fn ft_search_withcursor_token_inside_a_value_does_not_change_the_conversion() {
+        let mut query_term = redis::cmd("FT.SEARCH");
+        query_term.arg("idx").arg("WITHCURSOR");
+        let cases = [
+            query_term,
+            ft_search_cmd(&["INKEYS", "1", "WITHCURSOR"]),
+            ft_search_cmd(&["SORTBY", "WITHCURSOR", "DESC"]),
+            ft_search_cmd(&["PARAMS", "2", "p", "WITHCURSOR"]),
+            ft_search_cmd(&["RETURN", "1", "WITHCURSOR"]),
+            ft_search_cmd(&["RETURN", "3", "f", "AS", "WITHCURSOR"]),
+        ];
+        for (index, cmd) in cases.iter().enumerate() {
+            assert!(
+                matches!(
+                    expected_type_for_cmd(cmd),
+                    Some(ExpectedReturnType::FTSearchReturnType)
+                ),
+                "unexpected conversion for case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn ft_search_without_withcursor_keeps_its_conversion() {
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&[])),
+            Some(ExpectedReturnType::FTSearchReturnType)
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&["WITHSCORES"])),
+            Some(ExpectedReturnType::FTSearchWithScoresReturnType)
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&["WITHSORTKEYS"])),
+            Some(ExpectedReturnType::FTSearchWithSortKeysReturnType)
+        ));
+        assert!(matches!(
+            expected_type_for_cmd(&ft_search_cmd(&["WITHSCORES", "WITHSORTKEYS"])),
+            Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
+        ));
+    }
+
+    #[test]
+    fn ft_search_withcursor_reply_converts_to_rows_and_cursor_id() {
+        let reply = Value::Array(vec![
+            Value::Int(3),
+            Value::Array(vec![
+                cursor_row("doc:1", &[("n", "1"), ("f", "a")]),
+                cursor_row("doc:2", &[("n", "2"), ("f", "a")]),
+            ]),
+            Value::Int(8672695027),
+        ]);
+        let expected = Value::Array(vec![
+            Value::Array(vec![
+                Value::Int(3),
+                Value::Map(vec![
+                    (
+                        cursor_bulk("doc:1"),
+                        cursor_row_map(&[("n", "1"), ("f", "a")]),
+                    ),
+                    (
+                        cursor_bulk("doc:2"),
+                        cursor_row_map(&[("n", "2"), ("f", "a")]),
+                    ),
+                ]),
+            ]),
+            Value::Int(8672695027),
+        ]);
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchReturnType,
+            ))),
+        )
+        .unwrap();
+        assert_eq!(converted, expected);
+    }
+
+    #[test]
+    fn ft_search_withcursor_reply_with_cursor_id_zero_is_converted() {
+        let reply = Value::Array(vec![
+            Value::Int(1),
+            Value::Array(vec![cursor_row("doc:3", &[("f", "a")])]),
+            Value::Int(0),
+        ]);
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchReturnType,
+            ))),
+        )
+        .unwrap();
+        assert_eq!(
+            converted,
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::Int(1),
+                    Value::Map(vec![(cursor_bulk("doc:3"), cursor_row_map(&[("f", "a")]))]),
+                ]),
+                Value::Int(0),
+            ])
+        );
+    }
+
+    #[test]
+    fn ft_search_withcursor_reply_without_matches_is_converted() {
+        let reply = Value::Array(vec![Value::Int(0), Value::Array(vec![]), Value::Int(0)]);
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchReturnType,
+            ))),
+        )
+        .unwrap();
+        assert_eq!(
+            converted,
+            Value::Array(vec![Value::Array(vec![Value::Int(0)]), Value::Int(0)])
+        );
+    }
+
+    #[test]
+    fn ft_search_withcursor_nocontent_reply_is_converted() {
+        let reply = Value::Array(vec![
+            Value::Int(2),
+            Value::Array(vec![
+                Value::Array(vec![cursor_bulk("doc:1")]),
+                Value::Array(vec![cursor_bulk("doc:2")]),
+            ]),
+            Value::Int(7),
+        ]);
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchReturnType,
+            ))),
+        )
+        .unwrap();
+        assert_eq!(
+            converted,
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::Int(2),
+                    Value::Map(vec![
+                        (cursor_bulk("doc:1"), Value::Map(vec![])),
+                        (cursor_bulk("doc:2"), Value::Map(vec![])),
+                    ]),
+                ]),
+                Value::Int(7),
+            ])
+        );
+    }
+
+    #[test]
+    fn ft_search_withcursor_reply_with_scores_and_sort_keys_is_converted() {
+        let row = Value::Array(vec![
+            cursor_bulk("doc:1"),
+            cursor_bulk("0"),
+            cursor_bulk("#1"),
+            Value::Array(vec![cursor_bulk("n"), cursor_bulk("1")]),
+        ]);
+        let reply = Value::Array(vec![
+            Value::Int(3),
+            Value::Array(vec![row.clone()]),
+            Value::Int(51622367987),
+        ]);
+        let flat = Value::Array(vec![
+            Value::Int(3),
+            cursor_bulk("doc:1"),
+            cursor_bulk("0"),
+            cursor_bulk("#1"),
+            Value::Array(vec![cursor_bulk("n"), cursor_bulk("1")]),
+        ]);
+        let expected_page = convert_to_expected_type(
+            flat,
+            Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType),
+        )
+        .unwrap();
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType,
+            ))),
+        )
+        .unwrap();
+        assert_eq!(
+            converted,
+            Value::Array(vec![expected_page, Value::Int(51622367987)])
+        );
+    }
+
+    #[test]
+    fn ft_search_withcursor_reply_with_scores_is_converted() {
+        let reply = Value::Array(vec![
+            Value::Int(1),
+            Value::Array(vec![Value::Array(vec![
+                cursor_bulk("doc:1"),
+                cursor_bulk("0.5"),
+                Value::Array(vec![cursor_bulk("f"), cursor_bulk("a")]),
+            ])]),
+            Value::Int(9),
+        ]);
+        let flat = Value::Array(vec![
+            Value::Int(1),
+            cursor_bulk("doc:1"),
+            cursor_bulk("0.5"),
+            Value::Array(vec![cursor_bulk("f"), cursor_bulk("a")]),
+        ]);
+        let expected_page =
+            convert_to_expected_type(flat, Some(ExpectedReturnType::FTSearchWithScoresReturnType))
+                .unwrap();
+        let converted = convert_to_expected_type(
+            reply,
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchWithScoresReturnType,
+            ))),
+        )
+        .unwrap();
+        assert_eq!(converted, Value::Array(vec![expected_page, Value::Int(9)]));
+    }
+
+    #[test]
+    fn ft_search_withcursor_token_after_values_that_spell_it_is_still_detected() {
+        let cases = [
+            ft_search_cmd(&["SORTBY", "WITHCURSOR", "WITHCURSOR"]),
+            ft_search_cmd(&["INKEYS", "1", "WITHCURSOR", "WITHCURSOR"]),
+            ft_search_cmd(&["PARAMS", "2", "p", "WITHCURSOR", "WITHCURSOR"]),
+            ft_search_cmd(&["RETURN", "3", "f", "AS", "g", "WITHCURSOR"]),
+            ft_search_cmd(&["RETURN", "2", "f", "g", "withcursor", "maxidle", "5"]),
+        ];
+        for (index, cmd) in cases.iter().enumerate() {
+            assert!(
+                matches!(
+                    expected_type_for_cmd(cmd),
+                    Some(ExpectedReturnType::FTCursorWrappedReturnType(_))
+                ),
+                "cursor not detected for case {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn ft_search_withcursor_empty_reply_is_an_error() {
+        assert!(
+            convert_to_expected_type(
+                Value::Array(vec![]),
+                Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                    ExpectedReturnType::FTSearchReturnType,
+                ))),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ft_search_withcursor_reply_without_cursor_id_uses_plain_conversion() {
+        let plain = Value::Array(vec![
+            Value::Int(1),
+            cursor_bulk("doc:1"),
+            Value::Array(vec![cursor_bulk("f"), cursor_bulk("a")]),
+        ]);
+        let converted = convert_to_expected_type(
+            plain.clone(),
+            Some(ExpectedReturnType::FTCursorWrappedReturnType(&Some(
+                ExpectedReturnType::FTSearchReturnType,
+            ))),
+        )
+        .unwrap();
+        assert_eq!(
+            converted,
+            convert_to_expected_type(plain, Some(ExpectedReturnType::FTSearchReturnType)).unwrap()
+        );
     }
 }
