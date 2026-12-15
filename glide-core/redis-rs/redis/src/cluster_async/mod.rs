@@ -2083,9 +2083,7 @@ where
                 }
                 #[cfg(feature = "rdma")]
                 let uncertain_transfer = request.info.cmd.watches_cluster_caller()
-                    && !(err.is_command_not_sent()
-                        || err.is_server_reply()
-                        || err.kind() == ErrorKind::FatalSendError);
+                    && !(err.is_command_not_sent() || err.is_server_reply());
                 #[cfg(not(feature = "rdma"))]
                 let uncertain_transfer = false;
                 // TODO - would be nice if we didn't need to repeat this code twice, with & without retries.
@@ -4337,10 +4335,6 @@ where
             // command's timeout, blocking and fencing flags.
             let mut asking_cmd = Cmd::clone(&cmd);
             asking_cmd.set_asking(true);
-            #[cfg(feature = "rdma")]
-            {
-                asking_cmd.cluster_caller = cmd.cluster_caller.clone();
-            }
             conn.req_packed_command(&asking_cmd).await
         } else {
             conn.req_packed_command(&cmd).await
@@ -6921,12 +6915,20 @@ mod recovery_queue_tests {
         let core = core_with_non_idempotent_resolver();
         let retry_params = core.get_cluster_param(|params| params.retry_params.clone());
         for transfer in [false, true] {
-            for uncertain in [false, true] {
-                let error = if uncertain {
-                    io::Error::from(io::ErrorKind::Other).into()
-                } else {
-                    (ErrorKind::FatalSendError, "writer closed before enqueue").into()
-                };
+            for (error, uncertain) in [
+                (
+                    RedisError::from((ErrorKind::FatalSendError, "writer closed before enqueue"))
+                        .with_command_not_sent(),
+                    false,
+                ),
+                (
+                    RedisError::from((ErrorKind::FatalSendError, "unmarked node attempt")),
+                    true,
+                ),
+                (io::Error::from(io::ErrorKind::Other).into(), true),
+            ] {
+                let kind = error.kind();
+                let message = error.to_string();
                 let (caller, _caller_guard) = tokio::sync::watch::channel(());
                 let mut cmd = crate::cmd(if transfer { "BLOB.RDMA_GET" } else { "GET" });
                 if transfer {
@@ -6960,11 +6962,25 @@ mod recovery_queue_tests {
                 }
                 .await;
                 if transfer && uncertain {
-                    assert!(matches!(next, Next::Done));
+                    if kind == ErrorKind::FatalSendError {
+                        assert!(matches!(next, Next::Reconnect { request: None, .. }));
+                    } else {
+                        assert!(matches!(next, Next::Done));
+                    }
                     let error = receiver.await.unwrap().unwrap_err();
-                    assert_eq!(error.kind(), ErrorKind::IoError);
+                    assert_eq!(error.kind(), kind);
+                    assert_eq!(error.to_string(), message);
                     assert!(!error.is_command_not_sent());
                     continue;
+                }
+                if kind == ErrorKind::FatalSendError {
+                    assert!(matches!(
+                        &next,
+                        Next::Reconnect {
+                            request: Some(_),
+                            ..
+                        }
+                    ));
                 }
                 let request = match next {
                     Next::Reconnect {
@@ -7082,6 +7098,8 @@ mod recovery_queue_tests {
         let mut cmd = crate::cmd("BLOB.RDMA_GET");
         cmd.cluster_caller = Some(caller);
         cmd.set_inflight_tracker(InflightRequestTracker::try_new(slots.clone()).unwrap());
+        let cloned = cmd.clone();
+        drop(cmd);
         let (sender, receiver) = oneshot::channel();
         let (complete, reply) = oneshot::channel();
         let mut request = Box::pin(Request {
@@ -7091,7 +7109,7 @@ mod recovery_queue_tests {
                 retry: 0,
                 info: RequestInfo {
                     cmd: CmdArg::Cmd {
-                        cmd: Arc::new(cmd),
+                        cmd: Arc::new(cloned),
                         routing: InternalSingleNodeRouting::Random.into(),
                         fan_out_deadline: None,
                     },

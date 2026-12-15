@@ -16,8 +16,8 @@ mod utilities;
 mod dma_tests {
     use crate::utilities::mocks::{Mock, ServerMock};
     use crate::utilities::*;
-    use glide_core::client::RdmaOutcome;
     use glide_core::client::{Client, NodeAddress};
+    use glide_core::client::{RdmaOutcome, RdmaSharedOutcome};
     use glide_core::rdma::{FabricConfig, Provider, RdmaSetting};
     use glide_rdma::RdmaBuffer;
     use redis::FromRedisValue;
@@ -69,6 +69,30 @@ mod dma_tests {
             RdmaOutcome::Settled {
                 result: Err(error), ..
             } => panic!("{what}: the buffer came back: {error}"),
+        }
+    }
+
+    fn shared_succeeded<T>(outcome: RdmaSharedOutcome<T>, what: &str) -> T {
+        match outcome {
+            RdmaSharedOutcome::Settled(Ok(value)) => value,
+            RdmaSharedOutcome::Settled(Err(error)) => panic!("{what}: {error}"),
+            RdmaSharedOutcome::Recalled(error) => panic!("{what}: recalled: {error}"),
+        }
+    }
+
+    fn shared_settled_error<T>(outcome: RdmaSharedOutcome<T>, what: &str) -> redis::RedisError {
+        match outcome {
+            RdmaSharedOutcome::Settled(Err(error)) => error,
+            RdmaSharedOutcome::Settled(Ok(_)) => panic!("{what}: it succeeded"),
+            RdmaSharedOutcome::Recalled(error) => panic!("{what}: recalled: {error}"),
+        }
+    }
+
+    fn shared_recalled<T>(outcome: RdmaSharedOutcome<T>, what: &str) -> redis::RedisError {
+        match outcome {
+            RdmaSharedOutcome::Recalled(error) => error,
+            RdmaSharedOutcome::Settled(Ok(_)) => panic!("{what}: it succeeded"),
+            RdmaSharedOutcome::Settled(Err(error)) => panic!("{what}: settled: {error}"),
         }
     }
 
@@ -1532,7 +1556,7 @@ mod dma_tests {
         );
         for receipt in [first, second] {
             assert_eq!(
-                receipt.expect("transfers").map(|r| r.bytes_written),
+                shared_succeeded(receipt, "transfers").map(|r| r.bytes_written),
                 Some(8)
             );
         }
@@ -1542,10 +1566,10 @@ mod dma_tests {
             !region.is_closed(),
             "the region belongs to the fabric, not to a"
         );
-        let receipt = b
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .expect("b carries on");
+        let receipt = shared_succeeded(
+            b.rdma_get_shared(b"key", &region, 0, 8).await,
+            "b carries on",
+        );
         assert_eq!(receipt.map(|r| r.bytes_written), Some(8));
 
         drop((region, a, b));
@@ -1562,10 +1586,10 @@ mod dma_tests {
         let region = unsafe { owner_client.register_rdma_shared_region_raw(memory, owner) }
             .expect("registers");
 
-        let error = stranger
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .expect_err("a different fabric");
+        let error = shared_settled_error(
+            stranger.rdma_get_shared(b"key", &region, 0, 8).await,
+            "a different fabric",
+        );
         assert!(error.to_string().contains("different fabric"), "{error}");
         assert!(!region.is_closed(), "refused before anything was lent");
 
@@ -1594,20 +1618,20 @@ mod dma_tests {
         let region =
             unsafe { client.register_rdma_shared_region_raw(memory, owner) }.expect("registers");
 
-        let error = client
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .expect_err("the session could not be opened");
+        let error = shared_settled_error(
+            client.rdma_get_shared(b"key", &region, 0, 8).await,
+            "the session could not be opened",
+        );
         assert_eq!(error.kind(), redis::ErrorKind::FatalSendError, "{error}");
         assert!(
             !region.is_closed(),
             "nothing was sent, so the region stays open"
         );
 
-        let receipt = client
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .expect("the same window is lendable again, on a new connection");
+        let receipt = shared_succeeded(
+            client.rdma_get_shared(b"key", &region, 0, 8).await,
+            "the same window is lendable again, on a new connection",
+        );
         assert_eq!(receipt.map(|r| r.bytes_written), Some(8));
 
         drop((region, client));
@@ -1687,10 +1711,12 @@ mod dma_tests {
         let memory = std::ptr::NonNull::from(bytes.as_mut_slice());
         let region = unsafe { a.register_rdma_shared_region_raw(memory, bytes) }.unwrap();
 
-        let error = tokio::time::timeout(PROMPTLY, a.rdma_get_shared(b"key", &region, 0, 8))
-            .await
-            .expect("the cluster rejects the retry during recovery")
-            .unwrap_err();
+        let error = shared_settled_error(
+            tokio::time::timeout(PROMPTLY, a.rdma_get_shared(b"key", &region, 0, 8))
+                .await
+                .expect("the cluster rejects the retry during recovery"),
+            "cluster retry never sent",
+        );
         assert!(
             error.kind() == redis::ErrorKind::ConnectionNotFoundForRoute
                 || error.to_string().contains("Connection in recovery"),
@@ -1700,10 +1726,12 @@ mod dma_tests {
         assert_eq!(rejected.get_number_of_received_commands(), 1, "only HELLO");
         assert!(!region.is_closed());
 
-        let receipt = tokio::time::timeout(PROMPTLY, b.rdma_get_shared(b"key", &region, 0, 8))
-            .await
-            .expect("the sibling completes the read")
-            .expect("the sibling can lend the same window");
+        let receipt = shared_succeeded(
+            tokio::time::timeout(PROMPTLY, b.rdma_get_shared(b"key", &region, 0, 8))
+                .await
+                .expect("the sibling completes the read"),
+            "the sibling can lend the same window",
+        );
         assert_eq!(receipt.map(|r| r.bytes_written), Some(8));
         assert_eq!(
             healthy.get_number_of_received_commands(),
@@ -1729,7 +1757,7 @@ mod dma_tests {
         let (result, ()) = tokio::time::timeout(PROMPTLY, async { tokio::join!(transfer, revoke) })
             .await
             .expect("revoking ends the transfer with HELLO unanswered");
-        let cancelled = result.unwrap_err();
+        let cancelled = shared_recalled(result, "revoke during handshake");
         assert!(
             cancelled.to_string().contains("region was revoked"),
             "{cancelled}"
@@ -1766,30 +1794,32 @@ mod dma_tests {
             let mut bytes = vec![0u8; 4096];
             let memory = std::ptr::NonNull::from(bytes.as_mut_slice());
             let region = unsafe { client.register_rdma_shared_region_raw(memory, bytes) }.unwrap();
-            client
-                .rdma_get_shared(b"key", &region, 0, 8)
-                .await
-                .expect("opens the session");
+            shared_succeeded(
+                client.rdma_get_shared(b"key", &region, 0, 8).await,
+                "opens the session",
+            );
             (client, region)
         });
 
         runtime().block_on(async {
-            let error =
+            let error = shared_settled_error(
                 tokio::time::timeout(PROMPTLY, client.rdma_get_shared(b"key", &region, 0, 8))
                     .await
-                    .expect("the pipeline has closed")
-                    .unwrap_err();
+                    .expect("the pipeline has closed"),
+                "the command was never sent",
+            );
             assert_eq!(error.kind(), redis::ErrorKind::FatalSendError, "{error}");
             assert_eq!(
                 mock.get_number_of_received_commands(),
                 2,
                 "only the first handshake and read arrived"
             );
-            let receipt =
+            let receipt = shared_succeeded(
                 tokio::time::timeout(PROMPTLY, client.rdma_get_shared(b"key", &region, 0, 8))
                     .await
-                    .expect("the client reconnects")
-                    .expect("the same window lends again, on a new connection");
+                    .expect("the client reconnects"),
+                "the same window lends again, on a new connection",
+            );
             assert_eq!(receipt.map(|r| r.bytes_written), Some(8));
         });
     }
@@ -1822,21 +1852,25 @@ mod dma_tests {
                 tokio::time::timeout(PROMPTLY, async { tokio::join!(transfer, disconnect) })
                     .await
                     .expect("closing the connection returns the transport error");
-            let error = result.unwrap_err();
+            let error = if commands_received == 1 {
+                shared_settled_error(result, "HELLO was lost before GET")
+            } else {
+                shared_recalled(result, "GET was sent before the connection was lost")
+            };
             assert_eq!(error.kind(), redis::ErrorKind::FatalReceiveError, "{error}");
 
             if commands_received == 1 {
-                let receipt = healthy
-                    .rdma_get_shared(b"key", &region, 0, 8)
-                    .await
-                    .expect("the other client can lend the same window");
+                let receipt = shared_succeeded(
+                    healthy.rdma_get_shared(b"key", &region, 0, 8).await,
+                    "the other client can lend the same window",
+                );
                 assert_eq!(receipt.map(|r| r.bytes_written), Some(8));
             } else {
                 assert!(region.is_closed(), "the read may still be writing");
-                let refused = healthy
-                    .rdma_get_shared(b"key", &region, 128, 8)
-                    .await
-                    .expect_err("even a disjoint window must be refused");
+                let refused = shared_settled_error(
+                    healthy.rdma_get_shared(b"key", &region, 128, 8).await,
+                    "even a disjoint window must be refused",
+                );
                 assert!(refused.to_string().contains("revoked"), "{refused}");
                 assert_eq!(healthy_mock.get_number_of_received_commands(), 0);
             }
@@ -1848,35 +1882,40 @@ mod dma_tests {
     /// the region closes for every transfer through it.
     #[tokio::test]
     async fn only_a_reply_that_proves_the_server_done_keeps_the_shared_region() {
-        let (_peer, mock) = shared_server(1, &["-ERR no room\r\n", READ_REPLY, "+OK\r\n"]);
+        let (_peer, mock) =
+            shared_server(1, &["-ERR no room\r\n", "$-1\r\n", READ_REPLY, "+OK\r\n"]);
         let mut client = group_client_against(&mock, "test-rdma-replies").await;
         let (memory, owner, released) = foreign_memory();
         let region =
             unsafe { client.register_rdma_shared_region_raw(memory, owner) }.expect("registers");
 
-        let error = client
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .unwrap_err();
+        let error = shared_settled_error(
+            client.rdma_get_shared(b"key", &region, 0, 8).await,
+            "shared transfer is refused",
+        );
         assert!(error.to_string().contains("no room"), "{error}");
         assert!(!region.is_closed(), "the server replied, so it is done");
-        client
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .expect("retry");
+        assert!(
+            shared_succeeded(
+                client.rdma_get_shared(b"key", &region, 0, 8).await,
+                "a missing key settles the window",
+            )
+            .is_none()
+        );
+        shared_succeeded(client.rdma_get_shared(b"key", &region, 0, 8).await, "retry");
 
-        client
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .expect_err("OK is not a read reply");
+        shared_recalled(
+            client.rdma_get_shared(b"key", &region, 0, 8).await,
+            "OK is not a read reply",
+        );
         assert!(
             region.is_closed(),
             "the server may still write into the region"
         );
-        let refused = client
-            .rdma_get_shared(b"key", &region, 512, 8)
-            .await
-            .unwrap_err();
+        let refused = shared_settled_error(
+            client.rdma_get_shared(b"key", &region, 512, 8).await,
+            "shared transfer is refused",
+        );
         assert!(refused.to_string().contains("revoked"), "{refused}");
 
         // Parked once the region is let go of, since until then the caller holds it.
@@ -1894,6 +1933,124 @@ mod dma_tests {
             "freed once the fabric closes"
         );
         unsafe { free_foreign_memory(memory) };
+    }
+
+    #[rstest::rstest]
+    #[case::oversized("test-rdma-shared-oversized", "*2\r\n:9\r\n:0\r\n", true)]
+    #[case::checksum("test-rdma-shared-checksum", "*2\r\n:8\r\n:1\r\n", false)]
+    #[tokio::test]
+    async fn a_shared_read_distinguishes_oversized_receipts_from_checksum_errors(
+        #[case] group: &str,
+        #[case] reply: &str,
+        #[case] recalls: bool,
+    ) {
+        let (_peer, mock) = shared_server(1, &[reply, READ_REPLY]);
+        let mut client = group_client_against(&mock, group).await;
+        let mut bytes = vec![0; 4096];
+        let memory = std::ptr::NonNull::from(bytes.as_mut_slice());
+        // SAFETY: bytes owns the allocation for the registration's lifetime.
+        let region = unsafe { client.register_rdma_shared_region_raw(memory, bytes) }.unwrap();
+
+        let outcome = client.rdma_get_shared(b"key", &region, 0, 8).await;
+        if recalls {
+            let error = shared_recalled(outcome, "the receipt exceeds the lent window");
+            assert_eq!(
+                error.kind(),
+                redis::ErrorKind::UserOperationError,
+                "{error}"
+            );
+            assert!(region.is_closed());
+            shared_settled_error(
+                client.rdma_get_shared(b"key", &region, 512, 8).await,
+                "a disjoint window on the recalled region is refused before lending",
+            );
+            assert_eq!(
+                mock.get_number_of_received_commands(),
+                2,
+                "HELLO and one GET"
+            );
+        } else {
+            let error = shared_settled_error(outcome, "the checksum differs");
+            assert_eq!(error.kind(), redis::ErrorKind::ClientError, "{error}");
+            assert!(error.to_string().contains("checksum mismatch"), "{error}");
+            assert!(!region.is_closed());
+            shared_succeeded(
+                client.rdma_get_shared(b"key", &region, 0, 8).await,
+                "the same window can be lent again",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_sets_preserve_their_loan_disposition() {
+        let (_peer, hello) = hello_reply();
+        let scripts = HashMap::from([
+            ("BLOB.RDMA_HELLO".to_string(), vec![hello]),
+            (
+                "BLOB.RDMA_SET".to_string(),
+                vec![
+                    "-ERR no room\r\n".to_string(),
+                    "+OK\r\n".to_string(),
+                    "+QUEUED\r\n".to_string(),
+                ],
+            ),
+        ]);
+        let mock = ServerMock::new_with_command_scripts(primary_responses(), scripts);
+        let mut client = group_client_against(&mock, "test-rdma-shared-set-outcome").await;
+        let mut bytes = vec![0; 4096];
+        let memory = std::ptr::NonNull::from(bytes.as_mut_slice());
+        // SAFETY: bytes owns the allocation for the registration's lifetime.
+        let region = unsafe { client.register_rdma_shared_region_raw(memory, bytes) }.unwrap();
+
+        shared_settled_error(
+            client.rdma_get_shared(b"key", &region, 4096, 1).await,
+            "GET refuses an out-of-bounds window before lending",
+        );
+        shared_settled_error(
+            client
+                .rdma_set_shared(b"key", &region, 4096, 1, glide_rdma::SetChecksum::Skip)
+                .await,
+            "SET refuses an out-of-bounds window before lending",
+        );
+        assert_eq!(
+            mock.get_number_of_received_commands(),
+            0,
+            "no window was lent"
+        );
+        assert!(!region.is_closed());
+
+        let refused = shared_settled_error(
+            client
+                .rdma_set_shared(b"key", &region, 0, 8, glide_rdma::SetChecksum::Skip)
+                .await,
+            "a server error settles SET",
+        );
+        assert!(refused.to_string().contains("no room"), "{refused}");
+        assert!(!region.is_closed());
+        shared_succeeded(
+            client
+                .rdma_set_shared(b"key", &region, 0, 8, glide_rdma::SetChecksum::Skip)
+                .await,
+            "OK settles SET",
+        );
+        shared_recalled(
+            client
+                .rdma_set_shared(b"key", &region, 0, 8, glide_rdma::SetChecksum::Skip)
+                .await,
+            "QUEUED does not prove that SET finished",
+        );
+        assert!(region.is_closed());
+        shared_settled_error(
+            client
+                .rdma_set_shared(b"key", &region, 512, 8, glide_rdma::SetChecksum::Skip)
+                .await,
+            "a closed region refuses SET before lending",
+        );
+        assert_eq!(
+            mock.get_number_of_received_commands(),
+            4,
+            "HELLO and three SETs"
+        );
     }
 
     /// Revoking a shared region and dropping an unanswered transfer both close
@@ -1918,10 +2075,12 @@ mod dma_tests {
         assert!(futures::poll!(transfer.as_mut()).is_pending());
         if revoke {
             region.revoke().expect("closes");
-            let cancelled = tokio::time::timeout(PROMPTLY, &mut transfer)
-                .await
-                .expect("revoking ends the wait")
-                .expect_err("cancelled");
+            let cancelled = shared_recalled(
+                tokio::time::timeout(PROMPTLY, &mut transfer)
+                    .await
+                    .expect("revoking ends the wait"),
+                "cancelled after lending",
+            );
             assert!(
                 cancelled.to_string().contains("region was revoked"),
                 "{cancelled}"
@@ -2029,10 +2188,10 @@ mod dma_tests {
             unsafe { client.register_rdma_shared_region_raw(memory, owner) }.expect("registers");
 
         client.close_rdma().expect("closes");
-        let refused = client
-            .rdma_get_shared(b"key", &region, 0, 8)
-            .await
-            .unwrap_err();
+        let refused = shared_settled_error(
+            client.rdma_get_shared(b"key", &region, 0, 8).await,
+            "shared transfer is refused",
+        );
         assert!(refused.to_string().contains("closed"), "{refused}");
         assert!(!region.is_closed(), "refused before anything was lent");
 

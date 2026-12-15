@@ -110,7 +110,7 @@ impl Clone for Cmd {
             #[cfg(feature = "cluster-async")]
             inflight_tracker: self.inflight_tracker.clone(),
             #[cfg(feature = "rdma")]
-            cluster_caller: None,
+            cluster_caller: self.cluster_caller.clone(),
             // Reset watchdog fields — each clone is a fresh command attempt
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
             watchdog_retry_count: AtomicU8::new(0),
