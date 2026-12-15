@@ -814,11 +814,9 @@ impl StandaloneClient {
     }
 
     /// Fails with the nodes' connect errors unless a node has a live connection.
-    pub(super) async fn ensure_connected_node(&self) -> RedisResult<()> {
-        for node in self.inner.nodes.iter() {
-            if node.try_get_connection().await.is_some() {
-                return Ok(());
-            }
+    pub(super) fn ensure_connected_node(&self) -> RedisResult<()> {
+        if self.inner.nodes.iter().any(|n| n.try_get_live().is_some()) {
+            return Ok(());
         }
         Err(RedisError::from((
             redis::ErrorKind::IoError,
