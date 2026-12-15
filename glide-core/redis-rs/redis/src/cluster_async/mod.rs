@@ -83,7 +83,9 @@ use crate::{
     aio::{get_socket_addrs, ConnectionLike, MultiplexedConnection, Runtime},
     cluster::{parse_cluster_address, slot_cmd, ClusterAddress},
     cluster_async::connections_logic::{
-        get_host_and_port_from_addr, get_or_create_conn, ConnectionFuture, RefreshConnectionType,
+        get_host_and_port_from_addr, get_or_create_conn, get_or_create_conn_deferring_management,
+        refresh_management_connection_until, AsyncClusterNode, ConnectionFuture,
+        RefreshConnectionType,
     },
     cluster_client::{ClusterParams, RetryParams},
     cluster_routing::{
@@ -147,6 +149,14 @@ fn no_fan_out_connections_error() -> RedisError {
         "Connection not found for route",
         "No connections available for multi-node fan-out".to_string(),
     ))
+}
+
+/// `now + timeout`, or about 30 years from now when that overflows, as it does for the
+/// `Duration::MAX` that an unset `connection_timeout` becomes. `tokio::time::timeout` has the same
+/// fallback.
+fn refresh_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + Duration::from_secs(86400 * 365 * 30))
 }
 
 /// Whether a node's `error` means the client could not reach it: an I/O error
@@ -710,7 +720,38 @@ pub(crate) struct Connections<C> {
     closed: bool,
     /// The slot refresh a partial-results fan-out started; `dispose` aborts it.
     background_refresh: Option<JoinHandle<RedisResult<()>>>,
+    /// Background tasks that add a missing management connection to a user-only node, keyed by
+    /// address, with at most one per address; `dispose` aborts them. Not in the container because
+    /// `refresh_slots` replaces the container.
+    management_completion_tasks: HashMap<String, JoinHandle<()>>,
+    /// Per address, the backoff after failed management-connection dials by those tasks, so a
+    /// node that keeps refusing the management connection isn't dialed on every connection check.
+    /// Cleared on success, and dropped once the node has a management connection or leaves.
+    management_dial_backoff: HashMap<String, ManagementDialBackoff>,
     container: ConnectionsContainer<C>,
+}
+
+/// The first wait after a failed management-connection dial; it doubles with each further failure.
+const MANAGEMENT_DIAL_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// The longest wait between management-connection dials to one address.
+const MANAGEMENT_DIAL_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Consecutive failed management-connection dials to one address, and when the next may start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManagementDialBackoff {
+    failures: u32,
+    retry_at: tokio::time::Instant,
+}
+
+impl ManagementDialBackoff {
+    /// The wait after the `failures`-th consecutive failure: the base, doubled per earlier failure,
+    /// capped at the maximum.
+    fn delay(failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(31);
+        MANAGEMENT_DIAL_BACKOFF_BASE
+            .saturating_mul(1u32 << doublings)
+            .min(MANAGEMENT_DIAL_BACKOFF_MAX)
+    }
 }
 
 impl<C> Connections<C> {
@@ -718,8 +759,68 @@ impl<C> Connections<C> {
         Connections {
             closed: false,
             background_refresh: None,
+            management_completion_tasks: HashMap::new(),
+            management_dial_backoff: HashMap::new(),
             container,
         }
+    }
+
+    /// Whether a background task is already adding the management connection of `address`.
+    fn management_completion_in_progress(&self, address: &str) -> bool {
+        self.management_completion_tasks.contains_key(address)
+    }
+
+    /// Drops the handles of finished management-completion tasks.
+    fn prune_finished_management_tasks(&mut self) {
+        self.management_completion_tasks
+            .retain(|_, handle| !handle.is_finished());
+    }
+
+    /// Records the background task adding `address`'s management connection.
+    fn register_management_completion_task(&mut self, address: String, handle: JoinHandle<()>) {
+        self.management_completion_tasks.insert(address, handle);
+    }
+
+    /// Whether a management-connection dial to `address` may start at `now`, that is, it isn't
+    /// backing off after a failed one.
+    fn management_dial_allowed(&self, address: &str, now: tokio::time::Instant) -> bool {
+        self.management_dial_backoff
+            .get(address)
+            .map_or(true, |backoff| now >= backoff.retry_at)
+    }
+
+    /// Records how a management-connection dial to `address` ended at `now`: success clears the
+    /// backoff, failure extends it. Returns the wait before the next dial after a failure.
+    fn record_management_dial(
+        &mut self,
+        address: &str,
+        succeeded: bool,
+        now: tokio::time::Instant,
+    ) -> Option<Duration> {
+        if succeeded {
+            self.management_dial_backoff.remove(address);
+            return None;
+        }
+        let failures = self
+            .management_dial_backoff
+            .get(address)
+            .map_or(1, |backoff| backoff.failures.saturating_add(1));
+        let delay = ManagementDialBackoff::delay(failures);
+        self.management_dial_backoff.insert(
+            address.to_owned(),
+            ManagementDialBackoff {
+                failures,
+                retry_at: now + delay,
+            },
+        );
+        Some(delay)
+    }
+
+    /// Keeps the backoff only of addresses for which `keep` holds: nodes that are still in the
+    /// topology and still have no management connection.
+    fn retain_management_dial_backoff(&mut self, keep: impl Fn(&str) -> bool) {
+        self.management_dial_backoff
+            .retain(|address, _| keep(address));
     }
 }
 
@@ -1021,6 +1122,11 @@ impl<C> Dispose for ClusterConnInner<C> {
         if let Some(refresh) = conn_lock.background_refresh.take() {
             refresh.abort();
         }
+        // Each holds the core and may be dialing a node, so stop them with the client.
+        for (_, handle) in conn_lock.management_completion_tasks.drain() {
+            handle.abort();
+        }
+        conn_lock.management_dial_backoff.clear();
         conn_lock.refresh_conn_state.clear_refresh_state();
         drop(conn_lock);
 
@@ -2328,11 +2434,22 @@ where
         glide_connection_options: GlideConnectionOptions,
     ) -> RedisResult<ConnectionMap<C>> {
         let expanded = Self::try_to_expand_initial_nodes(initial_nodes).await;
+        Self::connect_to_expanded_initial_nodes(expanded, params, glide_connection_options).await
+    }
+
+    /// Connects to the initial nodes that [`Self::try_to_expand_initial_nodes`] returned: each
+    /// seed address paired with one of its resolved socket addresses, if any.
+    async fn connect_to_expanded_initial_nodes(
+        expanded: Vec<(String, Option<SocketAddr>)>,
+        params: &ClusterParams,
+        glide_connection_options: GlideConnectionOptions,
+    ) -> RedisResult<ConnectionMap<C>> {
         let initial_nodes =
             prepare_initial_connection_addresses(expanded, params.address_resolver.as_deref());
+        let connection_types = initial_node_connection_types(&initial_nodes);
         let connections =
-            stream::iter(initial_nodes.iter().cloned())
-                .map(|(node_addr, socket_addr)| {
+            stream::iter(initial_nodes.iter().cloned().zip(connection_types))
+                .map(|((node_addr, socket_addr), connection_type)| {
                     let params: ClusterParams = params.clone();
                     let glide_connection_options = glide_connection_options.clone();
                     // set subscriptions to none, they will be applied upon the topology discovery
@@ -2357,7 +2474,7 @@ where
                             &ready_address,
                             params,
                             dial_socket_addr,
-                            RefreshConnectionType::AllConnections,
+                            connection_type,
                             None,
                             glide_connection_options,
                         )
@@ -2539,6 +2656,25 @@ where
                 .map(|addr| ClusterAddress::ReadyToDial(addr.to_string())),
         );
 
+        // Identify nodes that have a healthy user connection but no management connection, so the
+        // management connection can be added without disturbing the user connection. This happens
+        // when a node's management connection was deferred during a slot refresh (a seed host name
+        // that resolved to several addresses) and didn't finish in time, or was later dropped as
+        // unhealthy; no other periodic check restores it while the topology is unchanged. Nodes
+        // already queued above are skipped: an `AllConnections` refresh adds the management
+        // connection too.
+        let management_candidates: Vec<(String, AsyncClusterNode<C>)> = {
+            let connections_container = inner.conn_lock.read();
+            connections_container
+                .nodes_without_management_connection()
+                .into_iter()
+                .filter(|(addr, _)| {
+                    all_nodes_with_slots.contains(addr)
+                        && !addrs_to_refresh.contains(&ClusterAddress::ReadyToDial(addr.clone()))
+                })
+                .collect()
+        };
+
         if !addrs_to_refresh.is_empty() {
             // don't try existing nodes since we know a. it does not exist. b. exist but its connection is closed
             Self::trigger_refresh_connection_tasks(
@@ -2548,6 +2684,85 @@ where
                 ExistingConnection::Ignore,
             )
             .await;
+        }
+
+        // Dial each missing management connection out of band, so the node stays routable in the
+        // map throughout, then attach it only if the node is still there and still user-only.
+        // Unlike a refresh task, this never removes the live node from the map, and a node whose
+        // management connection cannot be established keeps serving on its user connection. A
+        // node gets one dial at a time, a node whose dials keep failing (for example, an ACL that
+        // denies `CLIENT SETNAME`) is dialed with exponential backoff, and `dispose` aborts the
+        // dials with the client.
+        if management_candidates.is_empty() {
+            if !inner.conn_lock.read().management_dial_backoff.is_empty() {
+                inner.conn_lock.write().management_dial_backoff.clear();
+            }
+            return;
+        }
+        let mut conn_lock = inner.conn_lock.write();
+        if conn_lock.closed {
+            return;
+        }
+        conn_lock.prune_finished_management_tasks();
+        conn_lock.retain_management_dial_backoff(|address| {
+            management_candidates
+                .iter()
+                .any(|(candidate, _)| candidate == address)
+        });
+        let now = tokio::time::Instant::now();
+        for (addr, node) in management_candidates {
+            if conn_lock.management_completion_in_progress(&addr)
+                || !conn_lock.management_dial_allowed(&addr, now)
+            {
+                continue;
+            }
+            let task_inner = inner.clone();
+            let task_addr = addr.clone();
+            let handle = tokio::spawn(async move {
+                // Refresh auth as every other dial path does, so a token or cert that rotated while
+                // the node sat user-only doesn't make the management dial fail.
+                Self::refresh_iam_token_in_cluster_params(&task_inner).await;
+                Self::refresh_cert_params_in_cluster_params(&task_inner).await;
+                let cluster_params = task_inner.get_cluster_param(|params| params.clone());
+                let prepared_addr = crate::cluster::ClusterAddress::ReadyToDial(task_addr.clone())
+                    .prepare(cluster_params.address_resolver.as_deref());
+                let deadline = refresh_deadline(
+                    tokio::time::Instant::now(),
+                    cluster_params.connection_timeout,
+                );
+                let completed = refresh_management_connection_until(
+                    &prepared_addr,
+                    node,
+                    &cluster_params,
+                    task_inner.glide_connection_options.clone(),
+                    deadline,
+                )
+                .await;
+                let retry_in = {
+                    let mut conn_lock = task_inner.conn_lock.write();
+                    let succeeded = completed.management_connection.is_some();
+                    if let Some(management_connection) = completed.management_connection {
+                        conn_lock.attach_management_connection_if_absent(
+                            &task_addr,
+                            management_connection,
+                        );
+                    }
+                    conn_lock.record_management_dial(
+                        &task_addr,
+                        succeeded,
+                        tokio::time::Instant::now(),
+                    )
+                };
+                if let Some(retry_in) = retry_in {
+                    log_debug_lazy!(
+                        "cluster",
+                        format!(
+                            "Node {task_addr} keeps serving on its user connection; the next management connection attempt is in {retry_in:?}"
+                        )
+                    );
+                }
+            });
+            conn_lock.register_management_completion_task(addr, handle);
         }
     }
 
@@ -3463,6 +3678,89 @@ where
         Self::refresh_slots_inner(inner, curr_retry, trigger).await
     }
 
+    /// Finds the existing connections to `addr`, by address or by its resolved IPs, checks them
+    /// and replaces unhealthy ones, or connects to a new node, for `refresh_slots_inner`. Takes up
+    /// to `connection_timeout`.
+    async fn refresh_node_connections(
+        inner: Arc<InnerCore<C>>,
+        addr: String,
+        cluster_params: ClusterParams,
+        glide_connection_options: GlideConnectionOptions,
+    ) -> (String, RedisResult<AsyncClusterNode<C>>) {
+        let connection_timeout = cluster_params.connection_timeout;
+        // TODO: Expose separate `dns_timeout` configuration in advanced settings
+        // to allow users to control DNS resolution timeout independently from connection timeout.
+        // Issue: https://github.com/valkey-io/valkey-glide/issues/5298
+        let deadline = refresh_deadline(tokio::time::Instant::now(), connection_timeout);
+        let prepared_addr = crate::cluster::ClusterAddress::ReadyToDial(addr.clone())
+            .prepare(cluster_params.address_resolver.as_deref());
+        let result = tokio::time::timeout_at(deadline, async {
+            // Check for existing connection by direct address
+            let node = inner.conn_lock.read().node_for_address(&addr);
+
+            let node = match node {
+                Some(n) => Some(n),
+                None => {
+                    // If it's a DNS endpoint, it could have been stored in the existing connections vector
+                    // using the resolved IP address instead of the DNS endpoint's name.
+                    // We shall check if a connection already exists under the resolved IP name.
+                    let conn = if let Some((host, port)) = get_host_and_port_from_addr(&addr) {
+                        if let Ok(mut socket_addresses) = get_socket_addrs(host, port).await {
+                            let conn_lock = inner.conn_lock.read();
+                            socket_addresses.find_map(|socket_addr| {
+                                conn_lock.node_for_address(&socket_addr.to_string())
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // If we found a connection by IP lookup, update the PushManager. This ensures
+                    // the PushManager stores the DNS address (which matches the connection_map key)
+                    // instead of the old IP or config endpoint address, which is needed for pubsub tracking.
+                    if let Some(ref node) = conn {
+                        node.user_connection
+                            .conn
+                            .clone()
+                            .await
+                            .update_push_manager_node_address(addr.clone());
+                    }
+                    conn
+                }
+            };
+
+            // A missing or unhealthy management connection is added after this timeout,
+            // in the time left, so that a slow one can't cost the node its user connection.
+            get_or_create_conn_deferring_management(
+                &prepared_addr,
+                node,
+                &cluster_params,
+                RefreshConnectionType::AllConnections,
+                glide_connection_options.clone(),
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into()));
+        let result = match result {
+            Ok((node, true)) => Ok(refresh_management_connection_until(
+                &prepared_addr,
+                node,
+                &cluster_params,
+                glide_connection_options,
+                deadline,
+            )
+            .await),
+            Ok((node, false)) => Ok(node),
+            Err(err) => Err(err),
+        };
+
+        (addr, result)
+    }
+
     // Query a node to discover slot-> master mappings
     async fn refresh_slots_inner(
         inner: Arc<InnerCore<C>>,
@@ -3494,71 +3792,12 @@ where
 
         // Find existing connections (by address or DNS resolution) or create new ones
         let connection_futures = nodes.into_iter().map(|addr| {
-            let addr = addr.to_string();
-            let inner = Arc::clone(&inner);
-            let cluster_params = cluster_params.clone();
-            let glide_connection_options = glide_connection_options.clone();
-            let connection_timeout = cluster_params.connection_timeout;
-
-            async move {
-                // TODO: Expose separate `dns_timeout` configuration in advanced settings
-                // to allow users to control DNS resolution timeout independently from connection timeout.
-                // Issue: https://github.com/valkey-io/valkey-glide/issues/5298
-                let result = tokio::time::timeout(connection_timeout, async {
-                    // Check for existing connection by direct address
-                    let node = inner.conn_lock.read().node_for_address(&addr);
-
-                    let node = match node {
-                        Some(n) => Some(n),
-                        None => {
-                            // If it's a DNS endpoint, it could have been stored in the existing connections vector
-                            // using the resolved IP address instead of the DNS endpoint's name.
-                            // We shall check if a connection already exists under the resolved IP name.
-                            let conn = if let Some((host, port)) =
-                                get_host_and_port_from_addr(&addr)
-                            {
-                                if let Ok(mut socket_addresses) = get_socket_addrs(host, port).await
-                                {
-                                    let conn_lock = inner.conn_lock.read();
-                                    socket_addresses.find_map(|socket_addr| {
-                                        conn_lock.node_for_address(&socket_addr.to_string())
-                                    })
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-
-                            // If we found a connection by IP lookup, update the PushManager. This ensures
-                            // the PushManager stores the DNS address (which matches the connection_map key)
-                            // instead of the old IP or config endpoint address, which is needed for pubsub tracking.
-                            if let Some(ref node) = conn {
-                                node.user_connection
-                                    .conn
-                                    .clone()
-                                    .await
-                                    .update_push_manager_node_address(addr.clone());
-                            }
-                            conn
-                        }
-                    };
-
-                    get_or_create_conn(
-                        &crate::cluster::ClusterAddress::ReadyToDial(addr.clone())
-                            .prepare(cluster_params.address_resolver.as_deref()),
-                        node,
-                        &cluster_params,
-                        RefreshConnectionType::AllConnections,
-                        glide_connection_options,
-                    )
-                    .await
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.into()));
-
-                (addr, result)
-            }
+            Self::refresh_node_connections(
+                Arc::clone(&inner),
+                addr.to_string(),
+                cluster_params.clone(),
+                glide_connection_options.clone(),
+            )
         });
 
         // Await all connection futures, this is bounded by `connection_timeout`.
@@ -4922,6 +5161,32 @@ where
     }
 }
 
+/// Picks the connections to open to each initial node.
+///
+/// A seed host name that resolves to several addresses becomes one initial node per address, and
+/// only the nodes found in the topology are kept. Those nodes get only a user connection, since a
+/// management connection to a node that is then dropped would be wasted; `refresh_slots` adds the
+/// management connection to each node it keeps. Any other seed is kept when it is in the topology,
+/// so it gets both connections at once.
+fn initial_node_connection_types(
+    initial_nodes: &[(String, Option<SocketAddr>)],
+) -> Vec<RefreshConnectionType> {
+    let mut nodes_per_seed: HashMap<&str, usize> = HashMap::new();
+    for (node_addr, _) in initial_nodes {
+        *nodes_per_seed.entry(node_addr.as_str()).or_default() += 1;
+    }
+    initial_nodes
+        .iter()
+        .map(|(node_addr, _)| {
+            if nodes_per_seed[node_addr.as_str()] > 1 {
+                RefreshConnectionType::OnlyUserConnection
+            } else {
+                RefreshConnectionType::AllConnections
+            }
+        })
+        .collect()
+}
+
 fn prepare_initial_connection_addresses(
     initial_nodes: Vec<(String, Option<SocketAddr>)>,
     resolver: Option<&dyn crate::types::AddressResolver>,
@@ -5721,6 +5986,16 @@ impl Connect for MultiplexedConnection {
     where
         T: IntoConnectionInfo + Send + 'a,
     {
+        // The connect below is limited by `connection_timeout`; the dial needs it to space out
+        // attempts to several addresses.
+        let mut glide_connection_options = glide_connection_options;
+        glide_connection_options.connection_timeout = Some(
+            glide_connection_options
+                .connection_timeout
+                .map_or(connection_timeout, |timeout| {
+                    timeout.min(connection_timeout)
+                }),
+        );
         async move {
             let connection_info = info.into_connection_info()?;
             let client = crate::Client::open(connection_info)?;
@@ -6819,6 +7094,22 @@ pub(super) mod refresh_task_resolution_tests {
     use std::sync::{Condvar, Mutex};
     use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore};
 
+    #[test]
+    fn refresh_deadline_does_not_overflow_without_a_connection_timeout() {
+        let now = tokio::time::Instant::now();
+        assert!(refresh_deadline(now, Duration::MAX) > now + Duration::from_secs(86400 * 365));
+        assert_eq!(
+            refresh_deadline(now, Duration::from_secs(1)),
+            now + Duration::from_secs(1)
+        );
+    }
+
+    /// `RecordingConnection::connect` to this port never finishes
+    const HANGING_CONNECT_PORT: u16 = 7999;
+    /// A `RecordingConnection` to this port fails every command
+    const FAILING_COMMANDS_PORT: u16 = 7998;
+    /// A `RecordingConnection` to this port never answers a command
+    const HANGING_COMMANDS_PORT: u16 = 7997;
     static POISON_CONNECT_STARTED: Notify = Notify::const_new();
     static RELEASE_POISON_CONNECT: Semaphore = Semaphore::const_new(0);
     pub(super) static RESOLVER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -6855,6 +7146,31 @@ pub(super) mod refresh_task_resolution_tests {
         );
         assert_eq!(candidates, vec![("127.0.0.1:6382".to_owned(), None)]);
         assert_eq!(resolver.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_seeds_with_several_addresses_get_user_only_connections() {
+        let node = |addr: &str, socket: Option<&str>| {
+            (
+                addr.to_owned(),
+                socket.map(|s| s.parse::<SocketAddr>().unwrap()),
+            )
+        };
+        let types = initial_node_connection_types(&[
+            node("localhost:6379", Some("[::1]:6379")),
+            node("10.0.0.1:6379", Some("10.0.0.1:6379")),
+            node("localhost:6379", Some("127.0.0.1:6379")),
+            node("unresolved:6379", None),
+        ]);
+        assert_eq!(
+            types,
+            vec![
+                RefreshConnectionType::OnlyUserConnection,
+                RefreshConnectionType::AllConnections,
+                RefreshConnectionType::OnlyUserConnection,
+                RefreshConnectionType::AllConnections,
+            ]
+        );
     }
     // RecordingConnection uses process-wide gates because Connect has no test
     // context. Serialize the tests which exercise those gates and remove
@@ -7041,9 +7357,518 @@ pub(super) mod refresh_task_resolution_tests {
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn seed_with_several_addresses_gets_management_connection_when_kept() {
+        let params = ClusterParams::default_for_test(None);
+        let node = |addr: &str, socket: &str| (addr.to_owned(), Some(socket.parse().unwrap()));
+        // `localhost:6379` resolved to two addresses, `10.0.0.1:6380` to itself.
+        let connection_map =
+            ClusterConnInner::<RecordingConnection>::connect_to_expanded_initial_nodes(
+                vec![
+                    node("localhost:6379", "[::1]:6379"),
+                    node("localhost:6379", "127.0.0.1:6379"),
+                    node("10.0.0.1:6380", "10.0.0.1:6380"),
+                ],
+                &params,
+                GlideConnectionOptions::default(),
+            )
+            .await
+            .expect("initial connection should succeed");
+
+        // One node per address of `localhost`, with only a user connection; both connections
+        // to the seed with a single address.
+        let mut keys: Vec<_> = connection_map.0.iter().map(|e| e.key().clone()).collect();
+        keys.sort();
+        assert_eq!(keys, ["10.0.0.1:6380", "127.0.0.1:6379", "[::1]:6379"]);
+        for entry in connection_map.0.iter() {
+            let has_management = entry.value().management_connection.is_some();
+            assert_eq!(
+                has_management,
+                entry.key() == "10.0.0.1:6380",
+                "{}",
+                entry.key()
+            );
+        }
+
+        // `refresh_slots` refreshes each node it keeps with `AllConnections`, which adds the
+        // missing management connection.
+        let node = connection_map.0.get("127.0.0.1:6379").unwrap().clone();
+        let node = get_or_create_conn(
+            &ReadyToDialAddress::new("127.0.0.1:6379".to_owned()),
+            Some(node),
+            &params,
+            RefreshConnectionType::AllConnections,
+            GlideConnectionOptions::default(),
+        )
+        .await
+        .expect("refresh should succeed");
+        assert!(node.management_connection.is_some());
+    }
+
+    fn user_only_node(port: u16) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+        let connection = ConnectionDetails {
+            conn: async move { RecordingConnection { port } }.boxed().shared(),
+            ip: None,
+            az: None,
+        };
+        ClusterNode::new(connection, None)
+    }
+
+    #[tokio::test]
+    async fn refresh_defers_a_missing_management_connection() {
+        let params = ClusterParams::default_for_test(None);
+        let addr = ReadyToDialAddress::new(format!("127.0.0.1:{HANGING_CONNECT_PORT}"));
+
+        // Deferred, a node with a healthy user connection comes back as is, flagged for a
+        // management connection check, without dialing; a dial to this port would never finish.
+        let (node, needs_management) = get_or_create_conn_deferring_management(
+            &addr,
+            Some(user_only_node(HANGING_CONNECT_PORT)),
+            &params,
+            RefreshConnectionType::AllConnections,
+            GlideConnectionOptions::default(),
+            true,
+        )
+        .await
+        .expect("a healthy user connection should be kept");
+        assert!(needs_management);
+        assert!(node.management_connection.is_none());
+
+        // An unhealthy user connection is replaced at once, keeping the healthy management
+        // connection.
+        let user = ConnectionDetails {
+            conn: async {
+                RecordingConnection {
+                    port: FAILING_COMMANDS_PORT,
+                }
+            }
+            .boxed()
+            .shared(),
+            ip: None,
+            az: None,
+        };
+        let management = ConnectionDetails {
+            conn: async { RecordingConnection { port: 6379 } }
+                .boxed()
+                .shared(),
+            ip: None,
+            az: None,
+        };
+        let (node, needs_management) = get_or_create_conn_deferring_management(
+            &ReadyToDialAddress::new("127.0.0.1:6379".to_owned()),
+            Some(ClusterNode::new(user, Some(management))),
+            &params,
+            RefreshConnectionType::AllConnections,
+            GlideConnectionOptions::default(),
+            true,
+        )
+        .await
+        .expect("the user connection should be replaced");
+        assert!(!needs_management);
+        assert_eq!(node.user_connection.conn.await.port, 6379);
+        assert!(node.management_connection.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_management_connection_keeps_the_user_connection() {
+        let params = ClusterParams::default_for_test(None);
+        let addr = ReadyToDialAddress::new(format!("127.0.0.1:{HANGING_CONNECT_PORT}"));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+
+        let node = refresh_management_connection_until(
+            &addr,
+            user_only_node(HANGING_CONNECT_PORT),
+            &params,
+            GlideConnectionOptions::default(),
+            deadline,
+        )
+        .await;
+
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(node.management_connection.is_none());
+        assert_eq!(node.user_connection.conn.await.port, HANGING_CONNECT_PORT);
+    }
+
+    #[tokio::test]
+    async fn management_connection_is_added_in_time() {
+        let params = ClusterParams::default_for_test(None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        let node = refresh_management_connection_until(
+            &ReadyToDialAddress::new("127.0.0.1:6379".to_owned()),
+            user_only_node(6379),
+            &params,
+            GlideConnectionOptions::default(),
+            deadline,
+        )
+        .await;
+
+        assert_eq!(node.management_connection.unwrap().conn.await.port, 6379);
+        assert_eq!(node.user_connection.conn.await.port, 6379);
+    }
+
+    /// Refreshes `node`, kept under `127.0.0.1:7999`, where a new connection never finishes, the
+    /// way `refresh_slots_inner` refreshes each node of the topology
+    async fn refresh_node_at_hanging_address(
+        node: ClusterNode<ConnectionFuture<RecordingConnection>>,
+    ) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+        refresh_node_at_hanging_address_within(node, Duration::from_millis(250)).await
+    }
+
+    async fn refresh_node_at_hanging_address_within(
+        node: ClusterNode<ConnectionFuture<RecordingConnection>>,
+        connection_timeout: Duration,
+    ) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+        let addr = format!("127.0.0.1:{HANGING_CONNECT_PORT}");
+        let (pending_requests_tx, pending_requests_rx) =
+            mpsc::unbounded_channel::<PendingRequest<RecordingConnection>>();
+        let mut cluster_params = ClusterParams::default_for_test(None);
+        cluster_params.connection_timeout = connection_timeout;
+        let connection_map = ConnectionsMap(DashMap::new());
+        connection_map.0.insert(addr.clone(), node);
+        let core = Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                SlotMap::new(
+                    vec![Slot::new(0, 16383, addr.clone(), vec![])],
+                    HashMap::new(),
+                    ReadFromReplicaStrategy::AlwaysFromPrimary,
+                ),
+                connection_map,
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(cluster_params.clone()),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: vec![],
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        });
+
+        let start = tokio::time::Instant::now();
+        let (refreshed_addr, result) =
+            ClusterConnInner::<RecordingConnection>::refresh_node_connections(
+                core,
+                addr.clone(),
+                cluster_params,
+                GlideConnectionOptions::default(),
+            )
+            .await;
+        assert_eq!(refreshed_addr, addr);
+        assert!(start.elapsed() <= connection_timeout);
+        result.expect("the healthy user connection should be kept")
+    }
+
+    fn node_with_management_port(
+        management_port: u16,
+    ) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+        let connection = |port| ConnectionDetails {
+            conn: async move { RecordingConnection { port } }.boxed().shared(),
+            ip: None,
+            az: None,
+        };
+        ClusterNode::new(connection(6379), Some(connection(management_port)))
+    }
+
+    #[tokio::test]
+    async fn refresh_without_a_connection_timeout_keeps_a_healthy_node() {
+        // An unset `connection_timeout` is `Duration::MAX`
+        let node = tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh_node_at_hanging_address_within(node_with_management_port(6379), Duration::MAX),
+        )
+        .await
+        .expect("a healthy node needs no new connection");
+        assert_eq!(node.management_connection.unwrap().conn.await.port, 6379);
+        assert_eq!(node.user_connection.conn.await.port, 6379);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_keeps_user_connection_when_management_connection_is_slow() {
+        // Missing, and the new one never connects
+        let node = refresh_node_at_hanging_address(user_only_node(6379)).await;
+        assert!(node.management_connection.is_none());
+        assert_eq!(node.user_connection.conn.await.port, 6379);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_drops_an_unhealthy_management_connection_it_cannot_replace() {
+        for management_port in [FAILING_COMMANDS_PORT, HANGING_COMMANDS_PORT] {
+            let node =
+                refresh_node_at_hanging_address(node_with_management_port(management_port)).await;
+            assert!(node.management_connection.is_none(), "{management_port}");
+            assert_eq!(node.user_connection.conn.await.port, 6379);
+        }
+    }
+
+    /// Builds a core whose single topology node, `127.0.0.1:<port>`, is in the connection map
+    /// with the given node.
+    fn core_with_single_node(
+        port: u16,
+        node: ClusterNode<ConnectionFuture<RecordingConnection>>,
+    ) -> Arc<InnerCore<RecordingConnection>> {
+        let addr = format!("127.0.0.1:{port}");
+        let (pending_requests_tx, pending_requests_rx) =
+            mpsc::unbounded_channel::<PendingRequest<RecordingConnection>>();
+        let connection_map = ConnectionsMap(DashMap::new());
+        connection_map.0.insert(addr.clone(), node);
+        Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                SlotMap::new(
+                    vec![Slot::new(0, 16383, addr, vec![])],
+                    HashMap::new(),
+                    ReadFromReplicaStrategy::AlwaysFromPrimary,
+                ),
+                connection_map,
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes: vec![],
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Waits until the node at `addr` has a management connection, or fails the test.
+    async fn wait_for_management_connection(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        addr: &str,
+    ) -> ClusterNode<ConnectionFuture<RecordingConnection>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(node) = core.conn_lock.read().node_for_address(addr) {
+                    if node.management_connection.is_some() {
+                        break node;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the management connection should be added")
+    }
+
+    #[tokio::test]
+    async fn connections_validation_adds_a_missing_management_connection() {
+        let addr = "127.0.0.1:6379";
+        // The user connection reports a sentinel port, distinct from the address, so a replacement
+        // of the user connection (a dial to the address) would be visible as a port change.
+        let core = core_with_single_node(6379, user_only_node(1234));
+
+        // The node starts with only a user connection, so no other periodic check restores its
+        // management connection while the topology is unchanged.
+        assert!(core
+            .conn_lock
+            .read()
+            .node_for_address(addr)
+            .unwrap()
+            .management_connection
+            .is_none());
+
+        ClusterConnInner::<RecordingConnection>::validate_all_user_connections(core.clone()).await;
+
+        // The validation task dials the management connection and attaches it, leaving the user
+        // connection untouched.
+        let node = wait_for_management_connection(&core, addr).await;
+        assert_eq!(node.management_connection.unwrap().conn.await.port, 6379);
+        assert_eq!(
+            node.user_connection.conn.await.port,
+            1234,
+            "the user connection must be kept, not replaced"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_validation_keeps_the_node_routable_while_dialing_management() {
+        let addr = format!("127.0.0.1:{HANGING_CONNECT_PORT}");
+        let core = core_with_single_node(HANGING_CONNECT_PORT, user_only_node(1234));
+
+        ClusterConnInner::<RecordingConnection>::validate_all_user_connections(core.clone()).await;
+        // Let the spawned management dial start; a connection to this port never finishes.
+        tokio::task::yield_now().await;
+
+        // The node stays in the map, routable on its user connection, throughout the dial.
+        let node = core.conn_lock.read().node_for_address(&addr).expect(
+            "the node must stay routable in the map while its management connection is dialed",
+        );
+        assert!(node.management_connection.is_none());
+        assert_eq!(node.user_connection.conn.await.port, 1234);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_validation_dials_one_management_connection_per_node_at_a_time() {
+        let core = core_with_single_node(HANGING_CONNECT_PORT, user_only_node(1234));
+        let task_ids = || -> Vec<tokio::task::Id> {
+            core.conn_lock
+                .read()
+                .management_completion_tasks
+                .values()
+                .map(|handle| handle.id())
+                .collect()
+        };
+
+        // The first pass starts a dial that never finishes; the second finds it in flight and
+        // starts no other.
+        ClusterConnInner::<RecordingConnection>::validate_all_user_connections(core.clone()).await;
+        tokio::task::yield_now().await;
+        let first = task_ids();
+        assert_eq!(first.len(), 1);
+        ClusterConnInner::<RecordingConnection>::validate_all_user_connections(core.clone()).await;
+        assert_eq!(task_ids(), first);
+    }
+
+    /// Runs one connection validation and waits for the management dial it starts for `addr`,
+    /// if any. Returns whether it started one.
+    async fn validate_and_finish_management_dial(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        addr: &str,
+    ) -> bool {
+        ClusterConnInner::<RecordingConnection>::validate_all_user_connections(core.clone()).await;
+        let handle = core
+            .conn_lock
+            .write()
+            .management_completion_tasks
+            .remove(addr);
+        match handle {
+            Some(handle) => {
+                handle
+                    .await
+                    .expect("the management dial task should not panic");
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn management_dial_backoff(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        addr: &str,
+    ) -> Option<ManagementDialBackoff> {
+        core.conn_lock
+            .read()
+            .management_dial_backoff
+            .get(addr)
+            .copied()
+    }
+
+    #[test]
+    fn management_dial_backoff_doubles_up_to_the_maximum() {
+        let delays: Vec<_> = (1..=8).map(ManagementDialBackoff::delay).collect();
+        assert_eq!(
+            delays,
+            [1, 2, 4, 8, 16, 32, 60, 60]
+                .map(Duration::from_secs)
+                .to_vec()
+        );
+        assert_eq!(
+            ManagementDialBackoff::delay(u32::MAX),
+            MANAGEMENT_DIAL_BACKOFF_MAX
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_validation_backs_off_a_node_that_refuses_the_management_connection() {
+        // A connection to this port opens but fails every command, so the user connection
+        // (sentinel port 1234) stays healthy while every management connection fails setup.
+        let addr = format!("127.0.0.1:{FAILING_COMMANDS_PORT}");
+        let core = core_with_single_node(FAILING_COMMANDS_PORT, user_only_node(1234));
+
+        assert!(validate_and_finish_management_dial(&core, &addr).await);
+        let first = management_dial_backoff(&core, &addr).expect("a failed dial backs off");
+        assert_eq!(first.failures, 1);
+
+        // Within the backoff, connection checks don't dial again.
+        assert!(!validate_and_finish_management_dial(&core, &addr).await);
+        tokio::time::advance(MANAGEMENT_DIAL_BACKOFF_BASE / 2).await;
+        assert!(!validate_and_finish_management_dial(&core, &addr).await);
+
+        // Once it ends, the next check dials, and another failure doubles the wait.
+        tokio::time::advance(MANAGEMENT_DIAL_BACKOFF_BASE).await;
+        assert!(validate_and_finish_management_dial(&core, &addr).await);
+        let second = management_dial_backoff(&core, &addr).unwrap();
+        assert_eq!(second.failures, 2);
+        assert_eq!(
+            second.retry_at - tokio::time::Instant::now(),
+            2 * MANAGEMENT_DIAL_BACKOFF_BASE
+        );
+
+        // The node keeps serving on its user connection throughout.
+        let node = core.conn_lock.read().node_for_address(&addr).unwrap();
+        assert!(node.management_connection.is_none());
+        assert_eq!(node.user_connection.conn.await.port, 1234);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_management_dial_that_succeeds_clears_the_backoff() {
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        let now = tokio::time::Instant::now();
+        core.conn_lock.write().record_management_dial(
+            addr,
+            false,
+            now - MANAGEMENT_DIAL_BACKOFF_MAX,
+        );
+
+        // The backoff has ended, so the dial starts; it succeeds and clears the backoff.
+        assert!(validate_and_finish_management_dial(&core, addr).await);
+        assert!(core
+            .conn_lock
+            .read()
+            .node_for_address(addr)
+            .unwrap()
+            .management_connection
+            .is_some());
+        assert_eq!(management_dial_backoff(&core, addr), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_validation_drops_the_backoff_of_a_node_with_a_management_connection() {
+        // A node that got its management connection another way, such as a slot refresh.
+        let addr = "127.0.0.1:6379";
+        let connection = || ConnectionDetails {
+            conn: async { RecordingConnection { port: 6379 } }
+                .boxed()
+                .shared(),
+            ip: None,
+            az: None,
+        };
+        let core = core_with_single_node(6379, ClusterNode::new(connection(), Some(connection())));
+        core.conn_lock
+            .write()
+            .record_management_dial(addr, false, tokio::time::Instant::now());
+
+        // No dial is needed, and a stale backoff would delay the next one if the node later lost
+        // its management connection.
+        assert!(!validate_and_finish_management_dial(&core, addr).await);
+        assert_eq!(management_dial_backoff(&core, addr), None);
+    }
+
     impl ConnectionLike for RecordingConnection {
         fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
-            Box::pin(async { Ok(Value::Okay) })
+            let port = self.port;
+            Box::pin(async move {
+                match port {
+                    FAILING_COMMANDS_PORT => Err(RedisError::from((
+                        ErrorKind::IoError,
+                        "test connection is broken",
+                    ))),
+                    HANGING_COMMANDS_PORT => std::future::pending().await,
+                    _ => Ok(Value::Okay),
+                }
+            })
         }
 
         fn req_packed_commands<'a>(
@@ -7083,6 +7908,9 @@ pub(super) mod refresh_task_resolution_tests {
                     ConnectionAddr::Unix(_) => unreachable!("cluster test uses TCP addresses"),
                 };
 
+                if port == HANGING_CONNECT_PORT {
+                    std::future::pending::<()>().await;
+                }
                 if port == 6381 {
                     POISON_CONNECT_STARTED.notify_one();
                     RELEASE_POISON_CONNECT
@@ -7568,6 +8396,52 @@ pub(super) mod refresh_task_resolution_tests {
         })
         .await
         .expect("disposing the connection must stop the partial results refresh");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_validation_drops_the_backoff_of_a_node_that_left() {
+        // The node stays user-only and backing off, so it remains a candidate without being dialed.
+        let addr = "127.0.0.1:6379";
+        let gone = "127.0.0.1:6380";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        let now = tokio::time::Instant::now();
+        core.conn_lock
+            .write()
+            .record_management_dial(addr, false, now);
+        core.conn_lock
+            .write()
+            .record_management_dial(gone, false, now);
+
+        assert!(!validate_and_finish_management_dial(&core, addr).await);
+        assert_eq!(management_dial_backoff(&core, gone), None);
+        assert_eq!(management_dial_backoff(&core, addr).unwrap().failures, 1);
+    }
+
+    #[tokio::test]
+    async fn dispose_aborts_the_management_connection_dials() {
+        // A management dial to this port never finishes, and its task holds the core.
+        let core = core_with_single_node(HANGING_CONNECT_PORT, user_only_node(1234));
+        ClusterConnInner::<RecordingConnection>::validate_all_user_connections(core.clone()).await;
+        assert_eq!(core.conn_lock.read().management_completion_tasks.len(), 1);
+
+        let weak_core = Arc::downgrade(&core);
+        drop(Disposable::new(ClusterConnInner {
+            inner: core,
+            in_flight_requests: Default::default(),
+            refresh_error: None,
+            state: ConnectionState::PollComplete,
+            periodic_checks_handler: None,
+            connections_validation_handler: None,
+            recovery_queue: std::collections::VecDeque::new(),
+        }));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak_core.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disposing the connection must stop the management connection dials");
     }
 
     #[tokio::test]

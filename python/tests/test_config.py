@@ -139,7 +139,7 @@ def test_sync_pool_connection_request_lib_name(lib_name, client_info_tag, expect
         addresses=[], lib_name=lib_name, client_info_tag=client_info_tag
     )
 
-    with mock.patch.object(sync_pool, "_GlideFFI", return_value=_fake_ffi_instance()):
+    with mock.patch.object(sync_pool, "_SYNC_FFI", _fake_ffi_instance()):
         pool = sync_pool.ClientPool(
             config, sync_pool.PoolConfig(max_size=1, min_idle=0)
         )
@@ -151,6 +151,20 @@ def test_sync_pool_connection_request_lib_name(lib_name, client_info_tag, expect
         _pool_conn_req_lib_name(pool._conn_req_bytes)
         == _create_sync_connection_request(config).lib_name
     )
+
+
+def test_sync_pool_uses_the_sync_client_ffi_instance():
+    """A new ClientPool uses the same FFI instance as direct sync clients."""
+    from glide_sync import client_pool as sync_pool
+    from glide_sync.glide_client import _SYNC_FFI
+
+    with mock.patch.object(_SYNC_FFI, "_lib", _FakeLib()):
+        pool = sync_pool.ClientPool(
+            GlideClientConfiguration(addresses=[]),
+            sync_pool.PoolConfig(max_size=1, min_idle=0),
+        )
+        assert pool._ffi is _SYNC_FFI.ffi
+        assert pool._lib is _SYNC_FFI.lib
 
 
 @pytest.mark.parametrize(

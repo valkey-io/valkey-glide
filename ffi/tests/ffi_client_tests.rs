@@ -1286,3 +1286,181 @@ fn a_device_region_needs_a_client_with_device_memory() {
         close_client(client);
     }
 }
+
+/// The C API's device path, with host memory registered as device memory so it
+/// runs on tcp. `Compute` returns a checksum error and keeps the region open.
+/// The same region then handles a successful SET and GET against a mock server.
+#[cfg(feature = "rdma-tcp-dev")]
+#[test]
+fn a_device_region_refuses_compute_and_stays_usable() {
+    use glide_core::connection_request::{RdmaConfig, TcpProvider};
+    use redis::{FromRedisValue, Parser};
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let peer = glide_rdma::RdmaFabric::open(
+        &glide_rdma::FabricConfig::new(glide_rdma::Provider::Tcp).with_bind("127.0.0.1"),
+    )
+    .expect("opens a TCP fabric");
+    let address = glide_rdma::encode_hex(peer.local_address());
+    let handshake = format!("*1\r\n${}\r\n{address}\r\n", address.len());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds a local port");
+    let port = listener.local_addr().unwrap().port();
+    let (rdma_commands_tx, rdma_commands_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accepts the client");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut parser = Parser::new();
+        while let Ok(command) = parser.parse_value(&mut socket) {
+            let args = Vec::<Vec<u8>>::from_redis_value(&command).expect("command arguments");
+            let name = args.first().expect("command name").to_ascii_uppercase();
+            if name.starts_with(b"BLOB.RDMA_") {
+                rdma_commands_tx.send(name.clone()).unwrap();
+            }
+            let reply = match name.as_slice() {
+                b"HELLO" => "%2\r\n$5\r\nproto\r\n:3\r\n$4\r\nrole\r\n$6\r\nmaster\r\n",
+                b"PING" => "+PONG\r\n",
+                b"CLIENT" => "+OK\r\n",
+                b"INFO" => "$13\r\nrole:master\r\n\r\n",
+                b"BLOB.RDMA_HELLO" => &handshake,
+                b"BLOB.RDMA_SET" => {
+                    assert!(
+                        args[1..].starts_with(&[
+                            b"key".to_vec(),
+                            b"64".to_vec(),
+                            b"CRC".to_vec(),
+                            b"7".to_vec(),
+                        ]),
+                        "the wire command carries the caller's checksum: {command:?}"
+                    );
+                    "+OK\r\n"
+                }
+                b"BLOB.RDMA_GET" => "*2\r\n:8\r\n:1\r\n",
+                _ => "-ERR unexpected command\r\n",
+            };
+            socket
+                .write_all(reply.as_bytes())
+                .expect("writes the mock reply");
+        }
+    });
+    let mut request = ConnectionRequest::new();
+    request.tls_mode = TlsMode::NoTls.into();
+    let mut address = NodeAddress::new();
+    address.host = "127.0.0.1".into();
+    address.port = port.into();
+    request.addresses.push(address);
+    let mut config = RdmaConfig::new();
+    config.set_tcp(TcpProvider::new());
+    request.rdma_config = protobuf::MessageField::some(config);
+    let request = request.write_to_bytes().expect("Failed to serialize");
+
+    unsafe {
+        let read_error =
+            |message: *const c_char| (!message.is_null()).then(|| parse_error_msg(message));
+        let response = create_client(
+            request.as_ptr(),
+            request.len(),
+            Box::into_raw(Box::new(ClientType::SyncClient)),
+            None,
+            None,
+            0,
+        );
+        let client = (*response).conn_ptr;
+        let connection_error = read_error((*response).connection_error_message);
+        free_connection_response(response.cast_mut());
+        assert!(connection_error.is_none(), "{connection_error:?}");
+
+        // Keep the allocation alive until the fabric releases it, even when
+        // a transfer fails and leaves the memory parked or leaked.
+        let memory = Box::into_raw(Box::new([0u8; 4096]));
+        let zero_length_registration =
+            register_rdma_system_as_device_for_tests(client, memory.cast(), 0);
+        let zero_length_error = read_error((*zero_length_registration).error_message);
+        assert!((*zero_length_registration).region.is_null());
+        free_rdma_registration(zero_length_registration);
+
+        let registration = register_rdma_system_as_device_for_tests(client, memory.cast(), 4096);
+        let region = (*registration).region;
+        let registration_error = read_error((*registration).error_message);
+        free_rdma_registration(registration);
+        if region.is_null() {
+            drop(Box::from_raw(memory));
+            close_client(client);
+            panic!("device registration failed: {registration_error:?}");
+        }
+
+        let take_result = |result: *mut RdmaResult| {
+            let error = read_error((*result).error_message);
+            let closed = (*result).region_closed;
+            let receipt = ((*result).found && (*result).has_checksum)
+                .then_some(((*result).bytes_written, (*result).checksum));
+            free_rdma_result(result);
+            (error, closed, receipt)
+        };
+        let key = b"key";
+        let set = |mode| {
+            take_result(rdma_set(
+                client,
+                key.as_ptr(),
+                key.len(),
+                region,
+                0,
+                64,
+                mode,
+                7,
+            ))
+        };
+
+        let compute = set(RdmaSetChecksumMode::Compute);
+        let requests_after_compute: Vec<_> = rdma_commands_rx.try_iter().collect();
+        let known = set(RdmaSetChecksumMode::Known);
+        let get = take_result(rdma_get(client, key.as_ptr(), key.len(), region, 0, 64));
+
+        let hold = free_rdma_region(region);
+        let released_immediately = hold.is_null();
+        close_client(client);
+        if rdma_memory_released(hold) {
+            drop(Box::from_raw(memory));
+        }
+        free_rdma_memory_hold(hold);
+        server.join().expect("mock server finishes");
+
+        assert_eq!(
+            zero_length_error.as_deref(),
+            Some("cannot register 0 bytes")
+        );
+        assert!(registration_error.is_none(), "{registration_error:?}");
+        let (error, closed, _) = compute;
+        let error = error.expect("Compute is refused for device memory");
+        assert!(error.contains("cannot compute a checksum"), "{error}");
+        assert!(!closed, "the checksum error leaves the region open");
+        assert!(
+            requests_after_compute.is_empty(),
+            "Compute sends no RDMA command"
+        );
+        assert_eq!(
+            known,
+            (None, false, None),
+            "SET succeeds on the same region"
+        );
+        assert_eq!(
+            get,
+            (None, false, Some((8, 1))),
+            "GET returns the mock receipt"
+        );
+        assert_eq!(
+            rdma_commands_rx.try_iter().collect::<Vec<_>>(),
+            [
+                b"BLOB.RDMA_HELLO".to_vec(),
+                b"BLOB.RDMA_SET".to_vec(),
+                b"BLOB.RDMA_GET".to_vec(),
+            ]
+        );
+        assert!(
+            released_immediately,
+            "an idle region releases memory at once"
+        );
+    }
+}
