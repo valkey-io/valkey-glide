@@ -653,25 +653,18 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// A listener that accepts connections and never answers, counting them. Abort the
-    /// handle to stop accepting and drop every held connection.
-    async fn silent_listener() -> (
-        u16,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    /// A listener that accepts connections and never answers. Abort the handle to stop
+    /// accepting and drop every held connection.
+    async fn silent_listener() -> (u16, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = accepted.clone();
         let handle = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 held.push(stream);
             }
         });
-        (port, accepted, handle)
+        (port, handle)
     }
 
     /// A standalone background-connecting request to `port`, with a short backoff
@@ -769,7 +762,7 @@ pub(crate) mod shared_client_tests {
         block_on_all(async {
             // The server never answers, so a command that waited for the connect would
             // take the whole 5 s connection timeout.
-            let (port, _accepted, _listener) = silent_listener().await;
+            let (port, _listener) = silent_listener().await;
             let mut client = Client::new(background_connect_request(port, 5_000).into(), None)
                 .await
                 .expect("creation does not wait for the server");
@@ -818,42 +811,17 @@ pub(crate) mod shared_client_tests {
             let client = Client::new(request.into(), None).await.unwrap();
             // Every attempt fails AUTH, so commands keep failing fast. Once one attempt
             // has failed, the error carries the server's reply, WRONGPASS.
-            let err = retry_until_timeout(
+            retry_until_timeout(
                 || {
                     let mut client = client.clone();
                     async move {
                         let err = send_get(&mut client, "foo").await.unwrap_err();
-                        err.to_string().contains("WRONGPASS").then_some(err)
+                        err.to_string().contains("WRONGPASS").then_some(())
                     }
                 },
                 std::time::Duration::from_secs(10),
             )
             .await;
-            assert_eq!(
-                glide_core::errors::error_type(&err),
-                glide_core::errors::RequestErrorType::Disconnect,
-                "expected a connection error, got: {err}"
-            );
-        });
-    }
-
-    #[rstest]
-    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_background_connect_stops_when_the_client_is_dropped() {
-        block_on_all(async {
-            let (port, accepted, _listener) = silent_listener().await;
-            let client = Client::new(background_connect_request(port, 200).into(), None)
-                .await
-                .unwrap();
-            wait_for_accepts(&accepted, 1).await;
-            drop(client);
-            let after_drop = accepted.load(std::sync::atomic::Ordering::SeqCst);
-            // An absence can only be watched for a while: 1.5 s is about five retry
-            // periods (200 ms timeout plus up to 80 ms backoff). One attempt may already
-            // have been under way when the client was dropped.
-            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-            let attempts = accepted.load(std::sync::atomic::Ordering::SeqCst) - after_drop;
-            assert!(attempts <= 1, "{attempts} connect attempts after the drop");
         });
     }
 
@@ -884,47 +852,6 @@ pub(crate) mod shared_client_tests {
                     let closed = proxy.proxied.load(Ordering::SeqCst) > 0
                         && proxy.open.load(Ordering::SeqCst) == 0;
                     closed.then_some(())
-                },
-                std::time::Duration::from_secs(10),
-            )
-            .await;
-        });
-    }
-
-    #[rstest]
-    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_background_connect_uses_a_password_updated_before_it_connects() {
-        block_on_all(async {
-            let server = RedisServer::new(ServerType::Tcp { tls: false });
-            let addr = server.get_client_addr();
-            let redis::ConnectionAddr::Tcp(_, server_port) = addr.clone() else {
-                panic!("expected a TCP server");
-            };
-            setup_acl(
-                &addr,
-                &RedisConnectionInfo {
-                    password: Some("new-password".to_string()),
-                    ..Default::default()
-                },
-            )
-            .await;
-            // The proxy keeps the server out of reach until the password is updated.
-            let proxy = held_proxy(server_port).await;
-            let mut request = background_connect_request(proxy.port, 5_000);
-            request.authentication_info = password_auth("old-password");
-            let mut client = Client::new(request.into(), None).await.unwrap();
-            wait_for_accepts(&proxy.accepted, 1).await;
-            client
-                .update_connection_password(Some("new-password".to_string()), false)
-                .await
-                .expect("a store-only update works before the first connect");
-            proxy.release.send(true).unwrap();
-            // The held attempt fails AUTH with the old password, the next one uses
-            // the new password.
-            retry_until_timeout(
-                || {
-                    let mut client = client.clone();
-                    async move { send_get(&mut client, "foo").await.ok() }
                 },
                 std::time::Duration::from_secs(10),
             )

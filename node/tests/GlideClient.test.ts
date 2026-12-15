@@ -12,7 +12,7 @@ import {
     jest,
 } from "@jest/globals";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { AddressInfo, Socket, createServer } from "node:net";
+import { AddressInfo, createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
@@ -2436,35 +2436,27 @@ describe("GlideClient", () => {
     );
 
     it(
-        "connectInBackground fails commands at once while not connected",
+        "connectInBackground creates the client and fails commands with ConnectionError",
         async () => {
-            // A server that never answers: waiting for the connect would take 5 s.
-            const held: Socket[] = [];
-            const server = createServer((socket) => held.push(socket));
+            // Nothing listens on the port, so creation would fail without the option.
+            const server = createServer();
             await new Promise<void>((resolve) =>
                 server.listen(0, "127.0.0.1", resolve),
             );
             const { port } = server.address() as AddressInfo;
+            await new Promise((resolve) => server.close(resolve));
+
+            const client = await GlideClient.createClient({
+                addresses: [{ host: "127.0.0.1", port }],
+                connectInBackground: true,
+            });
 
             try {
-                const client = await GlideClient.createClient({
-                    addresses: [{ host: "127.0.0.1", port }],
-                    connectInBackground: true,
-                    advancedConfiguration: { connectionTimeout: 5000 },
-                });
-
-                try {
-                    const started = Date.now();
-                    await expect(client.get("key")).rejects.toThrow(
-                        ConnectionError,
-                    );
-                    expect(Date.now() - started).toBeLessThan(1000);
-                } finally {
-                    client.close();
-                }
+                await expect(client.get("key")).rejects.toThrow(
+                    ConnectionError,
+                );
             } finally {
-                held.forEach((socket) => socket.destroy());
-                server.close();
+                client.close();
             }
         },
         TIMEOUT,

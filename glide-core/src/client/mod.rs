@@ -7871,7 +7871,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg(feature = "proto")]
-    async fn test_background_connect_does_not_keep_the_iam_manager_alive() {
+    async fn test_background_connect_releases_the_client_when_dropped() {
         setup_test_credentials();
         let request = ConnectionRequest {
             // 10 s before the next attempt, while the client is dropped.
@@ -7896,15 +7896,16 @@ mod tests {
             ..refused_background_request()
         };
         let mut client = Client::new(request, None).await.unwrap();
+        let shared = Arc::downgrade(&client.shared);
         let manager = Arc::downgrade(client.iam_token_manager().unwrap());
         wait_for_failed_attempt(&mut client).await;
         drop(client);
-        // The manager owns the token refresh, so it must go with the client.
+        // A task holding either would keep retrying or refreshing the IAM token.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while manager.strong_count() > 0 {
+        while shared.strong_count() + manager.strong_count() > 0 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the task kept the IAM manager"
+                "the task kept the client"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
