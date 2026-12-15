@@ -116,15 +116,21 @@ jobs:
               env:
                   RELEASE: ${{ steps.pull-request-params.outputs.release_version || steps.workflow-dispatch-params.outputs.release_version || steps.tag-push-params.outputs.release_version }}
               run: |
-                  # npm-tag logic - simple latest/next determination
                   if [[ "$RELEASE" == *-rc* ]]; then
-                    # Any release candidate version gets "next" tag
+                    # RC versions always get "next"
                     TAG="next"
                   else
-                    # Regular releases get "latest" tag
-                    TAG="latest"
+                    # Check if a newer version is already published as "latest"
+                    CURRENT_LATEST=$(npm view @valkey/valkey-glide dist-tags.latest 2>/dev/null || echo "0.0.0")
+                    LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT_LATEST" | sort -V | head -n1)
+                    if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT_LATEST" ]]; then
+                      # RELEASE is older than current latest - tag as latest-MAJOR.MINOR
+                      MINOR=$(echo "$RELEASE" | cut -d. -f1-2)
+                      TAG="latest-${MINOR}"
+                    else
+                      TAG="latest"
+                    fi
                   fi
-
                   echo "Using npm tag: $TAG"
                   echo "npm_tag=$TAG" >> $GITHUB_OUTPUT
 
@@ -432,6 +438,9 @@ jobs:
               env:
                   NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTH_TOKEN }}
                   NPM_TAG: ${{ needs.get-build-parameters.outputs.npm_tag }}
+                  # The prepublishOnly hook publishes the platform packages via napi prepublish, which has no --tag flag;
+                  # set the dist-tag via npm config env instead.
+                  npm_config_tag: ${{ needs.get-build-parameters.outputs.npm_tag }}
               run: |
                   package_name=$(cat package.json | jq -r .name)
                   version=$(cat package.json | jq -r .version)
