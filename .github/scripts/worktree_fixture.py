@@ -63,6 +63,7 @@ class GitRepoTestCase(unittest.TestCase):
         )
 
     def status(self):
+        # A plain status would refresh .git/index, which the clean-tree tests compare.
         return self.git(
             "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"
         )
