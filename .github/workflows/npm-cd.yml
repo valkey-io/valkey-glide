@@ -125,6 +125,7 @@ jobs:
                     if ! CURRENT_LATEST=$(npm view @valkey/valkey-glide dist-tags.latest) || [[ -z "$CURRENT_LATEST" ]]; then
                       echo "::error::Could not read dist-tags.latest of @valkey/valkey-glide from npm"; exit 1
                     fi
+                    echo "Published latest: $CURRENT_LATEST"
                     LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT_LATEST" | sort -V | head -n1)
                     if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT_LATEST" ]]; then
                       # RELEASE is older than current latest - tag as latest-MAJOR.MINOR
