@@ -19,24 +19,27 @@ class CleanTreeTests(GitRepoTestCase):
         self.write(".gitignore", "ignored\n")
         self.write("tracked", "original\n")
 
-    def guard(self, expected):
-        # A stale stat entry makes a plain `git status` rewrite the index.
-        os.utime(self.repo / "tracked", (0, 0))
-        index = (self.repo / ".git/index").read_bytes()
-        before = self.status()
+    def guard(self, expected, cwd=None):
+        in_repo = cwd is None
+        if in_repo:
+            # A stale stat entry makes a plain `git status` rewrite the index.
+            os.utime(self.repo / "tracked", (0, 0))
+            index = (self.repo / ".git/index").read_bytes()
+            before = self.status()
         result = subprocess.run(
             ["bash", "-c", SCRIPT],
-            cwd=self.repo,
+            cwd=self.repo if in_repo else cwd,
             env=dict(os.environ, INPUT_CONTEXT="fixture operation"),
             capture_output=True,
             text=True,
         )
         self.assertEqual(result.returncode, expected, result.stderr)
-        if expected:
+        if expected == 1:
             self.assertIn("Context: fixture operation", result.stdout)
             self.assertIn("Worktree status", result.stdout)
-        self.assertEqual(before, self.status())
-        self.assertEqual(index, (self.repo / ".git/index").read_bytes())
+        if in_repo:
+            self.assertEqual(before, self.status())
+            self.assertEqual(index, (self.repo / ".git/index").read_bytes())
 
     def test_clean_passes(self):
         self.guard(0)
@@ -59,14 +62,7 @@ class CleanTreeTests(GitRepoTestCase):
         self.guard(1)
 
     def test_unreadable_repository_fails(self):
-        result = subprocess.run(
-            ["bash", "-c", SCRIPT],
-            cwd=self.new_directory(),
-            env=dict(os.environ, INPUT_CONTEXT="fixture operation"),
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 128, result.stderr)
+        self.guard(128, cwd=self.new_directory())
 
 
 if __name__ == "__main__":
