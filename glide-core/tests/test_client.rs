@@ -861,6 +861,47 @@ pub(crate) mod shared_client_tests {
 
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_uses_a_password_updated_before_it_connects() {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let redis::ConnectionAddr::Tcp(_, server_port) = addr.clone() else {
+                panic!("expected a TCP server");
+            };
+            setup_acl(
+                &addr,
+                &RedisConnectionInfo {
+                    password: Some("new-password".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            // The proxy keeps the server out of reach until the password is updated.
+            let proxy = held_proxy(server_port).await;
+            let mut request = background_connect_request(proxy.port, 5_000);
+            request.authentication_info = password_auth("old-password");
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            wait_for_accepts(&proxy.accepted, 1).await;
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("a store-only update works before the first connect");
+            proxy.release.send(true).unwrap();
+            // The held attempt fails AUTH with the old password, the next one uses
+            // the new password.
+            retry_until_timeout(
+                || {
+                    let mut client = client.clone();
+                    async move { send_get(&mut client, "foo").await.ok() }
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_reconnects_with_a_password_updated_during_the_attempt(
         #[values(false, true)] use_cluster: bool,
     ) {
