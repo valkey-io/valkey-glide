@@ -974,6 +974,50 @@ mod graph_query {
         });
     }
 
+    /// A raw `MULTI` the server rejects opens no transaction, so typed calls
+    /// still work after it. A `MULTI` sent inside an open one is rejected too,
+    /// but the first transaction stays open, and so does the refusal.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_rejected_multi_does_not_block_typed_calls(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut client = connect(Servers::Standalone, protocol).await;
+            let graph = graph_name("rejected-multi");
+            let err = send(&mut client, raw(&["MULTI", "extra"]))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("wrong number of arguments"),
+                "{err}"
+            );
+            let reply = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap();
+            assert_eq!(rows(reply), one_integer(1));
+
+            assert_eq!(
+                send(&mut client, raw(&["MULTI"])).await.unwrap(),
+                Value::Okay
+            );
+            // Rejected ("not allowed inside a transaction"), with the first
+            // transaction still open.
+            send(&mut client, raw(&["MULTI"])).await.unwrap_err();
+            let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("raw MULTI"), "{err}");
+            assert_eq!(
+                send(&mut client, raw(&["DISCARD"])).await.unwrap(),
+                Value::Okay
+            );
+            delete(&mut client, &graph).await;
+        });
+    }
+
     /// A typed call is refused while a raw `MULTI` is open: the server would
     /// only queue it, and `EXEC` would return its reply undecoded. Nothing is
     /// queued.

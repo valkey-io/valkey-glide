@@ -1798,10 +1798,22 @@ impl Client {
         // After the intercept, which answers GLIDE's own pubsub commands, and
         // before the tracking, so a rejected command leaves no state.
         self.reject_write_in_read_only_named(name_bytes(&cmd_name))?;
+        // A MULTI is tracked as open before it is sent. If the server rejects it
+        // (wrong arguments, an ACL denial), no transaction opened, so the flag goes
+        // back to what it was; a MULTI nested in an open one restores `true`. Any
+        // other failure leaves it set: the MULTI may have reached the server.
+        let multi_was_active =
+            (name_bytes(&cmd_name) == b"MULTI").then(|| self.multi_active.load(Ordering::Acquire));
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
-        self.dispatch(permit, cmd, cmd_name, routing).await
+        let result = self.dispatch(permit, cmd, cmd_name, routing).await;
+        if let (Some(was_active), Err(err)) = (multi_was_active, &result)
+            && err.is_server_reply()
+        {
+            self.multi_active.store(was_active, Ordering::Release);
+        }
+        result
     }
 
     /// Send `cmd` with the client and in-flight slot in `permit`.
@@ -4442,7 +4454,9 @@ impl Client {
 
     /// Track raw MULTI/WATCH: `multi_active` for
     /// [`prepare_for_borrow`](Self::prepare_for_borrow)'s re-AUTH defer,
-    /// `multi_seen`/`watch_seen` for the release reset. `send_transaction` is not
+    /// `multi_seen`/`watch_seen` for the release reset. A single `MULTI` that the
+    /// server rejects puts `multi_active` back after its reply (see
+    /// `send_command_ungated`); `multi_seen` stays set. `send_transaction` is not
     /// tracked: redis-rs adds its MULTI/EXEC bracket at pack time, outside
     /// `cmd_iter()`, so it always closes, and the server rejects a WATCH inside it.
     /// `upper_name` is the command's `Routable::command()` bytes.
