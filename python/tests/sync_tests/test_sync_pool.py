@@ -700,6 +700,48 @@ def _failing_provider():
     raise RuntimeError("credentials unavailable")
 
 
+class _RefreshProvider(_CountingProvider):
+    """Healthy for the first `healthy_calls` calls (startup), then fails or stalls.
+
+    `refresh_started` is set when the first call past `healthy_calls` begins.
+    """
+
+    def __init__(self, healthy_calls: int, fail: bool, delay_s: float = 0.0):
+        super().__init__(delay_s=0.0)
+        self._healthy_calls = healthy_calls
+        self._fail = fail
+        self._refresh_delay_s = delay_s
+        self.refresh_started = threading.Event()
+        self.failures = 0
+
+    def __call__(self):
+        creds = super().__call__()
+        if self.calls <= self._healthy_calls:
+            return creds
+        self.refresh_started.set()
+        if self._fail:
+            with self._lock:
+                self.failures += 1
+            raise RuntimeError("credentials unavailable on refresh")
+        time.sleep(self._refresh_delay_s)
+        return creds
+
+
+def _wait_for_calls_to_settle(provider, quiet_s: float = 1.0, timeout_s: float = 15.0):
+    """Wait until the provider has not been called for `quiet_s` seconds."""
+    deadline = time.monotonic() + timeout_s
+    last = provider.calls
+    last_change = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        if provider.calls != last:
+            last = provider.calls
+            last_change = time.monotonic()
+        elif time.monotonic() - last_change >= quiet_s:
+            return
+    raise AssertionError("provider calls did not settle")
+
+
 async def _async_provider():
     return AwsCredentials("test_access_key", "test_secret_key")
 
@@ -927,8 +969,51 @@ class TestPoolCredentialProvider:
         callback_id = pool._credential_owner.callback_id
         pool.close()
         assert ffi_helpers._credential_provider_owners.get(callback_id) is None
-        time.sleep(2)  # let the warmup threads finish against the closed owner
+        # Let the warmup threads finish against the closed owner, then check that
+        # none of them seated a client in the destroyed pool.
+        _wait_for_calls_to_settle(provider, quiet_s=1.0)
         assert pool.is_closed
+        assert pool.metrics() == {"idle": 0, "active": 0, "total": 0}
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_provider_failing_on_refresh_keeps_the_pool_usable(
+        self, request, cluster_mode
+    ):
+        """A provider that works at startup and raises on refresh does not break the pool."""
+        provider = _RefreshProvider(healthy_calls=1, fail=True)
+        config = _iam_pool_config(request, cluster_mode, provider, refresh_s=1)
+        pool = ClientPool(config, PoolConfig(max_size=2, min_idle=1))
+        try:
+            _wait_for_pool_ready(pool, 1)
+            sync_wait_for(
+                lambda: provider.failures > 0,
+                "the refresh never called the failing provider",
+                timeout=10,
+            )
+            assert not pool.is_closed
+            with pool.borrow() as client:
+                assert client.ping() is not None
+        finally:
+            pool.close()
+        assert pool.metrics()["total"] == 0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_close_during_a_slow_refresh_does_not_hang(self, request, cluster_mode):
+        """Closing while a refresh is inside the provider returns and leaves no clients."""
+        from glide_shared import ffi_helpers
+
+        provider = _RefreshProvider(healthy_calls=1, fail=False, delay_s=3.0)
+        config = _iam_pool_config(request, cluster_mode, provider, refresh_s=1)
+        pool = ClientPool(config, PoolConfig(max_size=2, min_idle=1))
+        callback_id = pool._credential_owner.callback_id
+        _wait_for_pool_ready(pool, 1)
+        assert provider.refresh_started.wait(10), "no refresh reached the provider"
+        started = time.monotonic()
+        pool.close()
+        assert time.monotonic() - started < 10
+        assert ffi_helpers._credential_provider_owners.get(callback_id) is None
+        assert pool.metrics() == {"idle": 0, "active": 0, "total": 0}
+        _wait_for_calls_to_settle(provider, quiet_s=4.0, timeout_s=20)
 
 
 class TestPoolRdmaRejection:

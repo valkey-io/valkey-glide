@@ -886,6 +886,65 @@ def _failing_provider():
     raise RuntimeError("credentials unavailable")
 
 
+class _RefreshProvider(_CountingProvider):
+    """Healthy for the first `healthy_calls` calls (startup), then fails or stalls.
+
+    `refresh_started` is set when the first call past `healthy_calls` begins.
+    """
+
+    def __init__(self, healthy_calls: int, fail: bool, delay_s: float = 0.0):
+        super().__init__(delay_s=0.0)
+        self._healthy_calls = healthy_calls
+        self._fail = fail
+        self._refresh_delay_s = delay_s
+        self.refresh_started = threading.Event()
+        self.failures = 0
+
+    def _refresh_step(self):
+        """Count the call; True when it is a refresh that must wait, raises on failure."""
+        creds = self._count()
+        if self.calls <= self._healthy_calls:
+            return creds, False
+        self.refresh_started.set()
+        if self._fail:
+            with self._lock:
+                self.failures += 1
+            raise RuntimeError("credentials unavailable on refresh")
+        return creds, True
+
+    def sync(self):
+        import time
+
+        creds, wait = self._refresh_step()
+        if wait:
+            time.sleep(self._refresh_delay_s)
+        return creds
+
+    async def asynchronous(self):
+        creds, wait = self._refresh_step()
+        if wait:
+            await asyncio.sleep(self._refresh_delay_s)
+        return creds
+
+
+async def _wait_for_calls_to_settle(
+    provider, quiet_s: float = 1.0, timeout_s: float = 15.0
+):
+    """Wait until the provider has not been called for `quiet_s` seconds."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    last = provider.calls
+    last_change = loop.time()
+    while loop.time() < deadline:
+        await asyncio.sleep(0.1)
+        if provider.calls != last:
+            last = provider.calls
+            last_change = loop.time()
+        elif loop.time() - last_change >= quiet_s:
+            return
+    raise AssertionError("provider calls did not settle")
+
+
 def _iam_pool_config(request, cluster_mode: bool, provider, refresh_s: int = 5):
     """A pool config with IAM auth and a custom provider, against the TLS fixtures."""
     tls_cluster = getattr(
@@ -1088,8 +1147,61 @@ class TestAsyncPoolCredentialProvider:
         pool = AsyncClientPool(config, PoolConfig(max_size=4, min_idle=3))
         with anyio.fail_after(15):
             pool.close()
-        await asyncio.sleep(2)
+        # Let the warmup threads finish against the closed owner, then check that
+        # none of them seated a client in the destroyed pool.
+        await _wait_for_calls_to_settle(provider, quiet_s=1.0)
         assert pool.is_closed
+        assert pool.metrics() == {"idle": 0, "active": 0, "total": 0}
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    async def test_provider_failing_on_refresh_keeps_the_pool_usable(
+        self, request, cluster_mode, provider_kind
+    ):
+        """A provider that works at startup and raises on refresh does not break the pool."""
+        provider = _RefreshProvider(healthy_calls=1, fail=True)
+        config = _iam_pool_config(
+            request, cluster_mode, getattr(provider, provider_kind), refresh_s=1
+        )
+        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=1))
+        try:
+            await _wait_for_pool_ready(pool, 1)
+
+            async def refresh_failed():
+                return provider.failures > 0
+
+            await wait_for(
+                refresh_failed, "the refresh never called the failing provider"
+            )
+            assert not pool.is_closed
+            async with pool.borrow() as client:
+                assert await client.ping() is not None
+        finally:
+            pool.close()
+        assert pool.metrics()["total"] == 0
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    async def test_close_during_a_slow_refresh_does_not_hang(
+        self, request, cluster_mode, provider_kind
+    ):
+        """Closing while a refresh is inside the provider returns and leaves no clients."""
+        from glide_shared import ffi_helpers
+
+        provider = _RefreshProvider(healthy_calls=1, fail=False, delay_s=3.0)
+        config = _iam_pool_config(
+            request, cluster_mode, getattr(provider, provider_kind), refresh_s=1
+        )
+        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=1))
+        callback_id = pool._credential_owner.callback_id
+        await _wait_for_pool_ready(pool, 1)
+        while not provider.refresh_started.is_set():
+            await asyncio.sleep(0.05)
+        # close() blocks the loop thread, so an async provider mid-refresh cannot
+        # finish until it returns. The pool must still come back within its deadline.
+        with anyio.fail_after(15):
+            pool.close()
+        assert ffi_helpers._credential_provider_owners.get(callback_id) is None
+        assert pool.metrics() == {"idle": 0, "active": 0, "total": 0}
+        await _wait_for_calls_to_settle(provider, quiet_s=4.0, timeout_s=20)
 
 
 class TestAsyncPoolCredentialProviderErrors:

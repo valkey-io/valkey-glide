@@ -137,7 +137,9 @@ EXCLUDED_TESTS = {
         "dropped_client_gone",
         # Async clients refuse a scope in a forked child; sync clients rebuild theirs
         "test_scope_on_inherited_client_raises_in_child",
-        # Async providers and loop capture for pools; the sync client has neither.
+        # Helper names only (exact-match set, not substrings): `_CountingProvider.sync`,
+        # `_CountingProvider.asynchronous` and the nested `provider` coroutines. The
+        # sync tests use their own helpers; the sync client has no async providers.
         "asynchronous",
         "provider",
         "sync",
