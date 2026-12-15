@@ -214,6 +214,58 @@ pub(crate) struct IamTokenState {
     /// default AWS credential chain. The callback must be `Send + Sync` so that
     /// it can be called from the async background refresh task.
     pub(crate) credentials_provider: Option<CredentialsProvider>,
+    /// Shared by every clone, so the refresh task, the reconnect path and the
+    /// manager wait on one provider call.
+    provider_call: ProviderCall,
+}
+
+/// The most custom credentials provider calls that run at once in the process.
+/// A call that never returns keeps its slot, so hung providers hold at most this
+/// many blocked threads, however many clients are created or refreshed.
+const MAX_RUNNING_PROVIDER_CALLS: usize = 32;
+
+static RUNNING_PROVIDER_CALLS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_PROVIDER_CALLS)));
+
+/// A credentials provider call that is still running after its caller gave up
+/// (a timeout or a dropped future). The next caller waits on it instead of calling
+/// the provider again, so a provider that never returns holds one blocked thread
+/// per manager, and a slow one can finish across callers.
+#[derive(Clone, Default)]
+struct ProviderCall(Arc<tokio::sync::Mutex<Option<JoinHandle<ProviderResult>>>>);
+
+type ProviderResult = Result<CustomCredentials, GlideIAMError>;
+
+impl ProviderCall {
+    async fn run(&self, provider: &CredentialsProvider, timeout: Duration) -> ProviderResult {
+        tokio::time::timeout(timeout, async {
+            let mut running = self.0.lock().await;
+            if running.is_none() {
+                let permit = RUNNING_PROVIDER_CALLS
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("the provider call semaphore is never closed");
+                let provider = Arc::clone(provider);
+                *running = Some(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    provider()
+                }));
+            }
+            let joined = running.as_mut().expect("set above").await;
+            *running = None;
+            joined.map_err(|e| {
+                GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {e}"))
+            })?
+        })
+        .await
+        .map_err(|_| {
+            GlideIAMError::CredentialsError(format!(
+                "Custom credentials callback did not return within {timeout:?}. \
+                 Check your GlideCredentialProvider implementation."
+            ))
+        })?
+    }
 }
 
 impl std::fmt::Debug for IamTokenState {
@@ -316,6 +368,7 @@ impl IAMTokenManager {
             refresh_interval_seconds: validated_refresh_interval
                 .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECONDS),
             credentials_provider,
+            provider_call: ProviderCall::default(),
         };
 
         // Generate initial token using the state
@@ -589,27 +642,15 @@ impl IAMTokenManager {
         // When a custom credentials callback is configured, use it; otherwise fall back to
         // the default AWS credential chain.
         let creds = if let Some(provider) = &state.credentials_provider {
-            let provider = Arc::clone(provider);
             // Bound the callback with a timeout so a slow or hung credentials
             // provider (e.g. an unreachable Vault endpoint) cannot block token
             // refresh indefinitely.  10 seconds is generous for a network round
             // trip while still being short enough to surface the problem quickly.
             const CREDENTIALS_CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
-            let credentials = tokio::time::timeout(
-                CREDENTIALS_CALLBACK_TIMEOUT,
-                tokio::task::spawn_blocking(move || provider()),
-            )
-            .await
-            .map_err(|_| {
-                GlideIAMError::CredentialsError(format!(
-                    "Custom credentials callback did not return within {:?}. \
-                     Check your GlideCredentialProvider implementation.",
-                    CREDENTIALS_CALLBACK_TIMEOUT
-                ))
-            })?
-            .map_err(|e| {
-                GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {e}"))
-            })??;
+            let credentials = state
+                .provider_call
+                .run(provider, CREDENTIALS_CALLBACK_TIMEOUT)
+                .await?;
             let (access_key_id, secret_access_key, session_token, expires_at) =
                 validate_custom_credentials(credentials)?;
             aws_credential_types::Credentials::new(
@@ -806,6 +847,7 @@ mod tests {
             service_type,
             refresh_interval_seconds: DEFAULT_REFRESH_INTERVAL_SECONDS,
             credentials_provider: None,
+            provider_call: ProviderCall::default(),
         }
     }
 
@@ -1657,5 +1699,73 @@ mod tests {
         assert_eq!(manager.get_token().await, cached_token);
         assert_eq!(manager.token_generation(), generation);
         assert!(!manager.token_changed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_token_refresh_does_not_call_a_hung_provider_again() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let counter = calls.clone();
+        let provider: CredentialsProvider = Arc::new(move || {
+            // The first call creates the manager, every later one hangs.
+            if counter.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = released.lock().unwrap().recv();
+            }
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let manager = IAMTokenManager::new(
+            "test-cluster".to_string(),
+            "test-user".to_string(),
+            "us-east-1".to_string(),
+            ServiceType::ElastiCache,
+            None,
+            Some(provider),
+        )
+        .await
+        .unwrap();
+        // Each refresh gives up on the hung call, as one does after its timeout.
+        for _ in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_millis(50), manager.refresh_token()).await;
+        }
+        let calls_made = calls.load(Ordering::SeqCst);
+        drop(release);
+        assert_eq!(calls_made, 2, "a refresh called the hung provider again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_hung_providers_hold_a_bounded_number_of_threads() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Every provider call blocks until the test opens the gate.
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        // Each creation gives up on its hung call, as client creation does after
+        // its timeout, and a new manager never reuses an old manager's call.
+        for _ in 0..MAX_RUNNING_PROVIDER_CALLS + 4 {
+            let (counter, gate) = (calls.clone(), gate.clone());
+            let provider: CredentialsProvider = Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let (open, opened) = &*gate;
+                let _open = opened.wait_while(open.lock().unwrap(), |open| !*open);
+                Ok(("key".to_string(), "secret".to_string(), None, None))
+            });
+            let creation = IAMTokenManager::new(
+                "test-cluster".to_string(),
+                "test-user".to_string(),
+                "us-east-1".to_string(),
+                ServiceType::ElastiCache,
+                None,
+                Some(provider),
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(20), creation).await;
+        }
+        let calls_made = calls.load(Ordering::SeqCst);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(
+            calls_made <= MAX_RUNNING_PROVIDER_CALLS,
+            "{calls_made} provider calls are blocked"
+        );
     }
 }
