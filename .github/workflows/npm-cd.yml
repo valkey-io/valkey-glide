@@ -420,23 +420,23 @@ jobs:
               env:
                   RELEASE: ${{ needs.get-build-parameters.outputs.release_version }}
               run: |
+                  # RCs get "next" and releases get "latest", unless an older line is being published:
+                  # then the version gets next-MAJOR.MINOR or latest-MAJOR.MINOR and the shared tag is left alone
                   if [[ "$RELEASE" == *-rc* ]]; then
-                    # RC versions always get "next"
-                    TAG="next"
+                    BASE_TAG="next"
                   else
-                    # Check if a newer version is already published as "latest"
-                    if ! CURRENT_LATEST=$(npm view @valkey/valkey-glide dist-tags.latest) || [[ -z "$CURRENT_LATEST" ]]; then
-                      echo "::error::Could not read dist-tags.latest of @valkey/valkey-glide from npm"; exit 1
-                    fi
-                    echo "Published latest: $CURRENT_LATEST"
-                    LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT_LATEST" | sort -V | head -n1)
-                    if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT_LATEST" ]]; then
-                      # RELEASE is older than current latest - tag as latest-MAJOR.MINOR
-                      MINOR=$(echo "$RELEASE" | cut -d. -f1-2)
-                      TAG="latest-${MINOR}"
-                    else
-                      TAG="latest"
-                    fi
+                    BASE_TAG="latest"
+                  fi
+                  if ! CURRENT=$(npm view @valkey/valkey-glide "dist-tags.${BASE_TAG}") || [[ -z "$CURRENT" ]]; then
+                    echo "::error::Could not read dist-tags.${BASE_TAG} of @valkey/valkey-glide from npm"; exit 1
+                  fi
+                  echo "Published ${BASE_TAG}: $CURRENT"
+                  LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT" | sort -V | head -n1)
+                  if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT" ]]; then
+                    MINOR=$(echo "$RELEASE" | cut -d. -f1-2)
+                    TAG="${BASE_TAG}-${MINOR}"
+                  else
+                    TAG="$BASE_TAG"
                   fi
                   echo "Using npm tag: $TAG"
                   echo "npm_tag=$TAG" >> "$GITHUB_OUTPUT"
