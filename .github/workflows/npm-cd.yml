@@ -459,27 +459,10 @@ jobs:
                           # The base package is assembled from scratch in this directory.
                           node/npm/glide/*)
                               ;;
-                          node/npm/darwin-arm64/package.json|\
-                          node/npm/darwin-arm64/README.md|\
-                          node/npm/darwin-arm64/LICENSE|\
-                          node/npm/darwin-x64/package.json|\
-                          node/npm/darwin-x64/README.md|\
-                          node/npm/darwin-x64/LICENSE|\
-                          node/npm/linux-arm64-gnu/package.json|\
-                          node/npm/linux-arm64-gnu/README.md|\
-                          node/npm/linux-arm64-gnu/LICENSE|\
-                          node/npm/linux-arm64-musl/package.json|\
-                          node/npm/linux-arm64-musl/README.md|\
-                          node/npm/linux-arm64-musl/LICENSE|\
-                          node/npm/linux-x64-gnu/package.json|\
-                          node/npm/linux-x64-gnu/README.md|\
-                          node/npm/linux-x64-gnu/LICENSE|\
-                          node/npm/linux-x64-musl/package.json|\
-                          node/npm/linux-x64-musl/README.md|\
-                          node/npm/linux-x64-musl/LICENSE|\
-                          node/npm/win32-x64-msvc/package.json|\
-                          node/npm/win32-x64-msvc/README.md|\
-                          node/npm/win32-x64-msvc/LICENSE)
+                          # Setup npm package directories copies LICENSE and README into every platform directory.
+                          node/npm/*/package.json|\
+                          node/npm/*/README.md|\
+                          node/npm/*/LICENSE)
                               ;;
                           *)
                               unexpected_paths+=("$path")

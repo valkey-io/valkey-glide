@@ -200,6 +200,7 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
             "linux-x64-gnu",
             "linux-x64-musl",
             "win32-x64-msvc",
+            "linux-riscv64-gnu",
         ):
             for name in ("LICENSE", "README.md"):
                 self.write(f"node/npm/{platform}/{name}")
