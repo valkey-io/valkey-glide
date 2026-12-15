@@ -750,9 +750,10 @@ impl ReconnectingConnection {
                                 // section as the state.
                                 conn.live.store(Some(Arc::new(connection.clone())));
                                 *guard = ConnectionState::Connected(connection);
+                                // Under the lock, so a reconnect that starts right after
+                                // counts this connection out.
+                                conn.count_in();
                             }
-
-                            conn.count_in();
                             return;
                         }
                     }
