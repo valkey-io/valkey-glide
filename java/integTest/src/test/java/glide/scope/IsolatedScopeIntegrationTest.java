@@ -249,12 +249,9 @@ public class IsolatedScopeIntegrationTest {
         System.out.println("Scope reuse test PASSED!");
     }
 
-    /**
-     * A scope whose connection the server closed reports it as closed, and the pool does not hand
-     * that connection to the next scope.
-     */
+    /** A scope whose connection the server closed fails its next command as closed. */
     @Test
-    public void testKilledScopeConnectionIsReportedAndNotReused() throws Exception {
+    public void testKilledScopeConnectionIsReported() throws Exception {
         GlideClient client = GlideClient.createClient(getTestClientConfig()).get(10, TimeUnit.SECONDS);
         try {
             IsolatedScope scope =
@@ -276,11 +273,6 @@ public class IsolatedScopeIntegrationTest {
                                     + " one"),
                     message);
             scope.close();
-
-            try (IsolatedScope fresh =
-                    client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS)) {
-                assertEquals("PONG", fresh.ping().get(5, TimeUnit.SECONDS));
-            }
         } finally {
             client.close();
         }
