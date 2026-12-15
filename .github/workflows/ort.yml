@@ -59,6 +59,7 @@ jobs:
             EVENT_NAME: ${{ github.event_name }}
             HEAD_REF: ${{ github.head_ref }}
             ORT_VERSION: "59.0.0"
+            ORT_SHA256: "8a5bfeeec6eb37c4511cd8fa93a65341b2fa4167bed0043e1ef6dc06edb56583"
 
         steps:
             - name: Setup target branch and commit
@@ -82,9 +83,11 @@ jobs:
                   echo "TARGET_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
             - name: Use the workflow revision's ORT action
-              if: github.event_name == 'workflow_dispatch'
               run: |
-                  # The target branch may still expect a Gradle checkout under ./ort.
+                  # Older targets may use Gradle. Forks and shallow checkouts can lack the workflow commit.
+                  if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+                      git fetch --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA"
+                  fi
                   git restore --source="$GITHUB_WORKFLOW_SHA" --worktree -- .github/actions/run-ort-tools
 
             - name: Set up JDK 21 for the ORT package
@@ -95,8 +98,6 @@ jobs:
 
             - name: Install ORT release
               working-directory: ${{ runner.temp }}
-              env:
-                  ORT_SHA256: "8a5bfeeec6eb37c4511cd8fa93a65341b2fa4167bed0043e1ef6dc06edb56583"
               run: |
                   archive="ort-$ORT_VERSION.tgz"
                   curl -fsSL --retry 3 -o "$archive" "https://github.com/oss-review-toolkit/ort/releases/download/$ORT_VERSION/$archive"
