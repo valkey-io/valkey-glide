@@ -66,7 +66,7 @@ pub struct ConnectionRequest {
     pub address_resolver: Option<Arc<dyn AddressResolver>>,
     pub client_circuit_breaker: Option<ClientCircuitBreakerConfig>,
     pub search_coordinator: bool,
-    /// See `Client::try_send_direct`. Cluster mode only; off by default.
+    /// See `Client::try_send_direct`. Cluster and standalone clients; off by default.
     pub direct_completion: bool,
 }
 

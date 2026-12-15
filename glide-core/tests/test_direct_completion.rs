@@ -79,6 +79,22 @@ mod direct_completion_tests {
             .unwrap()
     }
 
+    /// Waits until every node answers PING again, so a `CLIENT PAUSE` sent to all nodes is over.
+    async fn wait_for_pause_to_end(client: &mut Client) {
+        let all = RoutingInfo::MultiNode((
+            MultipleNodeRoutingInfo::AllNodes,
+            Some(ResponsePolicy::AllSucceeded),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while client
+            .send_command(&mut cmd(&["PING"]), Some(all.clone()))
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline, "the pause did not end");
+        }
+    }
+
     fn text(v: &Value) -> Option<String> {
         redis::from_redis_value::<Option<String>>(v).unwrap()
     }
@@ -277,7 +293,7 @@ mod direct_completion_tests {
                 elapsed >= Duration::from_millis(95) && elapsed < Duration::from_millis(400),
                 "{elapsed:?}"
             );
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            wait_for_pause_to_end(&mut client).await;
             let r = direct(&client, cmd(&["SET", "dc:k", "v"])).await.unwrap();
             assert_eq!(r.unwrap(), Value::Okay);
         });
@@ -509,14 +525,135 @@ mod direct_completion_tests {
             let mut args = vec!["MGET"];
             args.extend(keys.iter().map(String::as_str));
             let expected: Vec<Option<String>> = (0..6).map(|i| Some(format!("v{i}"))).collect();
-            if let Some(r) = direct_from_thread(&client, cmd(&args)).await {
-                let v = redis::from_redis_value::<Vec<Option<String>>>(&r.unwrap()).unwrap();
-                assert_eq!(v, expected);
-            }
+            // The cached connections take no direct send: the command is either declined or
+            // admitted and sent the usual way (cache-aware). Either way its reply is checked.
+            let r = match direct_from_thread(&client, cmd(&args)).await {
+                Some(r) => r.unwrap(),
+                None => usual(&mut client, &args).await.unwrap(),
+            };
+            let v = redis::from_redis_value::<Vec<Option<String>>>(&r).unwrap();
+            assert_eq!(v, expected);
             let mut args = vec!["DEL"];
             args.extend(keys.iter().map(String::as_str));
-            if let Some(r) = direct_from_thread(&client, cmd(&args)).await {
-                assert_eq!(r.unwrap(), Value::Int(6));
+            let r = match direct_from_thread(&client, cmd(&args)).await {
+                Some(r) => r.unwrap(),
+                None => usual(&mut client, &args).await.unwrap(),
+            };
+            assert_eq!(r, Value::Int(6));
+        });
+    }
+
+    /// A direct command that times out on a node that stalls but keeps its connection open
+    /// releases its in-flight slot at the timeout, as the usual path does: with an in-flight
+    /// limit of 1, a command to another node succeeds right after, before the stalled node
+    /// answers.
+    #[rstest]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_timeout_releases_the_inflight_slot() {
+        block_on_all(async {
+            let cluster = RedisCluster::new(false, &None, None, None);
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                request_timeout: Some(200),
+                ..Default::default()
+            };
+            let mut request =
+                create_connection_request(&cluster.get_server_addresses(), &configuration);
+            request.direct_completion = true;
+            request.inflight_requests_limit = 1;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            let mut admin = new_client(&cluster, false, 2000).await;
+            warm(&mut client).await;
+            let nodes = primaries(&mut admin, &cluster).await;
+            // Two keys on different primaries.
+            let mut picked: Vec<(String, (String, u16))> = Vec::new();
+            for i in 0..200 {
+                let k = format!("dc:slot:{{t{i}}}");
+                let slot = keyslot(&mut admin, &k).await;
+                let (_, addr) = owner(&mut admin, &nodes[0], slot).await;
+                let node = nodes
+                    .iter()
+                    .find(|n| format!("{}:{}", n.0, n.1) == addr)
+                    .unwrap()
+                    .clone();
+                if !picked.iter().any(|(_, n)| *n == node) {
+                    picked.push((k, node));
+                }
+                if picked.len() == 2 {
+                    break;
+                }
+            }
+            let (stalled_key, stalled_node) = picked[0].clone();
+            let healthy_key = picked[1].0.clone();
+            usual(&mut client, &["SET", &healthy_key, "v"])
+                .await
+                .unwrap();
+            on_node(
+                &mut admin,
+                &stalled_node,
+                &["CLIENT", "PAUSE", "2000", "ALL"],
+            )
+            .await;
+            let e = direct(&client, cmd(&["GET", &stalled_key]))
+                .await
+                .expect("goes direct")
+                .unwrap_err();
+            assert!(e.is_timeout(), "{e}");
+            let start = Instant::now();
+            let r = direct(&client, cmd(&["GET", &healthy_key]))
+                .await
+                .expect("the slot is free again: the command goes direct")
+                .unwrap();
+            assert_eq!(text(&r).as_deref(), Some("v"));
+            assert!(
+                start.elapsed() < Duration::from_millis(1000),
+                "waited for the stalled node: {:?}",
+                start.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+        });
+    }
+
+    /// A multi-slot route whose policy answers at the first success is declined before any
+    /// part is sent (the usual aggregation returns that success at once).
+    #[rstest]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_declines_first_success_multi_slot_policies() {
+        block_on_all(async {
+            let cluster = RedisCluster::new(false, &None, None, None);
+            let mut client = new_client(&cluster, true, 2000).await;
+            warm(&mut client).await;
+            let c = cmd(&["MGET", "dc:policy:{a}", "dc:policy:{b}", "dc:policy:{c}"]);
+            let Some(RoutingInfo::MultiNode((multi, policy))) = RoutingInfo::for_routable(&c)
+            else {
+                panic!("MGET across slots is multi-node");
+            };
+            assert!(matches!(multi, MultipleNodeRoutingInfo::MultiSlot(_)));
+            // The built-in policy goes direct.
+            let builtin = RoutingInfo::MultiNode((multi.clone(), policy));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let sent = client.try_send_direct(
+                c.clone(),
+                Some(builtin),
+                &tokio::runtime::Handle::current(),
+                Box::new(move |r| {
+                    let _ = tx.send(r);
+                }),
+            );
+            assert!(sent.is_ok(), "the built-in MGET policy goes direct");
+            rx.await.unwrap().unwrap();
+            for early in [
+                ResponsePolicy::OneSucceeded,
+                ResponsePolicy::FirstSucceededNonEmptyOrAllEmpty,
+            ] {
+                let routing = RoutingInfo::MultiNode((multi.clone(), Some(early)));
+                let sent = client.try_send_direct(
+                    c.clone(),
+                    Some(routing),
+                    &tokio::runtime::Handle::current(),
+                    Box::new(|_| {}),
+                );
+                assert!(sent.is_err(), "{early:?} went direct");
             }
         });
     }

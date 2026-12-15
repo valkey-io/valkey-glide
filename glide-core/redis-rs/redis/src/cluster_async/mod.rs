@@ -253,13 +253,19 @@ struct MultiSlotDirect<C> {
     /// and a connection's task may be outside it.
     handle: tokio::runtime::Handle,
     /// The request is answered (it completed, or its caller gave up): parts not written yet are
-    /// dropped unsent, and no part is handed to the event loop any more.
+    /// dropped unsent, and no part is handed to the event loop any more. Set under `tasks`.
     answered: AtomicBool,
+    /// The caller's own answered state (`Client::try_send_direct`'s request): once it is
+    /// answered, the parts behave as if this request were (see [`Self::is_answered_now`]). It is
+    /// known before the first part is queued, so a caller that times out before it holds the
+    /// [`MultiSlotRequest`] still stops every part not yet written.
+    request: Option<Arc<dyn crate::aio::DirectRequestState>>,
     /// The event-loop hand-offs of the parts, aborted when the request is answered.
     tasks: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
-    /// The request's in-flight slot: held while any part is outstanding, and attached to a
-    /// part handed to the event loop (`Cmd::set_inflight_tracker`), so the slot is released
-    /// only when no work of the request is left.
+    /// The request's in-flight slot: held until the request is answered, and attached to a part
+    /// handed to the event loop (`Cmd::set_inflight_tracker`), which keeps it while the event
+    /// loop holds that part, as `dispatch` does. Parts written directly and still awaiting
+    /// their replies do not keep it after the answer, as the caller-task fast path does not.
     slot: std::sync::Mutex<Option<InflightRequestTracker>>,
 }
 
@@ -275,7 +281,15 @@ where
     C: Send + Sync,
 {
     fn is_answered(&self) -> bool {
+        self.is_answered_now()
+    }
+}
+
+impl<C> MultiSlotDirect<C> {
+    /// This request, or the caller's request it serves, is answered.
+    fn is_answered_now(&self) -> bool {
         self.answered.load(Ordering::Acquire)
+            || self.request.as_ref().is_some_and(|r| r.is_answered())
     }
 }
 
@@ -317,25 +331,38 @@ impl<C> MultiSlotDirect<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + Unpin + 'static,
 {
-    /// Marks the request answered and aborts the event-loop hand-offs.
+    /// Marks the request answered, aborts the event-loop hand-offs and releases the slot (a part
+    /// handed to the event loop keeps its own reference on its command).
     fn abandon(&self) {
-        self.answered.store(true, Ordering::Release);
-        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        let tasks = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            // Under `tasks`, so `spawn` never admits a task after this.
+            self.answered.store(true, Ordering::Release);
+            std::mem::take(&mut *tasks)
+        };
         for task in tasks {
             task.abort();
         }
+        drop(self.slot.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
 
-    /// Runs `future` on the request's runtime, aborted when the request is answered.
+    /// Runs `future` on the request's runtime, aborted when the request is answered. Admission
+    /// and cancellation are ordered by `tasks`: an answered request spawns nothing, `abandon`
+    /// always finds an admitted task, and the task starts only if the request (or the caller's
+    /// request) is still unanswered, so no new attempt is submitted after the answer.
     fn spawn(this: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
-        let task = this.handle.spawn(future).abort_handle();
+        let gate = this.clone();
+        let gated = async move {
+            if !gate.is_answered_now() {
+                future.await;
+            }
+        };
         let mut tasks = this.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if this.answered.load(Ordering::Acquire) {
-            task.abort();
-        } else {
-            tasks.retain(|t| !t.is_finished());
-            tasks.push(task);
+        if this.is_answered_now() {
+            return;
         }
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(this.handle.spawn(gated).abort_handle());
     }
 
     /// Part `j`'s command for the event loop: with the request's in-flight slot attached, so
@@ -363,7 +390,7 @@ where
     /// hands a single command, so a redirect re-sends just the redirected part and the other
     /// parts are sent once. Runs on the request's runtime, whatever thread this is.
     fn direct_reply(this: Arc<Self>, j: usize, result: RedisResult<Value>) {
-        if this.answered.load(Ordering::Acquire) {
+        if this.is_answered_now() {
             return;
         }
         let Err(error) = result else {
@@ -411,7 +438,7 @@ where
     /// parts still outstanding are left to drain; otherwise the last part combines the parts
     /// with the event loop's own aggregation and runs the completion.
     fn part_done(this: &Arc<Self>, j: usize, result: RedisResult<Value>) {
-        if this.answered.load(Ordering::Acquire) {
+        if this.is_answered_now() {
             return;
         }
         if result.is_err() && multi_slot_error_is_final(this.policy) {
@@ -668,8 +695,12 @@ where
     /// (see `MultiSlotDirect::direct_reply`), and a part its connection does not take (closing)
     /// is sent the usual way; the other parts are not sent again. Every hand-off runs on
     /// `handle`, whatever thread the caller or the reply is on. `slot` is the request's in-flight
-    /// slot, held until no part is outstanding. The returned [`MultiSlotRequest`] cancels the
-    /// request when its caller gives up.
+    /// slot, held until the request is answered. `request` is the caller's answered state, if it
+    /// has one: every part checks it before it is written. The returned [`MultiSlotRequest`]
+    /// cancels the request when its caller gives up. A route whose policy returns the first
+    /// success (`OneSucceeded`, `FirstSucceededNonEmptyOrAllEmpty`) is declined: the event
+    /// loop's aggregation answers it at the first success, which this path, waiting for every
+    /// part, would not.
     pub fn try_route_multi_slot_direct(
         &self,
         cmd: &Cmd,
@@ -677,6 +708,7 @@ where
         completion: crate::aio::DirectCompletion,
         handle: &tokio::runtime::Handle,
         slot: Option<InflightRequestTracker>,
+        request: Option<Arc<dyn crate::aio::DirectRequestState>>,
     ) -> Result<MultiSlotRequest<C>, (crate::aio::DirectCompletion, Option<InflightRequestTracker>)>
     {
         let cluster_routing::RoutingInfo::MultiNode((
@@ -686,7 +718,7 @@ where
         else {
             return Err((completion, slot));
         };
-        if slots.is_empty() {
+        if slots.is_empty() || !multi_slot_error_is_final(*policy) {
             return Err((completion, slot));
         }
         let mut parts = Vec::with_capacity(slots.len());
@@ -721,6 +753,7 @@ where
             cluster: self.clone(),
             handle: handle.clone(),
             answered: AtomicBool::new(false),
+            request,
             tasks: std::sync::Mutex::new(Vec::new()),
             slot: std::sync::Mutex::new(slot),
         });
