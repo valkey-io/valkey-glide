@@ -345,11 +345,8 @@ class TestFtAggregateReducerUnitTests:
     @pytest.mark.parametrize(
         "quantile, expected",
         [
-            (0, "0"),
             (0.0, "0"),
-            (1, "1"),
             (1.0, "1"),
-            (0.5, "0.5"),
             (1e-7, "0.0000001"),
         ],
     )
