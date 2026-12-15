@@ -739,9 +739,12 @@ fn not_connected_yet(last_error: Option<&str>) -> RedisError {
 
 const MAX_LAST_ERROR_LEN: usize = 512;
 
-/// A failed attempt's error as commands report it: capped, without trailing whitespace.
-fn last_attempt_error(error: &str) -> &str {
-    error[..error.floor_char_boundary(MAX_LAST_ERROR_LEN)].trim_end()
+/// A failed attempt's error as commands and the retry log report it: one line, capped,
+/// without trailing whitespace.
+fn last_attempt_error(error: &str) -> String {
+    error[..error.floor_char_boundary(MAX_LAST_ERROR_LEN)]
+        .trim_end()
+        .replace('\n', " ")
 }
 
 fn background_password(config: &ConnectionRequest) -> Option<String> {
@@ -782,7 +785,7 @@ fn spawn_background_connect(
                     .await
                 {
                     Ok(Ok(())) => return,
-                    Ok(Err(e)) => e.to_string().trim_end().to_owned(),
+                    Ok(Err(e)) => last_attempt_error(&e.to_string()),
                     Err(_) => "timed out".to_string(),
                 };
             client.record_background_connect_error(&error).await;
@@ -1621,7 +1624,7 @@ impl Client {
         if let ClientWrapper::Lazy(lazy) = &mut *self.internal_client.write().await
             && lazy.config.connect_in_background
         {
-            lazy.last_error = Some(last_attempt_error(error).into());
+            lazy.last_error = Some(error.into());
         }
     }
 
@@ -7908,10 +7911,13 @@ mod tests {
     }
 
     #[test]
-    fn test_last_attempt_error_has_no_trailing_whitespace() {
+    fn test_last_attempt_error_is_one_line_without_trailing_whitespace() {
         use super::{MAX_LAST_ERROR_LEN, last_attempt_error};
         // The standalone connect error's Debug text ends each node's entry in a newline.
-        assert_eq!(last_attempt_error("refused\n"), "refused");
+        assert_eq!(
+            last_attempt_error("Received errors:\na: refused\nb: refused\n"),
+            "Received errors: a: refused b: refused"
+        );
         // The cap can also cut right after a newline.
         let long = format!(
             "{}\n{}",
