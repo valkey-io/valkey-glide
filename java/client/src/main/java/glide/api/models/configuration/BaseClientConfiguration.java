@@ -180,10 +180,13 @@ public abstract class BaseClientConfiguration {
      * command.
      *
      * <p>Commands keep their semantics: the request timeout, redirects, retries, reconnects and the
-     * circuit breaker behave as on the usual path, and the commands one thread sends without waiting
-     * are written in the order it sent them. Commands it does not apply to (batches, scripts,
-     * blocking, pubsub and connection-state commands, compression, partial results, OpenTelemetry
-     * spans) take the usual path.
+     * circuit breaker behave as on the usual path. The direct sends one thread makes without waiting
+     * are written in the order it made them. That order holds among direct sends only: a command that
+     * takes the usual path (one it does not apply to, one sent while its node's connection is not
+     * established yet or while the client is being replaced, or one sent while its connection already
+     * queues 4096 direct sends) is not ordered against them. Commands it does not apply to (batches,
+     * scripts, blocking, pubsub and connection-state commands, compression, partial results,
+     * OpenTelemetry spans) take the usual path.
      *
      * <p>If not set, defaults to {@code false}.
      */

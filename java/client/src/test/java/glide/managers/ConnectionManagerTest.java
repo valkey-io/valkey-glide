@@ -483,6 +483,38 @@ public class ConnectionManagerTest {
     }
 
     /**
+     * directCompletion reaches the ConnectionRequest for both client types, and is off by default.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void buildConnectionRequest_carriesDirectCompletion(boolean enabled) {
+        GlideClientConfiguration standalone =
+                GlideClientConfiguration.builder().directCompletion(enabled).build();
+        GlideClusterClientConfiguration cluster =
+                GlideClusterClientConfiguration.builder().directCompletion(enabled).build();
+
+        assertEquals(
+                enabled,
+                ConnectionManager.buildConnectionRequest(standalone).getDirectCompletion(),
+                "standalone direct_completion");
+        assertEquals(
+                enabled,
+                ConnectionManager.buildConnectionRequest(cluster).getDirectCompletion(),
+                "cluster direct_completion");
+    }
+
+    @Test
+    void directCompletion_defaultsToFalse() {
+        GlideClientConfiguration standalone = GlideClientConfiguration.builder().build();
+        GlideClusterClientConfiguration cluster = GlideClusterClientConfiguration.builder().build();
+
+        assertFalse(standalone.isDirectCompletion());
+        assertFalse(cluster.isDirectCompletion());
+        assertFalse(ConnectionManager.buildConnectionRequest(standalone).getDirectCompletion());
+        assertFalse(ConnectionManager.buildConnectionRequest(cluster).getDirectCompletion());
+    }
+
+    /**
      * jitterPercent in the reconnect strategy, bounds included, must reach the pooled wire as set,
      * matching a directly-created client, rather than falling back to the core default of 20.
      */

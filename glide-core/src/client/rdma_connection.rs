@@ -217,6 +217,10 @@ mod with_rdma {
     }
 
     impl ConnectionLike for GlideConnection {
+        fn accepts_direct(&self) -> bool {
+            self.rdma.is_none() && self.inner.accepts_direct()
+        }
+
         fn try_send_packed_direct(
             &self,
             cmd: &Cmd,

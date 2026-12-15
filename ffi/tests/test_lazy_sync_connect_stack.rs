@@ -91,8 +91,10 @@ fn create(request: ConnectionRequest, credential_provider: CredentialProviderCal
 
 fn outcome(result: *mut CommandResult) -> Result<(), String> {
     unsafe {
-        assert!(!result.is_null());
-        let error = (*result).command_error;
+        let error = result
+            .as_ref()
+            .expect("command() returns a result for a SyncClient")
+            .command_error;
         let outcome = if error.is_null() {
             Ok(())
         } else {

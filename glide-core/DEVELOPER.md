@@ -120,6 +120,8 @@ The watchdog is a **pure timer** — `register()` returns a `TimeoutReceiver` fu
 
 **A second deadline**: the connection's own receive timer (the per-node timer in cluster mode) is armed with the same request timeout and races the watchdog; whichever fires first times the request out. If the watchdog thread is gone, that timer alone bounds the request.
 
+A command sent with direct completion (`ConnectionRequest::direct_completion`) has no receive timer on its connection. If the watchdog is already gone when the command registers, the command is sent the usual way instead, so the timers above bound it. If the watchdog goes away after the command registered, a timer on the client's runtime answers it at the remaining deadline, without sending it again.
+
 **Fork safety**: an instance inherited across `fork()` has no thread. A `pthread_atfork` child handler clears the global watchdog slot inside `fork()`, and on Linux the slot sits on a `MADV_WIPEONFORK` page, so the kernel zeroes it even in a child that skipped the handler. The child's next `TimeoutWatchdog::global()` then starts a fresh instance (new thread and inbox shards). The inherited one is leaked without being touched, so inbox mutexes a parent thread held at fork time cannot block the child.
 
 ### Enabling

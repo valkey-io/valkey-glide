@@ -5369,7 +5369,16 @@ impl ResponseArena {
                 self.nodes[idx].array_value_len = 2; // 2 map entries
                 self.nodes[idx].array_value = wrapper_start as *mut CommandResponse;
             }
-            _ => todo!(),
+            // A reply this arena has no node type for (a RESP3 big number, ...) is this
+            // request's error. It must not panic: with direct completion this runs on the
+            // connection's own task, which other requests share.
+            other => {
+                return Err(RedisError::from((
+                    redis::ErrorKind::TypeError,
+                    "Unsupported response type",
+                    format!("{other:?}"),
+                )));
+            }
         }
         Ok(())
     }
@@ -5438,6 +5447,21 @@ mod tests_response_arena {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn an_unsupported_reply_is_an_error_not_a_panic() {
+        // A RESP3 big number, e.g. the reply to `EVAL "return {big_number='1234...'}" 0`.
+        let big = redis::parse_redis_value(b"(123456789012345678901234567890\r\n").unwrap();
+        assert!(matches!(big, Value::BigNumber(_)), "{big:?}");
+        let value = Value::Array(vec![Value::Int(1), big]);
+        let err = valkey_value_to_arena_response(value, &[])
+            .expect_err("an unsupported reply is an error");
+        assert_eq!(err.kind(), ErrorKind::TypeError);
+        assert!(
+            err.to_string().contains("Unsupported response type"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn error_nodes_carry_their_request_error_type() {

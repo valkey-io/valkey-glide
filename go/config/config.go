@@ -814,8 +814,10 @@ func (config *ClientConfiguration) WithReadOnly(readOnly bool) *ClientConfigurat
 
 // WithDirectCompletion configures whether the client sends a command that goes to the primary alone from the calling
 // goroutine straight to the primary's connection, and completes it on that connection's task, instead of through a task per
-// command. Commands keep their semantics (request timeout, reconnects, circuit breaker), and the commands one goroutine
-// sends without waiting are written in the order it sent them. Reads that the read-from strategy may send to a replica,
+// command. Commands keep their semantics (request timeout, reconnects, circuit breaker). The direct sends one goroutine
+// makes without waiting are written in the order it made them; that order holds among direct sends only, not against a
+// command that takes the usual path (one it does not apply to, one sent while the connection is being established, or one
+// sent while the connection already queues 4096 direct sends). Reads that the read-from strategy may send to a replica,
 // batches, scripts, blocking, pubsub and connection-state commands take the usual path. Defaults to false.
 func (config *ClientConfiguration) WithDirectCompletion(directCompletion bool) *ClientConfiguration {
 	config.directCompletion = directCompletion
@@ -1031,9 +1033,12 @@ func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinato
 // WithDirectCompletion configures whether the client sends a single-node command, or the per-node parts of a multi-slot
 // command such as a cross-slot MGET or DEL, from the calling goroutine straight to its node's connection, and completes it
 // on that connection's task, instead of through a task per command. Commands keep their semantics: the request timeout,
-// redirects, retries, reconnects and the circuit breaker behave as on the usual path, and the commands one goroutine
-// sends without waiting are written in the order it sent them. Commands it does not apply to (batches, scripts, blocking,
-// pubsub and connection-state commands, compression, partial results) take the usual path. Defaults to false.
+// redirects, retries, reconnects and the circuit breaker behave as on the usual path. The direct sends one goroutine
+// makes without waiting are written in the order it made them; that order holds among direct sends only, not against a
+// command that takes the usual path (one it does not apply to, one sent while its node's connection is being
+// established, or one sent while that connection already queues 4096 direct sends). Commands it does not apply to
+// (batches, scripts, blocking, pubsub and connection-state commands, compression, partial results) take the usual path.
+// Defaults to false.
 func (config *ClusterClientConfiguration) WithDirectCompletion(directCompletion bool) *ClusterClientConfiguration {
 	config.directCompletion = directCompletion
 	return config

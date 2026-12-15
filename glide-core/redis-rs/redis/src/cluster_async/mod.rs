@@ -236,8 +236,21 @@ struct MultiSlotDirect<C> {
     completion: std::sync::Mutex<Option<crate::aio::DirectCompletion>>,
     routing: cluster_routing::MultipleNodeRoutingInfo,
     policy: Option<cluster_routing::ResponsePolicy>,
-    /// For a part whose direct attempt failed: hands it to the event loop.
+    /// For a part whose direct attempt failed, or that its connection did not take: hands it to
+    /// the event loop.
     cluster: ClusterConnection<C>,
+    /// The runtime the event-loop hand-offs run on: the caller's thread (an FFI or JNI thread)
+    /// and a connection's task may be outside it.
+    handle: tokio::runtime::Handle,
+    /// The request is answered (it completed, or its caller gave up): parts not written yet are
+    /// dropped unsent, and no part is handed to the event loop any more.
+    answered: AtomicBool,
+    /// The event-loop hand-offs of the parts, aborted when the request is answered.
+    tasks: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+    /// The request's in-flight slot: held while any part is outstanding, and attached to a
+    /// part handed to the event loop (`Cmd::set_inflight_tracker`), so the slot is released
+    /// only when no work of the request is left.
+    slot: std::sync::Mutex<Option<InflightRequestTracker>>,
 }
 
 struct MultiSlotPart {
@@ -247,28 +260,109 @@ struct MultiSlotPart {
     result: Option<RedisResult<Value>>,
 }
 
+impl<C> crate::aio::DirectRequestState for MultiSlotDirect<C>
+where
+    C: Send + Sync,
+{
+    fn is_answered(&self) -> bool {
+        self.answered.load(Ordering::Acquire)
+    }
+}
+
+/// A multi-slot direct send in flight, see [`ClusterConnection::try_route_multi_slot_direct`].
+pub struct MultiSlotRequest<C>(Arc<MultiSlotDirect<C>>);
+
+impl<C> MultiSlotRequest<C>
+where
+    C: ConnectionLike + Connect + Clone + Send + Sync + Unpin + 'static,
+{
+    /// The caller gave up on the request (it timed out): its completion will not run, parts not
+    /// written yet are dropped unsent and their event-loop hand-offs are aborted. Parts already
+    /// written still drain their replies.
+    pub fn cancel(&self) {
+        self.0.abandon();
+        let completion = self
+            .0
+            .completion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(completion) = completion {
+            completion.cancel();
+        }
+    }
+}
+
+/// Whether the event loop's `aggregate_results` ends a multi-slot command at its first error
+/// (`try_join_all`): every policy except the two that look for a success.
+fn multi_slot_error_is_final(policy: Option<cluster_routing::ResponsePolicy>) -> bool {
+    !matches!(
+        policy,
+        Some(cluster_routing::ResponsePolicy::OneSucceeded)
+            | Some(cluster_routing::ResponsePolicy::FirstSucceededNonEmptyOrAllEmpty)
+    )
+}
+
 impl<C> MultiSlotDirect<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + Unpin + 'static,
 {
-    /// The direct reply of part `j`. An error (a redirect, a closed connection, ...) hands only
-    /// that part to the event loop as its first attempt, exactly as the caller-task fast path
-    /// hands a single command, so a redirect re-sends just the redirected part and the other
-    /// parts are sent once.
-    fn direct_reply(this: Arc<Self>, j: usize, result: RedisResult<Value>) {
-        let Err(error) = result else {
-            return Self::part_done(&this, j, result);
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return Self::part_done(&this, j, Err(error));
-        };
+    /// Marks the request answered and aborts the event-loop hand-offs.
+    fn abandon(&self) {
+        self.answered.store(true, Ordering::Release);
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    /// Runs `future` on the request's runtime, aborted when the request is answered.
+    fn spawn(this: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
+        let task = this.handle.spawn(future).abort_handle();
+        let mut tasks = this.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if this.answered.load(Ordering::Acquire) {
+            task.abort();
+        } else {
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(task);
+        }
+    }
+
+    /// Part `j`'s command for the event loop: with the request's in-flight slot attached, so
+    /// the slot is held for as long as the event loop holds the part.
+    fn part_for_event_loop(&self, j: usize) -> (String, Route, Arc<Cmd>) {
         let (address, route, cmd) = {
-            let parts = this.parts.lock().unwrap_or_else(|e| e.into_inner());
+            let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
             let part = &parts[j];
             (part.address.clone(), part.route, part.cmd.clone())
         };
-        handle.spawn(async move {
-            let mut cluster = this.cluster.clone();
+        let tracker = self.slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cmd = match tracker {
+            Some(tracker) => {
+                let mut cmd = (*cmd).clone();
+                cmd.set_inflight_tracker(tracker);
+                Arc::new(cmd)
+            }
+            None => cmd,
+        };
+        (address, route, cmd)
+    }
+
+    /// The direct reply of part `j`. An error (a redirect, a closed connection, ...) hands only
+    /// that part to the event loop as its first attempt, exactly as the caller-task fast path
+    /// hands a single command, so a redirect re-sends just the redirected part and the other
+    /// parts are sent once. Runs on the request's runtime, whatever thread this is.
+    fn direct_reply(this: Arc<Self>, j: usize, result: RedisResult<Value>) {
+        if this.answered.load(Ordering::Acquire) {
+            return;
+        }
+        let Err(error) = result else {
+            return Self::part_done(&this, j, result);
+        };
+        let (address, route, cmd) = this.part_for_event_loop(j);
+        let task_this = this.clone();
+        Self::spawn(&this, async move {
+            let mut cluster = task_this.cluster.clone();
             let result = cluster
                 .route_command_after_first_attempt(
                     cmd,
@@ -279,18 +373,48 @@ where
                     error,
                 )
                 .await;
-            Self::part_done(&this, j, result);
+            Self::part_done(&task_this, j, result);
         });
     }
 
-    /// Records part `j`'s final result; the last one combines the parts with the event loop's
-    /// own aggregation and runs the completion.
+    /// A part its connection did not take (the connection is closing): sent the usual way on
+    /// the request's runtime, as a first attempt, not as a failed one.
+    fn send_on_event_loop(this: &Arc<Self>, j: usize) {
+        let (_, route, cmd) = this.part_for_event_loop(j);
+        let task_this = this.clone();
+        Self::spawn(this, async move {
+            let mut cluster = task_this.cluster.clone();
+            let result = cluster
+                .route_command(
+                    &cmd,
+                    cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                        route,
+                    )),
+                )
+                .await;
+            Self::part_done(&task_this, j, result);
+        });
+    }
+
+    /// Records part `j`'s final result. A part's error is the command's error at once (as in
+    /// the event loop's aggregation, for the policies that stop at the first error), and the
+    /// parts still outstanding are left to drain; otherwise the last part combines the parts
+    /// with the event loop's own aggregation and runs the completion.
     fn part_done(this: &Arc<Self>, j: usize, result: RedisResult<Value>) {
+        if this.answered.load(Ordering::Acquire) {
+            return;
+        }
+        if result.is_err() && multi_slot_error_is_final(this.policy) {
+            this.abandon();
+            return this.complete(result);
+        }
         this.parts.lock().unwrap_or_else(|e| e.into_inner())[j].result = Some(result);
         if this.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
         let parts = std::mem::take(&mut *this.parts.lock().unwrap_or_else(|e| e.into_inner()));
+        // Every part is answered: no work of the request is left.
+        drop(this.slot.lock().unwrap_or_else(|e| e.into_inner()).take());
         let receivers = parts
             .into_iter()
             .map(|part| {
@@ -314,30 +438,25 @@ where
         match (&mut aggregate).now_or_never() {
             Some(combined) => this.complete(combined),
             // Not expected: finish the aggregation on a task.
-            None => match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    let this = this.clone();
-                    handle.spawn(async move {
-                        let combined = aggregate.await;
-                        this.complete(combined);
-                    });
-                }
-                Err(_) => this.complete(Err((
-                    ErrorKind::ClientError,
-                    "multi-slot aggregation did not complete",
-                )
-                    .into())),
-            },
+            None => {
+                let task_this = this.clone();
+                this.handle.spawn(async move {
+                    let combined = aggregate.await;
+                    task_this.complete(combined);
+                });
+            }
         }
     }
 
     fn complete(&self, combined: RedisResult<Value>) {
-        if let Some(completion) = self
+        // Taken before it runs: the completion may cancel this request (`MultiSlotRequest::cancel`),
+        // which takes the same lock.
+        let completion = self
             .completion
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(completion) = completion {
             completion.complete(combined);
         }
     }
@@ -357,10 +476,12 @@ where
 {
     /// Queues `cmd` on the node's connection from the calling thread; the connection's
     /// pipeline task runs `completion` with the reply. Gives `completion` back unrun when the
-    /// connection cannot take it now (channel full, closing, or a command it does not send
-    /// this way).
+    /// connection cannot take it now (closing, its overflow list full, or a command it does not
+    /// send this way). `address` is the node's address (`Self::address`, which the caller may
+    /// have taken), recorded on the command's span.
     pub fn send(
         &self,
+        address: &str,
         cmd: &Cmd,
         completion: crate::aio::DirectCompletion,
     ) -> Result<(), crate::aio::DirectCompletion> {
@@ -368,7 +489,7 @@ where
             return Err(completion);
         };
         if let Some(span) = cmd.span() {
-            set_routed_node_on_span(&span, &self.address);
+            set_routed_node_on_span(&span, address);
         }
         cmd.watchdog_phase
             .store(crate::cmd::PHASE_SENT, Ordering::Release);
@@ -508,7 +629,8 @@ where
 
     /// The node connection the caller-task fast path would send `routing` on (see
     /// `route_on_fast_path`), for a caller that sends on it from its own thread with
-    /// [`DirectConnection::send`]. `None` when the fast path does not apply.
+    /// [`DirectConnection::send`]. `None` when the fast path does not apply, or when the
+    /// connection refuses every direct send (RDMA, a client-side cache).
     pub fn direct_connection(
         &self,
         routing: &cluster_routing::RoutingInfo,
@@ -519,7 +641,9 @@ where
         let (address, conn) = self.inner_core.fast_path_connection(routing)?;
         // Only a connection whose shared future has resolved (every connection after its first
         // use); a first use goes through the usual path.
-        conn.peek()?;
+        if !conn.peek()?.accepts_direct() {
+            return None;
+        }
         Some(DirectConnection { address, conn })
     }
 
@@ -527,25 +651,33 @@ where
     /// cross-slot MGET or DEL): each per-node part is built and queued from the calling thread
     /// on its node's connection (see [`Self::direct_connection`]); when the last part's reply
     /// arrives, on the connection task of that node, the parts are combined exactly as the event
-    /// loop's `aggregate_results` combines them and `completion` runs with the result. Every part
-    /// must have a direct connection, else nothing is sent and `completion` comes back unrun.
-    /// A part whose direct attempt fails is handed to the event loop as its first attempt (see
-    /// `MultiSlotDirect::direct_reply`); the other parts are not sent again.
+    /// loop's `aggregate_results` combines them and `completion` runs with the result; a part's
+    /// final error completes the command at once, as there. Every part must have a direct
+    /// connection that accepts direct sends, else nothing is sent and `completion` comes back
+    /// unrun. A part whose direct attempt fails is handed to the event loop as its first attempt
+    /// (see `MultiSlotDirect::direct_reply`), and a part its connection does not take (closing)
+    /// is sent the usual way; the other parts are not sent again. Every hand-off runs on
+    /// `handle`, whatever thread the caller or the reply is on. `slot` is the request's in-flight
+    /// slot, held until no part is outstanding. The returned [`MultiSlotRequest`] cancels the
+    /// request when its caller gives up.
     pub fn try_route_multi_slot_direct(
         &self,
         cmd: &Cmd,
         routing: &cluster_routing::RoutingInfo,
         completion: crate::aio::DirectCompletion,
-    ) -> Result<(), crate::aio::DirectCompletion> {
+        handle: &tokio::runtime::Handle,
+        slot: Option<InflightRequestTracker>,
+    ) -> Result<MultiSlotRequest<C>, (crate::aio::DirectCompletion, Option<InflightRequestTracker>)>
+    {
         let cluster_routing::RoutingInfo::MultiNode((
             multi @ cluster_routing::MultipleNodeRoutingInfo::MultiSlot((slots, _)),
             policy,
         )) = routing
         else {
-            return Err(completion);
+            return Err((completion, slot));
         };
         if slots.is_empty() {
-            return Err(completion);
+            return Err((completion, slot));
         }
         let mut parts = Vec::with_capacity(slots.len());
         for (route, indices) in slots.iter() {
@@ -553,7 +685,7 @@ where
                 SingleNodeRoutingInfo::SpecificNode(*route),
             );
             let Some(conn) = self.direct_connection(&single) else {
-                return Err(completion);
+                return Err((completion, slot));
             };
             let mut part =
                 crate::cluster_routing::command_for_multi_slot_indices(cmd, indices.iter());
@@ -577,21 +709,25 @@ where
             routing: multi.clone(),
             policy: *policy,
             cluster: self.clone(),
+            handle: handle.clone(),
+            answered: AtomicBool::new(false),
+            tasks: std::sync::Mutex::new(Vec::new()),
+            slot: std::sync::Mutex::new(slot),
         });
         for (j, (conn, _, part)) in parts.into_iter().enumerate() {
             let st = state.clone();
-            let part_done = crate::aio::DirectCompletion::new(move |r| {
-                MultiSlotDirect::<C>::direct_reply(st, j, r)
-            });
-            if let Err(part_done) = conn.send(&part, part_done) {
-                // Not sent (closing connection): the event loop sends this part.
-                part_done.complete(Err(RedisError::from((
-                    ErrorKind::FatalSendError,
-                    "the connection did not take the direct send",
-                ))));
+            let part_done = crate::aio::DirectCompletion::with_state(
+                move |r| MultiSlotDirect::<C>::direct_reply(st, j, r),
+                state.clone(),
+            );
+            if let Err(part_done) = conn.send(&conn.address, &part, part_done) {
+                // Not taken (closing connection): the event loop sends this part, as a first
+                // attempt.
+                part_done.cancel();
+                MultiSlotDirect::send_on_event_loop(&state, j);
             }
         }
-        Ok(())
+        Ok(MultiSlotRequest(state))
     }
 
     /// Hands a request whose fast-path attempt on `address` failed with `error` to the event

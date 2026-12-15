@@ -828,7 +828,13 @@ impl StandaloneClient {
             return None;
         }
         let primary = self.get_primary_connection();
-        Some((primary.live_connection()?, primary.clone()))
+        let live = primary.live_connection()?;
+        // A connection that refuses every direct send (client-side cache, RDMA) keeps the
+        // usual path.
+        if !redis::aio::ConnectionLike::accepts_direct(&*live) {
+            return None;
+        }
+        Some((live, primary.clone()))
     }
 
     fn get_primary_connection(&self) -> &ReconnectingConnection {

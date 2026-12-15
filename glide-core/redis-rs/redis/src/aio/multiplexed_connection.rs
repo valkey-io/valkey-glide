@@ -243,28 +243,103 @@ impl PipelineOutput {
         }
     }
 
+    /// Whether nobody waits for the reply any more: the oneshot's receiver is gone, or the
+    /// direct request is already answered (timed out). Such a message is dropped unsent.
     fn is_closed(&self) -> bool {
         match self {
             PipelineOutput::Oneshot(sender) => sender.is_closed(),
-            PipelineOutput::Direct(_) => false,
+            PipelineOutput::Direct(completion) => completion.is_answered(),
         }
     }
+
+    /// Drops an unsent message whose request nobody waits for (see [`Self::is_closed`]),
+    /// without running a direct completion.
+    fn discard(self) {
+        if let PipelineOutput::Direct(completion) = self {
+            completion.cancel();
+        }
+    }
+
+    /// Answers a message the connection never wrote (its driver ended first): a direct
+    /// completion gets a `FatalSendError`, which callers retry, since the request never reached
+    /// the server. A oneshot is dropped, as before.
+    fn fail_unsent(self) {
+        if let PipelineOutput::Direct(completion) = self {
+            completion.complete(Err(RedisError::from((
+                crate::ErrorKind::FatalSendError,
+                "Failed to send the request: the connection closed before writing it",
+            ))));
+        }
+    }
+}
+
+/// The answered-once state of a request sent with a [`DirectCompletion`], which the connection
+/// checks before writing the request: one already answered (timed out) is dropped unsent.
+pub trait DirectRequestState: Send + Sync {
+    /// Whether the request is answered, or abandoned, so that its reply is not needed.
+    fn is_answered(&self) -> bool;
 }
 
 /// A request completion run on the connection's pipeline task with the request's reply
 /// (`Value::ServerError` already turned into `Err`). Dropped without a reply (the connection
 /// closed before answering), it runs with a `FatalReceiveError`, as a dropped oneshot reports.
-pub struct DirectCompletion(Option<Box<dyn FnOnce(RedisResult<Value>) + Send>>);
+pub struct DirectCompletion {
+    f: Option<Box<dyn FnOnce(RedisResult<Value>) + Send>>,
+    /// The request's answered-once state (see [`DirectRequestState`]); `None`: always needed.
+    state: Option<Arc<dyn DirectRequestState>>,
+    /// A RESP3 connection's push manager: a dropped-connection error is reported to it as a
+    /// `PushKind::Disconnection`, as `MultiplexedConnection::send_packed_command` does.
+    disconnect_push: Option<Arc<ArcSwap<PushManager>>>,
+}
 
 impl DirectCompletion {
     /// Wraps `f`.
     pub fn new(f: impl FnOnce(RedisResult<Value>) + Send + 'static) -> Self {
-        DirectCompletion(Some(Box::new(f)))
+        DirectCompletion {
+            f: Some(Box::new(f)),
+            state: None,
+            disconnect_push: None,
+        }
+    }
+
+    /// Wraps `f` for a request whose answered-once state is `state`: the connection drops the
+    /// request unsent, without running `f`, once `state` says it is answered.
+    pub fn with_state(
+        f: impl FnOnce(RedisResult<Value>) + Send + 'static,
+        state: Arc<dyn DirectRequestState>,
+    ) -> Self {
+        DirectCompletion {
+            f: Some(Box::new(f)),
+            state: Some(state),
+            disconnect_push: None,
+        }
+    }
+
+    fn with_disconnect_push(mut self, push_manager: Arc<ArcSwap<PushManager>>) -> Self {
+        self.disconnect_push = Some(push_manager);
+        self
+    }
+
+    /// Whether the request is already answered (see [`DirectRequestState`]).
+    pub fn is_answered(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.is_answered())
+    }
+
+    fn push_disconnection(&self, result: &RedisResult<Value>) {
+        if let (Some(push_manager), Err(error)) = (&self.disconnect_push, result) {
+            if error.is_connection_dropped() {
+                push_manager.load().try_send_raw(&Value::Push {
+                    kind: PushKind::Disconnection,
+                    data: vec![],
+                });
+            }
+        }
     }
 
     /// Runs the completion with `result`.
     pub fn complete(mut self, result: RedisResult<Value>) {
-        if let Some(f) = self.0.take() {
+        if let Some(f) = self.f.take() {
+            self.push_disconnection(&result);
             f(result);
         }
     }
@@ -272,18 +347,20 @@ impl DirectCompletion {
     /// Drops the completion without running it: for a request that was never sent, whose
     /// caller sends it another way.
     pub fn cancel(mut self) {
-        self.0.take();
+        self.f.take();
     }
 }
 
 impl Drop for DirectCompletion {
     fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            f(Err(RedisError::from((
+        if let Some(f) = self.f.take() {
+            let result = Err(RedisError::from((
                 crate::ErrorKind::FatalReceiveError,
                 "Failed to receive a response due to a fatal error",
                 "the connection closed before the reply".to_string(),
-            ))));
+            )));
+            self.push_disconnection(&result);
+            f(result);
         }
     }
 }
@@ -323,44 +400,178 @@ struct InFlight {
     asking: bool,
 }
 
+/// The most direct sends one connection queues behind its full channel. A request holds its
+/// client in-flight slot while its message is queued, so the in-flight limit bounds the list
+/// first; this bound holds whatever that limit is. At the bound a direct send is given back and
+/// takes the usual path.
+const DIRECT_OVERFLOW_LIMIT: usize = 4096;
+
 /// Direct sends (`Pipeline::try_send_direct`) queued behind a full channel. The writer task
-/// takes them only when the channel is empty, and while any is queued every direct send queues
-/// here too, so the direct sends of one thread reach the socket in the order they were made.
-/// Unbounded: the client's in-flight limit bounds it.
+/// takes them once no direct send is left in the channel, and while any is queued every direct
+/// send queues here too, so the direct sends of one thread reach the socket in the order they
+/// were made. Bounded (`limit`); a message whose request is already answered is dropped unsent.
+/// Closed when the writer task ends: what is left is answered with a `FatalSendError`.
 struct DirectOverflow<S> {
-    queue: std::sync::Mutex<VecDeque<PipelineMessage<S>>>,
+    queue: std::sync::Mutex<OverflowQueue<S>>,
     len: std::sync::atomic::AtomicUsize,
-    waker: futures::task::AtomicWaker,
+    limit: usize,
+    waker: futures_util::task::AtomicWaker,
     /// Direct sends in the channel, not yet received by the writer task.
     in_channel: std::sync::atomic::AtomicUsize,
 }
 
+struct OverflowQueue<S> {
+    messages: VecDeque<PipelineMessage<S>>,
+    /// The writer task ended: nothing is queued any more.
+    closed: bool,
+}
+
 impl<S> DirectOverflow<S> {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         DirectOverflow {
-            queue: std::sync::Mutex::new(VecDeque::new()),
+            queue: std::sync::Mutex::new(OverflowQueue {
+                messages: VecDeque::new(),
+                closed: false,
+            }),
             len: std::sync::atomic::AtomicUsize::new(0),
-            waker: futures::task::AtomicWaker::new(),
+            limit,
+            waker: futures_util::task::AtomicWaker::new(),
             in_channel: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    fn push(&self, msg: PipelineMessage<S>) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(msg);
-        self.len.store(q.len(), Ordering::Release);
-        drop(q);
-        self.waker.wake();
+    fn lock(&self) -> std::sync::MutexGuard<'_, OverflowQueue<S>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Queues `msg`, or gives it back when the list is closed or full (after dropping the
+    /// messages whose requests are already answered).
+    fn push(&self, msg: PipelineMessage<S>) -> Result<(), PipelineMessage<S>> {
+        let mut q = self.lock();
+        if q.closed {
+            return Err(msg);
+        }
+        let mut answered = Vec::new();
+        if q.messages.len() >= self.limit {
+            let mut kept = VecDeque::with_capacity(q.messages.len());
+            for m in q.messages.drain(..) {
+                if m.output.is_closed() {
+                    answered.push(m);
+                } else {
+                    kept.push_back(m);
+                }
+            }
+            q.messages = kept;
+        }
+        let refused = if q.messages.len() < self.limit {
+            q.messages.push_back(msg);
+            None
+        } else {
+            Some(msg)
+        };
+        self.len.store(q.messages.len(), Ordering::Release);
+        drop(q);
+        for m in answered {
+            m.output.discard();
+        }
+        if let Some(msg) = refused {
+            return Err(msg);
+        }
+        self.waker.wake();
+        Ok(())
+    }
+
+    /// The oldest queued message whose request still needs it, once no direct send is left in
+    /// the channel (rechecked under the lock: a thread counts a direct send in the channel before
+    /// it can queue its next one here, so the list never overtakes the channel). Messages whose
+    /// requests are already answered are dropped unsent.
     fn pop(&self) -> Option<PipelineMessage<S>> {
         if self.len.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let msg = q.pop_front();
-        self.len.store(q.len(), Ordering::Release);
+        let mut answered = Vec::new();
+        let mut q = self.lock();
+        let msg = loop {
+            if self.in_channel.load(Ordering::Acquire) != 0 {
+                break None;
+            }
+            match q.messages.pop_front() {
+                Some(m) if m.output.is_closed() => answered.push(m),
+                other => break other,
+            }
+        };
+        self.len.store(q.messages.len(), Ordering::Release);
+        drop(q);
+        for m in answered {
+            m.output.discard();
+        }
         msg
+    }
+
+    /// Closes the list (later pushes are given back) and takes what is queued.
+    fn close(&self) -> VecDeque<PipelineMessage<S>> {
+        let mut q = self.lock();
+        q.closed = true;
+        self.len.store(0, Ordering::Release);
+        std::mem::take(&mut q.messages)
+    }
+}
+
+/// The writer task's input: the channel, then the overflow list of direct sends. Owned by the
+/// driver future, so when the driver ends (or is dropped) the direct sends it never wrote are
+/// answered with a `FatalSendError`, which callers retry, instead of waiting for the last
+/// `Pipeline` clone.
+struct DriverInput<S> {
+    receiver: mpsc::Receiver<PipelineMessage<S>>,
+    overflow: Arc<DirectOverflow<S>>,
+    /// Alternates the overflow list with the channel while both have messages, so that ordinary
+    /// sends refilling the channel do not keep a queued direct send from being written.
+    channel_next: bool,
+}
+
+impl<S> DriverInput<S> {
+    fn poll_next(&mut self, cx: &mut task::Context<'_>) -> Poll<Option<PipelineMessage<S>>> {
+        if !self.channel_next {
+            if let Some(msg) = self.overflow.pop() {
+                self.channel_next = true;
+                return Poll::Ready(Some(msg));
+            }
+        }
+        self.channel_next = false;
+        match self.receiver.poll_recv(cx) {
+            Poll::Ready(Some(msg)) => {
+                if matches!(msg.output, PipelineOutput::Direct(_)) {
+                    self.overflow.in_channel.fetch_sub(1, Ordering::AcqRel);
+                }
+                Poll::Ready(Some(msg))
+            }
+            // Every sender is gone (graceful shutdown): write the accepted direct sends first.
+            Poll::Ready(None) => Poll::Ready(self.overflow.pop()),
+            Poll::Pending => {
+                self.overflow.waker.register(cx.waker());
+                // `Pending` does not mean the channel is empty: a sender that reserved an earlier
+                // slot and has not written it yet hides the later slots, already written, until it
+                // does (and wakes this task). A direct send in such a slot is older than everything
+                // in the overflow list, which `pop` checks.
+                match self.overflow.pop() {
+                    Some(msg) => Poll::Ready(Some(msg)),
+                    None => Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl<S> Drop for DriverInput<S> {
+    fn drop(&mut self) {
+        let mut unsent: Vec<PipelineMessage<S>> = self.overflow.close().into();
+        self.receiver.close();
+        while let Ok(msg) = self.receiver.try_recv() {
+            unsent.push(msg);
+        }
+        for msg in unsent {
+            msg.output.fail_unsent();
+        }
     }
 }
 
@@ -801,6 +1012,7 @@ where
         // ambiguous whether the message will be sent anyway. Helps shed some load on the
         // connection.
         if output.is_closed() {
+            output.discard();
             return Ok(());
         }
 
@@ -954,7 +1166,32 @@ where
         T::Error: Send,
         T::Error: ::std::fmt::Debug,
     {
-        let (sender, mut receiver) = mpsc::channel::<PipelineMessage<SinkItem>>(buffer_size);
+        Self::new_with_limits(
+            sink_stream,
+            disconnect_notifier,
+            cache,
+            buffer_size,
+            DIRECT_OVERFLOW_LIMIT,
+        )
+    }
+
+    /// Like [`Self::new_with_buffer_size`], with the bound of the overflow list of direct
+    /// sends (see `DirectOverflow`).
+    fn new_with_limits<T>(
+        sink_stream: T,
+        disconnect_notifier: Option<Box<dyn DisconnectNotifier>>,
+        cache: Option<Arc<dyn GlideCache>>,
+        buffer_size: usize,
+        overflow_limit: usize,
+    ) -> (Self, impl Future<Output = ()>)
+    where
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Send + 'static,
+        T::Item: Send,
+        T::Error: Send,
+        T::Error: ::std::fmt::Debug,
+    {
+        let (sender, receiver) = mpsc::channel::<PipelineMessage<SinkItem>>(buffer_size);
         let push_manager: Arc<ArcSwap<PushManager>> =
             Arc::new(ArcSwap::new(Arc::new(PushManager::default())));
         let is_stream_closed = Arc::new(AtomicBool::new(false));
@@ -970,35 +1207,16 @@ where
             progress.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
-        let overflow = Arc::new(DirectOverflow::new());
-        let task_overflow = overflow.clone();
-        // The channel first: a message in it is older than every queued direct send.
-        let f = stream::poll_fn(move |cx| match receiver.poll_recv(cx) {
-            Poll::Pending => {
-                task_overflow.waker.register(cx.waker());
-                // `Pending` does not mean the channel is empty: a sender that reserved an earlier
-                // slot and has not written it yet hides the later slots, already written, until it
-                // does (and wakes this task). A direct send in such a slot is older than everything
-                // in the overflow list, so take from the list only when no direct send is in the
-                // channel.
-                if task_overflow.in_channel.load(Ordering::Acquire) != 0 {
-                    return Poll::Pending;
-                }
-                match task_overflow.pop() {
-                    Some(msg) => Poll::Ready(Some(msg)),
-                    None => Poll::Pending,
-                }
-            }
-            Poll::Ready(Some(msg)) => {
-                if matches!(msg.output, PipelineOutput::Direct(_)) {
-                    task_overflow.in_channel.fetch_sub(1, Ordering::AcqRel);
-                }
-                Poll::Ready(Some(msg))
-            }
-            ready => ready,
-        })
-        .map(Ok)
-        .forward(sink);
+        let overflow = Arc::new(DirectOverflow::new(overflow_limit));
+        // The channel and the overflow list of direct sends (see `DriverInput`).
+        let mut input = DriverInput {
+            receiver,
+            overflow: overflow.clone(),
+            channel_next: false,
+        };
+        let f = stream::poll_fn(move |cx| input.poll_next(cx))
+            .map(Ok)
+            .forward(sink);
         let f = Abortable::new(f, abort_registration).map(|_| ());
         (
             Pipeline {
@@ -1185,8 +1403,9 @@ where
     }
 
     /// Queues a single request whose reply the pipeline task hands to `completion` itself.
-    /// Never waits: a full or closed channel gives `completion` back unrun, for the caller to
-    /// send the request the usual way. No receive timer: the caller owns the request timeout.
+    /// Never waits: a closed channel, or a full channel with a full overflow list, gives
+    /// `completion` back unrun, for the caller to send the request the usual way. No receive
+    /// timer: the caller owns the request timeout.
     fn try_send_direct(
         &self,
         input: SinkItem,
@@ -1216,8 +1435,13 @@ where
                 Err(mpsc::error::TrySendError::Full(())) => {}
             }
         }
-        self.overflow.push(msg(completion));
-        Ok(())
+        // A closed or full list gives the message back: the caller sends it the usual way.
+        self.overflow
+            .push(msg(completion))
+            .map_err(|refused| match refused.output {
+                PipelineOutput::Direct(completion) => completion,
+                PipelineOutput::Oneshot(_) => unreachable!("only direct sends are queued here"),
+            })
     }
 
     /// Tears the connection down immediately by aborting the driver task.
@@ -1427,10 +1651,18 @@ impl MultiplexedConnection {
         result
     }
 
+    /// Whether [`Self::try_send_packed_direct`] can take a plain single command on this
+    /// connection: not when a client-side cache is configured. Lets a caller tell, before it
+    /// sends anything, that every attempt would be refused.
+    pub fn accepts_direct(&self) -> bool {
+        self.cache.is_none()
+    }
+
     /// Sends `cmd` from the calling thread and has the connection's pipeline task run
     /// `completion` with the reply, with no task, oneshot or timer per request. Only for a plain
-    /// single command (no client-side cache, not fenced, no `ASKING`); anything else, or a full
-    /// channel, gives `completion` back unrun.
+    /// single command (no client-side cache, not fenced, no `ASKING`); anything else, a full
+    /// overflow list or a closed connection gives `completion` back unrun. A RESP3 connection
+    /// reports a dropped connection to its push manager, as `send_packed_command` does.
     pub fn try_send_packed_direct(
         &self,
         cmd: &Cmd,
@@ -1443,6 +1675,11 @@ impl MultiplexedConnection {
             crate::cmd::SendBuf::Segmented(cmd.get_packed_segments())
         } else {
             crate::cmd::SendBuf::Contiguous(cmd.get_packed_command())
+        };
+        let completion = if self.protocol != ProtocolVersion::RESP2 {
+            completion.with_disconnect_push(self.pipeline.push_manager.clone())
+        } else {
+            completion
         };
         self.pipeline.try_send_direct(input, completion)
     }
@@ -1661,6 +1898,10 @@ impl MultiplexedConnectionBuilder {
 }
 
 impl ConnectionLike for MultiplexedConnection {
+    fn accepts_direct(&self) -> bool {
+        MultiplexedConnection::accepts_direct(self)
+    }
+
     fn try_send_packed_direct(
         &self,
         cmd: &Cmd,
@@ -3167,6 +3408,238 @@ mod tests {
             result.unwrap_err().kind(),
             crate::ErrorKind::FatalReceiveError
         );
+    }
+
+    /// The answers direct completions got, in the order they ran.
+    type Answers = Arc<std::sync::Mutex<Vec<(usize, RedisResult<Value>)>>>;
+
+    fn recorded(answers: &Answers, i: usize) -> DirectCompletion {
+        let answers = answers.clone();
+        DirectCompletion::new(move |result| answers.lock().unwrap().push((i, result)))
+    }
+
+    fn written_direct(written: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>) -> Vec<String> {
+        written
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|w| String::from_utf8(w.clone()).unwrap())
+            .collect()
+    }
+
+    async fn wait_for(answers: &Answers, n: usize) {
+        for _ in 0..1000 {
+            if answers.lock().unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("only {} answers", answers.lock().unwrap().len());
+    }
+
+    struct Answered(AtomicBool);
+
+    impl DirectRequestState for Answered {
+        fn is_answered(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_direct_send_answered_before_it_is_written_is_dropped_unsent() {
+        let (sink, written) = recording_sink();
+        // The writer task is not running yet: the first send waits in the channel, the second in
+        // the overflow list.
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let answers: Answers = Default::default();
+        let states: Vec<Arc<Answered>> = (0..2)
+            .map(|_| Arc::new(Answered(AtomicBool::new(false))))
+            .collect();
+        for (i, state) in states.iter().enumerate() {
+            let answers = answers.clone();
+            let sent = pipeline.try_send_direct(
+                format!("timed-out-{i}").into_bytes(),
+                DirectCompletion::with_state(
+                    move |result| answers.lock().unwrap().push((i, result)),
+                    state.clone(),
+                ),
+            );
+            assert!(sent.is_ok());
+        }
+        assert!(pipeline
+            .try_send_direct(b"live".to_vec(), recorded(&answers, 9))
+            .is_ok());
+        // Both requests time out before the connection writes them.
+        for state in &states {
+            state.0.store(true, Ordering::SeqCst);
+        }
+        let driver = tokio::spawn(driver);
+        wait_for(&answers, 1).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(written_direct(&written), vec!["live".to_string()]);
+        let answers = answers.lock().unwrap();
+        assert_eq!(
+            answers.len(),
+            1,
+            "a dropped request's completion does not run"
+        );
+        assert_eq!(answers[0].0, 9);
+        drop(pipeline);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn test_direct_overflow_list_is_bounded() {
+        let (sink, _written) = recording_sink();
+        let (pipeline, _driver) = Pipeline::new_with_limits(sink, None, None, 1, 2);
+        let answers: Answers = Default::default();
+        for i in 0..3 {
+            assert!(pipeline
+                .try_send_direct(vec![b'a'], recorded(&answers, i))
+                .is_ok());
+        }
+        let refused = pipeline
+            .try_send_direct(vec![b'b'], recorded(&answers, 3))
+            .expect_err("a full overflow list gives the send back");
+        refused.cancel();
+        assert_eq!(pipeline.overflow.len.load(Ordering::Acquire), 2);
+        assert!(answers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_direct_sends_never_written_fail_with_a_fatal_send_error_when_the_driver_ends() {
+        let (sink, written) = recording_sink();
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let answers: Answers = Default::default();
+        // One in the channel, two in the overflow list.
+        for i in 0..3 {
+            assert!(pipeline
+                .try_send_direct(vec![b'x'], recorded(&answers, i))
+                .is_ok());
+        }
+        // The driver ends (here: dropped before it ran) while a `Pipeline` clone is still held.
+        drop(driver);
+        let answers = answers.lock().unwrap();
+        assert_eq!(answers.len(), 3, "every queued direct send is answered");
+        for (i, result) in answers.iter() {
+            assert_eq!(
+                result.as_ref().unwrap_err().kind(),
+                crate::ErrorKind::FatalSendError,
+                "send {i}"
+            );
+        }
+        assert!(written.lock().unwrap().is_empty());
+        let refused = pipeline
+            .try_send_direct(vec![b'y'], recorded(&Default::default(), 9))
+            .expect_err("a closed connection takes no direct send");
+        refused.cancel();
+    }
+
+    #[tokio::test]
+    async fn test_direct_overflow_is_written_when_the_last_sender_goes() {
+        let (sink, written) = recording_sink();
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let answers: Answers = Default::default();
+        for i in 0..3 {
+            let sent = pipeline.try_send_direct(i.to_string().into_bytes(), recorded(&answers, i));
+            assert!(sent.is_ok());
+        }
+        // Graceful shutdown: every sender goes, then the driver drains what it accepted.
+        drop(pipeline);
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("the driver ends");
+        assert_eq!(written_direct(&written), vec!["0", "1", "2"]);
+        let answers = answers.lock().unwrap();
+        assert_eq!(answers.len(), 3);
+        assert!(answers
+            .iter()
+            .all(|(_, r)| *r.as_ref().unwrap() == Value::Okay));
+    }
+
+    #[tokio::test]
+    async fn test_overflow_is_not_taken_while_an_earlier_direct_send_is_in_the_channel() {
+        let (sink, _written) = recording_sink();
+        let (pipeline, _driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        // A in the channel (counted), then B in the overflow list.
+        assert!(pipeline
+            .try_send_direct(b"A".to_vec(), DirectCompletion::new(|_| {}))
+            .is_ok());
+        assert!(pipeline
+            .try_send_direct(b"B".to_vec(), DirectCompletion::new(|_| {}))
+            .is_ok());
+        assert_eq!(pipeline.overflow.in_channel.load(Ordering::Acquire), 1);
+        // The writer task looked at the channel before A was in it, and now takes from the list:
+        // B must wait until A is received.
+        assert!(
+            pipeline.overflow.pop().is_none(),
+            "B was taken before A, which is still in the channel"
+        );
+        pipeline.overflow.in_channel.store(0, Ordering::Release);
+        let b = pipeline.overflow.pop().expect("B once A is received");
+        assert_eq!(b.input, b"B".to_vec());
+    }
+
+    #[tokio::test]
+    async fn test_overflow_gets_a_turn_while_ordinary_sends_fill_the_channel() {
+        let (sink, written) = recording_sink();
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 4);
+        let mut replies = Vec::new();
+        for i in 0..4 {
+            let (tx, rx) = oneshot::channel();
+            let sent = pipeline.sender.try_send(PipelineMessage {
+                input: format!("o{i}").into_bytes(),
+                pipeline_response_count: None,
+                output: PipelineOutput::Oneshot(tx),
+                is_transaction: false,
+                is_fenced: false,
+                asking: false,
+            });
+            assert!(sent.is_ok());
+            replies.push(rx);
+        }
+        // The channel is full of ordinary sends: the direct send goes to the overflow list.
+        let answers: Answers = Default::default();
+        assert!(pipeline
+            .try_send_direct(b"d".to_vec(), recorded(&answers, 0))
+            .is_ok());
+        assert_eq!(pipeline.overflow.len.load(Ordering::Acquire), 1);
+        let driver = tokio::spawn(driver);
+        for rx in replies {
+            rx.await.unwrap().unwrap();
+        }
+        wait_for(&answers, 1).await;
+        let order = written_direct(&written);
+        let d = order.iter().position(|w| w == "d").unwrap();
+        let last = order.iter().position(|w| w == "o3").unwrap();
+        assert!(
+            d < last,
+            "the direct send waited for every ordinary send: {order:?}"
+        );
+        drop(pipeline);
+        driver.abort();
+    }
+
+    #[test]
+    fn test_direct_connection_drop_reports_a_disconnection_push() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let push_manager = Arc::new(ArcSwap::new(Arc::new(PushManager::new(
+            Some(tx),
+            None,
+            None,
+        ))));
+        // A server error is the command's error, not a dropped connection.
+        DirectCompletion::new(|_| {})
+            .with_disconnect_push(push_manager.clone())
+            .complete(Err(RedisError::from((
+                crate::ErrorKind::ResponseError,
+                "WRONGTYPE",
+            ))));
+        assert!(rx.try_recv().is_err());
+        // The connection closed before the reply.
+        drop(DirectCompletion::new(|_| {}).with_disconnect_push(push_manager));
+        let push = rx.try_recv().expect("a disconnection push");
+        assert_eq!(push.kind, PushKind::Disconnection);
     }
 
     #[tokio::test]

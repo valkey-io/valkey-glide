@@ -25,6 +25,14 @@ mod direct_completion_tests {
             request_timeout: Some(request_timeout_ms),
             ..Default::default()
         };
+        new_client_with(cluster, direct, configuration).await
+    }
+
+    async fn new_client_with(
+        cluster: &RedisCluster,
+        direct: bool,
+        configuration: TestConfiguration,
+    ) -> Client {
         let mut request =
             create_connection_request(&cluster.get_server_addresses(), &configuration);
         request.direct_completion = direct;
@@ -140,7 +148,12 @@ mod direct_completion_tests {
 
     /// Moves the empty `slot` to another primary with the resharding steps (IMPORTING,
     /// MIGRATING, NODE), without telling the client, so its next command for the slot gets MOVED.
-    async fn move_empty_slot(client: &mut Client, nodes: &[(String, u16)], slot: u16) {
+    /// Returns the new owner.
+    async fn move_empty_slot(
+        client: &mut Client,
+        nodes: &[(String, u16)],
+        slot: u16,
+    ) -> (String, u16) {
         let (from_id, from_addr) = owner(client, &nodes[0], slot).await;
         let mut ids = Vec::new();
         for n in nodes {
@@ -173,6 +186,7 @@ mod direct_completion_tests {
                 on_node(client, n, &["CLUSTER", "SETSLOT", &s, "NODE", &to_id]).await;
             }
         }
+        to
     }
 
     #[rstest]
@@ -287,28 +301,38 @@ mod direct_completion_tests {
             assert_eq!(text(&r).as_deref(), Some("v"));
 
             // Multi-slot DEL with one part in a moved slot: only that part is sent again, so
-            // the count is exact.
+            // the count is exact. The moved key exists only on the new owner (written there
+            // directly, so the client's slot map still names the old one): the count includes it
+            // only if the redirected part reached the new owner.
             let keys: Vec<String> = (0..6).map(|i| format!("dc:del:{{t{i}}}")).collect();
             for k in &keys {
                 usual(&mut client, &["SET", k, "x"]).await.unwrap();
             }
             let moved_key = "dc:del:{moved}";
             let slot = keyslot(&mut client, moved_key).await;
-            move_empty_slot(&mut client, &nodes, slot).await;
+            let new_owner = move_empty_slot(&mut client, &nodes, slot).await;
+            on_node(&mut client, &new_owner, &["SET", moved_key, "x"]).await;
             let mut args = vec!["DEL"];
             args.extend(keys.iter().map(String::as_str));
             args.push(moved_key);
             let r = direct(&client, cmd(&args))
                 .await
                 .expect("multi-slot DEL goes direct");
-            assert_eq!(r.unwrap(), Value::Int(keys.len() as i64));
-            // MGET across slots, in key order, with a missing key.
+            assert_eq!(r.unwrap(), Value::Int(keys.len() as i64 + 1));
+            let left = on_node(&mut client, &new_owner, &["EXISTS", moved_key]).await;
+            assert_eq!(
+                left,
+                Value::Int(0),
+                "the moved key is gone on its new owner"
+            );
+            // MGET across slots, in key order, with a missing key: the whole result.
             let mut args = vec!["MGET", "dc:moved:{a}", "dc:none:{z}"];
             args.extend(keys.iter().map(String::as_str));
             let r = direct(&client, cmd(&args)).await.unwrap().unwrap();
             let v = redis::from_redis_value::<Vec<Option<String>>>(&r).unwrap();
-            assert_eq!(v[0].as_deref(), Some("v"));
-            assert!(v[1..].iter().all(Option::is_none), "{v:?}");
+            let mut expected = vec![Some("v".to_string()), None];
+            expected.extend(keys.iter().map(|_| None));
+            assert_eq!(v, expected);
         });
     }
 
@@ -322,19 +346,23 @@ mod direct_completion_tests {
             // 1000 keys over about 1000 slots: one part per slot, more parts than tokio's
             // cooperative budget allows a task to poll at once.
             let keys: Vec<String> = (0..1000).map(|i| format!("dc:many:{i}")).collect();
+            let values: Vec<String> = (0..1000).map(|i| format!("v{i}")).collect();
             let mut mset = vec!["MSET"];
-            for k in &keys {
+            for (k, v) in keys.iter().zip(&values) {
                 mset.push(k);
-                mset.push("v");
+                mset.push(v);
             }
             let r = direct(&client, cmd(&mset)).await.expect("MSET goes direct");
             assert_eq!(r.unwrap(), Value::Okay);
+            // In key order, a missing key included.
             let mut mget = vec!["MGET"];
             mget.extend(keys.iter().map(String::as_str));
+            mget.push("dc:many:missing");
             let r = direct(&client, cmd(&mget)).await.unwrap().unwrap();
             let v = redis::from_redis_value::<Vec<Option<String>>>(&r).unwrap();
-            assert_eq!(v.len(), 1000);
-            assert!(v.iter().all(|x| x.as_deref() == Some("v")));
+            let mut expected: Vec<Option<String>> = values.iter().cloned().map(Some).collect();
+            expected.push(None);
+            assert_eq!(v, expected);
             let mut del = vec!["DEL"];
             del.extend(keys.iter().map(String::as_str));
             let r = direct(&client, cmd(&del)).await.unwrap().unwrap();
@@ -414,6 +442,194 @@ mod direct_completion_tests {
                 let expected: Vec<usize> = (0..112).map(|n| j + 8 * n).collect();
                 assert_eq!(v, expected, "order of {k}");
             }
+        });
+    }
+
+    /// Sends `c` with `try_send_direct` from a plain thread outside the runtime, as the Go and
+    /// Java bindings do, and waits for its answer; `None` if it was declined.
+    async fn direct_from_thread(client: &Client, c: Cmd) -> Option<RedisResult<Value>> {
+        let client = client.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // `try_send_direct` never blocks, so joining the thread here is quick; the answer is
+        // awaited, so the runtime keeps running the connection and hand-off tasks.
+        let sent = std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            client
+                .try_send_direct(
+                    c,
+                    None,
+                    &handle,
+                    Box::new(move |r| {
+                        let _ = tx.send(r);
+                    }),
+                )
+                .is_ok()
+        })
+        .join()
+        .unwrap();
+        if !sent {
+            return None;
+        }
+        Some(
+            tokio::time::timeout(Duration::from_secs(10), rx)
+                .await
+                .expect("answered in time")
+                .expect("answered"),
+        )
+    }
+
+    /// A connection that refuses every direct send (client-side cache) is not sent to directly,
+    /// and a command from a thread outside the runtime still gets its reply: no part is failed
+    /// as a transport error.
+    #[rstest]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_from_a_plain_thread_with_a_client_side_cache() {
+        block_on_all(async {
+            let cluster = RedisCluster::new(false, &None, None, None);
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                request_timeout: Some(2000),
+                client_side_cache: Some(glide_core::connection_request::ClientSideCache {
+                    cache_id: "dc_plain_thread".to_string().into(),
+                    max_cache_kb: 1024,
+                    entry_ttl_ms: 60_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut client = new_client_with(&cluster, true, configuration).await;
+            warm(&mut client).await;
+            let keys: Vec<String> = (0..6).map(|i| format!("dc:thread:{{t{i}}}")).collect();
+            for (i, k) in keys.iter().enumerate() {
+                usual(&mut client, &["SET", k, &format!("v{i}")])
+                    .await
+                    .unwrap();
+            }
+            let mut args = vec!["MGET"];
+            args.extend(keys.iter().map(String::as_str));
+            let expected: Vec<Option<String>> = (0..6).map(|i| Some(format!("v{i}"))).collect();
+            if let Some(r) = direct_from_thread(&client, cmd(&args)).await {
+                let v = redis::from_redis_value::<Vec<Option<String>>>(&r.unwrap()).unwrap();
+                assert_eq!(v, expected);
+            }
+            let mut args = vec!["DEL"];
+            args.extend(keys.iter().map(String::as_str));
+            if let Some(r) = direct_from_thread(&client, cmd(&args)).await {
+                assert_eq!(r.unwrap(), Value::Int(6));
+            }
+        });
+    }
+
+    /// Installs a live global watchdog again however the test ends.
+    struct ReviveWatchdog;
+
+    impl Drop for ReviveWatchdog {
+        fn drop(&mut self) {
+            glide_core::timeout_watchdog::TimeoutWatchdog::restart_global_for_test();
+        }
+    }
+
+    /// With the watchdog gone before or after a direct command registers, the command still
+    /// times out at its deadline (a direct send has no receive timer on its connection).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_times_out_without_the_watchdog(
+        #[values(false, true)] stop_after_register: bool,
+    ) {
+        block_on_all(async move {
+            let cluster = RedisCluster::new(false, &None, None, None);
+            let mut client = new_client(&cluster, true, 100).await;
+            warm(&mut client).await;
+            let all = RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::AllNodes,
+                Some(ResponsePolicy::AllSucceeded),
+            ));
+            client
+                .send_command(&mut cmd(&["CLIENT", "PAUSE", "2000", "ALL"]), Some(all))
+                .await
+                .unwrap();
+            let revive = ReviveWatchdog;
+            if !stop_after_register {
+                glide_core::timeout_watchdog::TimeoutWatchdog::stop_global_for_test();
+            }
+            let start = Instant::now();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let sent = client.try_send_direct(
+                cmd(&["GET", "dc:k"]),
+                None,
+                &tokio::runtime::Handle::current(),
+                Box::new(move |r| {
+                    let _ = tx.send(r);
+                }),
+            );
+            assert!(sent.is_ok(), "declined");
+            if stop_after_register {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                glide_core::timeout_watchdog::TimeoutWatchdog::stop_global_for_test();
+            }
+            let result = rx.await.expect("answered");
+            let elapsed = start.elapsed();
+            drop(revive);
+            let e = result.expect_err("must time out while the servers are paused");
+            assert!(e.is_timeout(), "{e}");
+            assert!(elapsed >= Duration::from_millis(95), "{elapsed:?}");
+            assert!(
+                elapsed < Duration::from_millis(700),
+                "not bounded: {elapsed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+        });
+    }
+
+    /// A shard's final error answers a multi-slot command at once, as the usual aggregation
+    /// does, without waiting for a shard that does not answer.
+    #[rstest]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_multi_slot_returns_a_shard_error_at_once() {
+        block_on_all(async {
+            let cluster = RedisCluster::new(false, &None, None, None);
+            let mut client = new_client(&cluster, true, 1500).await;
+            warm(&mut client).await;
+            let nodes = primaries(&mut client, &cluster).await;
+            // One key per primary.
+            let mut keys: Vec<(String, (String, u16))> = Vec::new();
+            for i in 0..200 {
+                let k = format!("dc:oom:{{t{i}}}");
+                let slot = keyslot(&mut client, &k).await;
+                let (_, addr) = owner(&mut client, &nodes[0], slot).await;
+                let node = nodes
+                    .iter()
+                    .find(|n| format!("{}:{}", n.0, n.1) == addr)
+                    .unwrap()
+                    .clone();
+                if !keys.iter().any(|(_, n)| *n == node) {
+                    keys.push((k, node));
+                }
+                if keys.len() == nodes.len() {
+                    break;
+                }
+            }
+            assert!(keys.len() >= 2);
+            let full = keys[0].1.clone();
+            on_node(&mut client, &full, &["CONFIG", "SET", "maxmemory", "1"]).await;
+            for (_, n) in &keys[1..] {
+                on_node(&mut client, n, &["CLIENT", "PAUSE", "3000", "ALL"]).await;
+            }
+            let mut args = vec!["MSET"];
+            for (k, _) in &keys {
+                args.push(k);
+                args.push("v");
+            }
+            let start = Instant::now();
+            let r = direct(&client, cmd(&args)).await.expect("MSET goes direct");
+            let elapsed = start.elapsed();
+            on_node(&mut client, &full, &["CONFIG", "SET", "maxmemory", "0"]).await;
+            let e = r.expect_err("the full node refuses the write");
+            assert!(e.to_string().contains("OOM"), "{e}");
+            assert!(elapsed < Duration::from_millis(1000), "waited: {elapsed:?}");
+            tokio::time::sleep(Duration::from_millis(3100)).await;
         });
     }
 
