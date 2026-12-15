@@ -286,6 +286,12 @@ jobs:
         environment: AWS_ACTIONS
         if: github.repository_owner == 'valkey-io' && needs.get-build-parameters.outputs.should_publish == 'true'
         needs: [get-build-parameters, build-native-modules]
+        # One publish at a time across all release lines, queued in order and never cancelled, so the tag picked
+        # below cannot be overtaken by another release publishing at the same moment.
+        concurrency:
+            group: npm-publish
+            cancel-in-progress: false
+            queue: max
         runs-on: ubuntu-24.04
         outputs:
             release_package_artifact_name: "release-packages-${{ github.run_id }}"
