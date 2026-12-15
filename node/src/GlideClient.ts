@@ -125,6 +125,20 @@ export namespace GlideClientConfiguration {
          */
         /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
         context?: any;
+
+        /**
+         * Decoder to use for pub/sub messages on this subscription.
+         *
+         * When set to `Decoder.Bytes`, messages are delivered as `Buffer` objects
+         * regardless of the client's `defaultDecoder`. Use this when channels carry
+         * binary payloads (e.g. msgpack, compressed data) without changing the
+         * decoder for all other commands on the client.
+         *
+         * When omitted, the client's `defaultDecoder` is used. If the default is
+         * `Decoder.String` and a message is not valid UTF-8, the message is still
+         * delivered — as a `Buffer` — rather than being dropped.
+         */
+        decoder?: Decoder;
     }
 }
 
