@@ -289,6 +289,22 @@ jobs:
               run: |
                   make install-dev-tools install-build-tools gen-c-bindings generate-protobuf lint-ci
 
+            - name: Check integration tests build in release-candidate mode
+              # rc-test.sh turns go/ into a separate go-test-rc module that depends on the
+              # client module, so the integration tests must only use its exported packages.
+              # Rebuild that layout against the local source and vet it, without servers.
+              working-directory: go
+              run: |
+                  rc_dir="$RUNNER_TEMP/go-test-rc"
+                  mkdir -p "$rc_dir"
+                  cp -r go.mod go.sum integTest "$rc_dir"/
+                  cd "$rc_dir"
+                  go mod edit -module=github.com/valkey-io/valkey-glide/go-test-rc \
+                      -require=github.com/valkey-io/valkey-glide/go/v2@v2.0.0 \
+                      -replace=github.com/valkey-io/valkey-glide/go/v2="$GITHUB_WORKSPACE/go"
+                  go mod tidy
+                  go vet ./integTest/...
+
     get-containers:
         runs-on: ubuntu-24.04
         if: ${{ inputs.full-matrix == true || github.event_name == 'schedule' }}
