@@ -26,9 +26,7 @@ on:
             - utils/cluster_manager.py
             - go/**
             - .github/workflows/go.yml
-            - .github/scripts/validate-go-rc-changes.sh
             - .github/actions/ensure-clean-tree/action.yml
-            - .github/scripts/changed-paths.sh
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
@@ -59,9 +57,7 @@ on:
             - utils/cluster_manager.py
             - go/**
             - .github/workflows/go.yml
-            - .github/scripts/validate-go-rc-changes.sh
             - .github/actions/ensure-clean-tree/action.yml
-            - .github/scripts/changed-paths.sh
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
