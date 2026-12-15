@@ -4468,21 +4468,36 @@ mod tests_pipe_client_id {
         pubsub_callback: Option<usize>,
     }
 
+    unsafe fn require_client(response: &ConnectionResponse) -> &ClientAdapter {
+        let adapter = response.conn_ptr.cast::<ClientAdapter>();
+        if adapter.is_null() {
+            let message = if response.connection_error_message.is_null() {
+                "no error message returned".into()
+            } else {
+                unsafe { CStr::from_ptr(response.connection_error_message) }.to_string_lossy()
+            };
+            panic!("client creation failed: {message}");
+        }
+        unsafe { &*adapter }
+    }
+
+    fn routing_state(adapter: &ClientAdapter) -> RoutingState {
+        RoutingState {
+            pipe_client_id: adapter.pipe_client_id.load(Ordering::Relaxed),
+            async_push_delivery: adapter.async_push_delivery,
+            caller_dispatch_configured: adapter.caller_dispatch.is_some(),
+            pubsub_callback: adapter
+                .pubsub_callback
+                .read()
+                .unwrap()
+                .map(|callback| callback as *const () as usize),
+        }
+    }
+
     /// Returns the routing state of the created client, then closes it.
     unsafe fn routing(response: *const ConnectionResponse) -> RoutingState {
         unsafe {
-            let adapter = (*response).conn_ptr as *const ClientAdapter;
-            assert!(!adapter.is_null(), "client creation failed");
-            let routing = RoutingState {
-                pipe_client_id: (*adapter).pipe_client_id.load(Ordering::Relaxed),
-                async_push_delivery: (*adapter).async_push_delivery,
-                caller_dispatch_configured: (*adapter).caller_dispatch.is_some(),
-                pubsub_callback: (*adapter)
-                    .pubsub_callback
-                    .read()
-                    .unwrap()
-                    .map(|callback| callback as *const () as usize),
-            };
+            let routing = routing_state(require_client(&*response));
             close_client((*response).conn_ptr);
             free_connection_response(response as *mut ConnectionResponse);
             routing
@@ -4569,20 +4584,9 @@ mod tests_pipe_client_id {
             )
         };
         unsafe {
-            let connection_handle = (*response).conn_ptr;
-            assert!(!connection_handle.is_null(), "client creation failed");
-            let adapter = &*(connection_handle as *const ClientAdapter);
+            let adapter = require_client(&*response);
             assert_eq!(
-                RoutingState {
-                    pipe_client_id: adapter.pipe_client_id.load(Ordering::Relaxed),
-                    async_push_delivery: adapter.async_push_delivery,
-                    caller_dispatch_configured: adapter.caller_dispatch.is_some(),
-                    pubsub_callback: adapter
-                        .pubsub_callback
-                        .read()
-                        .unwrap()
-                        .map(|callback| callback as *const () as usize),
-                },
+                routing_state(adapter),
                 RoutingState {
                     pipe_client_id: CLIENT_ID as u64,
                     async_push_delivery: AsyncPushDeliveryMode::Direct,
@@ -4601,7 +4605,7 @@ mod tests_pipe_client_id {
                 vec![(CLIENT_ID, RESOLVER_HOST.to_string(), RESOLVER_PORT)]
             );
 
-            close_client(connection_handle);
+            close_client((*response).conn_ptr);
             free_connection_response(response as *mut ConnectionResponse);
         }
     }
