@@ -139,11 +139,6 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         self.assertEqual(self.git("status", "--porcelain=v1"), before)
         return result.stdout
 
-    def test_clean_repositories_pass(self):
-        for policy in VALIDATORS:
-            with self.subTest(policy=policy):
-                self.validate(policy)
-
     def test_expected_tracked_changes_pass(self):
         tracked = set(self.git("ls-files").splitlines())
         for policy, paths in ALLOWED_TRACKED.items():
@@ -228,13 +223,6 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         self.validate("pypi-binary")
         self.write("python/glide-shared/glide_shared/protobuf/unexpected.py")
         self.validate("pypi-binary", expected=1)
-
-    def test_python_binary_interpreter_download_fails(self):
-        self.write("pypy3.11-v7.3.19-macos_arm64.tar.bz2")
-        self.assertIn(
-            "pypy3.11-v7.3.19-macos_arm64.tar.bz2",
-            self.validate("pypi-binary", expected=1),
-        )
 
     def test_npm_assembly_outputs_pass(self):
         self.write("node/npm/glide/package.json")

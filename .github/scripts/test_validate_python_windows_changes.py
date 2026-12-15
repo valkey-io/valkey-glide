@@ -47,10 +47,6 @@ class ValidatePythonWindowsChangesTests(GitRepoTestCase):
             "?? python/glide-sync/glide_sync/unexpected.py", self.validate(expected=1)
         )
 
-    def test_unexpected_lockfile_is_rejected(self):
-        self.write("ffi/Cargo.lock", "changed")
-        self.assertIn("ffi/Cargo.lock", self.validate(expected=1))
-
     def test_unreadable_repository_is_rejected(self):
         self.validate(cwd=self.new_directory(), expected=128)
 

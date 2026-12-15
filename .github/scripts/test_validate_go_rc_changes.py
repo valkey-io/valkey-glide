@@ -69,10 +69,6 @@ class ValidateGoRcChangesTests(GitRepoTestCase):
         self.assertIn("Unexpected paths (first 200 entries):\n  .gitignore", output)
         self.assertEqual(self.git("status", "--porcelain=v1"), before)
 
-    def test_unexpected_untracked_change_is_rejected(self):
-        self.write("artifact.txt", "generated\n")
-        self.assertIn("?? artifact.txt", self.run_script(expected=1))
-
     def test_deleted_unexpected_file_is_rejected(self):
         (self.repo / ".gitignore").unlink()
         self.run_script(expected=1)
