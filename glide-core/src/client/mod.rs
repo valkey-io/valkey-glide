@@ -1463,7 +1463,7 @@ impl Client {
         self.reject_if_pool_discarded()?;
         if self.killed.load(Ordering::Acquire) {
             return Err(RedisError::from((
-                ErrorKind::ClientError,
+                ErrorKind::ClientClosed,
                 "Client was closed before the lazy connection was established",
             )));
         }
@@ -7017,7 +7017,7 @@ mod tests {
     fn kill_prevents_lazy_client_from_connecting() {
         // A command queued before close() must not open the lazy connection after kill().
         // Without the killed flag this would connect to 127.0.0.1:6379 (or fail with a
-        // connection error), never with ClientError.
+        // connection error), never with ClientClosed.
         let mut client = create_test_client();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -7025,8 +7025,8 @@ mod tests {
             let mut cmd = redis::cmd("PING");
             let err = client.send_command(&mut cmd, None).await.unwrap_err();
             assert!(
-                matches!(err.kind(), redis::ErrorKind::ClientError),
-                "expected ClientError, got {err}"
+                matches!(err.kind(), redis::ErrorKind::ClientClosed),
+                "expected ClientClosed, got {err}"
             );
         });
     }
