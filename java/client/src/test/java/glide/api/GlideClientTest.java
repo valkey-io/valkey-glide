@@ -28,6 +28,8 @@ import static command_request.CommandRequestOuterClass.RequestType.DBSize;
 import static command_request.CommandRequestOuterClass.RequestType.Decr;
 import static command_request.CommandRequestOuterClass.RequestType.DecrBy;
 import static command_request.CommandRequestOuterClass.RequestType.Del;
+import static command_request.CommandRequestOuterClass.RequestType.DelEx;
+import static command_request.CommandRequestOuterClass.RequestType.DelIfEq;
 import static command_request.CommandRequestOuterClass.RequestType.Dump;
 import static command_request.CommandRequestOuterClass.RequestType.Echo;
 import static command_request.CommandRequestOuterClass.RequestType.Exists;
@@ -314,6 +316,7 @@ import glide.api.models.GlideString;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.ConditionalChange;
+import glide.api.models.commands.DelexOptions;
 import glide.api.models.commands.ExpireOptions;
 import glide.api.models.commands.FailoverOptions;
 import glide.api.models.commands.FlushMode;
@@ -336,6 +339,7 @@ import glide.api.models.commands.ScoreFilter;
 import glide.api.models.commands.ScriptOptions;
 import glide.api.models.commands.ScriptOptionsGlideString;
 import glide.api.models.commands.SetOptions;
+import glide.api.models.commands.SetOptions.ConditionalSet;
 import glide.api.models.commands.SetOptions.Expiry;
 import glide.api.models.commands.SortBaseOptions;
 import glide.api.models.commands.SortOptions;
@@ -392,6 +396,7 @@ import glide.api.models.commands.stream.StreamTrimOptions.MaxLen;
 import glide.api.models.commands.stream.StreamTrimOptions.MinId;
 import glide.managers.CommandManager;
 import glide.utils.ArgsBuilder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -410,6 +415,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -1005,8 +1011,10 @@ public class GlideClientTest {
     }
 
     @SneakyThrows
-    @Test
-    public void set_with_SetOptions_OnlyIfEqual_success() {
+    @ParameterizedTest
+    @CsvSource({"ONLY_IF_EQUAL, IFEQ", "ONLY_IF_NOT_EQUAL, IFNE"})
+    public void set_with_SetOptions_value_comparison_success(
+            ConditionalSet condition, String keyword) {
         // setup
         String key = "key";
         String value = "value";
@@ -1024,13 +1032,10 @@ public class GlideClientTest {
         assertEquals("OK", initialResponse.get());
 
         // Set `key` to `newValue` with the correct condition
-        SetOptions setOptions =
-                SetOptions.builder()
-                        .conditionalSetOnlyIfEqualTo(value) // Key must currently have `value`
-                        .expiry(Expiry.UnixSeconds(60L))
-                        .build();
+        String comparisonValue = condition == ONLY_IF_EQUAL ? value : newValue;
+        SetOptions setOptions = valueComparisonOptions(condition, comparisonValue);
         String[] correctConditionArguments =
-                new String[] {key, newValue, ONLY_IF_EQUAL.getValkeyApi(), value, "EXAT", "60"};
+                new String[] {key, newValue, keyword, comparisonValue, "EXAT", "60"};
         CompletableFuture<String> correctSetResponse = new CompletableFuture<>();
         correctSetResponse.complete("OK");
         when(commandManager.<String>submitNewCommand(eq(pSet), eq(correctConditionArguments), any()))
@@ -1051,8 +1056,9 @@ public class GlideClientTest {
     }
 
     @SneakyThrows
-    @Test
-    public void set_with_SetOptions_OnlyIfEqual_fails() {
+    @ParameterizedTest
+    @CsvSource({"ONLY_IF_EQUAL, IFEQ", "ONLY_IF_NOT_EQUAL, IFNE"})
+    public void set_with_SetOptions_value_comparison_fails(ConditionalSet condition, String keyword) {
         // Key-Value setup
         String key = "key";
         String value = "value";
@@ -1070,14 +1076,10 @@ public class GlideClientTest {
         assertEquals("OK", initialResponse.get());
 
         // Attempt to set `key` to `newValue` with the wrong condition
-        SetOptions wrongConditionOptions =
-                SetOptions.builder()
-                        .conditionalSetOnlyIfEqualTo(newValue) // Incorrect: current value of key is `value`
-                        .expiry(Expiry.UnixSeconds(60L))
-                        .build();
-
+        String comparisonValue = condition == ONLY_IF_EQUAL ? newValue : value;
+        SetOptions wrongConditionOptions = valueComparisonOptions(condition, comparisonValue);
         String[] wrongConditionArguments =
-                new String[] {key, newValue, ONLY_IF_EQUAL.getValkeyApi(), newValue, "EXAT", "60"};
+                new String[] {key, newValue, keyword, comparisonValue, "EXAT", "60"};
 
         CompletableFuture<String> failedSetResponse = new CompletableFuture<>();
         failedSetResponse.complete(null);
@@ -1099,14 +1101,17 @@ public class GlideClientTest {
     }
 
     @SneakyThrows
-    @Test
-    public void set_with_SetOptions_and_binary_condition_OnlyIfEqual_success() {
+    @ParameterizedTest
+    @CsvSource({"ONLY_IF_EQUAL, IFEQ", "ONLY_IF_NOT_EQUAL, IFNE"})
+    public void set_with_SetOptions_and_binary_value_comparison_success(
+            ConditionalSet condition, String keyword) {
         // setup
         GlideString key = gs("key");
         GlideString value = gs(new byte[] {(byte) 0xFF});
-        GlideString newValue = gs("new value");
+        GlideString newValue = gs(new byte[] {(byte) 0xC0, (byte) 0xAF});
 
         assertFalse(value.canConvertToString());
+        assertFalse(newValue.canConvertToString());
 
         // Set `key` to `value` initially
         CompletableFuture<String> initialSetResponse = new CompletableFuture<>();
@@ -1120,15 +1125,10 @@ public class GlideClientTest {
         assertEquals("OK", initialResponse.get());
 
         // Set `key` to `newValue` with the correct condition
-        SetOptions setOptions =
-                SetOptions.builder()
-                        .conditionalSetOnlyIfEqualTo(value) // Key must currently have `value`
-                        .expiry(Expiry.UnixSeconds(60L))
-                        .build();
+        GlideString comparisonValue = condition == ONLY_IF_EQUAL ? value : newValue;
+        SetOptions setOptions = valueComparisonOptions(condition, comparisonValue);
         GlideString[] correctConditionArguments =
-                new GlideString[] {
-                    key, newValue, gs(ONLY_IF_EQUAL.getValkeyApi()), value, gs("EXAT"), gs("60")
-                };
+                new GlideString[] {key, newValue, gs(keyword), comparisonValue, gs("EXAT"), gs("60")};
         CompletableFuture<String> correctSetResponse = new CompletableFuture<>();
         correctSetResponse.complete("OK");
         when(commandManager.<String>submitNewCommand(eq(pSet), eq(correctConditionArguments), any()))
@@ -1149,8 +1149,10 @@ public class GlideClientTest {
     }
 
     @SneakyThrows
-    @Test
-    public void set_with_SetOptions_and_binary_condition_OnlyIfEqual_fails() {
+    @ParameterizedTest
+    @CsvSource({"ONLY_IF_EQUAL, IFEQ", "ONLY_IF_NOT_EQUAL, IFNE"})
+    public void set_with_SetOptions_and_binary_value_comparison_fails(
+            ConditionalSet condition, String keyword) {
         // Key-Value setup
         GlideString key = gs("key");
         GlideString value = gs(new byte[] {(byte) 0xFF});
@@ -1171,16 +1173,10 @@ public class GlideClientTest {
         assertEquals("OK", initialResponse.get());
 
         // Attempt to set `key` to `newValue` with the wrong condition
-        SetOptions wrongConditionOptions =
-                SetOptions.builder()
-                        .conditionalSetOnlyIfEqualTo(newValue) // Incorrect: current value of key is `value`
-                        .expiry(Expiry.UnixSeconds(60L))
-                        .build();
-
+        GlideString comparisonValue = condition == ONLY_IF_EQUAL ? newValue : value;
+        SetOptions wrongConditionOptions = valueComparisonOptions(condition, comparisonValue);
         GlideString[] wrongConditionArguments =
-                new GlideString[] {
-                    key, newValue, gs(ONLY_IF_EQUAL.getValkeyApi()), newValue, gs("EXAT"), gs("60")
-                };
+                new GlideString[] {key, newValue, gs(keyword), comparisonValue, gs("EXAT"), gs("60")};
 
         CompletableFuture<String> failedSetResponse = new CompletableFuture<>();
         failedSetResponse.complete(null);
@@ -4105,6 +4101,54 @@ public class GlideClientTest {
         // verify
         assertEquals(testResponse, response);
         assertTrue(payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void sismemberIfExists_returns_success() {
+        // setup
+        String key = "testKey";
+        String member = "testMember";
+        String[] arguments = new String[] {key, member, "XX"};
+
+        CompletableFuture<Long> testResponse = new CompletableFuture<>();
+        testResponse.complete(-1L);
+
+        // match on protobuf request
+        when(commandManager.<Long>submitNewCommand(eq(SIsMember), eq(arguments), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Long> response = service.sismemberIfExists(key, member);
+        Long payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(-1L, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void sismemberIfExists_binary_returns_success() {
+        // setup
+        GlideString key = gs("testKey");
+        GlideString member = gs("testMember");
+        GlideString[] arguments = new GlideString[] {key, member, gs("XX")};
+
+        CompletableFuture<Long> testResponse = new CompletableFuture<>();
+        testResponse.complete(-1L);
+
+        // match on protobuf request
+        when(commandManager.<Long>submitNewCommand(eq(SIsMember), eq(arguments), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Long> response = service.sismemberIfExists(key, member);
+        Long payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(-1L, payload);
     }
 
     @SneakyThrows
@@ -11374,6 +11418,132 @@ public class GlideClientTest {
 
     @SneakyThrows
     @Test
+    public void delex_ifeq_returns_success() {
+        // setup
+        String key = "testKey";
+        String value = "testValue";
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {gs(key), gs("IFEQ"), gs(value)}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delex_ifeq_binary_returns_success() {
+        // setup
+        GlideString key = gs("testKey");
+        GlideString value = gs("testValue");
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {key, gs("IFEQ"), value}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delex_ifne_returns_success() {
+        // setup
+        String key = "testKey";
+        String value = "testValue";
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {gs(key), gs("IFNE"), gs(value)}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfNotEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delex_ifne_binary_returns_success() {
+        // setup
+        GlideString key = gs("testKey");
+        GlideString value = gs("testValue");
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {key, gs("IFNE"), value}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfNotEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delifeq_returns_success() {
+        // setup
+        String key = "testKey";
+        String value = "testValue";
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelIfEq), eq(new String[] {key, value}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delifeq(key, value);
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delifeq_binary_returns_success() {
+        // setup
+        GlideString key = gs("testKey");
+        GlideString value = gs("testValue");
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelIfEq), eq(new GlideString[] {key, value}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delifeq(key, value);
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
     public void geohash_returns_success() {
         // setup
         String key = "testKey";
@@ -16538,6 +16708,88 @@ public class GlideClientTest {
 
     @SneakyThrows
     @Test
+    public void migrate_returns_success() {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        when(commandManager.<String>submitNewCommand(
+                        eq(Migrate), eq(new String[] {"host", "6380", "key", "3", "5000"}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response = service.migrate("host", 6380L, "key", 3L, 5000L);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    @SneakyThrows
+    @Test
+    public void migrate_binary_returns_success() {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        when(commandManager.<String>submitNewCommand(
+                        eq(Migrate),
+                        eq(new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}),
+                        any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response = service.migrate("host", 6380L, gs("key"), 3L, 5000L);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    private static List<Arguments> getMigrateOptions() {
+        return Arrays.asList(
+                Arguments.of(
+                        "String key, COPY REPLACE",
+                        false,
+                        MigrateOptions.builder().copy(true).replace(true).build(),
+                        new GlideString[] {gs("COPY"), gs("REPLACE")}),
+                Arguments.of(
+                        "GlideString key, AUTH",
+                        true,
+                        MigrateOptions.builder().password("pass").build(),
+                        new GlideString[] {gs("AUTH"), gs("pass")}),
+                Arguments.of(
+                        "String key, AUTH2",
+                        false,
+                        MigrateOptions.builder().username("user").password("pass").build(),
+                        new GlideString[] {gs("AUTH2"), gs("user"), gs("pass")}));
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("getMigrateOptions")
+    public void migrate_with_options_returns_success(
+            String testName, boolean binaryKey, MigrateOptions options, GlideString[] optionArgs) {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        GlideString[] args =
+                concatenateArrays(
+                        new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}, optionArgs);
+        when(commandManager.<String>submitNewCommand(eq(Migrate), eq(args), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response =
+                binaryKey
+                        ? service.migrate("host", 6380L, gs("key"), 3L, 5000L, options)
+                        : service.migrate("host", 6380L, "key", 3L, 5000L, options);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    @SneakyThrows
+    @Test
     public void failover_abort_returns_success() {
         // setup
         CompletableFuture<String> testResponse = new CompletableFuture<>();
@@ -16759,5 +17011,43 @@ public class GlideClientTest {
         // verify
         assertEquals(testResponse, response);
         assertEquals(value, response.get());
+    }
+
+    @Test
+    public void slotForKey_handles_empty_hash_tag() throws Exception {
+        java.lang.reflect.Method m = GlideClient.class.getDeclaredMethod("slotForKey", byte[].class);
+        m.setAccessible(true);
+
+        // An empty hash tag ("{}") must not consume a later '}'. The first '}' after
+        // the first '{' closes the tag; an empty tag hashes the whole key. Slot values
+        // are the server's CLUSTER KEYSLOT results.
+        assertEquals(15441, m.invoke(null, (Object) "{}user}:1".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(13650, m.invoke(null, (Object) "{}{a}".getBytes(StandardCharsets.UTF_8)));
+        // Non-empty tag and no tag are unaffected.
+        assertEquals(5061, m.invoke(null, (Object) "foo{bar}baz".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(8106, m.invoke(null, (Object) "{user1}".getBytes(StandardCharsets.UTF_8)));
+        // First '}' closes the tag ("{bar"); a '{' with no closing '}' hashes the whole key.
+        assertEquals(4015, m.invoke(null, (Object) "foo{{bar}}zap".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(4092, m.invoke(null, (Object) "{".getBytes(StandardCharsets.UTF_8)));
+    }
+
+    // ==================== Helper Methods ====================
+
+    /** Builds {@link SetOptions} with the given value comparison condition. */
+    private static SetOptions valueComparisonOptions(ConditionalSet condition, String value) {
+        SetOptions.SetOptionsBuilder builder = SetOptions.builder().expiry(Expiry.UnixSeconds(60L));
+        return (condition == ONLY_IF_EQUAL
+                        ? builder.conditionalSetOnlyIfEqualTo(value)
+                        : builder.conditionalSetOnlyIfNotEqualTo(value))
+                .build();
+    }
+
+    /** Builds {@link SetOptions} with the given binary value comparison condition. */
+    private static SetOptions valueComparisonOptions(ConditionalSet condition, GlideString value) {
+        SetOptions.SetOptionsBuilder builder = SetOptions.builder().expiry(Expiry.UnixSeconds(60L));
+        return (condition == ONLY_IF_EQUAL
+                        ? builder.conditionalSetOnlyIfEqualTo(value)
+                        : builder.conditionalSetOnlyIfNotEqualTo(value))
+                .build();
     }
 }

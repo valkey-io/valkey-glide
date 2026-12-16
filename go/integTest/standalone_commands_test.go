@@ -416,40 +416,44 @@ func (suite *GlideTestSuite) TestSortReadOnlyWithOptions_SuccessfulSortByWeightA
 }
 
 func (suite *GlideTestSuite) TestInfoStandalone() {
-	DEFAULT_INFO_SECTIONS := []string{
-		"Server",
-		"Clients",
-		"Memory",
-		"Persistence",
-		"Stats",
-		"Replication",
-		"CPU",
-		"Modules",
-		"Errorstats",
-		"Cluster",
-		"Keyspace",
-	}
-
 	client := suite.defaultClient()
 	t := suite.T()
 
 	// info without options
-	info, err := client.Info(context.Background())
-	assert.NoError(t, err)
-	for _, section := range DEFAULT_INFO_SECTIONS {
-		assert.Contains(t, info, "# "+section, "Section "+section+" is missing")
+	fields := getInfo(t, client)[0]
+	for _, field := range infoDefaultFields {
+		assert.Contains(t, fields, field)
 	}
 
 	// info with option or with multiple options
 	sections := []constants.Section{constants.Cpu}
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion >= "7.0.0" {
 		sections = append(sections, constants.Memory)
 	}
-	info, err = client.InfoWithOptions(context.Background(), options.InfoOptions{Sections: sections})
+	info, err := client.InfoWithOptions(context.Background(), options.InfoOptions{Sections: sections})
 	assert.NoError(t, err)
 	for _, section := range sections {
 		assert.Contains(t, strings.ToLower(info), strings.ToLower("# "+string(section)), "Section "+section+" is missing")
 	}
+
+	// Valkey 9.2+ fields
+	// ------------------
+
+	// TODO #5368: Compare versions semantically, not as strings.
+	if suite.serverVersion < "9.2.0" {
+		return
+	}
+
+	// Persistence fields
+	persistence := getInfo(t, client, constants.Persistence)[0]
+
+	assert.Contains(t, bgsaveTypes, persistence["rdb_current_bgsave_type"])
+	assert.Contains(t, bgsaveTypes, persistence["rdb_last_bgsave_type"])
+
+	remaining_name := "forkless_estimated_seconds_remaining"
+	remaining_value := AssertInt(t, persistence[remaining_name], remaining_name)
+	assert.GreaterOrEqual(t, remaining_value, int64(-1))
 }
 
 func (suite *GlideTestSuite) TestDBSize() {
@@ -851,6 +855,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_EmptyArgs() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_TwoParams() {
 	client := suite.defaultClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion >= "9.0.0" {
 		opts := options.NewLolwutOptions(9).SetArgs([]int{30, 4})
 		res, err := client.LolwutWithOptions(context.Background(), *opts)
@@ -865,6 +870,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_TwoParams() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_FourParams() {
 	client := suite.defaultClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
+	// TODO #5368: Compare versions semantically, not as strings.
 	if suite.serverVersion >= "9.0.0" {
 		opts := options.NewLolwutOptions(9).SetArgs([]int{40, 20, 1, 2})
 		res, err := client.LolwutWithOptions(context.Background(), *opts)
@@ -1245,7 +1251,7 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 
 	// Nothing to kill
 	_, err = client.FunctionKill(context.Background())
-	assert.Error(suite.T(), err)
+	require.Error(suite.T(), err)
 	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
 
 	// Load the lib
@@ -1258,12 +1264,18 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 	require.NoError(suite.T(), err)
 	defer testClient.Close()
 
-	// Channel to signal when function is killed
-	killed := make(chan bool)
+	// Valkey holds the FUNCTION KILL reply until busy-reply-threshold (5 s by default),
+	// so the kill client needs a request timeout above it too.
+	killClient, err := suite.client(testConfig)
+	require.NoError(suite.T(), err)
+	defer killClient.Close()
 
-	// Start a goroutine to kill the function
+	// Start a goroutine to kill the function; read its last kill result only after killDone closes.
+	var killResult string
+	var killErr error
+	killDone := make(chan struct{})
 	go func() {
-		defer close(killed)
+		defer close(killDone)
 		timeout := time.After(4 * time.Second)
 		killTicker := time.NewTicker(100 * time.Millisecond) // interval of 100ms for kill attempts
 		defer killTicker.Stop()
@@ -1271,36 +1283,38 @@ func (suite *GlideTestSuite) testFunctionKill(readOnly bool) {
 		for {
 			select {
 			case <-timeout:
-				killed <- false
 				return
 			case <-killTicker.C:
-				if readOnly {
-					result, err = client.FunctionKill(context.Background())
-					if err == nil {
-						return
-					}
-				} else {
-					result, err = client.FunctionKill(context.Background())
-					if err != nil && strings.Contains(strings.ToLower(err.Error()), "unkillable") {
-						return
-					}
+				killResult, killErr = killClient.FunctionKill(context.Background())
+				if readOnly && killErr == nil {
+					return
 				}
-
+				if !readOnly && killErr != nil && strings.Contains(strings.ToLower(killErr.Error()), "unkillable") {
+					return
+				}
 			}
 		}
 	}()
 
 	// Call the function - this should block until killed and return a script kill error
 	_, err = testClient.FCallWithKeysAndArgs(context.Background(), funcName, []string{key}, []string{})
+	<-killDone
 	if readOnly {
-		assert.Error(suite.T(), err)
+		require.Error(suite.T(), err)
 		assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "script killed"))
+		assert.NoError(suite.T(), killErr)
+		assert.Equal(suite.T(), "OK", killResult)
 	} else {
 		assert.NoError(suite.T(), err)
+		assert.Error(suite.T(), killErr)
+		assert.True(suite.T(), killErr != nil && strings.Contains(strings.ToLower(killErr.Error()), "unkillable"))
 	}
 
-	// Wait for the function to complete
-	time.Sleep(6 * time.Second)
+	// Wait for the server to be idle again
+	require.Eventually(suite.T(), func() bool {
+		_, err := killClient.FunctionKill(context.Background())
+		return err != nil && strings.Contains(strings.ToLower(err.Error()), "notbusy")
+	}, 10*time.Second, 100*time.Millisecond)
 }
 
 func (suite *GlideTestSuite) TestLongTimeoutFunctionKillNoWrite() {
@@ -1395,7 +1409,7 @@ func (suite *GlideTestSuite) TestFunctionDumpAndRestore() {
 	_, err = client.FunctionRestoreWithPolicy(context.Background(), dump, constants.ReplacePolicy)
 	assert.NotNil(suite.T(), err)
 	errMsg := err.Error()
-	// valkey checks names in random order and blames on first collision
+	// Valkey checks names in random order and blames on first collision
 	assert.True(suite.T(),
 		strings.Contains(errMsg, "Function "+name1+" already exists") ||
 			strings.Contains(errMsg, "Function "+name2+" already exists"))

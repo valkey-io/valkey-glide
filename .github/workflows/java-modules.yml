@@ -17,6 +17,8 @@ on:
             - java/client/src/main/java/glide/api/models/commands/json/**
             - java/integTest/src/test/java/glide/modules/**
             - .github/workflows/java-modules.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -29,6 +31,8 @@ on:
             - java/client/src/main/java/glide/api/models/commands/json/**
             - java/integTest/src/test/java/glide/modules/**
             - .github/workflows/java-modules.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -52,7 +56,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && (inputs.name == '' && 
 jobs:
     test-modules-linux:
         name: Modules Tests (Linux)
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 35
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,10 +77,10 @@ jobs:
                   language: java
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Start module servers via Docker
               uses: ./.github/actions/start-valkey-docker
@@ -87,7 +91,6 @@ jobs:
               with:
                   path: |
                       java/target
-                      glide-core/src/generated
                   key: x86_64-unknown-linux-gnu-java
                   restore-keys: |
                       x86_64-unknown-linux-gnu-glide-core
@@ -112,6 +115,11 @@ jobs:
                     -Dstandalone-endpoints=${{ env.MODULES_STANDALONE_ENDPOINT }} \
                     -Dcluster-endpoints=${{ env.MODULES_CLUSTER_ENDPOINTS }}
 
+            - name: Ensure Java module tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java module tests with Docker
+
             - name: Upload test reports
               if: always()
               continue-on-error: true
@@ -129,7 +137,7 @@ jobs:
         timeout-minutes: 15
         steps:
             - name: Setup self-hosted runner access
-              run: sudo chown -R $USER:$USER /home/ubuntu/actions-runner/_work/valkey-glide
+              run: sudo chown -R "$USER:$USER" /home/ubuntu/actions-runner/_work/valkey-glide
 
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -140,16 +148,15 @@ jobs:
                   java-version: 17
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       java/target
-                      glide-core/src/generated
                   key: aarch64-unknown-linux-gnu-java
                   restore-keys: |
                       aarch64-unknown-linux-gnu-glide-core
@@ -161,6 +168,11 @@ jobs:
             - name: Test java wrapper
               working-directory: java
               run: ./gradlew :integTest:modulesTest -Dcluster-endpoints=${{ secrets.MEMDB_MODULES_ENDPOINT }} -Dtls=true
+
+            - name: Ensure Java module tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java module tests with MemoryDB
 
             - name: Upload test reports
               if: always()

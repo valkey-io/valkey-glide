@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import glide.BatchTestUtilities.BatchBuilder;
 import glide.api.GlideClient;
 import glide.api.models.Batch;
+import glide.api.models.BatchCommand;
 import glide.api.models.GlideString;
 import glide.api.models.commands.InfoOptions.Section;
 import glide.api.models.commands.SortOptions;
@@ -253,6 +254,74 @@ public class BatchTests {
 
         Object[] result = client.exec(batch, true).get();
         assertArrayEquals(expectedResult, result);
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClientsWithAtomic")
+    public void test_batch_many_arguments(GlideClient client, boolean isAtomic) {
+        // ~52k arguments in one batch: far past the JNI default local reference capacity, and
+        // every argument goes through the native per-argument copy. Value lengths vary and
+        // include an empty value, so bytes left over in a reused native buffer would show up.
+        String key = UUID.randomUUID().toString();
+        int fieldCount = 50;
+        int commandCount = 1_000;
+        String[] fields = new String[fieldCount];
+        String[] expectedValues = new String[fieldCount];
+        Map<String, String> fieldValues = new LinkedHashMap<>();
+        for (int i = 0; i < fieldCount; i++) {
+            fields[i] = "field" + i;
+            expectedValues[i] = repeat("v", (i * 37) % 200);
+            fieldValues.put(fields[i], expectedValues[i]);
+        }
+
+        Batch batch = new Batch(isAtomic);
+        batch.hset(key, fieldValues);
+        for (int i = 0; i < commandCount; i++) {
+            batch.hmget(key, fields);
+        }
+
+        Object[] result = client.exec(batch, true).get();
+        assertEquals(commandCount + 1, result.length);
+        assertEquals((long) fieldCount, result[0]);
+        for (int i = 1; i <= commandCount; i++) {
+            assertArrayEquals(expectedValues, (Object[]) result[i]);
+        }
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClientsWithAtomic")
+    public void test_batch_malformed_command_rejected(GlideClient client, boolean isAtomic) {
+        // The typed Batch methods cannot build these shapes; the live command list can, and the
+        // native side must reject them before anything is sent.
+        int get = new Batch(false).get("k").getCommands().get(0).getRequestType();
+        assertBatchRejected(
+                client,
+                isAtomic,
+                new BatchCommand(0, new byte[0][]),
+                "Invalid request type in batch: request_type=0");
+        assertBatchRejected(
+                client, isAtomic, new BatchCommand(get, null), "null args for batch command 1");
+        assertBatchRejected(
+                client,
+                isAtomic,
+                new BatchCommand(get, new byte[][] {null}),
+                "null arg 0 for batch command 1");
+    }
+
+    @SneakyThrows
+    private static void assertBatchRejected(
+            GlideClient client, boolean isAtomic, BatchCommand malformed, String reason) {
+        String key = UUID.randomUUID().toString();
+        Batch batch = new Batch(isAtomic).set(key, "value");
+        batch.getCommands().add(malformed);
+
+        ExecutionException e =
+                assertThrows(ExecutionException.class, () -> client.exec(batch, true).get());
+        assertInstanceOf(RequestException.class, e.getCause());
+        assertEquals("Failed to extract batch args: " + reason, e.getCause().getMessage());
+        assertNull(client.get(key).get());
     }
 
     @SneakyThrows

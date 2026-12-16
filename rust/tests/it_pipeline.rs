@@ -4,7 +4,7 @@
 //!
 //! Covers atomic transactions, non-atomic pipeline depth, `raise_on_error`
 //! true/false behaviour, errors inside a transaction, [`glide::PipelineOptions`]
-//! (timeout, retry policy), and WATCH/MULTI framing via `custom_command`.
+//! (timeout, retry policy), and WATCH/MULTI framing.
 //!
 //! Note: `exec` returns the **raw** per-command replies —
 //! `.ignore()` markers only affect typed decoding via `query_async`.
@@ -12,7 +12,7 @@
 mod common;
 
 use glide::{
-    AsyncCommands, Bytes, CustomCommand, FromValkeyValue, PipelineExt, PipelineOptions, pipe,
+    AsyncTypedCommands, Bytes, FromValkeyValue, GenericCommands, PipelineExt, PipelineOptions, pipe,
 };
 
 #[tokio::test]
@@ -97,6 +97,7 @@ async fn raise_on_error_false_returns_inline() {
     assert!(matches!(results[2], glide::ValkeyValue::ServerError(_)));
 }
 
+// TODO #7654: Add a queue-time error case that expects `GlideError::ExecAbort`.
 #[tokio::test]
 async fn error_inside_transaction_runtime() {
     let server = common::TestServer::start();
@@ -140,6 +141,8 @@ async fn raw_commands_in_pipeline() {
     assert_eq!(String::from_valkey_value(&results[2]).unwrap(), "10");
 }
 
+// TODO #7672: Add a test case for a transaction aborted
+// by `WATCH` and expect `exec` to return `None`.
 #[tokio::test]
 async fn watch_multi_semantics() {
     let server = common::TestServer::start();
@@ -149,8 +152,7 @@ async fn watch_multi_semantics() {
 
     // WATCH/UNWATCH are accepted (framing check). GLIDE multiplexes connections,
     // so we assert the commands succeed rather than optimistic-lock abort.
-    let watch = c.custom_command(&["WATCH", &k]).await.unwrap();
-    assert_eq!(String::from_owned_valkey_value(watch).unwrap(), "OK");
+    c.watch(&[&k]).await.unwrap();
 
     let mut p = pipe();
     p.atomic().incr(&k, 1);
@@ -159,8 +161,7 @@ async fn watch_multi_semantics() {
     assert_eq!(results.len(), 1);
     assert_eq!(i64::from_valkey_value(&results[0]).unwrap(), 2);
 
-    let unwatch = c.custom_command(&["UNWATCH"]).await.unwrap();
-    assert_eq!(String::from_owned_valkey_value(unwatch).unwrap(), "OK");
+    c.unwatch().await.unwrap();
 }
 
 #[tokio::test]
@@ -255,6 +256,8 @@ async fn typed_pipeline_query_async_still_works() {
     assert_eq!((v.as_str(), n), ("x", 5));
 }
 
+// TODO #7672: Add a test case for a cluster transaction aborted
+// by `WATCH` and expect `exec` to return `None`.
 timed_tokio_test!(
     async fn cluster_atomic_transaction_same_slot() {
         let cluster = common::ClusterHarness::start().await;
