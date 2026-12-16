@@ -411,7 +411,20 @@ jobs:
                   CIBW_ARCHS_LINUX: auto
                   CIBW_ARCHS_MACOS: auto
                   CIBW_ENABLE: ${{ steps.cibw_config.outputs.enable_flags }}
+                  # Replaces pyproject.toml's macOS before-build: keeps its Rust install, drops its
+                  # `brew install protobuf`. The protoc this job installs is already first on PATH, and
+                  # on macos-15-intel Homebrew builds that formula from source (27 to 41 minutes).
+                  CIBW_BEFORE_BUILD_MACOS: "curl https://sh.rustup.rs -sSf | sh -s -- -y"
                   MACOSX_DEPLOYMENT_TARGET: "10.12"
+                  # Replaces [tool.cibuildwheel.environment] in pyproject.toml, so RELEASE_MODE is repeated.
+                  # One cargo target dir for all interpreters of this run (setup.py reads it too):
+                  # libglide_ffi does not use the Python C API, so it builds once and later wheels only
+                  # rebuild _fast_response.
+                  # Cargo still rebuilds on changed inputs, such as macOS x86_64's
+                  # per-interpreter MACOSX_DEPLOYMENT_TARGET.
+                  # glide-core's build script writes src/generated into the source tree on this line, so
+                  # wheels that reuse its run compile the copy the async build above left in the checkout.
+                  CIBW_ENVIRONMENT: RELEASE_MODE=1 CARGO_TARGET_DIR=/tmp/glide-sync-target
 
             ### UPLOAD WHEELS ###
 
