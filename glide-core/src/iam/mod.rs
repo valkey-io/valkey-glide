@@ -219,32 +219,72 @@ pub(crate) struct IamTokenState {
     provider_call: ProviderCall,
 }
 
+/// A provider call and when its first caller stops waiting for it.
+struct RunningCall {
+    call: JoinHandle<(std::time::Instant, ProviderResult)>,
+    deadline: tokio::time::Instant,
+}
+
 /// A credentials provider call that is still running after its caller gave up
 /// (a timeout or a dropped future). The next caller waits on it instead of calling
 /// the provider again, so a provider that never returns holds one blocked thread,
 /// and a slow one can finish across callers.
 #[derive(Clone, Default)]
-struct ProviderCall(Arc<tokio::sync::Mutex<Option<JoinHandle<ProviderResult>>>>);
+struct ProviderCall(Arc<tokio::sync::Mutex<Option<RunningCall>>>);
 
 type ProviderResult = Result<CustomCredentials, GlideIAMError>;
 
 impl ProviderCall {
+    /// Waits up to `timeout` on a new call. A caller that finds a call running waits
+    /// only until that call's first caller gave up, then fails at once, as the
+    /// bindings' providers do while an earlier invocation still runs.
     async fn run(&self, provider: &CredentialsProvider, timeout: Duration) -> ProviderResult {
-        let mut running = self.0.lock().await;
-        let call = running.get_or_insert_with(|| {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let still_running = || {
+            GlideIAMError::CredentialsError(
+                "Previous credentials provider call is still running".to_string(),
+            )
+        };
+        let mut running = tokio::time::timeout_at(deadline, self.0.lock())
+            .await
+            .map_err(|_| still_running())?;
+        // A result nobody waited for is used only while it is fresh.
+        if let Some(kept) = running.as_mut().filter(|kept| kept.call.is_finished()) {
+            let (finished, result) = (&mut kept.call).await.map_err(provider_panicked)?;
+            *running = None;
+            if finished.elapsed() <= timeout {
+                return result;
+            }
+        }
+        let started_here = running.is_none();
+        if started_here {
             let provider = Arc::clone(provider);
-            tokio::task::spawn_blocking(move || provider())
-        });
-        let joined = tokio::time::timeout(timeout, call).await.map_err(|_| {
-            GlideIAMError::CredentialsError(format!(
-                "Custom credentials callback did not return within {timeout:?}. \
-                 Check your GlideCredentialProvider implementation."
-            ))
-        })?;
+            *running = Some(RunningCall {
+                call: tokio::task::spawn_blocking(move || {
+                    let result = provider();
+                    (std::time::Instant::now(), result)
+                }),
+                deadline,
+            });
+        }
+        let kept = running.as_mut().expect("set above");
+        let Ok(joined) = tokio::time::timeout_at(kept.deadline, &mut kept.call).await else {
+            return Err(if started_here {
+                GlideIAMError::CredentialsError(format!(
+                    "Custom credentials callback did not return within {timeout:?}. \
+                     Check your GlideCredentialProvider implementation."
+                ))
+            } else {
+                still_running()
+            });
+        };
         *running = None;
-        joined
-            .map_err(|e| GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {e}")))?
+        joined.map_err(provider_panicked)?.1
     }
+}
+
+fn provider_panicked(error: tokio::task::JoinError) -> GlideIAMError {
+    GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {error}"))
 }
 
 impl std::fmt::Debug for IamTokenState {
@@ -1708,5 +1748,55 @@ mod tests {
         assert_eq!(manager.get_token().await, cached_token);
         assert_eq!(manager.token_generation(), generation);
         assert!(!manager.token_changed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_call_behind_a_hung_provider_call_fails_at_once() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let provider: CredentialsProvider = Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_millis(200);
+        assert!(call.run(&provider, timeout).await.is_err());
+        let started = std::time::Instant::now();
+        let error = call.run(&provider, timeout).await.unwrap_err();
+        let waited = started.elapsed();
+        drop(release);
+        assert!(waited < Duration::from_millis(100), "waited {waited:?}");
+        assert!(error.to_string().contains("still running"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_provider_result_nobody_waited_for_expires() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let counter = calls.clone();
+        let provider: CredentialsProvider = Arc::new(move || {
+            // Only the first call waits for the test.
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = released.lock().unwrap().recv();
+            }
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_millis(100);
+        assert!(call.run(&provider, timeout).await.is_err());
+        drop(release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !call.0.lock().await.as_ref().unwrap().call.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the call never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Older than the timeout by the time anyone asks again.
+        tokio::time::sleep(2 * timeout).await;
+        call.run(&provider, timeout).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a stale result was reused");
     }
 }
