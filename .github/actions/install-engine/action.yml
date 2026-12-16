@@ -139,7 +139,7 @@ runs:
               WSLENV: ENGINE_SHA/u
           run: |
               if [[ ! -d valkey/.git ]]; then
-                  git init valkey
+                  git init -q valkey
                   git -C valkey fetch --depth 1 https://github.com/valkey-io/valkey.git "$ENGINE_SHA"
                   git -C valkey checkout --detach FETCH_HEAD
               fi
