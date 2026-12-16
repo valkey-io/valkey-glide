@@ -1055,6 +1055,12 @@ impl Cmd {
         self.inflight_tracker = Some(tracker);
     }
 
+    /// The inflight slot tracker attached with [`Cmd::set_inflight_tracker`], if any.
+    #[cfg(feature = "cluster-async")]
+    pub(crate) fn inflight_tracker(&self) -> Option<&crate::cluster_async::InflightRequestTracker> {
+        self.inflight_tracker.as_ref()
+    }
+
     /// Drop the inflight tracker, if any, releasing its slot once no other clone
     /// of this command holds it. For a sender that holds the slot itself rather
     /// than on the command, so a reused command does not keep a stale slot.
