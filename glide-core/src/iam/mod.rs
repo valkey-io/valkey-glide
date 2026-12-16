@@ -1877,23 +1877,7 @@ mod tests {
         let timeout = Duration::from_millis(100);
         assert!(call.run(&provider, timeout).await.is_err());
         drop(release);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !call
-            .0
-            .lock()
-            .await
-            .running
-            .as_ref()
-            .unwrap()
-            .call
-            .is_finished()
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the call never finished"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until_finished(&call).await;
         let error = call.run(&provider, timeout).await.unwrap_err();
         assert!(error.to_string().contains("panicked"), "{error}");
         // The next caller starts a new call instead of polling the finished one.
@@ -1944,6 +1928,15 @@ mod tests {
         let timeout = Duration::from_millis(100);
         assert!(call.run(&provider, timeout).await.is_err());
         drop(release);
+        wait_until_finished(&call).await;
+        // Older than the timeout by the time anyone asks again.
+        tokio::time::sleep(2 * timeout).await;
+        call.run(&provider, timeout).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a stale result was reused");
+    }
+
+    /// Polls until the call kept in the slot has finished.
+    async fn wait_until_finished(call: &ProviderCall) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !call
             .0
@@ -1961,9 +1954,5 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        // Older than the timeout by the time anyone asks again.
-        tokio::time::sleep(2 * timeout).await;
-        call.run(&provider, timeout).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a stale result was reused");
     }
 }
