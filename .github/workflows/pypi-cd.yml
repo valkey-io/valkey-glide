@@ -322,17 +322,26 @@ jobs:
 
             ### SYNC CLIENT ###
 
+            - name: Determine Python command
+              id: python_cmd
+              run: |
+                  if command -v python3.14 &> /dev/null; then
+                      echo "cmd=python3.14" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "cmd=python3" >> "$GITHUB_OUTPUT"
+                  fi
+
             - name: Install cibuildwheel
               # cibuildwheel 4.3.0 moved pp311 to PyPy 8.0 (pp80); the rest of
               # this pipeline builds and tests against PyPy 7.3 (pp73). See #7353.
-              run: python3 -m pip install "cibuildwheel>=4.0.0,<4.3"
+              run: ${{ steps.python_cmd.outputs.cmd }} -m pip install "cibuildwheel>=4.0.0,<4.3"
 
             - name: Determine cibuildwheel version and set enable flags
               id: cibw_config
               run: |
-                  python3 -m pip install setuptools
+                  ${{ steps.python_cmd.outputs.cmd }} -m pip install setuptools
                   # PyPy builds are disabled by default from version 3
-                  CIBW_VERSION=$(python3 -c "from importlib.metadata import version; print(version('cibuildwheel'))")
+                  CIBW_VERSION=$(${{ steps.python_cmd.outputs.cmd }} -c "from importlib.metadata import version; print(version('cibuildwheel'))")
                   echo "Detected cibuildwheel version: $CIBW_VERSION"
 
                   ENABLE_FLAGS=""
@@ -345,7 +354,7 @@ jobs:
             - name: Build Python Sync client wheels
               run: |
                   # we call cibuildwheel from the root folder in order to copy the whole folder tree to the docker
-                  cibuildwheel python/glide-sync --output-dir python/glide-sync/wheels
+                  ${{ steps.python_cmd.outputs.cmd }} -m cibuildwheel python/glide-sync --output-dir python/glide-sync/wheels
               env:
                   CIBW_BUILD: ${{ github.event_name != 'pull_request' && 'cp39-* cp310-* cp311-* cp312-* cp313-* pp311-*' || 'cp313-*' }}
                   CIBW_SKIP: "*-musl* *i686* *i386*"
