@@ -772,38 +772,33 @@ impl StandaloneClient {
                 Some(idx) => idx,
                 None => {
                     let mut errors = addresses_and_errors;
-                    if errors.is_empty() {
-                        // Every node connected and replied, but none reported `role:master`.
-                        // Show what each provided node answered so the cause is visible; a
+                    if errors.is_empty() || !unreachable_primaries.is_empty() {
+                        // When every node connected and replied, none reported `role:master`:
+                        // show what each provided node answered so the cause is visible; a
                         // `None` entry means its reply was not text. `nodes` and
                         // `replication_infos` line up for the provided addresses; nodes found by
                         // discovery come after them and have no entry here.
-                        let replies = nodes
-                            .iter()
-                            .zip(&replication_infos)
-                            .map(|(node, info)| {
-                                format!(
-                                    "{}: {}",
-                                    node.node_address(),
-                                    describe_replication_info(info.as_deref())
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("; ");
+                        let replies = errors.is_empty().then(|| {
+                            nodes
+                                .iter()
+                                .zip(&replication_infos)
+                                .map(|(node, info)| {
+                                    format!(
+                                        "{}: {}",
+                                        node.node_address(),
+                                        describe_replication_info(info.as_deref())
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        });
                         errors.insert(
                             0,
                             (
                                 None,
-                                RedisError::from((
-                                    redis::ErrorKind::ClientError,
-                                    "No primary node found",
-                                    format!("INFO REPLICATION replies: {replies}"),
-                                )),
+                                no_primary_node_error(&unreachable_primaries, replies.as_deref()),
                             ),
                         )
-                    };
-                    if !unreachable_primaries.is_empty() {
-                        errors.insert(0, (None, no_primary_node_error(&unreachable_primaries)))
                     };
                     return Err(StandaloneClientConnectionError::FailedConnection(errors));
                 }
@@ -1889,24 +1884,36 @@ fn unreachable_discovered_nodes_warning(
 
 /// Error for a standalone client that found no primary. When `DISCOVER_ALL` found a
 /// primary address in `INFO REPLICATION` but could not connect to it, the error names it.
-fn no_primary_node_error(unreachable_primaries: &[(String, String)]) -> RedisError {
-    if unreachable_primaries.is_empty() {
-        return RedisError::from((redis::ErrorKind::ClientError, "No primary node found"));
-    }
-    let primaries = unreachable_primaries
-        .iter()
-        .map(|(address, error)| format!("{address} ({error})"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    RedisError::from((
-        redis::ErrorKind::ClientError,
-        "No primary node found",
-        format!(
+/// `replies` describes each provided node's `INFO REPLICATION` reply, when every provided
+/// node connected; it follows the unreachable primary in the same error.
+fn no_primary_node_error(
+    unreachable_primaries: &[(String, String)],
+    replies: Option<&str>,
+) -> RedisError {
+    let mut details = Vec::new();
+    if !unreachable_primaries.is_empty() {
+        let primaries = unreachable_primaries
+            .iter()
+            .map(|(address, error)| format!("{address} ({error})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        details.push(format!(
             "the primary reported in INFO REPLICATION could not be connected: {primaries}. \
              Some managed services report internal replication addresses that clients cannot \
              reach; in that case use the STANDARD node discovery mode and list every node \
              endpoint, including the primary."
-        ),
+        ));
+    }
+    if let Some(replies) = replies {
+        details.push(format!("INFO REPLICATION replies: {replies}"));
+    }
+    if details.is_empty() {
+        return RedisError::from((redis::ErrorKind::ClientError, "No primary node found"));
+    }
+    RedisError::from((
+        redis::ErrorKind::ClientError,
+        "No primary node found",
+        details.join(" "),
     ))
 }
 
@@ -2139,7 +2146,7 @@ mod tests {
 
     #[test]
     fn test_no_primary_node_error_without_discovered_primary() {
-        let err = no_primary_node_error(&[]);
+        let err = no_primary_node_error(&[], None);
         assert_eq!(err.kind(), redis::ErrorKind::ClientError);
         let message = err.to_string();
         assert!(message.starts_with("No primary node found"), "{message}");
@@ -2148,10 +2155,13 @@ mod tests {
 
     #[test]
     fn test_no_primary_node_error_names_unreachable_primary() {
-        let err = no_primary_node_error(&[(
-            "primary.internal.example:6379".to_string(),
-            "timed out".to_string(),
-        )]);
+        let err = no_primary_node_error(
+            &[(
+                "primary.internal.example:6379".to_string(),
+                "timed out".to_string(),
+            )],
+            None,
+        );
         assert_eq!(err.kind(), redis::ErrorKind::ClientError);
         let message = err.to_string();
         assert!(message.starts_with("No primary node found"), "{message}");
@@ -2160,6 +2170,39 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("STANDARD"), "{message}");
+        assert!(!message.contains("INFO REPLICATION replies"), "{message}");
+    }
+
+    #[test]
+    fn test_no_primary_node_error_carries_both_details() {
+        let replies = "10.0.0.5:6379: role:slave, master_host:primary.internal.example";
+        let message = no_primary_node_error(
+            &[(
+                "primary.internal.example:6379".to_string(),
+                "timed out".to_string(),
+            )],
+            Some(replies),
+        )
+        .to_string();
+        assert_eq!(
+            message.matches("No primary node found").count(),
+            1,
+            "{message}"
+        );
+        let primary = message
+            .find("could not be connected: primary.internal.example:6379 (timed out)")
+            .expect(&message);
+        let replies_at = message
+            .find(&format!("INFO REPLICATION replies: {replies}"))
+            .expect(&message);
+        assert!(primary < replies_at, "{message}");
+        let only_replies = no_primary_node_error(&[], Some(replies)).to_string();
+        assert!(
+            only_replies.contains(&format!(
+                "No primary node found - ClientError: INFO REPLICATION replies: {replies}"
+            )),
+            "{only_replies}"
+        );
     }
 
     #[test]

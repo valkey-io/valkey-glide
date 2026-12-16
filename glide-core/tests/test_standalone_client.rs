@@ -2670,6 +2670,30 @@ mod standalone_client_tests {
                     "{message}"
                 );
             }
+            if seed_fails || primary_is_seed {
+                // A seed address failed, so the INFO REPLICATION replies are not added.
+                assert!(!message.contains("INFO REPLICATION replies"), "{message}");
+            } else {
+                // Every seed connected: the same error also carries the replica's reply, after
+                // the unreachable primary.
+                assert_eq!(
+                    message.matches("No primary node found").count(),
+                    1,
+                    "{message}"
+                );
+                let replies = format!(
+                    "INFO REPLICATION replies: {}: role:slave, master_host:{IP_ADDRESS_V4}, \
+                     master_port:{unreachable_port}",
+                    addresses[0]
+                );
+                let primary_at = message
+                    .find(&format!(
+                        "could not be connected: {IP_ADDRESS_V4}:{unreachable_port}"
+                    ))
+                    .expect(&message);
+                let replies_at = message.find(&replies).expect(&message);
+                assert!(primary_at < replies_at, "{message}");
+            }
         });
     }
 
