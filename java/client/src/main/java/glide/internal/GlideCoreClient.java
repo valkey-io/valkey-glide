@@ -403,6 +403,12 @@ public class GlideCoreClient implements AutoCloseable {
         return future;
     }
 
+    /** Cached value of {@code GET key}, or {@code null} to send the command (also when closed). */
+    public byte[] tryGetCached(byte[] key, boolean requireUtf8) {
+        long handle = nativeClientHandle.get();
+        return handle == 0 ? null : GlideNativeBridge.tryGetCached(handle, key, requireUtf8);
+    }
+
     /**
      * Execute a single command asynchronously via JNI.
      *
