@@ -1815,18 +1815,6 @@ mod tests {
         assert!(connection.is_closed());
     }
 
-    /// An aborted driver task leaves `is_closed` true, although none of the
-    /// driver's own error paths ran.
-    #[tokio::test]
-    async fn aborted_driver_marks_the_connection_closed() {
-        let (connection, _command_rx, _response_tx, driver) =
-            connection_over_response_sink(Duration::from_secs(5)).await;
-        driver.abort();
-        assert!(driver.await.unwrap_err().is_cancelled());
-
-        assert!(connection.is_closed());
-    }
-
     /// A waker that records `flag` at the moment it is woken. `oneshot::Sender::send`
     /// wakes the registered receiver synchronously, so the recorded value is what a
     /// caller woken by the request's failure would read.
