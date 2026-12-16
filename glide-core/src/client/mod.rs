@@ -1536,17 +1536,11 @@ impl Client {
     /// Unlike dropping the client, this does not wait for in-flight requests: a blocking
     /// command (`XREADGROUP ... BLOCK`, `BLPOP`, ...) is cut off and the server discards it.
     /// Pending requests fail with a connection error. The client must not be used afterwards.
-    ///
-    /// Cluster connections are not torn down here; they close once every clone is dropped
-    /// and the in-flight requests have been answered.
     pub async fn kill(&self) {
         // Set first: a lazy client that has not connected yet checks this flag under the
         // write lock in get_or_initialize_client and refuses to connect.
         self.killed.store(true, Ordering::Release);
-        let guard = self.internal_client.read().await;
-        if let ClientWrapper::Standalone(client) = &*guard {
-            client.kill();
-        }
+        self.internal_client.read().await.kill();
     }
 
     /// Internal command execution logic. Borrows the command for the request's
