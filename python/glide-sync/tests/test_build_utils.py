@@ -78,6 +78,7 @@ def setup_module(monkeypatch):
 
 @pytest.mark.parametrize("current_platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize("target_override", [None, "relative", "absolute"])
+@pytest.mark.parametrize("build_target", [None, "x86_64-apple-darwin"])
 @pytest.mark.parametrize("release", [False, True])
 @pytest.mark.parametrize("rdma", [False, True])
 def test_build_ext_uses_cargo_target_and_platform_filenames(
@@ -86,6 +87,7 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
     setup_module,
     current_platform,
     target_override,
+    build_target,
     release,
     rdma,
 ):
@@ -95,6 +97,12 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
     else:
         target = tmp_path / "cache" if target_override == "absolute" else Path("cache")
         monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+    if build_target is None:
+        monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    else:
+        # A cross build: cargo nests the outputs under the target triple.
+        monkeypatch.setenv("CARGO_BUILD_TARGET", build_target)
+        target = target / build_target
     monkeypatch.setenv("RELEASE_MODE", "1" if release else "0")
     monkeypatch.setenv("GLIDE_SYNC_RDMA", "1" if rdma else "0")
     ffi_path = tmp_path / "ffi"
