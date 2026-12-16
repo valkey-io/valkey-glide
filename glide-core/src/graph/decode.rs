@@ -64,18 +64,15 @@ pub(crate) fn decode(reply: Value) -> DecodeResult<GraphReply> {
     let len = parts.len();
     let mut parts = parts.into_iter();
     match (len, parts.next(), parts.next(), parts.next()) {
-        (1, Some(stats), None, None) => Ok(GraphReply {
-            statistics: decode_statistics(stats)?,
-            ..Default::default()
-        }),
+        (1, Some(stats), None, None) => Ok(GraphReply::new(
+            Vec::new(),
+            Vec::new(),
+            decode_statistics(stats)?,
+        )),
         (3, Some(header), Some(rows), Some(stats)) => {
             let columns = decode_header(header)?;
             let rows = decode_rows(rows, columns.len())?;
-            Ok(GraphReply {
-                columns,
-                rows,
-                statistics: decode_statistics(stats)?,
-            })
+            Ok(GraphReply::new(columns, rows, decode_statistics(stats)?))
         }
         _ => Err(decode_error(format!("expected 1 or 3 elements, got {len}"))),
     }
@@ -472,9 +469,9 @@ mod tests {
             ]],
         ))
         .unwrap();
-        assert_eq!(got.columns, ["i", "s", "d", "b", "z", "l", "m"]);
+        assert_eq!(got.columns(), ["i", "s", "d", "b", "z", "l", "m"]);
         assert_eq!(
-            got.rows,
+            got.rows(),
             vec![vec![
                 GraphValue::Integer(1),
                 GraphValue::String(Bytes::from_static(b"x")),
@@ -492,7 +489,7 @@ mod tests {
                 ]),
             ]]
         );
-        assert!(!got.statistics.cached_execution());
+        assert!(!got.statistics().cached_execution());
     }
 
     #[test]
@@ -507,7 +504,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            got.rows[0],
+            got.rows()[0],
             vec![
                 GraphValue::Boolean(false),
                 GraphValue::Double(1.5),
@@ -529,7 +526,7 @@ mod tests {
             ],
         ))
         .unwrap();
-        let doubles: Vec<f64> = got.rows[0]
+        let doubles: Vec<f64> = got.rows()[0]
             .iter()
             .map(|v| match v {
                 GraphValue::Double(d) => *d,
@@ -547,16 +544,16 @@ mod tests {
             bulk("Cached execution: 0"),
         ])]))
         .unwrap();
-        assert!(got.columns.is_empty());
-        assert!(got.rows.is_empty());
-        assert_eq!(got.statistics.nodes_created(), 2);
+        assert!(got.columns().is_empty());
+        assert!(got.rows().is_empty());
+        assert_eq!(got.statistics().nodes_created(), 2);
     }
 
     #[test]
     fn an_empty_result_keeps_its_columns() {
         let got = decode_query_reply(reply(&["n"], vec![])).unwrap();
-        assert_eq!(got.columns, ["n"]);
-        assert!(got.rows.is_empty());
+        assert_eq!(got.columns(), ["n"]);
+        assert!(got.rows().is_empty());
     }
 
     #[test]
@@ -831,7 +828,10 @@ mod tests {
             },
         ] {
             let got = decode_query_reply(reply(&["s"], vec![vec![cell(2, payload)]])).unwrap();
-            assert_eq!(got.rows[0][0], GraphValue::String(Bytes::from_static(b"x")));
+            assert_eq!(
+                got.rows()[0][0],
+                GraphValue::String(Bytes::from_static(b"x"))
+            );
         }
     }
 
@@ -842,7 +842,7 @@ mod tests {
             Value::BulkString(vec![b'N', 0xff, b':', b' ', b'1'].into()),
         ])]))
         .unwrap();
-        assert_eq!(got.statistics.nodes_created(), 1);
-        assert_eq!(got.statistics.lines()[1], "N\u{fffd}: 1");
+        assert_eq!(got.statistics().nodes_created(), 1);
+        assert_eq!(got.statistics().lines()[1], "N\u{fffd}: 1");
     }
 }

@@ -115,14 +115,21 @@ pub enum GraphValue {
 }
 
 /// A decoded query reply: the column names, the rows and the statistics.
+///
+/// Only the decoder builds one, so every row holds one value per column:
+///
+/// ```compile_fail
+/// let reply = glide_core::graph::GraphReply {
+///     columns: vec!["a".to_string()],
+///     rows: vec![vec![]],
+///     statistics: Default::default(),
+/// };
+/// ```
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GraphReply {
-    /// The column names, in the order of the `RETURN` clause.
-    pub columns: Vec<String>,
-    /// The rows; each holds one value per column.
-    pub rows: Vec<Vec<GraphValue>>,
-    /// The query statistics.
-    pub statistics: GraphStatistics,
+    columns: Vec<String>,
+    rows: Vec<Vec<GraphValue>>,
+    statistics: GraphStatistics,
 }
 
 /// Query statistics: every line the server sent, plus the known counters.
@@ -246,6 +253,10 @@ fn owned_bulk(s: String) -> Value {
 
 impl GraphValue {
     /// The tagged form: `[tag, payload]`, with the server's tag.
+    ///
+    /// It doesn't check the value again: a string's UTF-8 and a map's unique
+    /// keys are the decoder's checks, so a value built elsewhere must keep
+    /// them.
     pub fn into_value(self) -> Value {
         let (tag, payload) = match self {
             GraphValue::Null => (tag::NULL, Value::Nil),
@@ -272,6 +283,41 @@ impl GraphValue {
 }
 
 impl GraphReply {
+    /// A reply of `rows` under `columns`, each row one value per column, as the
+    /// decoder checks.
+    pub(crate) fn new(
+        columns: Vec<String>,
+        rows: Vec<Vec<GraphValue>>,
+        statistics: GraphStatistics,
+    ) -> Self {
+        debug_assert!(rows.iter().all(|row| row.len() == columns.len()));
+        GraphReply {
+            columns,
+            rows,
+            statistics,
+        }
+    }
+
+    /// The column names, in the order of the `RETURN` clause.
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// The rows; each holds one value per column.
+    pub fn rows(&self) -> &[Vec<GraphValue>] {
+        &self.rows
+    }
+
+    /// The query statistics.
+    pub fn statistics(&self) -> &GraphStatistics {
+        &self.statistics
+    }
+
+    /// The columns, rows and statistics, moved out.
+    pub fn into_parts(self) -> (Vec<String>, Vec<Vec<GraphValue>>, GraphStatistics) {
+        (self.columns, self.rows, self.statistics)
+    }
+
     /// The versioned tagged form the bindings decode:
     /// `[GRAPH_REPLY_FORMAT_VERSION, columns, rows, statistics]`, as the module
     /// docs specify. Strings are moved, not copied.
@@ -358,6 +404,23 @@ mod tests {
                 ])
             )
         );
+    }
+
+    #[test]
+    fn a_reply_reads_and_gives_back_its_parts() {
+        let row = vec![GraphValue::Integer(1)];
+        let reply = GraphReply::new(
+            vec!["x".into()],
+            vec![row.clone()],
+            GraphStatistics::from_lines(vec!["Nodes created: 1".into()]),
+        );
+        assert_eq!(reply.columns(), ["x"]);
+        assert_eq!(reply.rows(), std::slice::from_ref(&row));
+        assert_eq!(reply.statistics().nodes_created(), 1);
+        let (columns, rows, statistics) = reply.into_parts();
+        assert_eq!(columns, ["x"]);
+        assert_eq!(rows, [row]);
+        assert_eq!(statistics.nodes_created(), 1);
     }
 
     #[test]

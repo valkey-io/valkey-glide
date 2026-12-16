@@ -150,12 +150,12 @@ fn graph_to_json(v: &GraphValue) -> Json {
 
 fn check_expected(name: &str, decoded: &GraphReply, expected: &Json) {
     assert_eq!(
-        json!(decoded.columns),
+        json!(decoded.columns()),
         expected["columns"],
         "{name}: columns"
     );
     let rows: Vec<Json> = decoded
-        .rows
+        .rows()
         .iter()
         .map(|row| Json::Array(row.iter().map(graph_to_json).collect()))
         .collect();
@@ -504,9 +504,9 @@ mod graph_query {
             )
             .unwrap();
             let reply = client.send_graph_command(&query, None).await.unwrap();
-            assert_eq!(reply.columns, ["one", "l"]);
+            assert_eq!(reply.columns(), ["one", "l"]);
             assert_eq!(
-                reply.rows,
+                reply.rows(),
                 vec![vec![
                     GraphValue::Integer(1),
                     GraphValue::List(vec![
@@ -515,9 +515,9 @@ mod graph_query {
                     ]),
                 ]]
             );
-            assert_eq!(reply.statistics.nodes_created(), 2);
-            assert_eq!(reply.statistics.properties_set(), 2);
-            assert_eq!(reply.statistics.labels_added(), 1);
+            assert_eq!(reply.statistics().nodes_created(), 2);
+            assert_eq!(reply.statistics().properties_set(), 2);
+            assert_eq!(reply.statistics().labels_added(), 1);
             delete(&mut client, &graph).await;
         });
     }
