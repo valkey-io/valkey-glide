@@ -2542,9 +2542,9 @@ impl Client {
             }
             self.reconcile_iam_before_dispatch().await?;
             // Capture the batch's SELECTs now, flag a possible db change (see
-            // `db_maybe_dirty`), and after dispatch apply the last one the server took.
-            // No MULTI tracking here: redis-rs brackets MULTI/EXEC at pack time and it
-            // always closes.
+            // `db_maybe_dirty`), and after dispatch apply the state changes the server
+            // took. No MULTI tracking here: redis-rs brackets MULTI/EXEC at pack time
+            // and it always closes.
             for cmd in pipeline.cmd_iter() {
                 self.track_unresettable(cmd);
             }
@@ -2589,10 +2589,9 @@ impl Client {
             .await;
             let unpacked =
                 raw_values.and_then(|values| Client::unpack_transaction_values(values, offset));
-            if let Ok(Some(values)) = &unpacked
-                && let Some(db) = Self::applied_db_change(&db_changes, values)
-            {
-                self.apply_batch_db_change(db).await;
+            if let Ok(Some(values)) = &unpacked {
+                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
+                    .await;
             }
             let result = match unpacked {
                 Ok(Some(values)) => Client::convert_pipeline_values_to_expected_types(
@@ -4525,7 +4524,7 @@ impl Client {
     /// position in the result array. A pure read; never mutates db state, and does
     /// not allocate for a batch without a database change.
     ///
-    /// Non-atomic batch replies are handled by
+    /// The batch replies are applied by
     /// [`Self::apply_batch_connection_state_changes`], which also tracks the
     /// connection state cleared by `RESET` and resyncs replica databases.
     fn batch_db_changes(&self, pipeline: &redis::Pipeline) -> Vec<(usize, u32)> {
@@ -4546,21 +4545,10 @@ impl Client {
             .collect()
     }
 
-    /// The database left on the connection by a batch's `db_changes`: that of the
-    /// last change whose raw reply shows it applied, or `None` if none did. Reading
-    /// the raw replies before `raise_on_error` conversion preserves an applied
-    /// SELECT even when a later command returns an error.
-    fn applied_db_change(db_changes: &[(usize, u32)], values: &[Value]) -> Option<u32> {
-        db_changes
-            .iter()
-            .rev()
-            .find(|(idx, _)| Self::batch_reply_applied(values, *idx))
-            .map(|&(_, db)| db)
-    }
-
-    /// Apply each successful connection-state command from a non-atomic batch in
-    /// execution order. A later command error must not hide state changes the
-    /// server already applied earlier in the batch.
+    /// Apply each successful connection-state command from a batch in execution
+    /// order. `values` are the raw replies, one per command (a transaction's are
+    /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
+    /// later command error does not hide state changes the server already applied.
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
@@ -4578,7 +4566,7 @@ impl Client {
             if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
                 if let Err(error) = self.handle_reset_command().await {
                     log_warn(
-                        "send_pipeline",
+                        "apply_batch_connection_state_changes",
                         format!("failed to handle batch RESET: {error}"),
                     );
                 }
@@ -4591,14 +4579,14 @@ impl Client {
             } else if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
                 if let Err(error) = self.handle_hello_command(cmd).await {
                     log_warn(
-                        "send_pipeline",
+                        "apply_batch_connection_state_changes",
                         format!("failed to handle batch HELLO: {error}"),
                     );
                 }
             } else if self.is_auth_command(cmd) && matches!(reply, Value::Okay) {
                 if let Err(error) = self.handle_auth_command(cmd).await {
                     log_warn(
-                        "send_pipeline",
+                        "apply_batch_connection_state_changes",
                         format!("failed to handle batch AUTH: {error}"),
                     );
                 }
@@ -4607,7 +4595,7 @@ impl Client {
                 && let Err(error) = self.handle_client_set_name_command(cmd).await
             {
                 log_warn(
-                    "send_pipeline",
+                    "apply_batch_connection_state_changes",
                     format!("failed to handle batch CLIENT SETNAME: {error}"),
                 );
             }
@@ -4644,17 +4632,6 @@ impl Client {
         }
         Arc::make_mut(&mut self.otel_metadata).db_namespace = db.to_string();
         self.shared.current_database.store(db, Ordering::Release);
-    }
-
-    /// Whether the transaction's `SELECT` at `idx` actually executed. An
-    /// executed `SELECT` replies `+OK` (`Value::Okay`). A rejected
-    /// `SELECT` is a `ServerError` (present in an `Ok` array when
-    /// `raise_on_error=false`), a `SELECT` merely *queued* inside a raw `MULTI` with
-    /// no `EXEC` replies `QUEUED` (`SimpleString`), and a WATCH-aborted `EXEC`
-    /// returns `Nil`. Recording any of these would poison `current_database`
-    /// (authoritative for scope connections, which handshake into it).
-    fn batch_reply_applied(values: &[Value], idx: usize) -> bool {
-        matches!(values.get(idx), Some(Value::Okay))
     }
 
     fn batch_reset_reply_applied(reply: &Value) -> bool {
@@ -6821,45 +6798,6 @@ mod tests {
             client.batch_db_changes(&pipeline),
             vec![(0, 3), (2, 0), (3, 5)]
         );
-    }
-
-    /// The connection is left on the db of the last change whose reply applied,
-    /// even when a later change was rejected.
-    #[test]
-    fn applied_db_change_uses_last_applied_change() {
-        use redis::Value;
-        let rejected = || redis::parse_redis_value(b"-ERR DB index is out of range\r\n").unwrap();
-        // [SELECT 3, SELECT 5, SELECT 99]
-        let changes = [(0, 3), (1, 5), (2, 99)];
-
-        let all_applied = vec![Value::Okay, Value::Okay, Value::Okay];
-        assert_eq!(Client::applied_db_change(&changes, &all_applied), Some(99));
-
-        let last_rejected = vec![Value::Okay, Value::Okay, rejected()];
-        assert_eq!(Client::applied_db_change(&changes, &last_rejected), Some(5));
-
-        let none_applied = vec![rejected(), rejected(), rejected()];
-        assert_eq!(Client::applied_db_change(&changes, &none_applied), None);
-        assert_eq!(Client::applied_db_change(&[], &all_applied), None);
-    }
-
-    /// Only the reply of an executed `SELECT` (`+OK`) records the change.
-    #[test]
-    fn batch_reply_applied_accepts_only_executed_database_changes() {
-        use redis::Value;
-        let reply = |value: Value| vec![value];
-        assert!(Client::batch_reply_applied(&reply(Value::Okay), 0));
-        assert!(!Client::batch_reply_applied(
-            &reply(redis::parse_redis_value(b"-ERR wrong number of arguments\r\n").unwrap()),
-            0
-        ));
-        assert!(!Client::batch_reply_applied(
-            &reply(Value::SimpleString("QUEUED".to_string())),
-            0
-        ));
-        assert!(!Client::batch_reply_applied(&reply(Value::Nil), 0));
-        assert!(!Client::batch_reply_applied(&reply(Value::Okay), 1));
-        assert!(!Client::batch_reply_applied(&[], 0));
     }
 
     #[test]

@@ -3931,10 +3931,10 @@ pub(crate) mod scope_pool_tests {
     /// and must NOT move it when the server rejects it — the pool-release drift
     /// check reads `current_database`, and scope connections handshake into it, so a
     /// poisoned value breaks later acquires. Pins both the store-on-applied wiring in
-    /// `send_pipeline` and the reply-validation (`batch_reply_applied`) that rejects
-    /// an out-of-range SELECT returned inside an Ok array. Uses a real standalone
-    /// server (db 4 valid, db 99 out of range); the companion unit test covers the
-    /// dispatch-failure direction.
+    /// `send_pipeline` and the reply check (`apply_batch_connection_state_changes`)
+    /// that rejects an out-of-range SELECT returned inside an Ok array. Uses a real
+    /// standalone server (db 4 valid, db 99 out of range); the companion unit test
+    /// covers the dispatch-failure direction.
     #[tokio::test]
     async fn batch_select_moves_current_database_after_successful_dispatch() {
         let server = TestServer::start().await;

@@ -8167,23 +8167,27 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
-    #[case::reset_then_select(&["RESET", "SELECT 3"], 3, "", "resp=2", false)]
-    #[case::select_then_reset(&["SELECT 3", "RESET"], 0, "", "resp=2", false)]
+    #[case::reset_then_select(&["RESET", "SELECT 3"], 3, "", "resp=2", false, false)]
+    #[case::select_then_reset(&["SELECT 3", "RESET"], 0, "", "resp=2", false, false)]
     #[case::select_then_rejected_select(
         &["SELECT 3", "SELECT 999"],
-        3, "before-batch", "resp=3", true
+        3, "before-batch", "resp=3", true, false
     )]
     #[case::reset_then_hello(
         &["RESET", "HELLO 3 SETNAME after-reset"],
-        0, "after-reset", "resp=3", false
+        0, "after-reset", "resp=3", false, false
     )]
     #[case::client_setname(
         &["CLIENT SETNAME after-batch"],
-        0, "after-batch", "resp=3", false
+        0, "after-batch", "resp=3", false, false
     )]
     #[case::rejected_client_setname(
         &["CLIENT SETNAME bad name"],
-        0, "before-batch", "resp=3", true
+        0, "before-batch", "resp=3", true, false
+    )]
+    #[case::transaction_client_setname(
+        &["CLIENT SETNAME after-batch"],
+        0, "after-batch", "resp=3", false, true
     )]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -8193,6 +8197,7 @@ pub(crate) mod shared_client_tests {
         #[case] name: &str,
         #[case] protocol: &str,
         #[case] rejected_command: bool,
+        #[case] atomic: bool,
     ) {
         block_on_all(async {
             let mut test_basics = setup_test_basics(
@@ -8220,11 +8225,19 @@ pub(crate) mod shared_client_tests {
                     pipeline.arg(arg);
                 }
             }
-            let result = test_basics
-                .client
-                .send_pipeline(&pipeline, None, !rejected_command, None, Default::default())
-                .await
-                .expect("the batch should return its replies");
+            let result = if atomic {
+                pipeline.atomic();
+                test_basics
+                    .client
+                    .send_transaction(&pipeline, None, None, !rejected_command)
+                    .await
+            } else {
+                test_basics
+                    .client
+                    .send_pipeline(&pipeline, None, !rejected_command, None, Default::default())
+                    .await
+            }
+            .expect("the batch should return its replies");
             if rejected_command {
                 assert!(
                     matches!(result, Value::Array(values) if matches!(values.last(), Some(Value::ServerError(_)))),
