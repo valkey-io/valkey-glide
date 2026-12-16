@@ -395,7 +395,7 @@ jobs:
         needs: publish-binaries
         steps:
             - name: Checkout
-              uses: actions/checkout@v4
+              uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
             - name: Set the release version
               shell: bash
@@ -439,14 +439,14 @@ jobs:
             ### ASYNC CLIENT ###
 
             - name: Async client - Build source distributions
-              uses: PyO3/maturin-action@v1
+              uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
               with:
                   working-directory: ./python/glide-async
                   command: sdist
                   args: --out sdist
 
             - name: Async client - Download binaries
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
               with:
                   pattern: wheels-*-async
                   path: python/glide-async/wheels
@@ -468,7 +468,7 @@ jobs:
                   attestations: true
 
             - name: Async client - Upload built wheels and sdist as GitHub artifacts
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: python-async-packages
                   path: |
@@ -483,7 +483,7 @@ jobs:
         needs: publish-binaries
         steps:
             - name: Checkout
-              uses: actions/checkout@v4
+              uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
 
             - name: Set the release version
               shell: bash
@@ -538,7 +538,7 @@ jobs:
                   python3 -m build --sdist
 
             - name: Sync client - Download binaries
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
               with:
                   pattern: wheels-*-sync
                   path: python/glide-sync/wheels
@@ -560,7 +560,7 @@ jobs:
                   attestations: true
 
             - name: Sync client - Upload built wheels and sdist as GitHub artifacts
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: python-sync-packages
                   path: |
