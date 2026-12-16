@@ -96,6 +96,10 @@ on:
                 description: "(Optional) Test run name"
     workflow_call:
         inputs:
+            ffi-lint-covered:
+                description: "The caller also runs the FFI lint job"
+                type: boolean
+                default: false
             full-matrix:
                 description: "Run the full engine, host, and language version matrix"
                 type: boolean
@@ -255,6 +259,9 @@ jobs:
         timeout-minutes: 10
         runs-on: ubuntu-24.04
         if: ${{ !inputs.rc-version }}
+        env:
+            # ffi.yml covers FFI changes on PRs and pushes. Standalone Go runs still check for toolchain drift.
+            RUN_FFI_LINT: ${{ !inputs.ffi-lint-covered && github.event_name != 'pull_request' && github.event_name != 'push' }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -269,7 +276,9 @@ jobs:
               with:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            - name: Cache FFI lint dependencies
+              if: env.RUN_FFI_LINT == 'true'
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       ffi/target
@@ -278,7 +287,12 @@ jobs:
                       x86_64-unknown-linux-gnu-glide-core
                       x86_64-unknown-linux-gnu
 
+            - name: Install Rust for Go build tools
+              if: env.RUN_FFI_LINT != 'true'
+              uses: ./.github/actions/install-rust
+
             - name: lint rust
+              if: env.RUN_FFI_LINT == 'true'
               uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: ffi
