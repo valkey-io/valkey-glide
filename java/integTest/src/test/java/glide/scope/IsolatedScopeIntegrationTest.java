@@ -252,8 +252,8 @@ public class IsolatedScopeIntegrationTest {
     /** A scope whose connection the server closed fails its next command as closed. */
     @Test
     public void testKilledScopeConnectionIsReported() throws Exception {
-        GlideClient client = GlideClient.createClient(getTestClientConfig()).get(10, TimeUnit.SECONDS);
-        try {
+        try (GlideClient client =
+                GlideClient.createClient(getTestClientConfig()).get(10, TimeUnit.SECONDS)) {
             IsolatedScope scope =
                     client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
             String scopeClientId = scope.executeCommand("CLIENT", "ID").get(5, TimeUnit.SECONDS);
@@ -273,8 +273,6 @@ public class IsolatedScopeIntegrationTest {
                                     + " one"),
                     message);
             scope.close();
-        } finally {
-            client.close();
         }
     }
 
