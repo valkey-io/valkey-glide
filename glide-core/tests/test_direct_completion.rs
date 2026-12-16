@@ -705,8 +705,11 @@ mod direct_completion_tests {
 
     /// A written direct command that times out on a server that reads it but does not reply
     /// frees its payload at the timeout, not when the server replies: what the connection
-    /// keeps for the late reply does not hold the command.
+    /// keeps for the late reply does not hold the command. Serial with the watchdog tests: while
+    /// they stop the global watchdog, the command takes the usual path, and the payload check
+    /// would pass without a direct completion.
     #[rstest]
+    #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
     fn test_direct_completion_timed_out_write_frees_its_payload_standalone() {
         block_on_all(async {
@@ -760,8 +763,10 @@ mod direct_completion_tests {
     }
 
     /// The same for a multi-slot command: once it times out on a paused node, neither the
-    /// command nor the parts' state keeps its payload until that node replies.
+    /// command nor the parts' state keeps its payload until that node replies. Serial with the
+    /// watchdog tests, as the test above.
     #[rstest]
+    #[serial_test::serial]
     #[timeout(TEST_TIMEOUT)]
     fn test_direct_completion_timed_out_multi_slot_frees_its_payload() {
         block_on_all(async {
