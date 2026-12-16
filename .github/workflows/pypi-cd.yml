@@ -325,7 +325,12 @@ jobs:
             - name: Determine Python command
               id: python_cmd
               run: |
-                  if command -v python3.14 &> /dev/null; then
+                  # cibuildwheel 4.x needs Python 3.11+. Use python3 when it is new enough (setup-python's 3.13 on the
+                  # hosted runners; a Homebrew python3.14 there is externally managed and refuses pip installs).
+                  # The self-hosted ARM64 runner skips setup-python and its python3 is older, so use its python3.14.
+                  if python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' &> /dev/null; then
+                      echo "cmd=python3" >> "$GITHUB_OUTPUT"
+                  elif command -v python3.14 &> /dev/null; then
                       echo "cmd=python3.14" >> "$GITHUB_OUTPUT"
                   else
                       echo "cmd=python3" >> "$GITHUB_OUTPUT"
