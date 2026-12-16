@@ -434,7 +434,7 @@ jobs:
                     BASE_TAG="latest"
                   fi
                   # Read the dist-tags endpoint, which npm does not cache; `npm view` reads a copy cached for up to 5 minutes
-                  if ! DIST_TAGS=$(curl -fsS --max-time 30 --retry 3 "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags") \
+                  if ! DIST_TAGS=$(curl -fsS --max-time 30 --retry 3 --retry-max-time 120 "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags") \
                     || ! CURRENT=$(jq -r --arg tag "$BASE_TAG" '.[$tag] // empty' <<<"$DIST_TAGS") || [[ -z "$CURRENT" ]]; then
                     echo "::error::Could not read dist-tags.${BASE_TAG} of @valkey/valkey-glide from npm"; exit 1
                   fi
