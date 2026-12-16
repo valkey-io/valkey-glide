@@ -21,7 +21,6 @@ import {
     ClientPauseMode,
     ClosingError,
     ClientSideCache,
-    ClosingError,
     ConfigurationError,
     Decoder,
     FlushMode,
