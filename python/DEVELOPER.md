@@ -443,7 +443,7 @@ This section explains how the `valkey-glide` (async client) and `valkey-glide-sy
    ```
 
 3. **Build the wheel**
-    We use `maturin build` from the `glide-async` directory to create a Python wheel that includes the compiled Rust extension and all Python code.
+    We use `maturin build` from the `glide-async` directory to create a Python wheel that includes the compiled Rust extension and all Python code. Copy `python/README.md` into `glide-async/` first: `pyproject.toml` names it as the readme, and maturin fails if it is missing.
 
 4. **Multiplatform packaging for PyPI**
     To build wheels for PyPI, we use the `PyO3/maturin-action` GitHub Action, which builds manylinux and macOS wheels for different Python versions (both CPython and PyPy). This action runs in CI and uses prebuilt Docker containers for compatibility.
