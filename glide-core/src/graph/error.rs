@@ -4,6 +4,9 @@
 
 use redis::{ErrorKind, RedisError, ServerError};
 
+/// What a typed graph call's checks, send and decode return.
+pub(crate) type GraphResult<T> = Result<T, GraphError>;
+
 /// How a typed graph call failed, as the graph module reports it. The
 /// variants say whether the query reached the server, which decides whether
 /// sending it again is safe. Each becomes a [`RedisError`] in one place, the
@@ -13,8 +16,8 @@ use redis::{ErrorKind, RedisError, ServerError};
 pub(crate) enum GraphError {
     /// Not sent: the call itself is wrong (its name, arguments or route).
     Invalid(String),
-    /// Not sent: a valid call bound for a place the graph hook doesn't run,
-    /// such as "in a batch".
+    /// Not sent: a valid call where typed calls aren't supported yet: in a
+    /// batch, on a scoped connection, or while a raw `MULTI` is open.
     Unsupported(&'static str),
     /// Sent, and queued by the server in a transaction the client's tracking
     /// missed: `EXEC` will run it. Sending it again queues a second copy.
@@ -69,7 +72,6 @@ impl From<GraphError> for RedisError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redis::{ErrorKind, RedisError};
 
     #[test]
     fn each_outcome_becomes_one_redis_error() {

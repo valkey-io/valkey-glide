@@ -116,7 +116,9 @@ pub enum GraphValue {
 
 /// A decoded query reply: the column names, the rows and the statistics.
 ///
-/// Only the decoder builds one, so every row holds one value per column:
+/// Only the decoder builds one (or [`Default`], which is empty), so every row
+/// holds one value per column. Its fields are private, read through the
+/// methods below; this doesn't compile:
 ///
 /// ```compile_fail
 /// let reply = glide_core::graph::GraphReply {
@@ -425,11 +427,11 @@ mod tests {
 
     #[test]
     fn reply_tagged_form_starts_with_the_format_version() {
-        let reply = GraphReply {
-            columns: vec!["x".into()],
-            rows: vec![vec![GraphValue::Integer(1)]],
-            statistics: GraphStatistics::from_lines(vec!["Nodes created: 1".into()]),
-        };
+        let reply = GraphReply::new(
+            vec!["x".into()],
+            vec![vec![GraphValue::Integer(1)]],
+            GraphStatistics::from_lines(vec!["Nodes created: 1".into()]),
+        );
         let Value::Array(parts) = reply.into_value() else {
             panic!("an array");
         };

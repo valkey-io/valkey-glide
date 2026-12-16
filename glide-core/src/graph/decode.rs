@@ -2,27 +2,25 @@
 
 //! Decodes FalkorDB's compact query replies into [`GraphReply`].
 
-use super::error::GraphError;
+use super::error::{GraphError, GraphResult};
 use super::value::{GraphReply, GraphStatistics, GraphValue, tag};
 use bytes::Bytes;
 use redis::{RedisResult, Value};
-
-/// What the decoder returns: the reply, or how it failed.
-type DecodeResult<T> = Result<T, GraphError>;
 
 /// The deepest nesting of lists and maps the decoder follows. The parser
 /// already caps a reply at 100 levels, two per compact list or map, so this
 /// only bounds a `Value` built outside the parser.
 const MAX_DEPTH: usize = 128;
 
-/// A reply that doesn't decode. The server has run the query by then, so the
-/// error says so: a write is not undone, and sending it again repeats it.
+/// A reply that doesn't decode. The server has run the query by then, as
+/// [`GraphError::Undecodable`]'s message says: a write is not undone, and
+/// sending it again repeats it.
 fn decode_error(detail: String) -> GraphError {
     GraphError::Undecodable(detail)
 }
 
 /// `value`'s elements, its server error, or a decode error naming `what`.
-fn array(value: Value, what: &str) -> DecodeResult<Vec<Value>> {
+fn array(value: Value, what: &str) -> GraphResult<Vec<Value>> {
     match value {
         Value::Array(items) => Ok(items),
         Value::ServerError(err) => Err(err.into()),
@@ -45,11 +43,11 @@ fn array(value: Value, what: &str) -> DecodeResult<Vec<Value>> {
 /// Errors found here never quote the reply's content, which can hold user
 /// data: they name the row and column by position, and the value's type.
 pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
-    decode(reply).map_err(Into::into)
+    decode_reply(reply).map_err(Into::into)
 }
 
 /// [`decode_query_reply`], with the graph module's own error.
-pub(crate) fn decode(reply: Value) -> DecodeResult<GraphReply> {
+pub(crate) fn decode_reply(reply: Value) -> GraphResult<GraphReply> {
     let mut parts = array(reply, "the reply")?;
     // A run-time error arrives as the whole reply, so `send_command` has
     // already returned it; an error element inside the array is treated the
@@ -78,7 +76,7 @@ pub(crate) fn decode(reply: Value) -> DecodeResult<GraphReply> {
     }
 }
 
-fn decode_header(header: Value) -> DecodeResult<Vec<String>> {
+fn decode_header(header: Value) -> GraphResult<Vec<String>> {
     array(header, "the header")?
         .into_iter()
         .enumerate()
@@ -109,7 +107,7 @@ fn decode_header(header: Value) -> DecodeResult<Vec<String>> {
         .collect()
 }
 
-fn decode_rows(rows: Value, columns: usize) -> DecodeResult<Vec<Vec<GraphValue>>> {
+fn decode_rows(rows: Value, columns: usize) -> GraphResult<Vec<Vec<GraphValue>>> {
     array(rows, "the rows")?
         .into_iter()
         .enumerate()
@@ -118,7 +116,7 @@ fn decode_rows(rows: Value, columns: usize) -> DecodeResult<Vec<Vec<GraphValue>>
 }
 
 /// Decodes row number `row` (from 1).
-fn decode_row(row_value: Value, row: usize, columns: usize) -> DecodeResult<Vec<GraphValue>> {
+fn decode_row(row_value: Value, row: usize, columns: usize) -> GraphResult<Vec<GraphValue>> {
     let cells = match row_value {
         Value::Array(cells) => cells,
         Value::ServerError(err) => return Err(err.into()),
@@ -163,7 +161,7 @@ impl Position {
 /// Decodes one `[tag, payload]` cell at `at`; nested cells share its position.
 /// A payload error names the tag. A server error in the cell's place fails the
 /// call with that error, as a whole-reply error does.
-fn decode_cell(cell: Value, depth: usize, at: Position) -> DecodeResult<GraphValue> {
+fn decode_cell(cell: Value, depth: usize, at: Position) -> GraphResult<GraphValue> {
     if depth > MAX_DEPTH {
         return Err(at.error(format_args!("a value nests deeper than {MAX_DEPTH} levels")));
     }
@@ -251,8 +249,8 @@ fn decode_map(
     depth: usize,
     at: Position,
     here: impl Fn(String) -> GraphError,
-) -> DecodeResult<GraphValue> {
-    let entry = |(key, cell): (Value, Value)| -> DecodeResult<(String, GraphValue)> {
+) -> GraphResult<GraphValue> {
+    let entry = |(key, cell): (Value, Value)| -> GraphResult<(String, GraphValue)> {
         let key = match key {
             Value::ServerError(err) => return Err(err.into()),
             key => text(key).map_err(|m| here(format!("map key: {m}")))?,
@@ -299,7 +297,7 @@ fn has_duplicate_key(entries: &[(String, GraphValue)]) -> bool {
 
 /// The statistics lines. A line that isn't valid UTF-8 is kept with its
 /// invalid bytes replaced, so it can't fail a query that has already run.
-fn decode_statistics(stats: Value) -> DecodeResult<GraphStatistics> {
+fn decode_statistics(stats: Value) -> GraphResult<GraphStatistics> {
     let lines = array(stats, "the statistics")?
         .into_iter()
         .map(|line| match line {
@@ -312,7 +310,7 @@ fn decode_statistics(stats: Value) -> DecodeResult<GraphStatistics> {
                 expected("a string", &other)
             ))),
         })
-        .collect::<DecodeResult<_>>()?;
+        .collect::<GraphResult<_>>()?;
     Ok(GraphStatistics::from_lines(lines))
 }
 

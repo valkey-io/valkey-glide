@@ -1689,15 +1689,16 @@ impl Client {
 
     /// Sends a typed graph query and returns core's decoded reply. Glide-core's
     /// Rust callers use it (the Rust client, which converts the reply to its
-    /// own types); the other bindings send a marked command of the graph
-    /// request types through [`Self::send_command`], which returns the tagged
+    /// own types); the other bindings send `RequestType::GraphQuery` or
+    /// `GraphRoQuery` through [`Self::send_command`], which returns the tagged
     /// form of this reply. `routing`, when given, names the one node to send
     /// it to; otherwise the routing table picks it.
     ///
     /// # Errors
     ///
-    /// A typed call fails in one of four ways, which differ in whether the
-    /// query reached the server, and so in whether sending it again is safe:
+    /// Besides the errors any command can return (below), a typed call fails
+    /// in one of four ways, which differ in whether the query reached the
+    /// server, and so in whether sending it again is safe:
     ///
     /// - **Not sent**, `ClientError` "Unsupported typed graph command": a raw
     ///   `MULTI` is open on the client. Send it again once the transaction is
@@ -1726,6 +1727,7 @@ impl Client {
     ) -> RedisResult<crate::graph::GraphReply> {
         let mut cmd = query.to_cmd();
         self.admit(&cmd).await?;
+        self.refuse_graph_query_in_multi()?;
         self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode))
             .await
     }
@@ -1737,8 +1739,20 @@ impl Client {
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
+        // First, so a refused command is left as it was given.
+        self.refuse_graph_query_in_multi()?;
         crate::graph::prepare(cmd, routing.as_ref())?;
         self.send_graph_query(cmd, routing).await
+    }
+
+    /// Refuses a typed graph call while a raw `MULTI` is open: the server
+    /// would only queue the query, and `EXEC` would return its reply
+    /// undecoded.
+    fn refuse_graph_query_in_multi(&self) -> RedisResult<()> {
+        if self.multi_active.load(Ordering::Acquire) {
+            return Err(crate::graph::GraphError::Unsupported("while a raw MULTI is open").into());
+        }
+        Ok(())
     }
 
     /// Sends a complete, admitted graph query through the normal path (routing
@@ -1749,17 +1763,12 @@ impl Client {
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
-        // The server would only queue the query, and `EXEC` would return its
-        // reply undecoded.
-        if self.multi_active.load(Ordering::Acquire) {
-            return Err(crate::graph::GraphError::Unsupported("while a raw MULTI is open").into());
-        }
         let cmd_name = CmdName::of(cmd);
         let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
-        // The check above reads client-side tracking, which can miss an open
-        // transaction; the server's `QUEUED` is the proof.
+        // The callers' open-MULTI refusal reads client-side tracking, which can
+        // miss an open transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
-        Ok(crate::graph::decode(reply)?)
+        Ok(crate::graph::decode_reply(reply)?)
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -4773,11 +4782,11 @@ impl Client {
         // `multi_active` is tracked pre-dispatch (like the scope path's
         // `update_state_for_command`), so it assumes sequential use within a borrow:
         // it reflects intended transaction state, except that a MULTI the server
-        // rejects puts it back afterwards (`send_command_ungated`); the scope path
-        // doesn't, yet. A borrower that fires commands concurrently on one borrowed
-        // client, or one whose EXEC is rejected pre-wire by the inflight limit, can
-        // momentarily desync the flag — both are already out-of-contract usage for
-        // a borrowed client and self-heal on release.
+        // rejects puts it back afterwards (`send_command_ungated`; not a cluster
+        // MULTI sent to several nodes); the scope path doesn't, yet. A borrower that
+        // fires commands concurrently on one borrowed client, or whose EXEC or
+        // DISCARD fails without a server reply (a timeout), can momentarily desync
+        // the flag — both self-heal on release.
         if self.multi_active.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -6113,6 +6122,73 @@ mod tests {
             assert!(err.to_string().contains("in a batch"), "{err}");
         }
         assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    fn marked_graph_query() -> Cmd {
+        let mut cmd = crate::graph::typed_command("GRAPH.QUERY");
+        cmd.arg("g").arg("RETURN 1");
+        cmd
+    }
+
+    /// A typed call is refused while a raw MULTI is open, on both paths, and
+    /// before anything else runs: the bindings' command is left as given.
+    #[test]
+    fn test_a_typed_graph_call_is_refused_while_a_raw_multi_is_open() {
+        use crate::graph::{GraphQuery, GraphQueryKind};
+        use std::sync::atomic::Ordering;
+        let mut client = create_test_client();
+        client.multi_active.store(true, Ordering::Release);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let query = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1").unwrap();
+        let mut marked = marked_graph_query();
+        let errors = [
+            rt.block_on(client.send_graph_command(&query, None))
+                .unwrap_err(),
+            rt.block_on(client.send_command(&mut marked, None))
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(
+                err.to_string().contains("while a raw MULTI is open"),
+                "{err}"
+            );
+        }
+        assert_eq!(marked.args_iter().count(), 3, "nothing was appended");
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// The bindings' path refuses a multi-node route before sending; the Rust
+    /// path's route type can't name one.
+    #[test]
+    fn test_a_typed_graph_call_with_a_multi_node_route_is_refused() {
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo};
+        let route = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+        let err = rt
+            .block_on(client.send_command(&mut marked_graph_query(), Some(route)))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        assert!(
+            err.to_string().contains("route it to a single node"),
+            "{err}"
+        );
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// `send_graph_command` runs the same admission checks as `send_command`.
+    #[test]
+    fn test_send_graph_command_is_refused_on_a_discarded_pool_client() {
+        use crate::graph::{GraphQuery, GraphQueryKind};
+        let mut client = create_test_client();
+        client.mark_pool_discarded();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let query = GraphQuery::new(GraphQueryKind::RoQuery, "g", "RETURN 1").unwrap();
+        let err = rt
+            .block_on(client.send_graph_command(&query, None))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
     }
 
     #[test]

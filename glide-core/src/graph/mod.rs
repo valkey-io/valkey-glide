@@ -34,8 +34,8 @@ mod value;
 use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
-pub(crate) use decode::decode;
-pub(crate) use error::GraphError;
+pub(crate) use decode::decode_reply;
+pub(crate) use error::{GraphError, GraphResult};
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
@@ -45,12 +45,14 @@ pub use value::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphStatistics, GraphVa
 
 /// Which typed graph query a [`GraphQuery`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GraphQueryKind {
-    /// `GRAPH.QUERY`: any Cypher query, reads and writes. It goes to the
-    /// graph's primary.
+    /// `GRAPH.QUERY`: any Cypher query, reads and writes. Without a route it
+    /// goes to the graph's primary.
     Query,
-    /// `GRAPH.RO_QUERY`: a read-only query; the server rejects a write. It
-    /// follows the client's read-from setting, so it can go to a replica.
+    /// `GRAPH.RO_QUERY`: a read-only query; the server rejects a write.
+    /// Without a route it follows the client's read-from setting, so it can go
+    /// to a replica.
     RoQuery,
 }
 
@@ -108,8 +110,11 @@ impl GraphQuery {
     /// The server command: the query's command, graph name and text, plus the
     /// `--compact` reply form [`decode_query_reply`] decodes.
     pub(crate) fn to_cmd(&self) -> Cmd {
-        let mut cmd = cmd(self.kind.command_name());
-        cmd.arg(&self.graph).arg(&self.query).arg("--compact");
+        const COMPACT: &str = "--compact";
+        let name = self.kind.command_name();
+        let size = name.len() + self.graph.len() + self.query.len() + COMPACT.len();
+        let mut cmd = Cmd::with_capacity(4, size);
+        cmd.arg(name).arg(&self.graph).arg(&self.query).arg(COMPACT);
         cmd
     }
 }
@@ -132,7 +137,7 @@ fn argument_error(detail: impl Into<String>) -> GraphError {
 /// query would run on another graph, in a slot this name doesn't hash to, or
 /// only its part before the NUL would run. Raw `GRAPH.*` commands are sent as
 /// given.
-fn check_text(graph: &[u8], query: &[u8]) -> Result<(), GraphError> {
+fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
     for (text, what) in [(graph, "graph name"), (query, "query")] {
         if text.contains(&0) {
             return Err(argument_error(format!("a {what} can't contain a NUL byte")));
@@ -142,13 +147,14 @@ fn check_text(graph: &[u8], query: &[u8]) -> Result<(), GraphError> {
 }
 
 /// Checks a marked command from the bindings and completes it in place, so
-/// that path copies neither the graph name nor the query.
+/// that path builds no second command (appending `--compact` may grow its
+/// buffer once).
 ///
-/// It takes exactly the graph name and the query text, checked as
+/// The command takes exactly the graph name and the query text, checked as
 /// [`GraphQuery::new`] checks them; core adds `--compact`, the reply form
 /// [`decode_query_reply`] decodes. It goes to one node: a multi-node route
 /// would merge the nodes' replies into a form that isn't a query reply.
-pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> Result<(), GraphError> {
+pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResult<()> {
     if !cmd.is_typed_graph_call()
         || !matches!(cmd.arg_idx(0), Some(b"GRAPH.QUERY" | b"GRAPH.RO_QUERY"))
     {
@@ -171,11 +177,10 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> Result<()
 }
 
 /// Fails a typed graph call bound for `place`, before anything is sent:
-/// batches, scoped connections and an open raw `MULTI` skip the graph hook or
-/// queue the command, so it would go out without `--compact`, or its reply
-/// would come back later, from `EXEC`, undecoded. Raw `GRAPH.*` commands go
+/// batches and scoped connections skip the graph hook, so it would go out
+/// without `--compact` and its reply would come back undecoded. Raw `GRAPH.*` commands go
 /// there as before.
-pub(crate) fn refuse_typed(cmd: &Cmd, place: &'static str) -> Result<(), GraphError> {
+pub(crate) fn refuse_typed(cmd: &Cmd, place: &'static str) -> GraphResult<()> {
     if cmd.is_typed_graph_call() {
         return Err(GraphError::Unsupported(place));
     }
@@ -187,7 +192,7 @@ pub(crate) fn refuse_typed(cmd: &Cmd, place: &'static str) -> Result<(), GraphEr
 /// `DISCARD` the server rejected, a `MULTI` that only some nodes accepted). The
 /// server queued the query, so `EXEC` will run it and return its raw reply;
 /// nothing has run yet.
-pub(crate) fn refuse_queued(reply: &Value) -> Result<(), GraphError> {
+pub(crate) fn refuse_queued(reply: &Value) -> GraphResult<()> {
     if matches!(reply, Value::SimpleString(status) if status == "QUEUED") {
         return Err(GraphError::Queued);
     }

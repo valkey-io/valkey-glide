@@ -518,6 +518,23 @@ mod graph_query {
             assert_eq!(reply.statistics().nodes_created(), 2);
             assert_eq!(reply.statistics().properties_set(), 2);
             assert_eq!(reply.statistics().labels_added(), 1);
+
+            // The same outcomes as the bindings' path: the server's own error,
+            // and a reply that ran but can't be decoded yet.
+            let write =
+                GraphQuery::new(GraphQueryKind::RoQuery, graph.as_str(), "CREATE ()").unwrap();
+            let err = client.send_graph_command(&write, None).await.unwrap_err();
+            assert!(err.is_server_reply(), "{err}");
+            assert!(err.to_string().contains("read-only"), "{err}");
+            let node = GraphQuery::new(
+                GraphQueryKind::Query,
+                graph.as_str(),
+                "CREATE (n:N) RETURN n",
+            )
+            .unwrap();
+            let err = client.send_graph_command(&node, None).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::TypeError, "{err}");
+            assert!(err.to_string().contains("ran on the server"), "{err}");
             delete(&mut client, &graph).await;
         });
     }
@@ -854,6 +871,20 @@ mod graph_query {
             }
             assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (0, 3));
 
+            // `send_graph_command` follows its route too: to the primary, which
+            // read-from alone wouldn't pick.
+            let count = GraphQuery::new(GraphQueryKind::RoQuery, graph.as_str(), COUNT_A).unwrap();
+            let primary = SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master));
+            reset_stats(servers);
+            for _ in 0..3 {
+                let reply = client
+                    .send_graph_command(&count, Some(primary.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(reply.rows(), [vec![GraphValue::Integer(1)]]);
+            }
+            assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (3, 0));
+
             for multi in [
                 RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
                 RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None)),
@@ -865,7 +896,11 @@ mod graph_query {
                     .unwrap_err();
                 assert_eq!(err.kind(), ErrorKind::ClientError, "{multi:?}");
             }
-            assert_eq!(calls_by_role(servers, "graph.RO_QUERY"), (0, 3));
+            assert_eq!(
+                calls_by_role(servers, "graph.RO_QUERY"),
+                (3, 0),
+                "none sent"
+            );
             delete(&mut client, &graph).await;
         });
     }
@@ -1015,10 +1050,10 @@ mod graph_query {
         });
     }
 
-    /// A `MULTI` the server rejects leaves no transaction tracked for every
-    /// reader of the tracking, not only typed calls: a non-atomic read-only
-    /// batch sent after it still follows read-from, where a tracked
-    /// transaction would pin it to the primary.
+    /// A `MULTI` the server rejects leaves no transaction tracked, so every
+    /// later command sees none, not only typed calls: a non-atomic read-only
+    /// batch after it still follows read-from, where a tracked transaction
+    /// would pin it to the primary.
     #[rstest]
     #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
     #[serial_test::serial]
