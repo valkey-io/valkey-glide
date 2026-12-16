@@ -3565,7 +3565,9 @@ unsafe fn make_connection_request(
 /// Creates a client from a ProtoJSON-encoded [`ConnectionRequest`].
 ///
 /// This function behaves like [`create_client_with_credential_provider`], but accepts the
-/// connection request as JSON instead of serialized protobuf bytes.
+/// connection request as JSON instead of serialized protobuf bytes. Unknown connection options
+/// are rejected by the protobuf parser. Connection option should either be snake_case or CamelCase.
+/// See the usage note section for more details.
 ///
 /// Callers must understand the
 /// [`ConnectionRequest`](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/protobuf/connection_request.proto)
