@@ -238,7 +238,9 @@ class build_ext(build_ext_orig):
             "EXT_SUFFIX"
         )  # e.g. .cpython-311-darwin.so
         src_lib = (
-            cargo_target_dir(glide_shared_rs) / target_dir / ("lib_fast_response" + suffix)
+            cargo_target_dir(glide_shared_rs)
+            / target_dir
+            / ("lib_fast_response" + suffix)
         )
         dest_shared = Path(self.build_lib) / "glide_shared"
         dest_shared.mkdir(parents=True, exist_ok=True)
