@@ -185,7 +185,7 @@ let options = StreamReadGroupOptions {
 let entries = client.xreadgroup("grp", "c1", &[("s", ">")], Some(options)).await?;
 ```
 
-### A few typed returns differ
+### A few returns differ
 
 `zpopmin`, `zpopmax`, `zrevrange_withscores`, `zrevrangebyscore_withscores`, and
 `zrevrangebyscore_limit_withscores` return `Vec<(String, f64)>` instead of
@@ -193,19 +193,17 @@ let entries = client.xreadgroup("grp", "c1", &[("s", ">")], Some(options)).await
 member with its score, which redis-rs's typed `Vec<String>` cannot decode.
 GLIDE returns `(member, score)` pairs for both RESP2 and RESP3.
 
+The generic `AsyncCommands`/`Commands` methods (`zrangebyscore_withscores`,
+`zrevrange_withscores` and the rest), raw commands and pipelines get the
+`WITHSCORES` reply of `ZRANGE`, `ZRANGEBYSCORE`, `ZREVRANGE` and
+`ZREVRANGEBYSCORE` as a member-to-score map on both RESP2 and RESP3. Code that
+decodes the flat RESP2 reply into a `Vec<String>`, which works with redis-rs,
+gets a decode error. Decode into `Vec<(String, f64)>` instead, which keeps the
+order.
+
 `blmpop` returns `Option<(String, Vec<String>)>` instead of
 `Option<[String; 2]>`, matching `lmpop`. Its reply is a key and a list of
 elements, which `[String; 2]` cannot decode.
-
-### `WITHSCORES` range replies are maps
-
-glide-core returns the reply of `ZRANGE`, `ZRANGEBYSCORE`, `ZREVRANGE` and
-`ZREVRANGEBYSCORE` with `WITHSCORES` as a member-to-score map on both RESP2 and
-RESP3. This applies to the generic `AsyncCommands`/`Commands` methods
-(`zrangebyscore_withscores`, `zrevrange_withscores` and the rest), raw commands
-and pipelines. Code that decodes the flat RESP2 reply into a `Vec<String>`, which
-works with redis-rs, gets a decode error. Decode into `Vec<(String, f64)>`
-instead, which keeps the order.
 
 ### `hset_multiple` differs
 
