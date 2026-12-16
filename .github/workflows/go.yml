@@ -26,6 +26,7 @@ on:
             - utils/cluster_manager.py
             - go/**
             - .github/workflows/go.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
@@ -56,6 +57,7 @@ on:
             - utils/cluster_manager.py
             - go/**
             - .github/workflows/go.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
@@ -96,6 +98,10 @@ on:
                 description: "(Optional) Test run name"
     workflow_call:
         inputs:
+            ffi-lint-covered:
+                description: "The caller also runs the FFI lint job"
+                type: boolean
+                default: false
             full-matrix:
                 description: "Run the full engine, host, and language version matrix"
                 type: boolean
@@ -192,6 +198,12 @@ jobs:
                       ${{ matrix.host.TARGET }}-glide-core
                       ${{ matrix.host.TARGET }}
 
+            - name: Ensure worktree is clean before RC changes
+              if: ${{ inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go RC pre-script baseline
+
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -199,6 +211,10 @@ jobs:
                   RC_VERSION: ${{ inputs.rc-version }}
               run: |
                   ./scripts/rc-testing/rc-test.sh "$RC_VERSION"
+
+            - name: Validate RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - uses: ./.github/actions/setup-dns-tests
               with:
@@ -240,6 +256,16 @@ jobs:
                   language-version: ${{ matrix.go }}
                   base-language-version: ${{ env.BASE_GO_VERSION }}
 
+            - name: Validate final RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
+
+            - name: Ensure build and tests leave the worktree clean
+              if: ${{ !inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go build, tests, examples, and benchmarks
+
             - name: Upload logs and reports
               if: always()
               continue-on-error: true
@@ -255,6 +281,9 @@ jobs:
         timeout-minutes: 10
         runs-on: ubuntu-24.04
         if: ${{ !inputs.rc-version }}
+        env:
+            # ffi.yml covers FFI changes on PRs and pushes. Standalone Go runs still check for toolchain drift.
+            RUN_FFI_LINT: ${{ !inputs.ffi-lint-covered && github.event_name != 'pull_request' && github.event_name != 'push' }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -269,7 +298,9 @@ jobs:
               with:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            - name: Cache FFI lint dependencies
+              if: env.RUN_FFI_LINT == 'true'
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       ffi/target
@@ -278,7 +309,12 @@ jobs:
                       x86_64-unknown-linux-gnu-glide-core
                       x86_64-unknown-linux-gnu
 
+            - name: Install Rust for Go build tools
+              if: env.RUN_FFI_LINT != 'true'
+              uses: ./.github/actions/install-rust
+
             - name: lint rust
+              if: env.RUN_FFI_LINT == 'true'
               uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: ffi
@@ -304,6 +340,11 @@ jobs:
                       -replace=github.com/valkey-io/valkey-glide/go/v2="$GITHUB_WORKSPACE/go"
                   go mod tidy
                   go vet ./integTest/...
+
+            - name: Ensure lint, generation and the RC build check leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go cbindgen, protobuf generation, lint and RC build check
 
     get-containers:
         runs-on: ubuntu-24.04
@@ -391,6 +432,12 @@ jobs:
                   key: ${{ matrix.host.IMAGE }}-go
                   restore-keys: ${{ matrix.host.IMAGE }}
 
+            - name: Ensure worktree is clean before RC changes
+              if: ${{ inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go RC pre-script baseline
+
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -398,6 +445,10 @@ jobs:
                   RC_VERSION: ${{ inputs.rc-version }}
               run: |
                   ./scripts/rc-testing/rc-test.sh "$RC_VERSION"
+
+            - name: Validate RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - uses: ./.github/actions/setup-dns-tests
               with:
@@ -420,6 +471,16 @@ jobs:
                     make install-tools build
                     make -k unit-test integ-test tls-test
                   fi
+
+            - name: Validate final RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
+
+            - name: Ensure container build and tests leave the worktree clean
+              if: ${{ !inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go container build and tests
 
             - name: Upload test reports
               if: always()
@@ -476,6 +537,12 @@ jobs:
                       ${{ matrix.host.TARGET }}-glide-core
                       ${{ matrix.host.TARGET }}
 
+            - name: Ensure worktree is clean before RC changes
+              if: ${{ inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go RC pre-script baseline
+
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -483,6 +550,10 @@ jobs:
                   RC_VERSION: ${{ inputs.rc-version }}
               run: |
                   ./scripts/rc-testing/rc-test.sh "$RC_VERSION"
+
+            - name: Validate RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - name: Install & build & test
               working-directory: go
@@ -495,6 +566,16 @@ jobs:
                     make install-tools build
                   fi
                   make -k long-timeout-test pubsub-test test-filter=TestLongTimeout
+
+            - name: Validate final RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
+
+            - name: Ensure long-timeout tests leave the worktree clean
+              if: ${{ !inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go long-timeout and PubSub tests
 
             - name: Upload logs and reports
               if: always()
