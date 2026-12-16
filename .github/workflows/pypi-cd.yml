@@ -323,7 +323,9 @@ jobs:
             ### SYNC CLIENT ###
 
             - name: Install cibuildwheel
-              run: python3 -m pip install cibuildwheel
+              # cibuildwheel 4.3.0 moved pp311 to PyPy 8.0 (pp80); the rest of
+              # this pipeline builds and tests against PyPy 7.3 (pp73). See #7353.
+              run: python3 -m pip install "cibuildwheel>=4.0.0,<4.3"
 
             - name: Determine cibuildwheel version and set enable flags
               id: cibw_config
