@@ -1815,7 +1815,7 @@ mod tests {
         assert!(connection.is_closed());
     }
 
-    /// A waker that records `flag` at the moment it is woken. `oneshot::Sender::send`
+    /// A waker that records `flag` the first time it is woken. `oneshot::Sender::send`
     /// wakes the registered receiver synchronously, so the recorded value is what a
     /// caller woken by the request's failure would read.
     struct FlagAtWake {
@@ -1828,7 +1828,10 @@ mod tests {
             self.wake_by_ref();
         }
         fn wake_by_ref(self: &Arc<Self>) {
-            *self.seen.lock().unwrap() = Some(self.flag.load(Ordering::Relaxed));
+            self.seen
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| self.flag.load(Ordering::Relaxed));
         }
     }
 
@@ -1895,19 +1898,31 @@ mod tests {
             )
         }
 
-        fn assert_failed_after_closed(mut self) {
-            assert!(
-                matches!(
-                    self.reply.try_recv(),
-                    Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed)
-                ),
-                "the request must be failed"
-            );
+        fn assert_closed_at_wake(&self) {
             assert_eq!(
                 *self.at_wake.seen.lock().unwrap(),
                 Some(true),
                 "the caller woken by the failure must read is_closed() == true"
             );
+        }
+
+        fn assert_failed_after_closed(mut self) {
+            assert!(
+                matches!(self.reply.try_recv(), Ok(Err(_))),
+                "the request must be answered with an error"
+            );
+            self.assert_closed_at_wake();
+        }
+
+        fn assert_dropped_after_closed(mut self) {
+            assert!(
+                matches!(
+                    self.reply.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ),
+                "the request's reply sender must be dropped unanswered"
+            );
+            self.assert_closed_at_wake();
         }
     }
 
@@ -1932,7 +1947,7 @@ mod tests {
 
         drop(sink);
 
-        request.assert_failed_after_closed();
+        request.assert_dropped_after_closed();
     }
 
     /// `ResponseSink::poll_ready` is always ready, so the failure comes from
