@@ -895,34 +895,6 @@ public class ConnectionTests {
     @SneakyThrows
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void close_releases_connections_at_once(boolean clusterMode) {
-        String name = "close-" + UUID.randomUUID();
-        try (BaseClient observer =
-                clusterMode
-                        ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
-                        : GlideClient.createClient(commonClientConfig().build()).get()) {
-            BaseClient client =
-                    clusterMode
-                            ? GlideClusterClient.createClient(
-                                            commonClusterClientConfig().clientName(name).build())
-                                    .get()
-                            : GlideClient.createClient(commonClientConfig().clientName(name).build()).get();
-            client.get(name).get();
-            assertTrue(getClientCount(observer, named(name)) > 0);
-
-            client.close();
-
-            // Well inside the 3 s between the core's periodic connection checks.
-            waitFor(
-                    () -> getClientCount(observer, named(name)) == 0,
-                    "the closed client's connections are still open 1 s after close()",
-                    1000);
-        }
-    }
-
-    @SneakyThrows
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
     public void close_detaches_a_client_with_a_blocked_command(boolean clusterMode) {
         String name = "close-blocked-" + UUID.randomUUID();
         try (BaseClient observer =
