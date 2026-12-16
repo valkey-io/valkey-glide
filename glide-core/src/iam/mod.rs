@@ -1825,6 +1825,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn test_a_call_behind_a_hung_provider_call_fails_at_once() {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = std::sync::Mutex::new(released);
@@ -1844,6 +1845,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn test_a_provider_result_nobody_waited_for_expires() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (release, released) = std::sync::mpsc::channel::<()>();
