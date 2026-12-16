@@ -64,7 +64,7 @@ Installs platform-specific dependencies for valkey-glide builds. This is the pri
 
 ### install-engine
 
-Installs and caches a specific Valkey server version for testing. Caching is based on the source version, the target platform, and the runner image.
+Installs and caches a specific Valkey server version for testing. The cache key uses the resolved Valkey commit, target platform, and runner image.
 
 **Location:** `.github/actions/install-engine/action.yml`
 
@@ -77,7 +77,7 @@ Installs and caches a specific Valkey server version for testing. Caching is bas
 
 #### Behavior
 
-- Computes a cache key from the source version, the target, the runner image, and (on macOS and Alpine) the TLS library
+- Resolves branches and tags to a commit SHA before looking up cached binaries
 - Restores from cache if available, otherwise builds from source
 - On macOS, builds against Homebrew `openssl@3` (installing it if missing)
 - Rebuilds from source when a restored binary cannot run on the current image
@@ -88,12 +88,14 @@ Installs and caches a specific Valkey server version for testing. Caching is bas
 #### Cache Key Format
 
 ```
-valkey-{version}-{target}-{image}[-{tls}]
+valkey-{commit}-{target}-{image}
 ```
 
-`{tls}` is `openssl3` on macOS and `openssl` on Alpine; other platforms have no suffix.
+`{commit}` is the full Valkey commit SHA. `{image}` includes the runner OS version and architecture, with an additional `-openssl3` suffix on macOS or `-openssl` on Alpine.
 
-Examples: `valkey-9.0.6-x86_64-unknown-linux-gnu-ubuntu24.04-x86_64`, `valkey-9.0.7-aarch64-apple-darwin-macos15-arm64-openssl3`
+For example, Valkey 7.2.5 on Ubuntu 24.04 x86_64 uses this key.
+
+`valkey-`[`26388270f197bce84817eea0a73d687d58442654`](https://github.com/valkey-io/valkey/commit/26388270f197bce84817eea0a73d687d58442654)`-x86_64-unknown-linux-gnu-ubuntu24.04-x86_64`
 
 #### Example Usage
 
