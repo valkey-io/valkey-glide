@@ -2802,21 +2802,6 @@ describe("GlideClient", () => {
                     / flags=\S*b/.test(line),
                 );
 
-            // Resolves true as soon as the predicate holds, false at the deadline.
-            const poll = async (
-                predicate: () => Promise<boolean>,
-                deadlineMs: number,
-            ) => {
-                const deadline = Date.now() + deadlineMs;
-
-                while (Date.now() < deadline) {
-                    if (await predicate()) return true;
-                    await sleep(5);
-                }
-
-                return predicate();
-            };
-
             // Resolves true once the predicate has held at every poll for `holdMs`,
             // false if that does not happen before the deadline.
             const pollStable = async (
@@ -2855,14 +2840,13 @@ describe("GlideClient", () => {
                     { block: 30000 },
                 );
 
-                if (lazyConnect) {
-                    // Close before the lazy connection is established. The queued
-                    // command must not stay connected and blocked after close().
-                    blocked.close();
-                } else {
-                    expect(await poll(isBlocked, 2000)).toBe(true);
-                    blocked.close();
+                // A lazy client is closed before its connection is established. The
+                // queued command must not stay connected and blocked after close().
+                if (!lazyConnect) {
+                    await waitFor(isBlocked, "the client never blocked");
                 }
+
+                blocked.close();
 
                 await expect(pending).rejects.toThrow(ClosingError);
 
@@ -2876,7 +2860,11 @@ describe("GlideClient", () => {
                     // finishes. Require the client to be gone and stay gone.
                     expect(await pollStable(isDetached, 500, 5000)).toBe(true);
                 } else {
-                    expect(await poll(isDetached, 1000)).toBe(true);
+                    await waitFor(
+                        isDetached,
+                        "the closed client is still attached 1 s after close()",
+                        1000,
+                    );
                 }
 
                 // An entry added now must not be claimed by the closed consumer.
