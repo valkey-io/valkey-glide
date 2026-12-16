@@ -71,7 +71,7 @@ fn validate_custom_credentials(
 }
 
 /// Custom error type for IAM operations in Glide
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum GlideIAMError {
     /// Invalid refresh interval (must be 1 second to 12 hours)
     #[error(
@@ -230,7 +230,14 @@ struct RunningCall {
 /// the provider again, so a provider that never returns holds one blocked thread,
 /// and a slow one can finish across callers.
 #[derive(Clone, Default)]
-struct ProviderCall(Arc<tokio::sync::Mutex<Option<RunningCall>>>);
+struct ProviderCall(Arc<tokio::sync::Mutex<ProviderSlot>>);
+
+#[derive(Default)]
+struct ProviderSlot {
+    running: Option<RunningCall>,
+    /// The last result and when it finished, for callers that queued behind its call.
+    last: Option<(std::time::Instant, ProviderResult)>,
+}
 
 type ProviderResult = Result<CustomCredentials, GlideIAMError>;
 
@@ -240,18 +247,29 @@ impl ProviderCall {
     /// bindings' providers do while an earlier invocation still runs.
     async fn run(&self, provider: &CredentialsProvider, timeout: Duration) -> ProviderResult {
         let deadline = tokio::time::Instant::now() + timeout;
+        let arrived = std::time::Instant::now();
         let still_running = || {
             GlideIAMError::CredentialsError(
                 "Previous credentials provider call is still running".to_string(),
             )
         };
-        let mut running = tokio::time::timeout_at(deadline, self.0.lock())
+        let mut slot = tokio::time::timeout_at(deadline, self.0.lock())
             .await
             .map_err(|_| still_running())?;
+        let slot = &mut *slot;
+        // A call that finished while this caller queued behind it answers for it too.
+        if slot.running.is_none()
+            && let Some((finished, result)) = &slot.last
+            && *finished >= arrived
+        {
+            return result.clone();
+        }
+        let running = &mut slot.running;
         // A result nobody waited for is used only while it is fresh. It leaves the
         // slot before it is awaited, so a panicked call is reported once.
         if let Some(kept) = running.take_if(|kept| kept.call.is_finished()) {
             let (finished, result) = kept.call.await.map_err(provider_panicked)?;
+            slot.last = Some((finished, result.clone()));
             if finished.elapsed() <= timeout {
                 return result;
             }
@@ -279,7 +297,9 @@ impl ProviderCall {
             });
         };
         *running = None;
-        joined.map_err(provider_panicked)?.1
+        let (finished, result) = joined.map_err(provider_panicked)?;
+        slot.last = Some((finished, result.clone()));
+        result
     }
 }
 
@@ -1782,7 +1802,16 @@ mod tests {
         assert!(call.run(&provider, timeout).await.is_err());
         drop(release);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !call.0.lock().await.as_ref().unwrap().call.is_finished() {
+        while !call
+            .0
+            .lock()
+            .await
+            .running
+            .as_ref()
+            .unwrap()
+            .call
+            .is_finished()
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the call never finished"
@@ -1793,6 +1822,31 @@ mod tests {
         assert!(error.to_string().contains("panicked"), "{error}");
         // The next caller starts a new call instead of polling the finished one.
         assert!(call.run(&provider, timeout).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_caller_queued_behind_a_provider_call_gets_its_result() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let provider: CredentialsProvider = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_secs(1);
+        let first = tokio::spawn({
+            let (call, provider) = (call.clone(), provider.clone());
+            async move { call.run(&provider, timeout).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        call.run(&provider, timeout).await.unwrap();
+        first.await.unwrap().unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the queued caller called the provider again"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1813,7 +1867,16 @@ mod tests {
         assert!(call.run(&provider, timeout).await.is_err());
         drop(release);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !call.0.lock().await.as_ref().unwrap().call.is_finished() {
+        while !call
+            .0
+            .lock()
+            .await
+            .running
+            .as_ref()
+            .unwrap()
+            .call
+            .is_finished()
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the call never finished"
