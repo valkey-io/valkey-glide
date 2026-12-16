@@ -907,8 +907,7 @@ public class ConnectionTests {
                                 ? GlideClusterClient.createClient(
                                                 commonClusterClientConfig().clientName(name).build())
                                         .get()
-                                : GlideClient.createClient(commonClientConfig().clientName(name).build())
-                                        .get()) {
+                                : GlideClient.createClient(commonClientConfig().clientName(name).build()).get()) {
             CompletableFuture<String[]> blpop = client.blpop(new String[] {name}, 0);
             waitFor(
                     () ->
