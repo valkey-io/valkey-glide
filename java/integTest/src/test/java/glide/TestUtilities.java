@@ -1091,15 +1091,15 @@ public class TestUtilities {
     @SneakyThrows
     public static void waitFor(Callable<Boolean> condition, String failure, long timeout) {
         long sleep = 100;
+        long deadline = System.nanoTime() + timeout * 1_000_000;
 
-        while (timeout > 0) {
+        do {
             if (condition.call()) {
                 return;
             }
 
             Thread.sleep(sleep);
-            timeout -= sleep;
-        }
+        } while (System.nanoTime() < deadline);
 
         fail(failure);
     }
