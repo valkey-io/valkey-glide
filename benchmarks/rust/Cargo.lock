@@ -2382,7 +2382,6 @@ name = "rust-benchmark"
 version = "0.1.0"
 dependencies = [
  "average",
- "chrono",
  "clap",
  "futures",
  "glide-core",
@@ -2392,6 +2391,7 @@ dependencies = [
  "redis",
  "serde_json",
  "tikv-jemallocator",
+ "time",
  "tokio",
 ]
 
