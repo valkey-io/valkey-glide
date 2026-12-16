@@ -2,9 +2,13 @@
 
 //! Decodes FalkorDB's compact query replies into [`GraphReply`].
 
+use super::error::GraphError;
 use super::value::{GraphReply, GraphStatistics, GraphValue, tag};
 use bytes::Bytes;
-use redis::{ErrorKind, RedisError, RedisResult, Value};
+use redis::{RedisResult, Value};
+
+/// What the decoder returns: the reply, or how it failed.
+type DecodeResult<T> = Result<T, GraphError>;
 
 /// The deepest nesting of lists and maps the decoder follows. The parser
 /// already caps a reply at 100 levels, two per compact list or map, so this
@@ -13,16 +17,12 @@ const MAX_DEPTH: usize = 128;
 
 /// A reply that doesn't decode. The server has run the query by then, so the
 /// error says so: a write is not undone, and sending it again repeats it.
-fn decode_error(detail: String) -> RedisError {
-    RedisError::from((
-        ErrorKind::TypeError,
-        "The graph query ran on the server, but its reply could not be decoded",
-        detail,
-    ))
+fn decode_error(detail: String) -> GraphError {
+    GraphError::Undecodable(detail)
 }
 
 /// `value`'s elements, its server error, or a decode error naming `what`.
-fn array(value: Value, what: &str) -> RedisResult<Vec<Value>> {
+fn array(value: Value, what: &str) -> DecodeResult<Vec<Value>> {
     match value {
         Value::Array(items) => Ok(items),
         Value::ServerError(err) => Err(err.into()),
@@ -45,6 +45,11 @@ fn array(value: Value, what: &str) -> RedisResult<Vec<Value>> {
 /// Errors found here never quote the reply's content, which can hold user
 /// data: they name the row and column by position, and the value's type.
 pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
+    decode(reply).map_err(Into::into)
+}
+
+/// [`decode_query_reply`], with the graph module's own error.
+pub(crate) fn decode(reply: Value) -> DecodeResult<GraphReply> {
     let mut parts = array(reply, "the reply")?;
     // A run-time error arrives as the whole reply, so `send_command` has
     // already returned it; an error element inside the array is treated the
@@ -76,7 +81,7 @@ pub fn decode_query_reply(reply: Value) -> RedisResult<GraphReply> {
     }
 }
 
-fn decode_header(header: Value) -> RedisResult<Vec<String>> {
+fn decode_header(header: Value) -> DecodeResult<Vec<String>> {
     array(header, "the header")?
         .into_iter()
         .enumerate()
@@ -107,7 +112,7 @@ fn decode_header(header: Value) -> RedisResult<Vec<String>> {
         .collect()
 }
 
-fn decode_rows(rows: Value, columns: usize) -> RedisResult<Vec<Vec<GraphValue>>> {
+fn decode_rows(rows: Value, columns: usize) -> DecodeResult<Vec<Vec<GraphValue>>> {
     array(rows, "the rows")?
         .into_iter()
         .enumerate()
@@ -116,7 +121,7 @@ fn decode_rows(rows: Value, columns: usize) -> RedisResult<Vec<Vec<GraphValue>>>
 }
 
 /// Decodes row number `row` (from 1).
-fn decode_row(row_value: Value, row: usize, columns: usize) -> RedisResult<Vec<GraphValue>> {
+fn decode_row(row_value: Value, row: usize, columns: usize) -> DecodeResult<Vec<GraphValue>> {
     let cells = match row_value {
         Value::Array(cells) => cells,
         Value::ServerError(err) => return Err(err.into()),
@@ -150,7 +155,7 @@ struct Position {
 }
 
 impl Position {
-    fn error(self, detail: impl std::fmt::Display) -> RedisError {
+    fn error(self, detail: impl std::fmt::Display) -> GraphError {
         decode_error(format!(
             "row {}, column {}: {detail}",
             self.row, self.column
@@ -161,7 +166,7 @@ impl Position {
 /// Decodes one `[tag, payload]` cell at `at`; nested cells share its position.
 /// A payload error names the tag. A server error in the cell's place fails the
 /// call with that error, as a whole-reply error does.
-fn decode_cell(cell: Value, depth: usize, at: Position) -> RedisResult<GraphValue> {
+fn decode_cell(cell: Value, depth: usize, at: Position) -> DecodeResult<GraphValue> {
     if depth > MAX_DEPTH {
         return Err(at.error(format_args!("a value nests deeper than {MAX_DEPTH} levels")));
     }
@@ -248,9 +253,9 @@ fn decode_map(
     payload: Value,
     depth: usize,
     at: Position,
-    here: impl Fn(String) -> RedisError,
-) -> RedisResult<GraphValue> {
-    let entry = |(key, cell): (Value, Value)| -> RedisResult<(String, GraphValue)> {
+    here: impl Fn(String) -> GraphError,
+) -> DecodeResult<GraphValue> {
+    let entry = |(key, cell): (Value, Value)| -> DecodeResult<(String, GraphValue)> {
         let key = match key {
             Value::ServerError(err) => return Err(err.into()),
             key => text(key).map_err(|m| here(format!("map key: {m}")))?,
@@ -297,7 +302,7 @@ fn has_duplicate_key(entries: &[(String, GraphValue)]) -> bool {
 
 /// The statistics lines. A line that isn't valid UTF-8 is kept with its
 /// invalid bytes replaced, so it can't fail a query that has already run.
-fn decode_statistics(stats: Value) -> RedisResult<GraphStatistics> {
+fn decode_statistics(stats: Value) -> DecodeResult<GraphStatistics> {
     let lines = array(stats, "the statistics")?
         .into_iter()
         .map(|line| match line {
@@ -310,7 +315,7 @@ fn decode_statistics(stats: Value) -> RedisResult<GraphStatistics> {
                 expected("a string", &other)
             ))),
         })
-        .collect::<RedisResult<_>>()?;
+        .collect::<DecodeResult<_>>()?;
     Ok(GraphStatistics::from_lines(lines))
 }
 
@@ -395,6 +400,7 @@ fn kind(value: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use redis::ErrorKind;
 
     fn bulk(s: &str) -> Value {
         Value::BulkString(s.as_bytes().to_vec().into())

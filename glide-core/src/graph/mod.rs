@@ -24,10 +24,14 @@
 //!   conversion could replace it later without changing the tagged form.
 
 mod decode;
+mod error;
 mod value;
 
 use redis::cluster_routing::RoutingInfo;
-use redis::{Cmd, ErrorKind, RedisError, RedisResult, Value, cmd};
+use redis::{Cmd, Value, cmd};
+
+pub(crate) use decode::decode;
+pub(crate) use error::GraphError;
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
@@ -45,12 +49,8 @@ pub fn typed_command(name: &str) -> Cmd {
     cmd
 }
 
-fn argument_error(detail: impl Into<String>) -> RedisError {
-    RedisError::from((
-        ErrorKind::ClientError,
-        "Invalid typed graph command",
-        detail.into(),
-    ))
+fn argument_error(detail: impl Into<String>) -> GraphError {
+    GraphError::Invalid(detail.into())
 }
 
 /// Checks a typed graph call's arguments and routing, and completes the
@@ -60,7 +60,7 @@ fn argument_error(detail: impl Into<String>) -> RedisError {
 /// `--compact`, the reply form [`decode_query_reply`] decodes. It goes to one
 /// node: a multi-node route would merge the nodes' replies into a form that
 /// isn't a query reply.
-pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> RedisResult<()> {
+pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> Result<(), GraphError> {
     if !cmd.is_typed_graph_call()
         || !matches!(cmd.arg_idx(0), Some(b"GRAPH.QUERY" | b"GRAPH.RO_QUERY"))
     {
@@ -99,15 +99,9 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> RedisResu
 /// queue the command, so it would go out without `--compact`, or its reply
 /// would come back later, from `EXEC`, undecoded. Raw `GRAPH.*` commands go
 /// there as before.
-pub(crate) fn refuse_typed(cmd: &Cmd, place: &str) -> RedisResult<()> {
+pub(crate) fn refuse_typed(cmd: &Cmd, place: &'static str) -> Result<(), GraphError> {
     if cmd.is_typed_graph_call() {
-        return Err(RedisError::from((
-            ErrorKind::ClientError,
-            "Unsupported typed graph command",
-            format!(
-                "a typed graph command can't be sent {place} yet; send a raw GRAPH.* command there instead"
-            ),
-        )));
+        return Err(GraphError::Unsupported(place));
     }
     Ok(())
 }
@@ -117,16 +111,9 @@ pub(crate) fn refuse_typed(cmd: &Cmd, place: &str) -> RedisResult<()> {
 /// `DISCARD` the server rejected, a `MULTI` that only some nodes accepted). The
 /// server queued the query, so `EXEC` will run it and return its raw reply;
 /// nothing has run yet.
-pub(crate) fn refuse_queued(reply: &Value) -> RedisResult<()> {
+pub(crate) fn refuse_queued(reply: &Value) -> Result<(), GraphError> {
     if matches!(reply, Value::SimpleString(status) if status == "QUEUED") {
-        return Err(RedisError::from((
-            ErrorKind::ClientError,
-            "Typed graph command queued in a transaction",
-            "a raw MULTI is open on this connection, so the server queued the query: EXEC will \
-             run it and return its raw reply. Close the transaction with EXEC or DISCARD before \
-             sending typed calls"
-                .to_string(),
-        )));
+        return Err(GraphError::Queued);
     }
     Ok(())
 }
@@ -134,6 +121,7 @@ pub(crate) fn refuse_queued(reply: &Value) -> RedisResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use redis::{ErrorKind, RedisError};
 
     fn args(cmd: &Cmd) -> Vec<Vec<u8>> {
         cmd.args_iter()
@@ -224,7 +212,7 @@ mod tests {
             for a in extra {
                 cmd.arg(*a);
             }
-            let err = prepare(&mut cmd, None).unwrap_err();
+            let err = RedisError::from(prepare(&mut cmd, None).unwrap_err());
             assert_eq!(err.kind(), ErrorKind::ClientError, "{extra:?}");
         }
     }
@@ -239,7 +227,7 @@ mod tests {
         ] {
             cmd.arg("g").arg("RETURN 1");
             assert_eq!(
-                prepare(&mut cmd, None).unwrap_err().kind(),
+                RedisError::from(prepare(&mut cmd, None).unwrap_err()).kind(),
                 ErrorKind::ClientError
             );
         }
@@ -255,7 +243,7 @@ mod tests {
             for (graph, query, what) in cases {
                 let mut cmd = typed_command(name);
                 cmd.arg(graph).arg(query);
-                let err = prepare(&mut cmd, None).unwrap_err();
+                let err = RedisError::from(prepare(&mut cmd, None).unwrap_err());
                 assert_eq!(err.kind(), ErrorKind::ClientError);
                 assert!(
                     err.to_string()
@@ -289,7 +277,7 @@ mod tests {
                 Some(ResponsePolicy::AllSucceeded),
             )),
         ] {
-            let err = prepare(&mut query(), Some(&multi)).unwrap_err();
+            let err = RedisError::from(prepare(&mut query(), Some(&multi)).unwrap_err());
             assert_eq!(err.kind(), ErrorKind::ClientError, "{multi:?}");
         }
     }
@@ -299,7 +287,9 @@ mod tests {
         let mut raw = cmd("GRAPH.QUERY");
         raw.arg("g").arg("RETURN 1");
         assert!(refuse_typed(&raw, "in a batch").is_ok());
-        let err = refuse_typed(&typed_command("GRAPH.QUERY"), "in a batch").unwrap_err();
+        let err = RedisError::from(
+            refuse_typed(&typed_command("GRAPH.QUERY"), "in a batch").unwrap_err(),
+        );
         assert_eq!(err.kind(), ErrorKind::ClientError);
         assert!(
             err.to_string().contains("can't be sent in a batch"),
@@ -309,7 +299,8 @@ mod tests {
 
     #[test]
     fn a_queued_reply_is_refused_and_any_other_reply_is_not() {
-        let err = refuse_queued(&Value::SimpleString("QUEUED".into())).unwrap_err();
+        let err =
+            RedisError::from(refuse_queued(&Value::SimpleString("QUEUED".into())).unwrap_err());
         assert_eq!(err.kind(), ErrorKind::ClientError);
         assert!(err.to_string().contains("EXEC will run it"), "{err}");
         for reply in [

@@ -1697,17 +1697,30 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// - `ClientError`, before anything is sent: `cmd` isn't marked, isn't a
+    /// A typed call fails in one of four ways, which differ in whether the
+    /// query reached the server, and so in whether sending it again is safe:
+    ///
+    /// - **Not sent**, `ClientError` "Invalid typed graph command" or
+    ///   "Unsupported typed graph command": `cmd` isn't marked, isn't a
     ///   `GRAPH.QUERY` or `GRAPH.RO_QUERY` with exactly a graph name and a query,
     ///   has a NUL byte in its graph name or query, `routing` names several
-    ///   nodes, or a raw `MULTI` is open on the client.
-    /// - A server error (a Cypher error, or `GRAPH.RO_QUERY` given a write),
-    ///   unchanged, as for any command.
-    /// - `TypeError` when the reply doesn't decode, for example a value type
-    ///   this version doesn't support yet. The query has run on the server by
-    ///   then: a write is not undone, and sending it again repeats it.
-    /// - Any error [`Self::send_command`] returns: connection, timeout,
-    ///   read-only client.
+    ///   nodes, or a raw `MULTI` is open on the client. A corrected call can be
+    ///   sent.
+    /// - **Sent and queued**, `ClientError` "Typed graph command queued in a
+    ///   transaction": the client's tracking missed a transaction open on the
+    ///   connection (a raw `DISCARD` the server rejected, a `MULTI` only some
+    ///   nodes accepted), so the server queued the query and `EXEC` will run it
+    ///   and return its raw reply. Sending it again queues a second copy.
+    /// - **Ran but undecodable**, `TypeError`: for example a value type this
+    ///   version doesn't support yet. A write is not undone, and sending it
+    ///   again repeats it.
+    /// - **The server's own error**, unchanged: a Cypher error, or
+    ///   `GRAPH.RO_QUERY` given a write.
+    ///
+    /// It can also fail as any command does ([`Self::send_command`]): a
+    /// connection error, a timeout (the query may have run), a read-only
+    /// client. The two `ClientError`s differ only in their message until the
+    /// bindings get their own error codes (#8280).
     pub async fn send_graph_command(
         &mut self,
         cmd: &mut Cmd,
@@ -1736,7 +1749,7 @@ impl Client {
         // The check above reads client-side tracking, which can miss an open
         // transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
-        crate::graph::decode_query_reply(reply)
+        Ok(crate::graph::decode(reply)?)
     }
 
     /// Record what an admitted command may change on the connection, for the
