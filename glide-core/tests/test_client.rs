@@ -8126,9 +8126,17 @@ pub(crate) mod shared_client_tests {
 
     #[rstest]
     #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_batch_select_is_recorded_before_error_conversion(#[values(false, true)] atomic: bool) {
         block_on_all(async {
-            let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
             let key = format!("str-key-{}", generate_random_string(8));
             let mut pipeline = redis::Pipeline::new();
             pipeline
@@ -8203,15 +8211,15 @@ pub(crate) mod shared_client_tests {
             let mut test_basics = setup_test_basics(
                 false,
                 TestConfiguration {
+                    shared_server: true,
                     client_name: Some("before-batch".to_string()),
                     protocol: ProtocolVersion::RESP3,
                     ..Default::default()
                 },
             )
             .await;
-            if !version_greater_or_equal(&mut test_basics.client, "7.0.0").await {
-                return;
-            }
+            // `CLIENT INFO` reports `resp=` from 7.0 on.
+            let reports_protocol = version_greater_or_equal(&mut test_basics.client, "7.0.0").await;
 
             let mut pipeline = redis::Pipeline::new();
             for command in commands {
@@ -8248,10 +8256,13 @@ pub(crate) mod shared_client_tests {
 
             let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
             for expected in [
-                format!("db={database}"),
-                format!("name={name}"),
-                protocol.to_string(),
-            ] {
+                Some(format!("db={database}")),
+                Some(format!("name={name}")),
+                reports_protocol.then(|| protocol.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 assert!(
                     info.split_ascii_whitespace().any(|field| field == expected),
                     "expected {expected} after reconnect, got: {info}"
