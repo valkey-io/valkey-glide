@@ -267,13 +267,13 @@ where
 
 /// Wraps a failed `CLIENT TRACKING ON BCAST`.
 ///
-/// A `NOPERM` or `ERR` reply from the server will not change on retry, for
-/// example for an ACL user that may not run `CLIENT TRACKING`, or a server
-/// without tracking. It gets [`ErrorKind::InvalidClientConfig`], so client
-/// creation fails at once. Any other failure keeps [`ErrorKind::ClientError`]
-/// and is retried: a dropped connection, or a reply that can clear, such as
-/// `BUSY` while a script runs. The detail keeps the server's error code and
-/// message.
+/// A `NOPERM` or `ERR` reply from the server gets
+/// [`ErrorKind::InvalidClientConfig`], so client creation fails at once.
+/// A generic `ERR` is safe to treat as permanent because the server reports
+/// states that clear with their own codes, such as `LOADING`, `BUSY` or
+/// `TRYAGAIN`. Those, and failures that are not server replies, keep
+/// [`ErrorKind::ClientError`] and are retried. The detail keeps the server's
+/// error code and message.
 fn tracking_error(e: RedisError) -> RedisError {
     let server_reply = e.is_server_reply();
     let permanent = server_reply

@@ -1923,7 +1923,6 @@ pub(crate) mod test_cache {
             let server = RedisServer::new(standalone_server_type(false));
             let addr = server.get_client_addr();
 
-            // A user that may run everything except CLIENT commands.
             let admin_client = redis::Client::open(redis::ConnectionInfo {
                 addr: addr.clone(),
                 redis: redis::RedisConnectionInfo::default(),
@@ -1936,6 +1935,7 @@ pub(crate) mod test_cache {
                     .ok()
             })
             .await;
+            // A user that may run everything except CLIENT commands.
             let mut acl = redis::cmd("ACL");
             acl.arg("SETUSER")
                 .arg("notrack")
