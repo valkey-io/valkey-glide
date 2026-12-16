@@ -259,10 +259,10 @@ impl ProviderCall {
         let mut running = tokio::time::timeout_at(deadline, self.0.lock())
             .await
             .map_err(|_| still_running())?;
-        // A result nobody waited for is used only while it is fresh.
-        if let Some(kept) = running.as_mut().filter(|kept| kept.call.is_finished()) {
-            let (finished, result) = (&mut kept.call).await.map_err(provider_panicked)?;
-            *running = None;
+        // A result nobody waited for is used only while it is fresh. It leaves the
+        // slot before it is awaited, so a panicked call is reported once.
+        if let Some(kept) = running.take_if(|kept| kept.call.is_finished()) {
+            let (finished, result) = kept.call.await.map_err(provider_panicked)?;
             if finished.elapsed() <= timeout {
                 return result;
             }
@@ -1842,6 +1842,33 @@ mod tests {
         drop(release);
         assert!(waited < Duration::from_millis(100), "waited {waited:?}");
         assert!(error.to_string().contains("still running"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_a_provider_call_that_panicked_while_nobody_waited_is_cleared() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let provider: CredentialsProvider = Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            panic!("provider bug");
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_millis(100);
+        assert!(call.run(&provider, timeout).await.is_err());
+        drop(release);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !call.0.lock().await.as_ref().unwrap().call.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the call never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let error = call.run(&provider, timeout).await.unwrap_err();
+        assert!(error.to_string().contains("panicked"), "{error}");
+        // The next caller starts a new call instead of polling the finished one.
+        assert!(call.run(&provider, timeout).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
