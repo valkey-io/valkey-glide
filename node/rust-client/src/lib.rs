@@ -3673,6 +3673,8 @@ mod tests {
                     credentials_provider: None,
                 }),
             }),
+            // IAM requires TLS. Lazy clients never connect, so no certificate is needed.
+            tls_mode: Some(TlsMode::SecureTls),
             ..Default::default()
         }
     }
