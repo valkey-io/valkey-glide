@@ -557,6 +557,9 @@ impl LatencyTracker {
         // Only update count while the ring is filling. Once full, count == capacity
         // and never changes again — skip the atomic RMW entirely.
         if self.count.load(Ordering::Relaxed) < self.capacity {
+            //TODO: (#7175) `fetch_update` is deprecated for `try_update` since Rust 1.99, but `try_update`
+            // needs 1.95, newer than this branch's MSRV.
+            #[allow(deprecated)]
             let _ = self
                 .count
                 .fetch_update(Ordering::Release, Ordering::Relaxed, |c| {
