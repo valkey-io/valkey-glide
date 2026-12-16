@@ -413,10 +413,18 @@ struct InFlight {
 /// takes the usual path.
 const DIRECT_OVERFLOW_LIMIT: usize = 4096;
 
+/// How long the overflow list of direct sends takes new messages while the writer makes no
+/// progress (see `Pipeline::progress`). After that a direct send is given back and takes the
+/// usual path, whose wait for a channel slot declares a writer that makes no progress for two
+/// liveness ticks of up to 100 ms dead (`send_recv`), so that a stalled writer still fails a
+/// send and the connection is reconnected, as without direct sends.
+const DIRECT_STALL_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Direct sends (`Pipeline::try_send_direct`) queued behind a full channel. The writer task
 /// takes them once no direct send is left in the channel, and while any is queued every direct
 /// send queues here too, so the direct sends of one thread reach the socket in the order they
 /// were made. Bounded (`limit`); a message whose request is already answered is dropped unsent.
+/// While the writer makes no progress it takes new messages for `DIRECT_STALL_LIMIT` only.
 /// Closed when the writer task ends: what is left is answered with a `FatalSendError`.
 struct DirectOverflow<S> {
     queue: std::sync::Mutex<OverflowQueue<S>>,
@@ -431,6 +439,8 @@ struct OverflowQueue<S> {
     messages: VecDeque<PipelineMessage<S>>,
     /// The writer task ended: nothing is queued any more.
     closed: bool,
+    /// The writer's progress count at the last push that found it changed, and when.
+    progress_seen: Option<(u64, std::time::Instant)>,
 }
 
 impl<S> DirectOverflow<S> {
@@ -439,6 +449,7 @@ impl<S> DirectOverflow<S> {
             queue: std::sync::Mutex::new(OverflowQueue {
                 messages: VecDeque::new(),
                 closed: false,
+                progress_seen: None,
             }),
             len: std::sync::atomic::AtomicUsize::new(0),
             limit,
@@ -452,11 +463,21 @@ impl<S> DirectOverflow<S> {
     }
 
     /// Queues `msg`, or gives it back when the list is closed or full (after dropping the
-    /// messages whose requests are already answered).
-    fn push(&self, msg: PipelineMessage<S>) -> Result<(), PipelineMessage<S>> {
+    /// messages whose requests are already answered), or when the writer's progress count,
+    /// `progress`, has not changed for `DIRECT_STALL_LIMIT`.
+    fn push(&self, msg: PipelineMessage<S>, progress: u64) -> Result<(), PipelineMessage<S>> {
         let mut q = self.lock();
         if q.closed {
             return Err(msg);
+        }
+        let now = std::time::Instant::now();
+        match q.progress_seen {
+            Some((seen, since)) if seen == progress => {
+                if now.duration_since(since) >= DIRECT_STALL_LIMIT {
+                    return Err(msg);
+                }
+            }
+            _ => q.progress_seen = Some((progress, now)),
         }
         let mut answered = Vec::new();
         if q.messages.len() >= self.limit {
@@ -1410,9 +1431,10 @@ where
     }
 
     /// Queues a single request whose reply the pipeline task hands to `completion` itself.
-    /// Never waits: a closed channel, or a full channel with a full overflow list, gives
-    /// `completion` back unrun, for the caller to send the request the usual way. No receive
-    /// timer: the caller owns the request timeout.
+    /// Never waits: a closed channel, or a full channel with a full overflow list or a writer
+    /// that has made no progress for `DIRECT_STALL_LIMIT`, gives `completion` back unrun, for
+    /// the caller to send the request the usual way. No receive timer: the caller owns the
+    /// request timeout.
     fn try_send_direct(
         &self,
         input: SinkItem,
@@ -1442,9 +1464,10 @@ where
                 Err(mpsc::error::TrySendError::Full(())) => {}
             }
         }
-        // A closed or full list gives the message back: the caller sends it the usual way.
+        // A closed or full list, or a writer that makes no progress, gives the message back: the
+        // caller sends it the usual way.
         self.overflow
-            .push(msg(completion))
+            .push(msg(completion), self.progress.load(Ordering::Relaxed))
             .map_err(|refused| match refused.output {
                 PipelineOutput::Direct(completion) => completion,
                 PipelineOutput::Oneshot(_) => unreachable!("only direct sends are queued here"),
@@ -3510,6 +3533,37 @@ mod tests {
             .expect_err("a full overflow list gives the send back");
         refused.cancel();
         assert_eq!(pipeline.overflow.len.load(Ordering::Acquire), 2);
+        assert!(answers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_direct_overflow_list_takes_nothing_while_the_writer_makes_no_progress() {
+        let (sink, _written) = recording_sink();
+        // The writer task never runs: one direct send in the channel, then the list.
+        let (pipeline, _driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let answers: Answers = Default::default();
+        for i in 0..2 {
+            assert!(pipeline
+                .try_send_direct(vec![b'a'], recorded(&answers, i))
+                .is_ok());
+        }
+        assert_eq!(pipeline.overflow.len.load(Ordering::Acquire), 1);
+        // Still taken just before the limit.
+        std::thread::sleep(DIRECT_STALL_LIMIT / 2);
+        assert!(pipeline
+            .try_send_direct(vec![b'b'], recorded(&answers, 2))
+            .is_ok());
+        std::thread::sleep(DIRECT_STALL_LIMIT);
+        let refused = pipeline
+            .try_send_direct(vec![b'c'], recorded(&answers, 3))
+            .expect_err("a writer with no progress for the limit takes no direct send");
+        refused.cancel();
+        // A writer that makes progress again (a slot freed or a reply read) takes them again.
+        pipeline.progress.fetch_add(1, Ordering::Relaxed);
+        assert!(pipeline
+            .try_send_direct(vec![b'd'], recorded(&answers, 4))
+            .is_ok());
+        assert_eq!(pipeline.overflow.len.load(Ordering::Acquire), 3);
         assert!(answers.lock().unwrap().is_empty());
     }
 

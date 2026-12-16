@@ -1326,22 +1326,50 @@ impl std::task::Wake for DirectRequest {
 
     /// Called by the watchdog, on its thread, when the deadline fires (or the watchdog goes
     /// away). Only the check runs here: the timeout's diagnostics and the caller's callback run
-    /// on the request's runtime, so the watchdog stays a pure timer.
+    /// on the request's runtime, so the watchdog stays a pure timer. The watchdog never waits
+    /// for the request's state lock: when another thread holds it, the check runs on the
+    /// runtime instead, so a stalled holder delays this request only, not the other deadlines.
     fn wake_by_ref(self: &Arc<Self>) {
-        let check = {
-            let mut state = self.lock_state();
-            match state.as_mut().and_then(|pending| pending.timeout.as_mut()) {
-                Some(deadline) => deadline.try_recv(),
-                // Not stored yet: `set_deadline` checks it.
-                None => Err(crate::timeout_watchdog::TryRecvError::Empty),
+        let check = match self.state.try_lock() {
+            Ok(mut state) => Self::read_deadline(&mut state),
+            Err(std::sync::TryLockError::Poisoned(e)) => Self::read_deadline(&mut e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let req = self.clone();
+                self.handle.spawn(async move {
+                    let check = Self::read_deadline(&mut req.lock_state());
+                    req.on_deadline(check);
+                });
+                return;
             }
         };
+        self.on_deadline(check);
+    }
+}
+
+impl DirectRequest {
+    /// Whether the stored deadline fired, under the request's state lock.
+    fn read_deadline(
+        state: &mut Option<DirectPending>,
+    ) -> Result<(), crate::timeout_watchdog::TryRecvError> {
+        match state.as_mut().and_then(|pending| pending.timeout.as_mut()) {
+            Some(deadline) => deadline.try_recv(),
+            // Not stored yet: `set_deadline` checks it.
+            None => Err(crate::timeout_watchdog::TryRecvError::Empty),
+        }
+    }
+
+    /// A fired deadline answers the request with a timeout, and a closed one (the watchdog is
+    /// gone) arms the fallback timer, both on the request's runtime.
+    fn on_deadline(self: &Arc<Self>, check: Result<(), crate::timeout_watchdog::TryRecvError>) {
         match check {
             Ok(()) => {
                 let req = self.clone();
                 self.handle.spawn(async move { req.time_out() });
             }
-            Err(crate::timeout_watchdog::TryRecvError::Closed) => self.arm_fallback_timer(),
+            Err(crate::timeout_watchdog::TryRecvError::Closed) => {
+                let req = self.clone();
+                self.handle.spawn(async move { req.arm_fallback_timer() });
+            }
             Err(crate::timeout_watchdog::TryRecvError::Empty) => {}
         }
     }
@@ -8886,5 +8914,73 @@ mod tests {
         {
             panic!("IAM with non-empty cluster name and region must be accepted");
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_request_tests {
+    use super::*;
+
+    /// A thread that holds a direct request's state lock when its deadline fires does not
+    /// hold up the watchdog: an unrelated deadline still fires on time, and the request is
+    /// answered with a timeout once the lock is free. A-B: when the watchdog's wake waits for
+    /// the lock, the unrelated deadline fires only after the lock is released.
+    #[test]
+    #[serial_test::serial]
+    fn a_held_request_lock_does_not_delay_other_deadlines() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // The test client spawns its tasks on the current runtime.
+        let _entered = rt.enter();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let req = Arc::new(DirectRequest {
+            client: create_test_glide_client(),
+            cmd: redis::cmd("PING"),
+            cmd_name: None,
+            route: RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+            address: String::new(),
+            multi: false,
+            standalone: None,
+            handle: rt.handle().clone(),
+            duration: Duration::from_millis(20),
+            start: Instant::now(),
+            inflight_at_register: 0,
+            answered: AtomicBool::new(false),
+            slot: std::sync::Mutex::new(None),
+            tracker: std::sync::Mutex::new(None),
+            state: std::sync::Mutex::new(Some(DirectPending {
+                on_done: Box::new(move |result: RedisResult<Value>| {
+                    let _ = done_tx.send(result.is_err_and(|e| e.is_timeout()));
+                }),
+                timeout: None,
+                handoff: None,
+                fallback_timer: None,
+                parts: None,
+            })),
+        });
+        let watchdog = crate::timeout_watchdog::TimeoutWatchdog::global();
+        let mut deadline = watchdog.register(req.duration, req.start);
+        let waker = std::task::Waker::from(req.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(std::pin::Pin::new(&mut deadline).poll(&mut cx).is_pending());
+        assert!(!req.set_deadline(deadline));
+
+        // A thread holds the request's lock past its deadline, as a descheduled holder would.
+        let held = req.lock_state();
+        let other = watchdog.register(Duration::from_millis(60), Instant::now());
+        let fired = rt.block_on(tokio::time::timeout(Duration::from_secs(1), other));
+        assert!(
+            matches!(fired, Ok(Ok(()))),
+            "an unrelated deadline did not fire while the request's lock was held"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "answered while its lock was held"
+        );
+        drop(held);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(true),
+            "the request is answered with a timeout once its lock is free"
+        );
     }
 }
