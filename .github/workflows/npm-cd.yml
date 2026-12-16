@@ -559,7 +559,7 @@ jobs:
                   NPM_TAG="${{ needs.get-build-parameters.outputs.npm_tag }}"
                   deadline=$(( $(date +%s) + 900 ))
                   until npm install "@valkey/valkey-glide@${NPM_TAG}" --save --prefer-online && node -e "require('@valkey/valkey-glide')"; do
-                    if (( $(date +%s) >= deadline )); then
+                    if [ "$(date +%s)" -ge "$deadline" ]; then
                       echo "::warning::@valkey/valkey-glide@${NPM_TAG} still does not install after 15 minutes"; break
                     fi
                     echo "npm does not serve @valkey/valkey-glide@${NPM_TAG} with its native module yet, retrying in 15 seconds"
