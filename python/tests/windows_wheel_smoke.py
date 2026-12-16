@@ -74,6 +74,15 @@ def assert_statistics_layout() -> None:
         assert getattr(statistics, name) == 2**32 + 123
 
 
+def assert_cmd_info_layout() -> None:
+    """Verify CFFI uses the same 64-bit CmdInfo ABI as Rust (ffi/tests/test_cmd_info_layout.rs)."""
+    from glide_shared._glide_ffi import _GlideFFI
+
+    ffi = _GlideFFI().ffi
+    assert ffi.sizeof("CmdInfo") == 40
+    assert ffi.offsetof("CmdInfo", "route_info") == 32
+
+
 def smoke_sync_command(port: int) -> None:
     """Execute a sync command and verify its expected connection error."""
     from glide_sync import (
@@ -165,6 +174,7 @@ def main() -> None:
     parser.add_argument("--client", choices=("async", "sync"), required=True)
     args = parser.parse_args()
     assert_statistics_layout()
+    assert_cmd_info_layout()
     port = unused_local_port()
     if args.client == "sync":
         assert_command_response_layout()
