@@ -68,6 +68,15 @@ VENDORED_DEPENDENCIES = {
 }
 
 
+def cargo_target_dir(crate_dir: Path) -> Path:
+    """Cargo honors CARGO_TARGET_DIR over the per-crate default; so must every
+    path that reads cargo's output, or a shared target dir breaks the build.
+    A relative override is resolved against the crate dir, which is cargo's
+    cwd at every build site here."""
+    override = os.environ.get("CARGO_TARGET_DIR")
+    return crate_dir / override if override else crate_dir / "target"
+
+
 # Helper to safely remove files, directories, or symlinks
 def remove_existing(path: Path):
     if path.is_symlink():
@@ -181,7 +190,7 @@ class build_ext(build_ext_orig):
         suffix = {"linux": ".so", "darwin": ".dylib", "win32": ".dll"}[sys.platform]
         lib_name = "libglide_ffi" + suffix
 
-        built_lib = ffi_path / "target" / target_dir / lib_name
+        built_lib = cargo_target_dir(ffi_path) / target_dir / lib_name
         dest_dir = Path(self.build_lib) / "glide_sync"
         dest_dir.mkdir(parents=True, exist_ok=True)
         print(f"[INFO] Copying {built_lib} → {dest_dir / lib_name}")
