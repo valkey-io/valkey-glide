@@ -60,6 +60,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
@@ -916,11 +917,11 @@ public class ConnectionTests {
 
             client.close();
 
-            assertThrows(ExecutionException.class, blpop::get);
             waitFor(
                     () -> getClientCount(observer, named(name)) == 0,
                     "the closed client is still attached 1 s after close()",
                     1000);
+            assertThrows(ExecutionException.class, () -> blpop.get(5, TimeUnit.SECONDS));
         }
     }
 
