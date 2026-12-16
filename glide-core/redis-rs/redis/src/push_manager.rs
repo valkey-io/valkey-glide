@@ -19,7 +19,10 @@ pub struct PushInfo {
 pub struct PushManager {
     sender: Arc<ArcSwap<Option<mpsc::UnboundedSender<PushInfo>>>>,
     pubsub_synchronizer: Option<Arc<dyn PubSubSynchronizer>>,
-    address: Option<String>,
+    // Shared, not owned: every `MultiplexedConnection` clone clones its `PushManager`, and the
+    // cluster path clones the node connection once per request, so an owned `String` here was
+    // one allocation per cluster request (freed on another thread most of the time).
+    address: Option<Arc<str>>,
 }
 
 impl PushManager {
@@ -32,7 +35,7 @@ impl PushManager {
         PushManager {
             sender: Arc::new(ArcSwap::new(Arc::new(sender))),
             pubsub_synchronizer: synchronizer,
-            address,
+            address: address.map(Arc::from),
         }
     }
 
@@ -60,7 +63,7 @@ impl PushManager {
             }
 
             if let Some(sync) = &self.pubsub_synchronizer {
-                Self::handle_pubsub_push(sync, kind, data, self.address.clone());
+                Self::handle_pubsub_push(sync, kind, data, self.address.as_deref());
             }
         }
     }
@@ -69,7 +72,7 @@ impl PushManager {
         sync: &Arc<dyn PubSubSynchronizer>,
         kind: &PushKind,
         data: &[Value],
-        address: Option<String>,
+        address: Option<&str>,
     ) {
         // We need an address to track subscriptions properly
         let Some(address) = address else {
@@ -92,16 +95,26 @@ impl PushManager {
 
         // Extract channel/pattern from push data
         let channel_or_pattern = match data.first() {
-            Some(Value::BulkString(bytes)) => bytes.to_vec(),
+            Some(Value::BulkString(bytes)) => bytes,
             _ => return,
         };
 
-        let channels = HashSet::from([channel_or_pattern]);
+        let is_message = matches!(
+            kind,
+            PushKind::Message | PushKind::PMessage | PushKind::SMessage
+        );
+        if is_message
+            && sync.is_current_subscription(subscription_type, channel_or_pattern, address)
+        {
+            return;
+        }
+
+        let channels = HashSet::from([channel_or_pattern.to_vec()]);
 
         if is_subscribe {
-            sync.add_current_subscriptions(channels, subscription_type, address);
+            sync.add_current_subscriptions(channels, subscription_type, address.to_string());
         } else {
-            sync.remove_current_subscriptions(channels, subscription_type, address);
+            sync.remove_current_subscriptions(channels, subscription_type, address.to_string());
         }
     }
 
@@ -112,7 +125,7 @@ impl PushManager {
 
     /// Get the address associated with this PushManager
     pub fn get_address(&self) -> Option<String> {
-        self.address.clone()
+        self.address.as_deref().map(str::to_owned)
     }
 
     /// Get the PubSub synchronizer if one is configured
@@ -125,7 +138,7 @@ impl PushManager {
         PushManager {
             sender: self.sender.clone(),
             pubsub_synchronizer: self.pubsub_synchronizer.clone(),
-            address: Some(address),
+            address: Some(Arc::from(address)),
         }
     }
 }
@@ -305,5 +318,132 @@ mod tests {
 
         assert_eq!(count1 + count2 + count3 + count4, 1000);
         assert_eq!(received_sum, expected_sum);
+    }
+
+    /// Records `add_current_subscriptions` calls; reports Exact "ch-known" and Pattern
+    /// "pat-known.*" as already current.
+    #[derive(Default)]
+    struct RecordingSync {
+        added: std::sync::Mutex<Vec<(PubSubSubscriptionKind, Vec<u8>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PubSubSynchronizer for RecordingSync {
+        fn add_desired_subscriptions(&self, _: HashSet<Vec<u8>>, _: PubSubSubscriptionKind) {}
+        fn remove_desired_subscriptions(
+            &self,
+            _: Option<HashSet<Vec<u8>>>,
+            _: PubSubSubscriptionKind,
+        ) {
+        }
+        fn add_current_subscriptions(
+            &self,
+            channels: HashSet<Vec<u8>>,
+            kind: PubSubSubscriptionKind,
+            _: String,
+        ) {
+            let mut added = self.added.lock().unwrap();
+            added.extend(channels.into_iter().map(|c| (kind, c)));
+        }
+        fn is_current_subscription(
+            &self,
+            kind: PubSubSubscriptionKind,
+            channel: &[u8],
+            address: &str,
+        ) -> bool {
+            let known = match kind {
+                PubSubSubscriptionKind::Exact => b"ch-known".as_slice(),
+                PubSubSubscriptionKind::Pattern => b"pat-known.*".as_slice(),
+                PubSubSubscriptionKind::Sharded => return false,
+            };
+            channel == known && address == "node-a:6379"
+        }
+        fn remove_current_subscriptions(
+            &self,
+            _: HashSet<Vec<u8>>,
+            _: PubSubSubscriptionKind,
+            _: String,
+        ) {
+        }
+        fn get_subscription_state(
+            &self,
+        ) -> (
+            std::collections::HashMap<PubSubSubscriptionKind, HashSet<Vec<u8>>>,
+            std::collections::HashMap<PubSubSubscriptionKind, HashSet<Vec<u8>>>,
+        ) {
+            Default::default()
+        }
+        fn trigger_reconciliation(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn test_message_push_for_current_channel_skips_synchronizer() {
+        let sync = Arc::new(RecordingSync::default());
+        let push_manager = PushManager::new(
+            None,
+            Some(sync.clone() as Arc<dyn PubSubSynchronizer>),
+            Some("node-a:6379".to_owned()),
+        );
+        let push = |kind: PushKind, channel: &str| {
+            push_manager.try_send_raw(&Value::Push {
+                kind,
+                data: vec![
+                    Value::BulkString(channel.as_bytes().to_vec().into()),
+                    Value::BulkString(b"payload".to_vec().into()),
+                ],
+            });
+        };
+
+        // A PMessage push is [pattern, channel, payload]; the pattern is what's tracked
+        let pmessage = |pattern: &str| {
+            push_manager.try_send_raw(&Value::Push {
+                kind: PushKind::PMessage,
+                data: vec![
+                    Value::BulkString(pattern.as_bytes().to_vec().into()),
+                    Value::BulkString(b"pat-known.1".to_vec().into()),
+                    Value::BulkString(b"payload".to_vec().into()),
+                ],
+            });
+        };
+
+        push(PushKind::Message, "ch-known");
+        push(PushKind::SMessage, "ch-known");
+        pmessage("pat-known.*");
+        pmessage("pat-new.*");
+        push(PushKind::Message, "ch-new");
+        push(PushKind::Subscribe, "ch-known");
+
+        let added = sync.added.lock().unwrap();
+        assert_eq!(
+            *added,
+            vec![
+                // Same bytes, but current only as Exact, so the SMessage still records
+                (PubSubSubscriptionKind::Sharded, b"ch-known".to_vec()),
+                (PubSubSubscriptionKind::Pattern, b"pat-new.*".to_vec()),
+                (PubSubSubscriptionKind::Exact, b"ch-new".to_vec()),
+                (PubSubSubscriptionKind::Exact, b"ch-known".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_push_manager_address_is_shared_by_clones() {
+        let push_manager = PushManager::new(None, None, Some("node-a:6379".to_owned()));
+        assert_eq!(push_manager.get_address().as_deref(), Some("node-a:6379"));
+
+        // A clone (one per cluster request) shares the address instead of copying it.
+        let clone = push_manager.clone();
+        assert!(Arc::ptr_eq(
+            push_manager.address.as_ref().unwrap(),
+            clone.address.as_ref().unwrap()
+        ));
+
+        let moved = push_manager.with_address("node-b:6379".to_owned());
+        assert_eq!(moved.get_address().as_deref(), Some("node-b:6379"));
+        assert_eq!(push_manager.get_address().as_deref(), Some("node-a:6379"));
+        assert_eq!(PushManager::new(None, None, None).get_address(), None);
     }
 }

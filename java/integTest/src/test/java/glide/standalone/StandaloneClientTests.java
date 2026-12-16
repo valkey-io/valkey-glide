@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import glide.TestConfiguration;
 import glide.api.GlideClient;
+import glide.api.models.configuration.BackoffStrategy;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
 import glide.api.models.configuration.ServerCredentials;
@@ -371,13 +372,20 @@ public class StandaloneClientTests {
         try {
             setNewAclUserPassword(adminClient, username, pwd);
 
-            // Create client with ACL user credentials
+            // Create client with ACL user credentials. A short reconnect backoff keeps the
+            // reconnect inside the 5 s request timeout of the immediate auth below.
             GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
                                             .credentials(
                                                     ServerCredentials.builder().username(username).password(pwd).build())
                                             .requestTimeout(5000)
+                                            .reconnectStrategy(
+                                                    BackoffStrategy.builder()
+                                                            .numOfRetries(5)
+                                                            .factor(25)
+                                                            .exponentBase(2)
+                                                            .build())
                                             .build())
                             .get();
 
@@ -388,19 +396,15 @@ public class StandaloneClientTests {
             deleteAclUser(adminClient, username);
             setNewAclUserPassword(adminClient, username, newPwd);
 
-            // Sleep to ensure password change in server and client reconnection
+            // Sleep so the client is disconnected and retrying with the old password
             Thread.sleep(2000);
 
             // Ensure client can still update the password with non-immediate auth (this doesn't require
             // server connection)
             assertEquals(OK, testClient.updateConnectionPassword(newPwd, false).get());
 
-            // Check that the client is unable to perform operations that require server connection,
-            // as it is still trying to reconnect with the old password
-            ExecutionException timeoutException =
-                    assertThrows(
-                            ExecutionException.class,
-                            () -> testClient.updateConnectionPassword(newPwd, true).get());
+            // Reconnect loop uses the updated password, so immediate auth succeeds
+            assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
 
         } finally {
             deleteAclUser(adminClient, username);

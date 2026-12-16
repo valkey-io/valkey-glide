@@ -59,15 +59,16 @@ type Client struct {
 //	      in case of disconnections.
 //	  - **Pub/Sub Subscriptions**: Predefine Pub/Sub channels and patterns to subscribe to upon connection establishment.
 func NewClient(config *config.ClientConfiguration) (*Client, error) {
-	client, err := createClient(config)
-	if err != nil {
-		return nil, err
-	}
+	var handler *MessageHandler
 	if config.HasSubscription() {
 		subConfig := config.GetSubscription()
-		client.setMessageHandler(NewMessageHandler(subConfig.GetCallback(), subConfig.GetContext()))
+		handler = NewMessageHandler(subConfig.GetCallback(), subConfig.GetContext())
 	} else {
-		client.setMessageHandler(NewMessageHandler(nil, nil))
+		handler = NewMessageHandler(nil, nil)
+	}
+	client, err := createClient(config, handler)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Client{baseClient: *client, clientConfig: config}, nil
@@ -477,7 +478,7 @@ func (client *Client) FlushDBWithOptions(ctx context.Context, mode options.Flush
 //
 // Return value:
 //
-// A piece of generative computer art of that specific valkey version along with the Valkey version.
+// A piece of generative computer art of that specific Valkey version along with the Valkey version.
 //
 // [valkey.io]: https://valkey.io/commands/lolwut/
 func (client *Client) Lolwut(ctx context.Context) (string, error) {
@@ -499,7 +500,7 @@ func (client *Client) Lolwut(ctx context.Context) (string, error) {
 //
 // Return value:
 //
-// A piece of generative computer art of that specific valkey version along with the Valkey version.
+// A piece of generative computer art of that specific Valkey version along with the Valkey version.
 //
 // [valkey.io]: https://valkey.io/commands/lolwut/
 func (client *baseClient) LolwutWithOptions(ctx context.Context, opts options.LolwutOptions) (string, error) {
@@ -621,7 +622,7 @@ func (client *Client) BgSaveSchedule(ctx context.Context) (string, error) {
 
 // Aborts all in-progress and scheduled background saves.
 //
-// Available since Valkey 8.1.
+// Available since Valkey 8.1.0.
 //
 // See [valkey.io] for details.
 //
@@ -1083,7 +1084,7 @@ func (client *Client) RandomKey(ctx context.Context) (models.Result[string], err
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // Note:
 //
@@ -1105,7 +1106,7 @@ func (client *Client) FunctionKill(ctx context.Context) (string, error) {
 	if err != nil {
 		return models.DefaultStringResponse, err
 	}
-	return handleStringResponse(result)
+	return handleOkResponse(result)
 }
 
 // Returns information about the function that's currently running and information about the
@@ -1115,7 +1116,7 @@ func (client *Client) FunctionKill(ctx context.Context) (string, error) {
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -1143,7 +1144,7 @@ func (client *Client) FunctionStats(ctx context.Context) (map[string]models.Func
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -1169,7 +1170,7 @@ func (client *Client) FunctionDelete(ctx context.Context, libName string) (strin
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -1195,7 +1196,7 @@ func (client *Client) FunctionList(ctx context.Context, query models.FunctionLis
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -1220,7 +1221,7 @@ func (client *Client) FunctionDump(ctx context.Context) (string, error) {
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -1246,7 +1247,7 @@ func (client *Client) FunctionRestore(ctx context.Context, payload string) (stri
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //

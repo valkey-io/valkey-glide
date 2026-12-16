@@ -1,11 +1,14 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 
+import threading
 import time
 from typing import Generator
 
 import pytest
+from glide_shared.commands.batch import Batch
 from glide_shared.config import (
+    AwsCredentials,
     BackoffStrategy,
     IamAuthConfig,
     ProtocolVersion,
@@ -29,6 +32,7 @@ from tests.sync_tests.conftest import (
     _sync_client_pool_lock,
     create_sync_client,
 )
+from tests.utils.pubsub_test_utils import is_reconnect_in_progress_error
 from tests.utils.utils import (
     INITIAL_PASSWORD,
     NEW_PASSWORD,
@@ -173,6 +177,7 @@ def create_iam_client(
     cluster_mode: bool,
     protocol: ProtocolVersion,
     refresh_interval_seconds: int = IAM_DEFAULT_REFRESH_INTERVAL_SECONDS,
+    credential_provider=None,
 ):
     """Helper to create a sync client with IAM authentication."""
     iam_config = IamAuthConfig(
@@ -180,16 +185,29 @@ def create_iam_client(
         service=ServiceType.ELASTICACHE,
         region=IAM_TEST_REGION_US_EAST_1,
         refresh_interval_seconds=refresh_interval_seconds,
+        credential_provider=credential_provider,
     )
 
     credentials = ServerCredentials(username=IAM_USERNAME, iam_config=iam_config)
 
-    # Note: use_tls is set from request which respects the --tls flag
+    # IAM auth requires TLS, so ignore --tls and always go over the TLS cluster
+    # fixture. Certs are self-signed, hence insecure TLS. Under
+    # --cluster-endpoints/--standalone-endpoints conftest provisions no TLS
+    # fixture (the endpoints are plaintext), so skip rather than error.
+    attr = "valkey_tls_cluster" if cluster_mode else "standalone_tls_cluster"
+    tls_cluster = getattr(pytest, attr, None)
+    if tls_cluster is None:
+        pytest.skip(
+            "IAM tests require a TLS server; none provisioned for external endpoints"
+        )
     return create_sync_client(
         request=request,
         cluster_mode=cluster_mode,
         protocol=protocol,
         credentials=credentials,
+        use_tls=True,
+        tls_insecure=True,
+        valkey_cluster=tls_cluster,
     )
 
 
@@ -402,37 +420,28 @@ class TestSyncAuthCommands:
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_update_connection_password_connection_lost_before_password_update(
-        self, management_sync_client: TGlideClient, request, cluster_mode, protocol
+        self, glide_sync_client: TGlideClient, management_sync_client: TGlideClient
     ):
         """
         Test changing server password when connection is lost before password update.
-        Verifies that the client will not be able to reach the inner core and return an error
-        on immediate re-authentication, but will succeed with non-immediate re-auth
+        Verifies that the reconnect loop uses the updated password, so immediate
+        re-authentication succeeds.
         """
-        # Use a fresh client (not pooled) since this test kills and expects it to stay dead
-        test_client = create_sync_client(
-            request, cluster_mode, protocol=protocol, request_timeout=5000
+        glide_sync_client.set("test_key", "test_value")
+        config_set_new_password(glide_sync_client, NEW_PASSWORD)
+        sync_kill_connections_tolerant(management_sync_client)
+        # Wait for glide-core to detect dead connection and fail reconnect
+        # (reconnects with old/empty password, which server now rejects)
+        time.sleep(2)
+        result = glide_sync_client.update_connection_password(
+            NEW_PASSWORD, immediate_auth=False
         )
-        try:
-            test_client.set("test_key", "test_value")
-            config_set_new_password(test_client, NEW_PASSWORD)
-            sync_kill_connections_tolerant(management_sync_client)
-            # Wait for glide-core to detect dead connection and fail reconnect
-            # (reconnects with old/empty password, which server now rejects)
-            time.sleep(2)
-            result = test_client.update_connection_password(
-                NEW_PASSWORD, immediate_auth=False
-            )
-            assert result == OK
-            with pytest.raises(RequestError):
-                test_client.update_connection_password(
-                    NEW_PASSWORD, immediate_auth=True
-                )
-        finally:
-            try:
-                test_client.close()
-            except Exception:
-                pass
+        assert result == OK
+        # The fixture's short reconnect backoff keeps this call inside its 5 s timeout
+        result = glide_sync_client.update_connection_password(
+            NEW_PASSWORD, immediate_auth=True
+        )
+        assert result == OK
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -518,7 +527,10 @@ class TestSyncAuthCommands:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_update_connection_password_with_acl_user(
-        self, acl_glide_sync_client: TGlideClient, management_sync_client: TGlideClient
+        self,
+        acl_glide_sync_client: TGlideClient,
+        management_sync_client: TGlideClient,
+        cluster_mode: bool,
     ):
         """
         Test replacing the connection password for an ACL user without immediate re-authentication.
@@ -546,26 +558,53 @@ class TestSyncAuthCommands:
             management_sync_client, USERNAME, NEW_PASSWORD
         )
 
-        # Sleep to allow enough time for reconnecting
-        time.sleep(2)
+        def _reconnected() -> bool:
+            try:
+                return acl_glide_sync_client.get("test_key") == b"test_value"
+            except Exception:
+                return False
 
-        # The client should now reconnect with the new password automatically
-        # Verify that the client is still able to perform operations
+        reconnect_timeout = (
+            _CLUSTER_RECONNECT_TIMEOUT_SEC
+            if cluster_mode
+            else _STANDALONE_RECONNECT_TIMEOUT_SEC
+        )
+        sync_wait_for(
+            _reconnected,
+            "Client did not reconnect with the new password",
+            timeout=reconnect_timeout,
+        )
         value = acl_glide_sync_client.get("test_key")
         assert value == b"test_value"
 
-        acl_glide_sync_client.update_connection_password(
-            NEW_PASSWORD, immediate_auth=True
+        def _immediate_auth_after_reconnect() -> bool:
+            try:
+                return (
+                    acl_glide_sync_client.update_connection_password(
+                        NEW_PASSWORD, immediate_auth=True
+                    )
+                    == OK
+                )
+            except Exception:
+                return False
+
+        sync_wait_for(
+            _immediate_auth_after_reconnect,
+            "Client did not accept immediate-auth after reconnect",
+            timeout=reconnect_timeout,
         )
 
         assert acl_glide_sync_client.set("new_key", "new_value") == OK
         value = acl_glide_sync_client.get("new_key")
         assert value == b"new_value"
 
-    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_update_connection_password_reconnection_with_immediate_auth_with_acl_user(
-        self, acl_glide_sync_client: TGlideClient, management_sync_client: TGlideClient
+        self,
+        acl_glide_sync_client: TGlideClient,
+        management_sync_client: TGlideClient,
+        cluster_mode: bool,
     ):
         """
         Test replacing connection password with immediate re-authentication.
@@ -573,80 +612,59 @@ class TestSyncAuthCommands:
         1. Upon disconnection (which is caused by the user deletion), the client succeeds in re-authentication
             with the correct password.
         2. The client remains operational after re-authentication
-        This test is relevant only for cluster mode - in standalone, reconnection will fail and new requests for
-        the server won't be served.
         """
+        reconnect_timeout = (
+            _CLUSTER_RECONNECT_TIMEOUT_SEC
+            if cluster_mode
+            else _STANDALONE_RECONNECT_TIMEOUT_SEC
+        )
         assert delete_acl_username_and_password(management_sync_client, USERNAME) == 1
         set_new_acl_username_with_password(
             management_sync_client, USERNAME, NEW_PASSWORD
         )
-
-        # Sleep to allow enough time for reconnecting
-        time.sleep(2)
 
         # This command right after disconnection requires the acl_glide_sync_client to have a request timeout of 2000 ms
         # for full matrix tests to pass (otherwise failing on linux-aarch64 architecture).
         # TODO: We do not fully understand why such a long timeout is required.
-        # Retry during reconnection - non-blocking reconnect may still be in progress
-        max_retries = 20
-        for i in range(max_retries):
+        # The client may still be reconnecting, so retry only the documented
+        # reconnect errors; anything else fails the test.
+        def _immediate_auth() -> bool:
             try:
-                result = acl_glide_sync_client.update_connection_password(
-                    NEW_PASSWORD, immediate_auth=True
+                assert (
+                    acl_glide_sync_client.update_connection_password(
+                        NEW_PASSWORD, immediate_auth=True
+                    )
+                    == OK
                 )
-                assert result == OK
-                break
+                return True
             except Exception as e:
-                if (
-                    "AllConnectionsUnavailable" in str(e)
-                    or "Connection in recovery" in str(e)
-                ) and i < max_retries - 1:
-                    time.sleep(0.5)
-                    continue
+                if is_reconnect_in_progress_error(e):
+                    return False
                 raise
 
-        # Verify client is authenticated - retry during reconnection
-        for i in range(max_retries):
-            try:
-                assert acl_glide_sync_client.set("test_key", "test_value") == OK
-                break
-            except Exception as e:
-                if (
-                    "AllConnectionsUnavailable" in str(e)
-                    or "Connection in recovery" in str(e)
-                ) and i < max_retries - 1:
-                    time.sleep(0.5)
-                    continue
-                raise
-        value = acl_glide_sync_client.get("test_key")
-        assert value == b"test_value"
-
-    @pytest.mark.parametrize("cluster_mode", [False])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_update_connection_password_connection_lost_before_password_update_acl_user(
-        self, acl_glide_sync_client: TGlideClient, management_sync_client: TGlideClient
-    ):
-        """
-        Test replacing connection password with immediate re-authentication.
-        Verifies that:
-        1. Upon disconnection (which is caused by the user deletion), the client succeeds in updating the password
-        with non-immediate auth (this is an internal operation not requiring a server connection).
-        2. Trying to connect with immediate authentication fails due to reconnection attempts with the previous password.
-        This test is relevant only for standalone - in standalone, reconnection will fail and new requests for
-        the server won't be served.
-        """
-        assert delete_acl_username_and_password(management_sync_client, USERNAME) == 1
-        set_new_acl_username_with_password(
-            management_sync_client, USERNAME, NEW_PASSWORD
+        sync_wait_for(
+            _immediate_auth,
+            "Client did not accept immediate-auth after reconnect",
+            timeout=reconnect_timeout,
         )
 
-        # ensure client disconnection
-        time.sleep(2)
+        # Verify client is authenticated
+        def _set_succeeds() -> bool:
+            try:
+                assert acl_glide_sync_client.set("test_key", "test_value") == OK
+                return True
+            except Exception as e:
+                if is_reconnect_in_progress_error(e):
+                    return False
+                raise
 
-        with pytest.raises(RequestError):
-            acl_glide_sync_client.update_connection_password(
-                NEW_PASSWORD, immediate_auth=True
-            )
+        sync_wait_for(
+            _set_succeeds,
+            "Client did not serve commands after immediate-auth",
+            timeout=reconnect_timeout,
+        )
+        value = acl_glide_sync_client.get("test_key")
+        assert value == b"test_value"
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -698,22 +716,24 @@ class TestSyncAuthCommands:
         3. Operations continue to work after token refresh
         """
         client = create_iam_client(request, cluster_mode, protocol)
+        try:
+            # Verify connection works
+            assert_connected_sync(client)
 
-        # Verify connection works
-        assert_connected_sync(client)
+            # Test manual token refresh
+            client.refresh_iam_token()
 
-        # Test manual token refresh
-        client.refresh_iam_token()
+            # Test basic operations
+            client.set("iam_test_key", "iam_test_value")
+            value = client.get("iam_test_key")
+            assert value == b"iam_test_value"
 
-        # Test basic operations
-        client.set("iam_test_key", "iam_test_value")
-        value = client.get("iam_test_key")
-        assert value == b"iam_test_value"
-
-        # Verify operations still work after token refresh
-        client.set("iam_test_key2", "iam_test_value2")
-        value2 = client.get("iam_test_key2")
-        assert value2 == b"iam_test_value2"
+            # Verify operations still work after token refresh
+            client.set("iam_test_key2", "iam_test_value2")
+            value2 = client.get("iam_test_key2")
+            assert value2 == b"iam_test_value2"
+        finally:
+            client.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -729,14 +749,201 @@ class TestSyncAuthCommands:
         client = create_iam_client(
             request, cluster_mode, protocol, refresh_interval_seconds=2
         )
+        try:
+            # Verify initial connection
+            assert_connected_sync(client)
 
-        # Verify initial connection
+            # Wait for automatic token refresh to occur
+            time.sleep(3)
+
+            # Verify client still works after automatic refresh
+            client.set("iam_auto_refresh_key", "iam_auto_refresh_value")
+            value = client.get("iam_auto_refresh_key")
+            assert value == b"iam_auto_refresh_value"
+        finally:
+            client.close()
+
+
+class _CountingCredentialProvider:
+    def __init__(self, session_token=None, expiry=None, token_size=0):
+        self.calls = 0
+        self.session_token = session_token or ("t" * token_size if token_size else None)
+        self.expiry = expiry
+
+    def __call__(self):
+        self.calls += 1
+        return AwsCredentials(
+            "test_access_key",
+            "test_secret_key",
+            self.session_token,
+            self.expiry,
+        )
+
+
+def _failing_credentials_provider():
+    raise RuntimeError("credentials unavailable")
+
+
+async def _async_credentials_result():
+    return AwsCredentials("test_access_key", "test_secret_key")
+
+
+def _awaitable_credentials_provider():
+    return _async_credentials_result()
+
+
+@pytest.mark.parametrize("cluster_mode", [True, False])
+@pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+@pytest.mark.parametrize(
+    "session_token,expiry", [(None, None), ("test_session_token", 4_000_000_000_000)]
+)
+def test_sync_iam_custom_provider_initial_and_manual_refresh(
+    request, cluster_mode, protocol, session_token, expiry
+):
+    """A direct sync client supports optional fields and manual refresh."""
+    provider = _CountingCredentialProvider(session_token, expiry)
+    client = create_iam_client(
+        request, cluster_mode, protocol, credential_provider=provider
+    )
+    try:
         assert_connected_sync(client)
+        calls_before_refresh = provider.calls
+        client.refresh_iam_token()
+        sync_wait_for(
+            lambda: provider.calls > calls_before_refresh,
+            "credential provider was not invoked after manual refresh",
+            timeout=5,
+        )
+        assert provider.calls > calls_before_refresh
+        assert_connected_sync(client)
+    finally:
+        client.close()
 
-        # Wait for automatic token refresh to occur
-        time.sleep(3)
 
-        # Verify client still works after automatic refresh
-        client.set("iam_auto_refresh_key", "iam_auto_refresh_value")
-        value = client.get("iam_auto_refresh_key")
-        assert value == b"iam_auto_refresh_value"
+class _BlockingCredentialProvider:
+    def __init__(self):
+        self.calls = 0
+        self.active = 0
+        self.max_active = 0
+        self._lock = threading.Lock()
+        self.block = threading.Event()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.finished = threading.Event()
+
+    def _snapshot(self):
+        with self._lock:
+            return self.calls, self.active, self.max_active
+
+    def __call__(self):
+        with self._lock:
+            self.calls += 1
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            if self.block.is_set():
+                self.entered.set()
+                try:
+                    assert self.release.wait(timeout=20)
+                finally:
+                    self.finished.set()
+            return AwsCredentials(
+                "test_access_key", "test_secret_key", "test_session_token"
+            )
+        finally:
+            with self._lock:
+                self.active -= 1
+
+
+def test_sync_hung_custom_provider_timeout_does_not_block_close(request):
+    """A timed-out synchronous callback may finish later without owning close."""
+    provider = _BlockingCredentialProvider()
+    client = create_iam_client(
+        request, False, ProtocolVersion.RESP3, credential_provider=provider
+    )
+    close_errors = []
+    assert provider._snapshot()[0] > 0
+    try:
+        provider.block.set()
+        started = time.monotonic()
+        with pytest.raises(
+            (RequestError, ClosingError), match="credential|Credential|callback"
+        ):
+            client.refresh_iam_token()
+        elapsed = time.monotonic() - started
+        assert 9 <= elapsed < 13
+        assert provider.entered.is_set()
+        blocked_state = provider._snapshot()
+        assert blocked_state[1:] == (1, 1)
+
+        for _ in range(3):
+            started = time.monotonic()
+            with pytest.raises((RequestError, ClosingError), match="still running"):
+                client.refresh_iam_token()
+            assert time.monotonic() - started < 2
+        assert provider._snapshot() == blocked_state
+
+        def _close_client():
+            try:
+                client.close()
+            except BaseException as error:
+                close_errors.append(error)
+
+        close_thread = threading.Thread(target=_close_client)
+        close_thread.start()
+        close_thread.join(timeout=2)
+        close_returned_promptly = not close_thread.is_alive()
+        provider.release.set()
+        close_thread.join(timeout=5)
+        assert close_returned_promptly
+        assert not close_thread.is_alive()
+        assert not close_errors
+        assert provider.finished.wait(timeout=2)
+    finally:
+        provider.release.set()
+        client.close()
+
+
+@pytest.mark.parametrize("cluster_mode", [True, False])
+@pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+def test_sync_iam_custom_provider_automatic_refresh_and_large_token(
+    request, cluster_mode, protocol
+):
+    """Large credentials negotiate twice and remain usable during refresh."""
+    provider = _CountingCredentialProvider(token_size=8192)
+    client = create_iam_client(
+        request,
+        cluster_mode,
+        protocol,
+        refresh_interval_seconds=1,
+        credential_provider=provider,
+    )
+    try:
+        assert_connected_sync(client)
+        batch = Batch(is_atomic=False)
+        batch.set("iam-large-token-batch", "value")
+        batch.get("iam-large-token-batch")
+        assert client.exec(batch, raise_on_error=True) == [OK, b"value"]
+        assert provider.calls >= 2
+        calls_after_connect = provider.calls
+        sync_wait_for(
+            lambda: provider.calls > calls_after_connect,
+            "credential provider was not refreshed",
+            timeout=5,
+        )
+        assert_connected_sync(client)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("cluster_mode", [True, False])
+@pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+@pytest.mark.parametrize(
+    "provider", [_failing_credentials_provider, _awaitable_credentials_provider]
+)
+def test_sync_iam_custom_provider_exception_fails_direct_creation(
+    request, cluster_mode, protocol, provider
+):
+    """Exceptions and awaitables surface as direct-client credential errors."""
+    with pytest.raises(ClosingError, match="credential|Credential|provider|callback"):
+        create_iam_client(request, cluster_mode, protocol, credential_provider=provider)

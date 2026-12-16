@@ -63,19 +63,35 @@ The repository uses the [Conventional Commits](https://www.conventionalcommits.o
 <type>(<scope>): <description>
 ```
 
-**Common types:**
+**Types:**
 
-| Type | When to use |
-|------|-------------|
-| `feat` | A new feature |
-| `fix` | A bug fix |
-| `docs` | Documentation changes only |
-| `style` | Formatting, missing semicolons, etc. (no code change) |
-| `refactor` | Code change that neither fixes a bug nor adds a feature |
-| `test` | Adding or updating tests |
-| `chore` | Maintenance tasks, CI changes, etc. |
+| Type | When to use | Release notes section |
+|------|-------------|-----------------------|
+| `feat` | A new feature | Features |
+| `fix` | A bug fix, including security fixes | Bug Fixes |
+| `perf` | A performance improvement | Performance |
+| `revert` | Reverts an earlier change | Other Changes |
+| `docs` | Documentation changes only | Left out |
+| `style` | Formatting, missing semicolons, etc. (no code change) | Left out |
+| `refactor` | Code change that neither fixes a bug nor adds a feature | Left out |
+| `test` | Adding or updating tests | Left out |
+| `build` | Build system or dependency changes | Left out |
+| `ci` | CI workflow changes | Left out |
+| `chore` | Other maintenance tasks | Left out |
 
-**Scope** is typically the language binding or component: `java`, `python`, `node`, `go`, `core`, `ffi`.
+Add `!` after the type or scope for a breaking change, e.g. `feat(java)!: remove deprecated API`. Any type with `!` goes under Breaking Changes.
+
+**Scope** is typically the language binding or component: `java`, `python`, `node`, `go`, `core`, `ffi`. For a core change that the bindings only pick up, use `core` rather than listing every binding.
+
+### PR Titles and Release Notes
+
+Release notes are drafted from PR titles, so the PR title must use the same format. The `Validate PR title` check enforces it.
+
+- Use a lowercase type. The Conventional Commits spec allows any case, but the [release notes config](.github/release-drafter.yml) matches the type exactly.
+- The scope is shown in bold: `fix(java): handle nil reply` becomes "**java**: handle nil reply".
+- To leave a PR out of the release notes, add the `skip-changelog` label.
+- Backport to a release branch: reuse the original PR's title, and link the original PR in the description.
+- Port a fix from a release branch to `main`: reuse the original title, unless the fix already shipped in the latest release. Then use `chore:`, e.g. `chore: port release-2.7 fixes to main`, since the next release's notes start from that release.
 
 **Examples:**
 
@@ -84,7 +100,7 @@ feat(java): add cluster scan support
 fix(python): resolve connection timeout on reconnect
 docs(node): update README with new API examples
 test(go): add integration tests for standalone client
-chore(ci): update Node.js version in workflow
+ci: update Node.js version in workflow
 ```
 
 ## Opening a Pull Request
@@ -108,15 +124,7 @@ Always link your PR to the related issue by pasting the issue URL in the "Issue 
 
 ### Complete the PR Checklist
 
-Before submitting, work through the checklist in the PR template:
-
-- [ ] This Pull Request is related to one issue.
-- [ ] Commit message has a detailed description of what changed and why.
-- [ ] Tests are added or updated.
-- [ ] CHANGELOG.md and documentation files are updated.
-- [ ] Linters have been run (`make *-lint` targets) and Prettier has been run (`make prettier-fix`).
-- [ ] Destination branch is correct — `main` or `release`.
-- [ ] Create merge commit if merging release branch into main, squash otherwise.
+Before submitting, work through the [checklist in the PR template](.github/pull_request_template.md#checklist).
 
 ## Merge Strategies
 

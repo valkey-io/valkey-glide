@@ -9,12 +9,17 @@ import {
     describe,
     expect,
     it,
+    jest,
 } from "@jest/globals";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
 import {
+    BaseClient,
     Batch,
     ClientPauseMode,
+    ClosingError,
     ClientSideCache,
     ClosingError,
     ConfigurationError,
@@ -22,15 +27,19 @@ import {
     FlushMode,
     FunctionRestorePolicy,
     GlideClient,
+    GlideClientConfiguration,
     GlideRecord,
     GlideString,
     InfoOptions,
     ListDirection,
+    Logger,
     ProtocolVersion,
     RequestError,
     Script,
     convertGlideRecordToRecord,
 } from "../build-ts";
+import { CreateDirectClient } from "../build-ts/native";
+import { connection_request } from "../build-ts/ProtobufMessage";
 import { runBaseTests } from "./SharedTests";
 import {
     assertClientTrackingInfo,
@@ -49,6 +58,7 @@ import {
     parseEndpoints,
     socketDrainDelay,
     validateBatchResponse,
+    waitFor,
     waitForNotBusy,
 } from "./TestUtilities";
 // This timeout is used for tests like transactions and copy with DB, it should not be used for other tests
@@ -215,6 +225,186 @@ describe("GlideClient", () => {
         TIMEOUT,
     );
 
+    it(
+        "disconnection_push_logged_and_not_surfaced_to_js",
+        async () => {
+            client = await GlideClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            const killer = await GlideClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            // Route native logs to a file unique to this test, so the warning
+            // logged by the Rust push listener can be asserted.
+            const logName = `disconnection_push_${getRandomKey()}.log`;
+            // Like glide-logger: an unset or blank GLIDE_LOG_DIR means
+            // "glide-logs"; any other value is used as is.
+            const envLogDir = process.env.GLIDE_LOG_DIR;
+            const logDir = envLogDir?.trim() ? envLogDir : "glide-logs";
+
+            try {
+                Logger.setLoggerConfig("warn", logName);
+                const clientId = String(
+                    await client.customCommand(["CLIENT", "ID"]),
+                );
+                // A command in flight observes the drop, which is what makes
+                // the native layer emit the Disconnection push.
+                const blocked = client.blpop([getRandomKey()], 0);
+                // Attach the rejection handler now: BLPOP can reject before
+                // CLIENT KILL's own reply is processed, or when the client is
+                // closed if a step below fails.
+                const blockedRejects = expect(blocked).rejects.toThrow();
+                await waitFor(
+                    async () =>
+                        String(
+                            await killer.customCommand([
+                                "CLIENT",
+                                "LIST",
+                                "ID",
+                                clientId,
+                            ]),
+                        ).includes("cmd=blpop"),
+                    "BLPOP did not reach the server",
+                );
+                await killer.customCommand(["CLIENT", "KILL", "ID", clientId]);
+                await blockedRejects;
+
+                // Reconnected; give a forwarded push time to reach JS.
+                expect(await client.ping()).toEqual("PONG");
+                await sleep(100);
+
+                // The push is dropped natively, so JS never queues it.
+                expect(client["pendingPushNotification"]).toHaveLength(0);
+
+                // The native listener logs the warning exactly once. Hourly
+                // rotation suffixes the file name, so match on the prefix.
+                const warnings = (existsSync(logDir) ? readdirSync(logDir) : [])
+                    .filter((f) => f.startsWith(logName))
+                    .flatMap((f) =>
+                        readFileSync(join(logDir, f), "utf8").split("\n"),
+                    )
+                    .filter(
+                        (line) =>
+                            line.includes("disconnect notification") &&
+                            line.includes(
+                                "Transport disconnected, messages might be lost",
+                            ),
+                    );
+                expect(warnings).toHaveLength(1);
+            } finally {
+                // Restore the logger configured in tests/setup.ts.
+                Logger.setLoggerConfig("error", "log.log");
+                killer.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    // A RESP3 client subscribed to `channel`, with no callback, so pushes
+    // that reach JS stay queued until read.
+    const createSubscriber = (channel: string) =>
+        GlideClient.createClient({
+            ...getClientConfigurationOption(
+                cluster.getAddresses(),
+                ProtocolVersion.RESP3,
+            ),
+            pubsubSubscriptions: {
+                channelsAndPatterns: {
+                    [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                        new Set([channel]),
+                },
+            },
+        });
+
+    it(
+        "tracking_invalidate_push_not_queued",
+        async () => {
+            const channel = getRandomKey();
+            client = await createSubscriber(channel);
+            const writer = await GlideClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+
+            try {
+                const key = getRandomKey();
+                await client.customCommand(["CLIENT", "TRACKING", "ON"]);
+                await client.get(key);
+                // Sends an Invalidate push to `client`.
+                await writer.set(key, "value");
+                // The message reaches `client` after the Invalidate push.
+                await waitFor(
+                    async () => (await writer.publish("after", channel)) > 0,
+                    "client did not subscribe",
+                );
+                // Count every push that reached the queue, up to the message.
+                let queued = 0;
+                await waitFor(async () => {
+                    queued += client["pendingPushNotification"].length;
+                    const msg = client.tryGetPubSubMessage();
+                    queued -= client["pendingPushNotification"].length;
+                    return msg !== null;
+                }, "message was not delivered");
+
+                expect(queued).toEqual(1);
+            } finally {
+                writer.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "close_frees_unread_pushes",
+        async () => {
+            const channel = getRandomKey();
+            client = await createSubscriber(channel);
+            const writer = await GlideClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            const native = jest.requireActual<{
+                freeLeakedValue: (high: number, low: number) => void;
+            }>("../build-ts/native");
+            const freeSpy = jest.spyOn(native, "freeLeakedValue");
+
+            try {
+                await waitFor(
+                    async () => (await writer.publish("unread", channel)) > 0,
+                    "client did not subscribe",
+                );
+                await waitFor(
+                    async () => client["pendingPushNotification"].length > 0,
+                    "message was not queued",
+                );
+                const [{ respPointer }] = client["pendingPushNotification"];
+
+                client.close();
+
+                const { high, low } = respPointer as {
+                    high: number;
+                    low: number;
+                };
+                expect(freeSpy).toHaveBeenCalledWith(high, low);
+                expect(client["pendingPushNotification"]).toHaveLength(0);
+            } finally {
+                freeSpy.mockRestore();
+                writer.close();
+            }
+        },
+        TIMEOUT,
+    );
+
     it("clientInfoTag_rejects_whitespace", async () => {
         await expect(
             GlideClient.createClient(
@@ -245,6 +435,39 @@ describe("GlideClient", () => {
                 ),
             ),
         ).rejects.toThrow(ConfigurationError);
+    });
+
+    it("core configuration error rejects with ConfigurationError", async () => {
+        // The TypeScript layer validates libName itself, so change the encoded
+        // request to reach the core's own validation.
+        const seams = BaseClient as unknown as {
+            nativeCreateDirectClient: typeof CreateDirectClient;
+        };
+        const originalCreate = seams.nativeCreateDirectClient;
+
+        seams.nativeCreateDirectClient = (bytes, wakeCallback) => {
+            const request = connection_request.ConnectionRequest.decode(bytes);
+            request.libName = "lib name with spaces";
+            return originalCreate(
+                connection_request.ConnectionRequest.encode(request).finish(),
+                wakeCallback,
+            );
+        };
+
+        try {
+            const creation = GlideClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            await expect(creation).rejects.toThrow(ConfigurationError);
+            await expect(creation).rejects.toThrow(
+                /^Failed to create client: configuration error: library name/,
+            );
+        } finally {
+            seams.nativeCreateDirectClient = originalCreate;
+        }
     });
 
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
@@ -2184,12 +2407,14 @@ describe("GlideClient", () => {
             };
 
             // Test 1: Eager connection to non-existent host should fail immediately
-            await expect(
-                GlideClient.createClient({
-                    ...baseConfig,
-                    lazyConnect: false,
-                }),
-            ).rejects.toThrow(/connect|connection|resolve|network|host/i);
+            const creation = GlideClient.createClient({
+                ...baseConfig,
+                lazyConnect: false,
+            });
+            await expect(creation).rejects.toThrow(ClosingError);
+            await expect(creation).rejects.toThrow(
+                /connect|connection|resolve|network|host/i,
+            );
 
             // Test 2: Lazy connection to non-existent host should succeed in client creation
             const lazyClient = await GlideClient.createClient({

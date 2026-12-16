@@ -7,7 +7,9 @@ import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.junit.jupiter.api.Test;
 import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.exceptions.JedisException;
+import redis.clients.jedis.params.AbstractHSetExParams;
 import redis.clients.jedis.params.BitPosParams;
+import redis.clients.jedis.params.HSetExParams;
 
 /**
  * Unit tests for Jedis compatibility layer classes. These tests verify API contracts and basic
@@ -175,5 +177,29 @@ public class BasicCompatibilityTest {
         BitPosParams range = new BitPosParams(0L, 10L);
         assertEquals(Long.valueOf(0L), range.getStart());
         assertEquals(Long.valueOf(10L), range.getEnd());
+    }
+
+    @Test
+    public void hSetExParams_keyConditionDefaultsToNullAndLastCallWins() {
+        assertNull(HSetExParams.hSetExParams().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.NX, HSetExParams.hSetExParams().nx().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.XX, HSetExParams.hSetExParams().xx().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.XX,
+                HSetExParams.hSetExParams().nx().xx().getKeyCondition());
+        assertEquals(
+                AbstractHSetExParams.KeyCondition.NX,
+                HSetExParams.hSetExParams().xx().nx().getKeyCondition());
+    }
+
+    @Test
+    public void hSetExParams_keyConditionIsIndependentOfFieldConditionAndExpiry() {
+        HSetExParams p = HSetExParams.hSetExParams().ex(60).fxx().nx();
+        assertEquals(AbstractHSetExParams.KeyCondition.NX, p.getKeyCondition());
+        assertEquals(AbstractHSetExParams.ExistenceCondition.FXX, p.getExistenceCondition());
+        assertEquals(AbstractHSetExParams.ExpiryType.EX, p.getExpirationType());
+        assertEquals(Long.valueOf(60L), p.getExpirationValue());
     }
 }

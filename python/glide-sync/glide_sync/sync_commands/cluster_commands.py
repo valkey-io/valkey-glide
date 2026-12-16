@@ -34,7 +34,7 @@ from glide_shared.constants import (
 )
 from glide_shared.exceptions import RequestError
 from glide_shared.protobuf.command_request_pb2 import RequestType
-from glide_shared.routes import Route
+from glide_shared.routes import AllNodes, AllPrimaries, Route
 
 from .cluster_scan_cursor import ClusterScanCursor
 from .core import CoreCommands
@@ -93,6 +93,7 @@ class ClusterCommands(CoreCommands):
             TClusterResponse[bytes]: If a single node route is requested, returns a bytes string containing the information for
             the required sections. Otherwise, returns a dict of bytes strings, with each key containing the address of
             the queried node and value containing the information regarding the requested sections.
+            See `info_with_partial_results` for each node's reply or error.
         """
         args: List[TEncodable] = (
             [section.value for section in sections] if sections else []
@@ -100,6 +101,41 @@ class ClusterCommands(CoreCommands):
         return cast(
             TClusterResponse[bytes],
             self._execute_command(RequestType.Info, args, route),
+        )
+
+    def info_with_partial_results(
+        self,
+        sections: Optional[List[InfoSection]] = None,
+        route: Optional[Union[AllPrimaries, AllNodes]] = None,
+    ) -> Dict[bytes, Union[bytes, RequestError]]:
+        """
+        Get information and statistics from all primaries (the default) or all nodes.
+
+        See [valkey.io](https://valkey.io/commands/info/) for details.
+
+        Args:
+            sections (Optional[List[InfoSection]]): The sections of information to retrieve.
+            route (Optional[Union[AllPrimaries, AllNodes]]): The nodes to query. Any other route raises `RequestError`.
+
+        Returns:
+            Dict[bytes, Union[bytes, RequestError]]: Each node address mapped to its reply, or to its error.
+            Each target node maps to its reply, or to its error if it fails or does not answer before the request
+            timeout. If every connected node fails, you still get the map, with an error in every entry. The call itself
+            fails when the client has no connection to any target node, or when the client is too busy to return the map
+            within the request timeout plus a small margin.
+        """
+        if route is not None and not isinstance(route, (AllPrimaries, AllNodes)):
+            raise RequestError(
+                "info_with_partial_results needs a multi-node route: AllPrimaries or AllNodes"
+            )
+        args: List[TEncodable] = (
+            [section.value for section in sections] if sections else []
+        )
+        return cast(
+            Dict[bytes, Union[bytes, RequestError]],
+            self._execute_command(
+                RequestType.Info, args, route, allow_partial_results=True
+            ),
         )
 
     def exec(
@@ -708,7 +744,7 @@ class ClusterCommands(CoreCommands):
             ... )
                 b'new_value' # Returns the function's return value.
 
-        Since: Valkey version 7.0.0.
+        Since: Valkey 7.0.0.
         """
         args = [function, "0"]
         if arguments is not None:
@@ -743,7 +779,7 @@ class ClusterCommands(CoreCommands):
             >>> client.fcall_ro_route("Deep_Thought", ALL_NODES)
                 42 # The return value on the function that was executed
 
-        Since: Valkey version 7.0.0.
+        Since: Valkey 7.0.0.
         """
         args: List[TEncodable] = [function, "0"]
         if arguments is not None:
@@ -790,7 +826,7 @@ class ClusterCommands(CoreCommands):
                     }
                 }
 
-        Since: Valkey version 7.0.0.
+        Since: Valkey 7.0.0.
         """
         return cast(
             TClusterResponse[TFunctionStatsSingleNodeResponse],
@@ -1005,7 +1041,7 @@ class ClusterCommands(CoreCommands):
         See [valkey.io](https://valkey.io/commands/bgsave) for more details.
 
         Note:
-            Since: Valkey 8.1.
+            Since: Valkey 8.1.0.
 
         Args:
             route (Optional[Route]): The command will be routed to all primaries, unless `route` is provided,
@@ -1063,7 +1099,7 @@ class ClusterCommands(CoreCommands):
         Args:
             message (TEncodable): Message to publish.
             channel (TEncodable): Channel to publish the message on.
-            sharded (bool): Use sharded pubsub mode. Available since Valkey version 7.0.
+            sharded (bool): Use sharded pubsub mode. Available since Valkey 7.0.0.
 
         Returns:
             int: Number of subscriptions in that node that received the message.
@@ -1239,8 +1275,7 @@ class ClusterCommands(CoreCommands):
             >>> client.get("destination")
                 b"sheep"
 
-        Since: Valkey version 6.2.0.
-               The destinationDB argument is available since Valkey 9.0.0
+        The destinationDB argument is available since Valkey 9.0.0.
         """
 
         # Build command arguments
@@ -1544,6 +1579,10 @@ class ClusterCommands(CoreCommands):
         Like the SCAN command, the method can be used to iterate over the keys in the database,
         returning all keys the database has from when the scan started until the scan ends.
         The same key can be returned in multiple scan iterations.
+
+        Each iteration is bounded by the client's request timeout. After a timeout, retry with the
+        same cursor to resume. If an iteration keeps timing out, use a smaller `count` or a longer
+        request timeout.
 
         See [valkey.io](https://valkey.io/commands/scan/) for more details.
 
