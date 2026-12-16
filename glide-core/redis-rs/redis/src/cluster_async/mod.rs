@@ -3906,7 +3906,7 @@ where
         // read before that wait. Its task is woken, so that it dials now, in the background, rather
         // than at the end of its backoff. If no node of the topology has a connection now, all of
         // them are dialed, lost nodes included.
-        let mut lost_nodes: HashSet<String> = {
+        let lost_nodes: HashSet<String> = {
             let conn_lock = inner.conn_lock.read();
             let lost: HashSet<String> = if nodes
                 .iter()
@@ -3962,7 +3962,9 @@ where
 
         // None of the nodes the refresh checked has a usable connection, and no lost node's task
         // has connected yet: the lost nodes are dialed here too, as when none is lost, rather than
-        // install a topology with no connection.
+        // install a topology with no connection. They stay in `lost_nodes`, so that a task which
+        // connects while these dials run, and whose node's dial here fails, still has its
+        // connection installed.
         if !lost_nodes.is_empty() && results.iter().all(|(_, result)| result.is_err()) {
             let task_connected = {
                 let conn_lock = inner.conn_lock.read();
@@ -3975,8 +3977,7 @@ where
                     "cluster",
                     format!("refresh_slots: no other node is connected, dialing: {lost_nodes:?}")
                 );
-                let lost: Vec<String> = lost_nodes.drain().collect();
-                let lost_futures = lost.into_iter().map(|addr| {
+                let lost_futures = lost_nodes.iter().cloned().map(|addr| {
                     Self::refresh_node_connections(
                         Arc::clone(&inner),
                         addr,
@@ -4017,9 +4018,13 @@ where
         let old_topology_hash = write_guard.get_current_topology_hash();
         // A reconnect task that succeeded during this refresh put its node in the old map. Its
         // connection's IP is registered as for the nodes this refresh connected, before the old
-        // map's IPs are carried over.
+        // map's IPs are carried over. A node the refresh dialed itself, with success, keeps that
+        // connection.
         let mut carried_over_ips: Vec<(String, IpAddr)> = Vec::new();
         for addr in &lost_nodes {
+            if new_connections.0.contains_key(addr) {
+                continue;
+            }
             if let Some(node) = write_guard.node_for_address(addr) {
                 if let Some(ip) = node.user_connection.ip {
                     carried_over_ips.push((addr.clone(), ip));
@@ -10046,6 +10051,45 @@ pub(super) mod refresh_task_resolution_tests {
     static SPLIT_LATE_GATE: Semaphore = Semaphore::const_new(0);
     const SPLIT_LATE_NODE_IP: [u8; 4] = [10, 0, 0, 16];
 
+    /// A node whose reconnect task and a refresh's fallback dial both dial it. Dials that start
+    /// before `fallback` is set are the task's: they wait for `task_gate` and connect at
+    /// `task_ip`. Later dials are the refresh's: they notify `fallback_dial_started`, wait for
+    /// `fallback_gate`, and fail, or connect at `fallback_ip` when it is set.
+    struct RaceNode {
+        port: u16,
+        task_ip: [u8; 4],
+        fallback_ip: Option<[u8; 4]>,
+        fallback: std::sync::atomic::AtomicBool,
+        task_dials: AtomicUsize,
+        task_gate: Semaphore,
+        fallback_dial_started: Notify,
+        fallback_gate: Semaphore,
+    }
+    impl RaceNode {
+        const fn new(port: u16, task_ip: [u8; 4], fallback_ip: Option<[u8; 4]>) -> Self {
+            Self {
+                port,
+                task_ip,
+                fallback_ip,
+                fallback: std::sync::atomic::AtomicBool::new(false),
+                task_dials: AtomicUsize::new(0),
+                task_gate: Semaphore::const_new(0),
+                fallback_dial_started: Notify::const_new(),
+                fallback_gate: Semaphore::const_new(0),
+            }
+        }
+    }
+    /// The refresh's fallback dial to this node fails.
+    static SPLIT_RACE_FAILS: RaceNode = RaceNode::new(7017, [10, 0, 0, 17], None);
+    /// The refresh's fallback dial to this node succeeds, at another IP than the task's.
+    static SPLIT_RACE_SUCCEEDS: RaceNode =
+        RaceNode::new(7018, [10, 0, 0, 18], Some([10, 0, 0, 118]));
+
+    fn race_node(port: u16) -> Option<&'static RaceNode> {
+        [&SPLIT_RACE_FAILS, &SPLIT_RACE_SUCCEEDS]
+            .into_iter()
+            .find(|node| node.port == port)
+    }
     fn first_dial_started(ports: &[u16]) -> bool {
         let seen = FIRST_DIAL_HANGS.lock().unwrap();
         ports.iter().all(|port| seen.contains(port))
@@ -10141,6 +10185,33 @@ pub(super) mod refresh_task_resolution_tests {
                     std::future::pending::<()>().await;
                 }
                 let mut ip = None;
+                if let Some(node) = race_node(port) {
+                    if !node.fallback.load(Ordering::SeqCst) {
+                        node.task_dials.fetch_add(1, Ordering::SeqCst);
+                        node.task_gate
+                            .acquire()
+                            .await
+                            .expect("test semaphore remains open")
+                            .forget();
+                        ip = Some(IpAddr::from(node.task_ip));
+                    } else {
+                        node.fallback_dial_started.notify_one();
+                        node.fallback_gate
+                            .acquire()
+                            .await
+                            .expect("test semaphore remains open")
+                            .forget();
+                        match node.fallback_ip {
+                            Some(fallback_ip) => ip = Some(IpAddr::from(fallback_ip)),
+                            None => {
+                                return Err(RedisError::from(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionRefused,
+                                    "test: connection refused",
+                                )))
+                            }
+                        }
+                    }
+                }
                 match port {
                     HANGING_CONNECT_PORT => std::future::pending::<()>().await,
                     SPLIT_FAILING_DIAL_PORT => {
@@ -10623,6 +10694,122 @@ pub(super) mod refresh_task_resolution_tests {
                 .node_address_for_ip_and_port(old_ip, SPLIT_LATE_PORT),
             None,
             "the slot map kept the old IP"
+        );
+    }
+
+    /// Runs a refresh in which the topology's only connected node fails its check, so that the
+    /// refresh dials the lost node `node` itself, and the lost node's reconnect task connects
+    /// after the refresh looked the node up and before that dial ends. Returns the core after
+    /// the refresh installed its topology.
+    async fn refresh_while_the_task_connects_during_the_fallback(
+        node: &'static RaceNode,
+    ) -> Arc<InnerCore<SplitTopologyConnection>> {
+        let lost = format!("127.0.0.1:{}", node.port);
+        let core = core_with_node(
+            &format!("127.0.0.1:{SPLIT_BROKEN_PORT}"),
+            SplitTopologyConnection {
+                first: SPLIT_BROKEN_PORT,
+                second: node.port,
+            },
+            Vec::new(),
+        );
+        core.cluster_params.write().connection_timeout = Duration::from_secs(2);
+        ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(lost.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        // The task dials the user and the management connection; both wait for the task gate.
+        wait_until("the reconnect task dials the lost node", || {
+            node.task_dials.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        node.fallback.store(true, Ordering::SeqCst);
+
+        let refresh = tokio::spawn(ClusterConnInner::refresh_slots_inner(
+            core.clone(),
+            0,
+            SlotRefreshTrigger::RuntimeRefresh,
+        ));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            node.fallback_dial_started.notified(),
+        )
+        .await
+        .expect("the refresh dials the lost node itself");
+        // The task connects, puts the node in the current map, and ends.
+        node.task_gate.add_permits(10);
+        wait_until("the reconnect task connects the lost node and ends", || {
+            let connections = core.conn_lock.read();
+            connections.node_for_address(&lost).is_some()
+                && !connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .contains_key(&lost)
+        })
+        .await;
+        node.fallback_gate.add_permits(10);
+        tokio::time::timeout(Duration::from_secs(1), refresh)
+            .await
+            .expect("the refresh ends")
+            .expect("join")
+            .expect("the refresh succeeds");
+        core
+    }
+
+    /// When the refresh dials a lost node itself because no checked node is usable, and that
+    /// dial fails after the node's reconnect task connected, the installed topology has the
+    /// task's connection and its IP. A-B: when the refresh forgets the node it dialed, the
+    /// installed map has no connection for it, and no task.
+    #[tokio::test]
+    async fn refresh_keeps_a_task_connection_when_its_own_dial_to_a_lost_node_fails() {
+        let node = &SPLIT_RACE_FAILS;
+        let lost = format!("127.0.0.1:{}", node.port);
+        let core = refresh_while_the_task_connects_during_the_fallback(node).await;
+
+        let connections = core.conn_lock.read();
+        let installed = connections
+            .node_for_address(&lost)
+            .expect("the installed map has the lost node's task connection");
+        assert_eq!(
+            installed.user_connection.ip,
+            Some(IpAddr::from(node.task_ip))
+        );
+        assert_eq!(
+            connections
+                .slot_map
+                .node_address_for_ip_and_port(IpAddr::from(node.task_ip), node.port),
+            Some(Arc::new(lost.clone())),
+            "the slot map does not have the task connection's IP"
+        );
+    }
+
+    /// The same race when the refresh's own dial succeeds: the refresh installs its own
+    /// connection, not the task's from the old map. A-B: when the task's connection is carried
+    /// over for every lost node, it replaces the refresh's.
+    #[tokio::test]
+    async fn refresh_keeps_its_own_connection_to_a_lost_node_when_the_task_also_connected() {
+        let node = &SPLIT_RACE_SUCCEEDS;
+        let lost = format!("127.0.0.1:{}", node.port);
+        let fallback_ip = IpAddr::from(node.fallback_ip.expect("the fallback dial succeeds"));
+        let core = refresh_while_the_task_connects_during_the_fallback(node).await;
+
+        let connections = core.conn_lock.read();
+        let installed = connections
+            .node_for_address(&lost)
+            .expect("the installed map has the lost node");
+        assert_eq!(
+            installed.user_connection.ip,
+            Some(fallback_ip),
+            "the refresh's connection was replaced"
+        );
+        assert_eq!(
+            connections
+                .slot_map
+                .node_address_for_ip_and_port(fallback_ip, node.port),
+            Some(Arc::new(lost.clone()))
         );
     }
 }
