@@ -747,6 +747,9 @@ fn last_attempt_error(error: &str) -> String {
         .replace('\n', " ")
 }
 
+/// The provider's error can carry credential material, so the retry log shows only this.
+const IAM_TOKEN_FETCH_FAILED: &str = "IAM token fetch failed";
+
 fn background_password(config: &ConnectionRequest) -> Option<String> {
     config
         .authentication_info
@@ -793,9 +796,14 @@ fn spawn_background_connect(
             let Some(delay) = backoff.next() else {
                 return;
             };
+            let logged = if error.starts_with(IAM_TOKEN_FETCH_FAILED) {
+                IAM_TOKEN_FETCH_FAILED
+            } else {
+                error.as_str()
+            };
             log_warn(
                 "background connect",
-                format!("Connect failed ({error}), retrying in {delay:?}"),
+                format!("Connect failed ({logged}), retrying in {delay:?}"),
             );
             tokio::time::sleep(delay).await;
         }
@@ -1654,7 +1662,7 @@ impl Client {
             manager.ensure_token().await.map_err(|error| {
                 RedisError::from((
                     ErrorKind::ClientError,
-                    "IAM token fetch failed",
+                    IAM_TOKEN_FETCH_FAILED,
                     error.to_string(),
                 ))
             })?;
