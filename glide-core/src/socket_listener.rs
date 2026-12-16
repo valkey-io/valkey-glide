@@ -613,14 +613,23 @@ fn get_route(
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),
-        Value::SlotIdRoute(slot_id_route) => Ok(Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
-                // slots.
-                slot_id_route.slot_id as u16,
-                get_slot_addr(&slot_id_route.slot_type)?,
-            )),
-        ))),
+        Value::SlotIdRoute(slot_id_route) => {
+            let slot = match u16::try_from(slot_id_route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(ClientUsageError::User(format!(
+                        "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                        slot_id_route.slot_id
+                    )));
+                }
+            };
+            Ok(Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    slot,
+                    get_slot_addr(&slot_id_route.slot_type)?,
+                )),
+            )))
+        }
         Value::ByAddressRoute(by_address_route) => match u16::try_from(by_address_route.port) {
             Ok(port) => Ok(Some(RoutingInfo::SingleNode(
                 SingleNodeRoutingInfo::ByAddress {
@@ -1330,4 +1339,48 @@ where
     InitCallback: FnOnce(Result<String, String>) + Send + Clone + 'static,
 {
     start_socket_listener_internal(init_callback, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_request::routes::Value;
+    use crate::command_request::{Routes, SlotIdRoute, SlotTypes};
+    use protobuf::EnumOrUnknown;
+
+    fn slot_id_route(slot_id: i32) -> Result<Option<RoutingInfo>, ClientUsageError> {
+        let mut routes = Routes::new();
+        routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
+            slot_id,
+            slot_type: EnumOrUnknown::new(SlotTypes::Primary),
+            ..Default::default()
+        }));
+        get_route(Some(Box::new(routes)), None)
+    }
+
+    #[test]
+    fn get_route_rejects_out_of_range_slot_ids() {
+        for invalid_slot in [-1, 16384, 70000] {
+            let res = slot_id_route(invalid_slot);
+            let expected =
+                format!("Invalid slot ID: {invalid_slot}. Slot ID must be between 0 and 16383");
+            assert!(
+                matches!(&res, Err(ClientUsageError::User(message)) if *message == expected),
+                "slot {invalid_slot} should be rejected as user error, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_route_accepts_valid_slot_ids() {
+        for valid_slot in [0, 16383] {
+            assert_eq!(
+                slot_id_route(i32::from(valid_slot)).expect("slot should be accepted"),
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(valid_slot, SlotAddr::Master))
+                )),
+                "slot {valid_slot}"
+            );
+        }
+    }
 }

@@ -1738,3 +1738,79 @@ func (suite *GlideTestSuite) TestPoolCloseFailsInFlightCommands() {
 		t.Fatal("the in-flight command never returned after pool.Close")
 	}
 }
+
+// Ending a borrow while its BLPOP waits closes the connection, so the abandoned
+// BLPOP can't take data pushed for the next borrower.
+func (suite *GlideTestSuite) TestPoolReleaseWithBlockingCommandDoesNotTakeLaterData() {
+	t := suite.T()
+	suite.skipMode(t, false)
+	pool := suite.newPool(t, false, glide.PoolConfig{MaxSize: 1, MinIdle: 1, AcquireTimeout: 10 * time.Second})
+	defer pool.Close()
+	waitForPoolReady(t, pool, 1)
+	ctx := context.Background()
+	observer := suite.defaultClient()
+	key := "pool-release-blocking-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	defer observer.Del(ctx, []string{key})
+
+	// Read before BLPOP: a later CLIENT ID on the same connection queues behind it.
+	clientID := func(c *glide.PooledClient) string {
+		t.Helper()
+		id, err := c.CustomCommand(ctx, []string{"CLIENT", "ID"})
+		require.NoError(t, err)
+		return fmt.Sprint(id)
+	}
+	clientLine := func(id string) (string, bool) {
+		line, err := observer.CustomCommand(ctx, []string{"CLIENT", "LIST", "ID", id})
+		return strings.TrimSpace(fmt.Sprint(line)), err == nil
+	}
+	waitForBlpop := func(id string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			line, ok := clientLine(id)
+			return ok && strings.Contains(line, "cmd=blpop ")
+		}, 10*time.Second, 50*time.Millisecond, "BLPOP never blocked")
+	}
+
+	idA, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	first, err := pool.GetClient(idA)
+	require.NoError(t, err)
+	firstID := clientID(first)
+	abandoned := make(chan error, 1)
+	go func() {
+		_, err := first.BLPop(ctx, []string{key}, 0)
+		abandoned <- err
+	}()
+	waitForBlpop(firstID)
+	first.Close()
+	// Checked before the next Acquire, which would also drop the old connection.
+	require.Eventually(t, func() bool {
+		line, ok := clientLine(firstID)
+		return ok && line == ""
+	}, 5*time.Second, 50*time.Millisecond, "the released client's connection is still open with BLPOP blocked")
+
+	idB, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	second, err := pool.GetClient(idB)
+	require.NoError(t, err)
+	defer second.Close()
+	secondID := clientID(second)
+	reply := make(chan []string, 1)
+	go func() {
+		values, err := second.BLPop(ctx, []string{key}, 5*time.Second)
+		assert.NoError(t, err)
+		reply <- values
+	}()
+	waitForBlpop(secondID)
+	_, err = observer.LPush(ctx, key, []string{"job-1"})
+	require.NoError(t, err)
+
+	select {
+	case values := <-reply:
+		assert.Equal(t, []string{key, "job-1"}, values)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second borrower's BLPOP never returned")
+	}
+	var closing *glide.ClosingError
+	assert.True(t, errors.As(<-abandoned, &closing), "the abandoned BLPOP fails with ClosingError")
+}
