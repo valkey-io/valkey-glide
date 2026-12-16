@@ -2136,13 +2136,13 @@ mod cluster_async {
         );
         block_on_all(async move {
             let connection = cluster.async_connection(None).await;
-            /// Sum over all nodes of the number `field` reads from `INFO section`.
-            async fn info_total(
+            /// The number `field` reads from `INFO section` on each node, in `iter_servers` order.
+            async fn info_per_node(
                 env: &TestClusterContext,
                 section: &str,
                 field: fn(&str) -> Option<u64>,
-            ) -> u64 {
-                let mut total = 0;
+            ) -> Vec<u64> {
+                let mut values = Vec::new();
                 for server in env.cluster.iter_servers() {
                     let client =
                         build_single_client(server.connection_info(), &server.tls_paths, false)
@@ -2156,62 +2156,94 @@ mod cluster_async {
                         .query_async(&mut conn)
                         .await
                         .unwrap();
-                    total += field(&info).unwrap_or(0);
+                    values.push(field(&info).unwrap_or(0));
                 }
-                total
+                values
             }
             fn info_field(info: &str, prefix: &str) -> Option<u64> {
                 info.lines()
                     .find_map(|line| line.strip_prefix(prefix)?.split(',').next()?.parse().ok())
             }
-            async fn blocked_clients(env: &TestClusterContext) -> u64 {
-                info_total(env, "clients", |info| info_field(info, "blocked_clients:")).await
+            async fn blocked_clients(env: &TestClusterContext) -> Vec<u64> {
+                info_per_node(env, "clients", |info| info_field(info, "blocked_clients:")).await
             }
-            async fn topology_queries(env: &TestClusterContext) -> u64 {
+            async fn topology_queries(env: &TestClusterContext) -> Vec<u64> {
                 // Valkey and Redis 7+ count CLUSTER SLOTS as a subcommand; Redis 6 has only the
                 // CLUSTER total. Never add both: the total includes other CLUSTER subcommands.
-                info_total(env, "commandstats", |info| {
+                info_per_node(env, "commandstats", |info| {
                     info_field(info, "cmdstat_cluster|slots:calls=")
                         .or_else(|| info_field(info, "cmdstat_cluster:calls="))
                 })
                 .await
             }
-            // The blocked node gets one query per check that picks it; it must time out instead of
-            // stalling the periodic checks behind the BLPOP.
+            // A query to the blocked node must time out instead of stalling the periodic checks
+            // behind the BLPOP, and the checks that pick that node while the first query waits
+            // must not send it more: each would stay in the connection's pipeline until the BLPOP
+            // returns.
             let mut blocked = connection.clone();
             let blpop = async move { blocked.blpop::<_, Vec<String>>("blocking-key", 0.0).await };
             // Wait for a number of answered queries rather than counting them in a fixed window:
             // each check that picks the blocked node costs a connection timeout, so how many are
             // answered in a given time varies from run to run.
             let checks = async {
-                // The count only means something while the BLPOP holds its connection.
+                // The counts only mean something while the BLPOP holds its connection.
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while blocked_clients(&cluster).await == 0 {
+                let blocked_node = loop {
+                    if let Some(node) = blocked_clients(&cluster).await.iter().position(|&n| n > 0)
+                    {
+                        break node;
+                    }
                     assert!(
                         std::time::Instant::now() < deadline,
                         "the BLPOP never blocked"
                     );
                     sleep(Duration::from_millis(50).into()).await;
-                }
+                };
+                // Unblock through a plain connection to that node: a cluster client would add
+                // topology queries of its own to the count.
+                let server = cluster.cluster.iter_servers().nth(blocked_node).unwrap();
+                let mut pusher =
+                    build_single_client(server.connection_info(), &server.tls_paths, false)
+                        .unwrap()
+                        .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                        .await
+                        .unwrap();
+                // The blocked node runs no command from that connection until the BLPOP returns,
+                // so only the other nodes' counts grow until then.
                 let before = topology_queries(&cluster).await;
                 let deadline = std::time::Instant::now() + Duration::from_secs(15);
                 let mut answered = 0;
-                while answered < 10 && std::time::Instant::now() < deadline {
+                // About one check in three picks the blocked node, so about 10 of them do by the
+                // time the other nodes have answered 20.
+                while answered < 20 && std::time::Instant::now() < deadline {
                     sleep(Duration::from_millis(200).into()).await;
-                    answered = topology_queries(&cluster).await - before;
+                    answered = topology_queries(&cluster).await.iter().sum::<u64>()
+                        - before.iter().sum::<u64>();
                 }
-                let mut pusher = cluster.async_connection(None).await;
                 let _: () = pusher.lpush("blocking-key", "unblocked").await.unwrap();
-                answered
+                // The server runs the queries the connection holds as soon as the BLPOP returns,
+                // before it answers the LPUSH.
+                let sent_to_blocked = topology_queries(&cluster).await[blocked_node]
+                    - before[blocked_node];
+                (answered, sent_to_blocked)
             };
-            let (popped, answered_queries) = futures::join!(blpop, checks);
+            let (popped, (answered_queries, sent_to_blocked)) = futures::join!(blpop, checks);
+            println!(
+                "topology queries: {answered_queries} answered by the other nodes, {sent_to_blocked} run by the blocked node after the BLPOP"
+            );
             assert_eq!(
                 popped?,
                 vec!["blocking-key".to_string(), "unblocked".to_string()]
             );
             assert!(
-                answered_queries >= 10,
+                answered_queries >= 20,
                 "periodic topology checks stalled: {answered_queries} queries answered in 15 s"
+            );
+            // One query waits behind the BLPOP, and a check between the LPUSH and the count may
+            // have sent one more.
+            assert!(
+                sent_to_blocked <= 2,
+                "{sent_to_blocked} topology queries piled up behind the BLPOP"
             );
             Ok::<_, RedisError>(())
         })

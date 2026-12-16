@@ -65,7 +65,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        atomic::{self, AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+        atomic::{self, AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     task::{self, Poll},
@@ -97,7 +97,7 @@ use crate::{
     Value,
 };
 use futures::{
-    future::Shared,
+    future::{Shared, WeakShared},
     stream::{FuturesUnordered, StreamExt},
 };
 use std::time::Duration;
@@ -927,6 +927,9 @@ pub(crate) struct InnerCore<C> {
     /// This prevents validation from removing connections that were just created
     /// during topology discovery but haven't been assigned slots yet.
     pub(crate) topology_refresh_lock: tokio::sync::Mutex<()>,
+    /// The topology queries in flight while management connections are disabled (see
+    /// `bounded_topology_query`). The query tasks hold this map, never the core.
+    outstanding_topology_queries: OutstandingTopologyQueries<C>,
 }
 
 pub(crate) type Core<C> = Arc<InnerCore<C>>;
@@ -1843,6 +1846,7 @@ mod iam_token_refresh_tests {
             initial_nodes: Vec::new(),
             glide_connection_options: options_with_provider(provider),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         })
     }
 
@@ -2414,6 +2418,7 @@ where
             initial_nodes: initial_nodes.to_vec(),
             glide_connection_options,
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         });
         let mut connection = ClusterConnInner {
             inner,
@@ -5862,6 +5867,114 @@ struct TopologyQueryResult {
     failed_connections: Option<HashSet<ClusterAddress>>,
 }
 
+/// The connections with a topology query in flight, per node address: each with the id of
+/// its mark and a weak handle to the connection future, which keeps no connection alive.
+type OutstandingTopologyQueries<C> =
+    Arc<parking_lot::Mutex<HashMap<String, Vec<(u64, WeakShared<BoxFuture<'static, C>>)>>>>;
+
+/// Marks a connection to a node as having a topology query in flight, and unmarks it when
+/// dropped.
+struct OutstandingTopologyQuery<C> {
+    outstanding: OutstandingTopologyQueries<C>,
+    addr: String,
+    id: u64,
+}
+
+impl<C> OutstandingTopologyQuery<C> {
+    /// Marks `conn`, a connection to `addr`, or returns `None` if it already has a query in
+    /// flight. The marks of other connections to `addr`, such as one this connection replaced,
+    /// do not stop it.
+    ///
+    /// `conn` must not have been awaited yet: an awaited `Shared` no longer refers to its
+    /// future, so it can neither be marked nor be recognised (then this sends unmarked).
+    fn mark(
+        outstanding: &OutstandingTopologyQueries<C>,
+        addr: &str,
+        conn: &ConnectionFuture<C>,
+    ) -> Option<Option<Self>> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let Some(weak) = conn.downgrade() else {
+            return Some(None);
+        };
+        let mut queries = outstanding.lock();
+        let marks = queries.entry(addr.to_string()).or_default();
+        if marks.iter().any(|(_, marked)| {
+            marked
+                .upgrade()
+                .is_some_and(|marked| Shared::ptr_eq(&marked, conn))
+        }) {
+            return None;
+        }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        marks.push((id, weak));
+        Some(Some(OutstandingTopologyQuery {
+            outstanding: outstanding.clone(),
+            addr: addr.to_string(),
+            id,
+        }))
+    }
+}
+
+impl<C> Drop for OutstandingTopologyQuery<C> {
+    fn drop(&mut self) {
+        // Removes only this mark: another connection to the address keeps its own.
+        let mut queries = self.outstanding.lock();
+        if let Some(marks) = queries.get_mut(&self.addr) {
+            marks.retain(|(id, _)| *id != self.id);
+            if marks.is_empty() {
+                queries.remove(&self.addr);
+            }
+        }
+    }
+}
+
+fn topology_query_not_answered(detail: &'static str) -> RedisError {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, detail).into()
+}
+
+/// Sends a topology query to `addr` with management connections disabled, where it goes over
+/// the node's user connection, which a blocking command (BLPOP key 0) can hold for as long as
+/// it likes. Waits at most `timeout` for the reply.
+///
+/// A query that times out stays in the connection's pipeline until the server answers it, so
+/// the query runs in its own task, which keeps the connection marked in `outstanding` until the
+/// request settles (a reply, an error, or the connection closing or being killed). While it is
+/// marked, no other query is sent on that connection, so the checks that pick a blocked node
+/// add nothing to it. The mark is per connection: once a refresh has replaced the blocked
+/// connection, the new one is queried. Either way a node that does not answer counts as not
+/// answering: the error is `TimedOut`, which is not an unrecoverable error, so it does not count
+/// as a failed connection.
+async fn bounded_topology_query<C>(
+    outstanding: &OutstandingTopologyQueries<C>,
+    addr: &str,
+    conn: ConnectionFuture<C>,
+    timeout: Duration,
+) -> RedisResult<Value>
+where
+    C: ConnectionLike + Clone + Send + Sync + 'static,
+{
+    let Some(marker) = OutstandingTopologyQuery::mark(outstanding, addr, &conn) else {
+        return Err(topology_query_not_answered(
+            "an earlier topology query on this connection is still outstanding",
+        ));
+    };
+    let mut conn: C = conn.await;
+    let (sender, receiver) = oneshot::channel();
+    tokio::spawn(async move {
+        let slots_cmd = slot_cmd();
+        let res = conn.req_packed_command(&slots_cmd).await;
+        drop(marker);
+        let _ = sender.send(res);
+    });
+    match tokio::time::timeout(timeout, receiver).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(topology_query_not_answered(
+            "topology query ended without a reply",
+        )),
+        Err(_) => Err(topology_query_not_answered("topology query timed out")),
+    }
+}
+
 /// Queries random cluster nodes to calculate the current topology.
 ///
 /// Selects up to `num_of_nodes_to_query` random nodes and queries them for their
@@ -5949,27 +6062,22 @@ where
 
     // A user connection can hold a blocking command (BLPOP key 0) for as long as it likes, and a
     // topology query sent on it waits behind that command. Bound the query so the check finishes
-    // with the nodes that answer; a timed-out query does not count as a failed connection.
+    // with the nodes that answer, and send at most one at a time to each node; see
+    // `bounded_topology_query`.
     let query_timeout = inner.get_cluster_param(|p| {
         p.disable_management_connections
             .then_some(p.connection_timeout)
     });
+    let outstanding = &inner.outstanding_topology_queries;
     let topology_join_results =
         futures::future::join_all(requested_nodes.into_iter().map(|(addr, conn)| async move {
-            let mut conn: C = conn.await;
-            let slots_cmd = slot_cmd();
-            let query = conn.req_packed_command(&slots_cmd);
             let res = match query_timeout {
-                Some(timeout) => tokio::time::timeout(timeout, query)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "topology query timed out",
-                        )
-                        .into())
-                    }),
-                None => query.await,
+                Some(timeout) => bounded_topology_query(outstanding, &addr, conn, timeout).await,
+                None => {
+                    let mut conn: C = conn.await;
+                    let slots_cmd = slot_cmd();
+                    conn.req_packed_command(&slots_cmd).await
+                }
             };
             (addr, res)
         }))
@@ -6810,13 +6918,19 @@ mod pipeline_routing_tests {
 
 #[cfg(test)]
 mod disable_management_connections_tests {
+    use super::bounded_topology_query;
     use super::connections_container::ConnectionDetails;
     use super::connections_logic::{
         check_node_connections, AsyncClusterNode, RefreshConnectionType,
     };
+    use super::OutstandingTopologyQueries;
     use crate::aio::ConnectionLike;
     use crate::cluster_client::ClusterParams;
     use crate::{Cmd, Pipeline, PipelineRetryStrategy, RedisFuture, Value};
+    use futures::{future, FutureExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// A connection that answers every command with PONG, so the health check passes.
     #[derive(Clone)]
@@ -6844,6 +6958,144 @@ mod disable_management_connections_tests {
         fn is_closed(&self) -> bool {
             false
         }
+    }
+
+    /// A connection whose replies wait until `release` is set, like a user connection that a
+    /// blocking command holds, and that counts the requests sent on it.
+    #[derive(Clone)]
+    struct HeldConnection {
+        sent: Arc<AtomicUsize>,
+        release: Arc<tokio::sync::watch::Sender<bool>>,
+    }
+
+    impl ConnectionLike for HeldConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            let mut release = self.release.subscribe();
+            Box::pin(async move {
+                let _ = release.wait_for(|released| *released).await;
+                Ok(Value::Nil)
+            })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a Pipeline,
+            _offset: usize,
+            _count: usize,
+            _pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            unreachable!("topology queries are single commands")
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_topology_query_sends_one_query_while_the_node_holds_it() {
+        let conn = HeldConnection {
+            sent: Arc::new(AtomicUsize::new(0)),
+            release: Arc::new(tokio::sync::watch::channel(false).0),
+        };
+        // Every check clones the node's connection future from the map, as here.
+        let conn_future = future::ready(conn.clone()).boxed().shared();
+        let outstanding = OutstandingTopologyQueries::<HeldConnection>::default();
+        let timeout = Duration::from_millis(20);
+        // Every check that picks the held node gets no answer, and none of them counts as a
+        // failed connection, but only the first one sends a query.
+        for _ in 0..5 {
+            let err =
+                bounded_topology_query(&outstanding, "held:6379", conn_future.clone(), timeout)
+                    .await
+                    .unwrap_err();
+            assert!(!err.is_unrecoverable_error(), "{err:?}");
+        }
+        assert_eq!(conn.sent.load(Ordering::SeqCst), 1);
+        assert!(outstanding.lock().contains_key("held:6379"));
+        // Once the server answers the query, the node is free for the next check.
+        conn.release.send_replace(true);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while outstanding.lock().contains_key("held:6379") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the query never settled"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let res =
+            bounded_topology_query(&outstanding, "held:6379", conn_future.clone(), timeout).await;
+        assert_eq!(res.unwrap(), Value::Nil);
+        assert_eq!(conn.sent.load(Ordering::SeqCst), 2);
+        assert!(outstanding.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bounded_topology_query_does_not_skip_a_connection_that_replaced_the_held_one() {
+        // A blocking command holds a node's user connection, and a slot refresh replaced it with a
+        // new connection to the same address (its PING timed out behind the blocking command).
+        fn connection(released: bool) -> HeldConnection {
+            HeldConnection {
+                sent: Arc::new(AtomicUsize::new(0)),
+                release: Arc::new(tokio::sync::watch::channel(released).0),
+            }
+        }
+        let (held, replacement, newer) = (connection(false), connection(true), connection(false));
+        let held_future = future::ready(held.clone()).boxed().shared();
+        let replacement_future = future::ready(replacement.clone()).boxed().shared();
+        let newer_future = future::ready(newer.clone()).boxed().shared();
+        let outstanding = OutstandingTopologyQueries::<HeldConnection>::default();
+        let timeout = Duration::from_millis(20);
+        let addr = "node:6379";
+        for _ in 0..3 {
+            let err = bounded_topology_query(&outstanding, addr, held_future.clone(), timeout)
+                .await
+                .unwrap_err();
+            assert!(!err.is_unrecoverable_error(), "{err:?}");
+        }
+        assert_eq!(held.sent.load(Ordering::SeqCst), 1);
+        // The replacement answers although the held connection's query is still outstanding.
+        let res =
+            bounded_topology_query(&outstanding, addr, replacement_future.clone(), timeout).await;
+        assert_eq!(res.unwrap(), Value::Nil);
+        assert_eq!(replacement.sent.load(Ordering::SeqCst), 1);
+        // The replacement's settle leaves the held connection's mark: it gets no second query.
+        bounded_topology_query(&outstanding, addr, held_future.clone(), timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(held.sent.load(Ordering::SeqCst), 1);
+        // A third connection to the address gets a query of its own, which stays outstanding.
+        bounded_topology_query(&outstanding, addr, newer_future.clone(), timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(newer.sent.load(Ordering::SeqCst), 1);
+        // Once the held connection's query settles, that connection gets the next one...
+        held.release.send_replace(true);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match bounded_topology_query(&outstanding, addr, held_future.clone(), timeout).await {
+                Ok(value) => break assert_eq!(value, Value::Nil),
+                Err(err) => {
+                    assert!(!err.is_unrecoverable_error(), "{err:?}");
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the query never settled"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+        assert_eq!(held.sent.load(Ordering::SeqCst), 2);
+        // ...and its settle did not clear the third connection's mark.
+        bounded_topology_query(&outstanding, addr, newer_future.clone(), timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(newer.sent.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -7145,6 +7397,7 @@ mod circular_moved_address_normalization_tests {
             initial_nodes: Vec::new(),
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         })
     }
 
@@ -7243,6 +7496,7 @@ mod circular_moved_address_normalization_tests {
             initial_nodes: Vec::new(),
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         });
 
         assert_eq!(
@@ -7567,6 +7821,7 @@ pub(super) mod refresh_task_resolution_tests {
             initial_nodes: Vec::new(),
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         });
         resolver.0.store(0, Ordering::SeqCst);
         assert!(core.is_circular_moved_redirect_prepared(
@@ -7792,6 +8047,7 @@ pub(super) mod refresh_task_resolution_tests {
             initial_nodes: vec![],
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         });
 
         let start = tokio::time::Instant::now();
@@ -7883,6 +8139,7 @@ pub(super) mod refresh_task_resolution_tests {
             initial_nodes: vec![],
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         })
     }
 
@@ -8286,6 +8543,7 @@ pub(super) mod refresh_task_resolution_tests {
             initial_nodes: Vec::new(),
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         })
     }
 
@@ -8341,6 +8599,7 @@ pub(super) mod refresh_task_resolution_tests {
             initial_nodes: Vec::new(),
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         })
     }
 
@@ -8471,6 +8730,7 @@ pub(super) mod refresh_task_resolution_tests {
             ],
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         })
     }
 
@@ -9231,6 +9491,7 @@ pub(super) mod refresh_task_resolution_tests {
             initial_nodes: vec!["redis://127.0.0.1:6379".parse().unwrap()],
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         });
 
         let result = get_random_connections_from_initial_nodes(&core, 1)
@@ -9605,6 +9866,7 @@ pub(super) mod refresh_task_resolution_tests {
             initial_nodes,
             glide_connection_options: GlideConnectionOptions::default(),
             topology_refresh_lock: tokio::sync::Mutex::new(()),
+            outstanding_topology_queries: Default::default(),
         })
     }
 
