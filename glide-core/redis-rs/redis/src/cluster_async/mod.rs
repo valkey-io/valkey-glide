@@ -1374,8 +1374,8 @@ enum CmdArg<C> {
 
 impl<C> CmdArg<C> {
     /// Whether resending this request after an error that doesn't say if the
-    /// server got it could do harm: an RDMA transfer may still be using the
-    /// client's memory, and a graph write may already have been applied. A
+    /// server got it, or to every node after some nodes ran it, could do harm
+    /// (see [`is_resend_unsafe`](crate::cluster_routing::is_resend_unsafe)). A
     /// pipeline or transaction is resend-unsafe if any of its commands is.
     fn resend_unsafe(&self) -> bool {
         use crate::cluster_routing::is_resend_unsafe;
@@ -2172,6 +2172,18 @@ where
                         // If the error is ConnectionNotFoundForRoute, trigger a slot refresh
                         // to discover potential topology changes (e.g., failover).
                         if err.kind() == ErrorKind::ConnectionNotFoundForRoute {
+                            // The nodes that answered already ran the command, so send it to
+                            // every node again only if running it twice does no harm.
+                            if request.info.cmd.resend_unsafe() {
+                                this.core.close_fast_path();
+                                self.respond(Err(err));
+                                return Next::RefreshSlots {
+                                    request: None,
+                                    sleep_duration: None,
+                                    moved_redirect: None,
+                                }
+                                .into();
+                            }
                             let mut request = this.request.take().unwrap();
                             request.info.reset_routing();
                             return Next::RefreshSlots {
