@@ -899,15 +899,16 @@ public class ConnectionTests {
     public void close_detaches_a_client_with_a_blocked_command(boolean clusterMode) {
         String name = "close-blocked-" + UUID.randomUUID();
         try (BaseClient observer =
-                clusterMode
-                        ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
-                        : GlideClient.createClient(commonClientConfig().build()).get()) {
-            BaseClient client =
-                    clusterMode
-                            ? GlideClusterClient.createClient(
-                                            commonClusterClientConfig().clientName(name).build())
-                                    .get()
-                            : GlideClient.createClient(commonClientConfig().clientName(name).build()).get();
+                        clusterMode
+                                ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
+                                : GlideClient.createClient(commonClientConfig().build()).get();
+                BaseClient client =
+                        clusterMode
+                                ? GlideClusterClient.createClient(
+                                                commonClusterClientConfig().clientName(name).build())
+                                        .get()
+                                : GlideClient.createClient(commonClientConfig().clientName(name).build())
+                                        .get()) {
             CompletableFuture<String[]> blpop = client.blpop(new String[] {name}, 0);
             waitFor(
                     () ->
