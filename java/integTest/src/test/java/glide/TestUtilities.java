@@ -1077,10 +1077,20 @@ public class TestUtilities {
      * @param condition A callable that returns {@code true} when the desired state is reached.
      * @param failure Message to include in the assertion if the timeout is exceeded.
      */
-    @SneakyThrows
     public static void waitFor(Callable<Boolean> condition, String failure) {
+        waitFor(condition, failure, 10000);
+    }
+
+    /**
+     * Waits until a condition is met.
+     *
+     * @param condition A callable that returns {@code true} when the desired state is reached.
+     * @param failure Message to include in the assertion if the timeout is exceeded.
+     * @param timeout How long to wait, in milliseconds.
+     */
+    @SneakyThrows
+    public static void waitFor(Callable<Boolean> condition, String failure, long timeout) {
         long sleep = 100;
-        long timeout = 10000;
 
         while (timeout > 0) {
             if (condition.call()) {
