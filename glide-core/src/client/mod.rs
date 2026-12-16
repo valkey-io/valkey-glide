@@ -480,6 +480,17 @@ pub enum ClientWrapper {
     Lazy(Box<LazyClient>),
 }
 
+impl ClientWrapper {
+    /// Closes the sockets now; see [`StandaloneClient::kill`] and [`ClusterConnection::kill`].
+    fn kill(&self) {
+        match self {
+            ClientWrapper::Standalone(client) => client.kill(),
+            ClientWrapper::Cluster { client, .. } => client.kill(),
+            ClientWrapper::Lazy(_) => {}
+        }
+    }
+}
+
 /// A client wrapper that defers connection until the first command is executed.
 #[derive(Clone)]
 pub struct LazyClient {
@@ -4316,33 +4327,39 @@ impl Client {
     }
 
     /// Mark this client discarded by its pool: every clone's later sends fail
-    /// with [`ErrorKind::ClientClosed`]. Sends already in flight complete.
+    /// with [`ErrorKind::ClientClosed`].
     ///
-    /// Also drops the connection for every clone, so a borrower's handle that
-    /// still holds a clone does not keep the socket open. A send in flight keeps
-    /// its own clone of the connection until it returns.
+    /// Also closes its sockets, so sends in flight fail and the server drops a
+    /// command blocked on them, and drops the connection for every clone.
     pub fn mark_pool_discarded(&self) {
         self.pool_discarded.store(true, Ordering::Release);
+        // Kill before the swap: a sender's clone of the wrapper keeps the
+        // connection, and `try_write` fails while one is being taken.
+        if let Ok(wrapper) = self.internal_client.try_read() {
+            wrapper.kill();
+        }
         let closed = || {
             ClientWrapper::Lazy(Box::new(LazyClient {
                 config: ConnectionRequest::default(),
                 push_sender: None,
             }))
         };
+        // The replaced wrapper is killed too: the `try_read` above fails while a
+        // writer (lazy init, an `update_stored_*`) holds or waits for the lock.
         let internal_client = self.internal_client.clone();
         if let Ok(mut wrapper) = internal_client.try_write() {
-            *wrapper = closed();
+            std::mem::replace(&mut *wrapper, closed()).kill();
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                *internal_client.write().await = closed();
+                std::mem::replace(&mut *internal_client.write().await, closed()).kill();
             });
         } else {
             // Outside a runtime (e.g. a binding thread destroying the pool while
             // holding its lock): wait for the wrapper lock on another thread so
             // disposal never blocks the caller.
-            std::thread::spawn(move || {
+            let _ = std::thread::Builder::new().spawn(move || {
                 futures::executor::block_on(async {
-                    *internal_client.write().await = closed();
+                    std::mem::replace(&mut *internal_client.write().await, closed()).kill();
                 });
             });
         }
@@ -7822,6 +7839,94 @@ mod tests {
             client.available_inflight_count(),
             limit,
             "the slot is released once the reply arrives"
+        );
+    }
+
+    /// A send that failed on a connection the client already replaced reports a
+    /// reconnect that must leave the replacement alone. Needs the internal API: a
+    /// late report can't be ordered after the replacement from outside. A-B:
+    /// without the `Arc::ptr_eq` check, the stale report replaces it.
+    #[tokio::test]
+    async fn stale_reconnect_keeps_replacement() {
+        use super::reconnecting_connection::{ReconnectReason, ReconnectingConnection};
+        use redis::aio::ConnectionLike;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"BLPOP",
+                received: received.clone(),
+                release: release.clone(),
+            }),
+        ));
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+        let Ok(connection) = ReconnectingConnection::new(
+            &address,
+            redis::RetryStrategy::default(),
+            redis::RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            None,
+            false,
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("connects");
+        };
+
+        let replaced = connection.try_get_live().expect("connected");
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &replaced);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let replacement = loop {
+            if let Some(live) = connection.try_get_live() {
+                break live;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reconnect never installed a replacement"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(!Arc::ptr_eq(&replacement, &replaced));
+
+        let in_flight = replacement.clone();
+        let blpop = tokio::spawn(async move {
+            in_flight
+                .send_packed_command(redis::cmd("BLPOP").arg("key").arg(0))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the BLPOP");
+
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &replaced);
+        release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(10), blpop)
+            .await
+            .expect("the BLPOP returns")
+            .expect("the BLPOP task does not panic");
+        assert_eq!(reply, Ok(redis::Value::Okay));
+        assert!(!replacement.is_closed());
+        assert!(
+            connection
+                .try_get_live()
+                .is_some_and(|live| Arc::ptr_eq(&live, &replacement)),
+            "the replacement is still installed"
         );
     }
 
