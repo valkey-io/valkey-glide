@@ -95,9 +95,7 @@ valkey-{commit}-{target}-{image}
 
 For example, Valkey 7.2.5 on Ubuntu 24.04 x86_64 uses this key.
 
-```
-valkey-26388270f197bce84817eea0a73d687d58442654-x86_64-unknown-linux-gnu-ubuntu24.04-x86_64
-```
+`valkey-`[`26388270f197bce84817eea0a73d687d58442654`](https://github.com/valkey-io/valkey/commit/26388270f197bce84817eea0a73d687d58442654)`-x86_64-unknown-linux-gnu-ubuntu24.04-x86_64`
 
 #### Example Usage
 
