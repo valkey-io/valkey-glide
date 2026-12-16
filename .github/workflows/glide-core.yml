@@ -30,6 +30,7 @@ on:
             - .github/actions/install-zig/action.yml
             - .github/actions/setup-dns-tests/action.yml
             - .github/actions/create-test-matrices/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/lint-rust/action.yml
             - .github/actions/test-benchmark/action.yml
             - .github/json_matrices/**
@@ -64,6 +65,7 @@ on:
             - .github/actions/install-zig/action.yml
             - .github/actions/setup-dns-tests/action.yml
             - .github/actions/create-test-matrices/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/lint-rust/action.yml
             - .github/actions/test-benchmark/action.yml
             - .github/json_matrices/**
@@ -231,6 +233,11 @@ jobs:
                   engine-run: ${{ matrix.engine.run }}
                   target: ${{ matrix.host.TARGET }}
 
+            - name: Ensure Rust tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Rust core tests and benchmarks
+
             # A fresh checkout is newer than the restored dep-info, so cargo rebuilds these
             # crates on every run; only the registry crates are worth saving.
             - name: Remove the path crates from the cargo cache
@@ -287,6 +294,11 @@ jobs:
             - name: Run graph routing tests
               working-directory: ./glide-core
               run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing -- --ignored
+
+            - name: Ensure graph routing tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: FalkorDB graph routing tests
 
             - name: Server logs
               if: failure()
