@@ -404,14 +404,15 @@ where
                     // Flush before glide hears about the disconnect and reconnects.
                     let this = self.as_mut().project();
                     flush_if_tracking(this.tracking_on, this.cache.as_deref());
+                    // Before the notification and before `Err` is returned, which
+                    // drops the in-flight senders: neither the notified checker nor a
+                    // woken caller may read `false`.
+                    self.is_stream_closed.store(true, Ordering::Relaxed);
                     // this is the right place to notify about the passive TCP disconnect
                     // In other places we cannot distinguish between the active destruction of MultiplexedConnection and passive disconnect
                     if let Some(disconnect_notifier) = self.as_mut().project().disconnect_notifier {
                         disconnect_notifier.notify_disconnect();
                     }
-                    // Before `Err` is returned: it drops the in-flight senders, and a
-                    // woken caller must not read `false`.
-                    self.is_stream_closed.store(true, Ordering::Relaxed);
                     return Poll::Ready(Err(()));
                 }
             };
@@ -1064,9 +1065,10 @@ where
     /// Whether the pipeline can no longer carry a request.
     ///
     /// Set before any caller can observe the failure that ended the connection:
-    /// by the sink before it fails a request (write error, read error, EOF), by
-    /// the sink's destructor before its in-flight requests are dropped (a driver
-    /// aborted or dropped unfinished), and by [`Self::kill`].
+    /// by the sink before it fails a request (write error, read error, EOF) and
+    /// before it notifies the EOF disconnect, by the sink's destructor before its
+    /// in-flight requests are dropped (a driver aborted or dropped unfinished),
+    /// and by [`Self::kill`].
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -2556,6 +2558,54 @@ mod tests {
         fn clone_box(&self) -> Box<dyn DisconnectNotifier> {
             Box::new(self.clone())
         }
+    }
+
+    /// Records the closed flag at the moment the disconnect is notified.
+    #[derive(Clone)]
+    struct ClosedAtNotify {
+        flag: Arc<std::sync::OnceLock<Arc<AtomicBool>>>,
+        seen: Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DisconnectNotifier for ClosedAtNotify {
+        fn notify_disconnect(&mut self) {
+            let closed = self.flag.get().unwrap().load(Ordering::Relaxed);
+            *self.seen.lock().unwrap() = Some(closed);
+        }
+
+        async fn wait_for_disconnect_with_timeout(&self, _max_wait: &Duration) {}
+
+        fn clone_box(&self) -> Box<dyn DisconnectNotifier> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// The notification wakes glide's connection checker, which reconnects only if
+    /// it reads the connection as closed.
+    #[tokio::test]
+    async fn closed_flag_is_set_before_the_disconnect_is_notified() {
+        let flag = Arc::new(std::sync::OnceLock::new());
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let notifier: Box<dyn DisconnectNotifier> = Box::new(ClosedAtNotify {
+            flag: flag.clone(),
+            seen: seen.clone(),
+        });
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, Some(notifier), None);
+        flag.set(pipeline.is_stream_closed.clone()).unwrap();
+        let driver = tokio::spawn(driver);
+
+        // The server closes the connection.
+        drop(response_tx);
+        driver.await.unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(true));
     }
 
     #[tokio::test]
