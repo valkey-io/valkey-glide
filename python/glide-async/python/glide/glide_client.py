@@ -317,6 +317,8 @@ _PUBSUB_SENTINEL = 0xFFFFFFFFFFFFFFFF  # request_id sentinel for pubsub frames
 # Response parsing runs on the event loop thread for correctness. Under free-threading,
 # the _FREE_THREADED flag enables explicit locking on shared data structures.
 _FREE_THREADED: bool = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+# Set once another thread can touch a client's pending futures: a response
+# worker, the Windows reader thread, or a second asyncio reader loop.
 _PENDING_FUTURES_REQUIRE_LOCK = _FREE_THREADED or os.name == "nt"
 
 # Thread pool for parallel response parsing on free-threaded builds.
@@ -384,6 +386,16 @@ def _release_core_client(lib, core_client, create_pid: int) -> None:
             lib.close_client(core_client)
 
 
+def _settle_future(fut, result) -> None:
+    """Complete a future on its own loop unless it was cancelled since being queued."""
+    if fut.done():
+        return
+    if isinstance(result, Exception):
+        fut.set_exception(result)
+    else:
+        fut.set_result(result)
+
+
 def _resolve_future(fut, result, client):
     """Resolve a future with a result or exception, handling cross-loop/thread dispatch."""
     if isinstance(fut, _CompatFuture):
@@ -395,15 +407,9 @@ def _resolve_future(fut, result, client):
     elif _FREE_THREADED and client._loop is not None:
         # Under free-threading, handlers may run on thread pool workers.
         # Must use call_soon_threadsafe to resolve futures on the event loop thread.
-        if isinstance(result, Exception):
-            client._loop.call_soon_threadsafe(fut.set_exception, result)
-        else:
-            client._loop.call_soon_threadsafe(fut.set_result, result)
+        client._loop.call_soon_threadsafe(_settle_future, fut, result)
     elif client._loop and client._loop is not asyncio._get_running_loop():
-        if isinstance(result, Exception):
-            client._loop.call_soon_threadsafe(fut.set_exception, result)
-        else:
-            client._loop.call_soon_threadsafe(fut.set_result, result)
+        client._loop.call_soon_threadsafe(_settle_future, fut, result)
     elif isinstance(result, Exception):
         fut.set_exception(result)
     else:
@@ -662,6 +668,8 @@ def _collect_pipe_frames() -> Optional[List[Tuple[Any, int, int, int]]]:
     """
     global _pipe_remainder
     responses: List[Tuple[Any, int, int, int]] = []
+    # Held until after unlock, so a client's finalizer never runs under the lock.
+    pubsub_clients: List[Any] = []
     with _async_pipe_read_lock:
         try:
             data = os.read(_async_pipe_read_fd, 32 * 512)
@@ -691,6 +699,7 @@ def _collect_pipe_frames() -> Optional[List[Tuple[Any, int, int, int]]]:
                 payload = data[offset : offset + payload_len]
                 # Advance before dispatch so a failed handler cannot lose later frames.
                 offset += payload_len
+            pubsub_clients.append(client)
             _handle_pipe_frame(client, request_id, response_ptr, arena_or_err, payload)
         if offset < len(data):
             _pipe_remainder = data[offset:]
@@ -1010,7 +1019,7 @@ class BaseClient(CoreCommands):
         global _async_pipe_read_fd, _async_pipe_write_fd
         global _async_pipe_registered, _async_pipe_loop
         global _pipe_remainder, _trio_pipe_token, _async_pipe_init_pid
-        global _windows_pipe_thread
+        global _windows_pipe_thread, _PENDING_FUTURES_REQUIRE_LOCK
         pipe_setup_error = None
         # Identify the current trio.run() up front (outside the lock).  The
         # token uniquely names this run, so it both makes registration
@@ -1105,6 +1114,10 @@ class BaseClient(CoreCommands):
                         _async_pipe_loop = None
                     elif self._is_asyncio:
                         assert self._loop is not None
+                        if _async_pipe_reader_loops:
+                            # Readers on other threads now complete this
+                            # process's requests too.
+                            _PENDING_FUTURES_REQUIRE_LOCK = True
                         self._loop.add_reader(
                             _async_pipe_read_fd, _on_async_pipe_readable
                         )

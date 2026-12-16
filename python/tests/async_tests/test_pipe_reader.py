@@ -6,11 +6,11 @@ import json
 import multiprocessing
 import os
 import queue
+import select
 import struct
 import subprocess
 import sys
 import threading
-import time
 import warnings
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -24,8 +24,6 @@ from glide import GlideClient
 from glide import glide_client as pipe
 from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.config import GlideClientConfiguration, NodeAddress
-
-from tests.utils.utils import create_client_config
 
 
 def test_direct_client_finalizer_can_run_while_cffi_is_locked(monkeypatch):
@@ -870,8 +868,30 @@ def test_response_read_on_another_loop_is_resolved_on_the_clients_loop(
     asyncio.run(read_on_another_loop())
     future.set_result.assert_not_called()
     pipe_client._loop.call_soon_threadsafe.assert_called_once_with(
-        future.set_result, "OK"
+        pipe._settle_future, future, "OK"
     )
+
+
+def test_reply_queued_for_a_cancelled_future_raises_nothing_on_its_loop(pipe_client):
+    loop_errors = []
+
+    async def cancel_after_another_reader_queued_the_reply():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+        pipe_client._loop = loop
+        future = loop.create_future()
+        reader = threading.Thread(
+            target=pipe._resolve_future, args=(future, "OK", pipe_client)
+        )
+        reader.start()
+        reader.join()
+        future.cancel()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert future.cancelled()
+
+    asyncio.run(cancel_after_another_reader_queued_the_reply())
+    assert loop_errors == []
 
 
 _FORK_UNSUPPORTED = not hasattr(os, "fork") or (
@@ -908,6 +928,17 @@ def test_forked_child_can_take_pipe_locks_held_at_fork():
 
 # Reader registration is process-wide and this session already registered a
 # reader on a loop of its own, so each case below runs in a worker process.
+# Windows reads the pipe on one thread, so none of them applies there.
+_UNIX_READERS = pytest.mark.skipif(
+    os.name == "nt", reason="Windows reads the pipe on a single thread"
+)
+
+
+def _server_config(request) -> Any:
+    # Imported here: the Windows wheel job runs this module without glide_sync.
+    from tests.utils.utils import create_client_config
+
+    return create_client_config(request, cluster_mode=False)
 
 
 async def _set_and_get(config: Any, key: str) -> Optional[bytes]:
@@ -962,8 +993,12 @@ def _reader_loop_goes_idle_worker(config: Any, result_queue: multiprocessing.Que
                     hold_reader_until_other_client_exists(),
                 )
                 assert reader_ready.wait(30)
-                other_client = other_loop.run_until_complete(GlideClient.create(config))
-                other_created.set()
+                try:
+                    other_client = other_loop.run_until_complete(
+                        GlideClient.create(config)
+                    )
+                finally:
+                    other_created.set()
                 reader_client = reader.result(timeout=30)
             # reader_loop is open and idle; other_loop must still be answered.
             other_loop.run_until_complete(other_client.set("goes_idle", "value"))
@@ -992,7 +1027,8 @@ def _closed_reader_loop_worker(config: Any, result_queue: multiprocessing.Queue)
             idle_loop.call_soon(idle_loop.stop)
             idle_loop.run_forever()
             assert idle_client._pending_futures, "the GET was not sent"
-            time.sleep(0.5)
+            readable, _, _ = select.select([pipe._async_pipe_read_fd], [], [], 10)
+            assert readable, "the GET's reply never reached the pipe"
             # idle_loop is open, the other reader loop closed: the new client
             # must not reset the pipe and drain the waiting reply.
             third_client = third_loop.run_until_complete(GlideClient.create(config))
@@ -1037,7 +1073,7 @@ def _collect(
 
 
 def _run_in_spawned_worker(request, target, hang_message: str) -> Any:
-    config = create_client_config(request, cluster_mode=False)
+    config = _server_config(request)
     ctx = multiprocessing.get_context("spawn")
     result_queue: multiprocessing.Queue = ctx.Queue()
     worker = ctx.Process(target=target, args=(config, result_queue))
@@ -1045,6 +1081,7 @@ def _run_in_spawned_worker(request, target, hang_message: str) -> Any:
     return _collect(worker, result_queue, hang_message)
 
 
+@_UNIX_READERS
 def test_new_loop_is_answered_while_the_reader_loop_idles(request):
     new_value, resumed_value = _run_in_spawned_worker(
         request,
@@ -1055,6 +1092,7 @@ def test_new_loop_is_answered_while_the_reader_loop_idles(request):
     assert resumed_value == b"idle_reader"
 
 
+@_UNIX_READERS
 def test_loop_is_answered_after_the_reader_loop_goes_idle(request):
     value = _run_in_spawned_worker(
         request,
@@ -1064,6 +1102,7 @@ def test_loop_is_answered_after_the_reader_loop_goes_idle(request):
     assert value == b"value"
 
 
+@_UNIX_READERS
 def test_closed_reader_loop_does_not_drain_an_open_loops_reply(request):
     value = _run_in_spawned_worker(
         request,
@@ -1073,9 +1112,10 @@ def test_closed_reader_loop_does_not_drain_an_open_loops_reply(request):
     assert value == b"value"
 
 
+@_UNIX_READERS
 @pytest.mark.skipif(_FORK_UNSUPPORTED, reason="needs fork() on a GIL build")
 def test_forked_child_registers_a_reader_for_each_of_its_loops(request):
-    config = create_client_config(request, cluster_mode=False)
+    config = _server_config(request)
     ctx = multiprocessing.get_context("fork")
     result_queue: multiprocessing.Queue = ctx.Queue()
 
