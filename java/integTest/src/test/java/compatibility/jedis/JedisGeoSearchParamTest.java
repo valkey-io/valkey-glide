@@ -129,9 +129,10 @@ public class JedisGeoSearchParamTest {
     @AfterEach
     void teardown() {
         if (jedis != null) {
-            jedis.del(key);
-            jedis.del(destKey);
-            jedis.close();
+            try (Jedis client = jedis) {
+                client.del(key);
+                client.del(destKey);
+            }
         }
     }
 
