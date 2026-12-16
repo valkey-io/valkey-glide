@@ -55,6 +55,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -832,6 +833,15 @@ public class ConnectionTests {
 
     /** Helper method to get client connection count for either standalone or cluster client. */
     private int getClientCount(BaseClient client) throws ExecutionException, InterruptedException {
+        return getClientCount(client, null);
+    }
+
+    /**
+     * Helper method to count the connections named {@code name} (every connection when {@code null})
+     * for either standalone or cluster client.
+     */
+    private int getClientCount(BaseClient client, String name)
+            throws ExecutionException, InterruptedException {
         if (client instanceof GlideClusterClient) {
             // For cluster client, execute CLIENT LIST on all nodes
             ClusterValue<Object> result =
@@ -842,7 +852,7 @@ public class ConnectionTests {
             // Result will be a dict with node addresses as keys and CLIENT LIST output as values
             int totalCount = 0;
             for (Object nodeOutput : ((Map<String, Object>) result.getMultiValue()).values()) {
-                totalCount += getClientListOutputCount((String) nodeOutput);
+                totalCount += getClientListOutputCount((String) nodeOutput, name);
             }
 
             return totalCount;
@@ -850,16 +860,21 @@ public class ConnectionTests {
             // For standalone client, execute CLIENT LIST directly
             String result =
                     (String) ((GlideClient) client).customCommand(new String[] {"CLIENT", "LIST"}).get();
-            return getClientListOutputCount(result);
+            return getClientListOutputCount(result, name);
         }
     }
 
-    /** Helper method to parse CLIENT LIST output and return the number of clients. */
-    private int getClientListOutputCount(String output) {
+    /**
+     * Helper method to parse CLIENT LIST output and return the number of clients named {@code name}.
+     */
+    private int getClientListOutputCount(String output, String name) {
         if (output == null || output.trim().isEmpty()) {
             return 0;
         }
-        return output.trim().split("\n").length;
+        return (int)
+                Arrays.stream(output.trim().split("\n"))
+                        .filter(line -> name == null || line.contains(" name=" + name + " "))
+                        .count();
     }
 
     /**
@@ -876,6 +891,34 @@ public class ConnectionTests {
         } else {
             // For standalone, always expect 1 new connection
             return 1;
+        }
+    }
+
+    @SneakyThrows
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void close_releases_connections_at_once(boolean clusterMode) {
+        String name = "close-" + UUID.randomUUID();
+        try (BaseClient observer =
+                clusterMode
+                        ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
+                        : GlideClient.createClient(commonClientConfig().build()).get()) {
+            BaseClient client =
+                    clusterMode
+                            ? GlideClusterClient.createClient(
+                                            commonClusterClientConfig().clientName(name).build())
+                                    .get()
+                            : GlideClient.createClient(commonClientConfig().clientName(name).build()).get();
+            client.get(name).get();
+            assertTrue(getClientCount(observer, name) > 0);
+
+            client.close();
+
+            // Well inside the 3 s between the core's periodic connection checks.
+            waitFor(
+                    () -> getClientCount(observer, name) == 0,
+                    "the closed client's connections are still open 1 s after close()",
+                    1000);
         }
     }
 
