@@ -527,8 +527,8 @@ pub struct ClientShared {
     // only by a successful release reset. `current_database` can under-report the
     // live db — a SELECT can apply on the connection even when the call errors or
     // times out, or when it was queued inside a raw MULTI/EXEC. The flag makes
-    // `reset_connection_state` fail safe: restore whenever
-    // a SELECT may have been issued, not only on observed drift.
+    // `reset_connection_state` fail safe: restore whenever a SELECT may have been
+    // issued, not only on observed drift.
     db_maybe_dirty: Arc<AtomicBool>,
     // Set on dispatch of a command that leaves state no reset command undoes: any
     // (S|P)SUBSCRIBE, MONITOR, RESET, or `CLIENT REPLY OFF|SKIP`, a WATCH that may

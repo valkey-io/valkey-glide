@@ -4009,8 +4009,9 @@ pub(crate) mod scope_pool_tests {
     /// `reset_connection_state` must restore the configured db when a SELECT may
     /// have landed untracked. With a raw MULTI/EXEC batch, the SELECT reply is
     /// QUEUED and its success is inside the EXEC reply. The connection moves to
-    /// the new db while `current_database` still reads the configured value; the `db_maybe_dirty`
-    /// flag is what makes release fail safe here. A-B: without the flag (drift-only check) this leaks the wrong db.
+    /// the new db while `current_database` still reads the configured value; the
+    /// `db_maybe_dirty` flag is what makes release fail safe here. A-B: without the
+    /// flag (drift-only check) this leaks the wrong db.
     #[tokio::test]
     async fn release_restores_db_when_current_database_underreports() {
         use redis::FromRedisValue as _;
