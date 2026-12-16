@@ -1018,6 +1018,39 @@ mod graph_query {
         });
     }
 
+    /// A `MULTI` the server rejects leaves no transaction tracked for every
+    /// reader of the tracking, not only typed calls: a non-atomic read-only
+    /// batch sent after it still follows read-from, where a tracked
+    /// transaction would pin it to the primary.
+    #[rstest]
+    #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_a_batch_after_a_rejected_multi_follows_read_from(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let servers = Servers::Standalone;
+            let mut client =
+                connect_with(servers, protocol, Some(ReadFrom::PreferReplica), false).await;
+            send(&mut client, raw(&["MULTI", "extra"]))
+                .await
+                .unwrap_err();
+            reset_stats(servers);
+            let mut batch = redis::pipe();
+            batch.cmd("GET").arg("rejected-multi-batch");
+            client
+                .send_pipeline(&batch, None, true, None, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                calls_by_role(servers, "GET"),
+                (0, 1),
+                "(primary, replica) GET calls"
+            );
+        });
+    }
+
     /// The client's transaction tracking can miss an open transaction: here a
     /// `DISCARD` the server rejects clears it although the transaction stays
     /// open. The server then answers the typed call `QUEUED`, and the call

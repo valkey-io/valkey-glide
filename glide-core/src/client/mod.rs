@@ -4749,11 +4749,12 @@ impl Client {
         //
         // `multi_active` is tracked pre-dispatch (like the scope path's
         // `update_state_for_command`), so it assumes sequential use within a borrow:
-        // it reflects intended transaction state, not the wire outcome. A borrower
-        // that fires commands concurrently on one borrowed client, or one whose EXEC
-        // is rejected pre-wire by the inflight limit, can momentarily desync the
-        // flag — both are already out-of-contract usage for a borrowed client and
-        // self-heal on release.
+        // it reflects intended transaction state, except that a MULTI the server
+        // rejects puts it back afterwards (`send_command_ungated`); the scope path
+        // doesn't, yet. A borrower that fires commands concurrently on one borrowed
+        // client, or one whose EXEC is rejected pre-wire by the inflight limit, can
+        // momentarily desync the flag — both are already out-of-contract usage for
+        // a borrowed client and self-heal on release.
         if self.multi_active.load(Ordering::Acquire) {
             return Ok(());
         }
