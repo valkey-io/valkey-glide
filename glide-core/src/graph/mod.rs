@@ -2,16 +2,20 @@
 
 //! FalkorDB graph commands that glide-core builds and decodes.
 //!
-//! A typed graph call is a [`Cmd`] marked with
-//! [`Cmd::set_typed_graph_call`]. `RequestType::get_command` marks the graph
-//! request types; a caller that builds its own `Cmd` marks it the same way
-//! (see [`typed_command`]). `Client::send_command` sends a marked command
-//! through `prepare` and decodes the reply. Raw `GRAPH.*` custom commands
-//! are never marked, so they go out unchanged and keep their raw replies.
+//! A typed graph call reaches core in one of two ways:
 //!
-//! `Client::send_command` returns [`GraphReply::into_value`], the versioned
-//! tagged form the bindings decode (specified in the `value` module);
-//! `Client::send_graph_command` returns the [`GraphReply`] itself.
+//! - The bindings ask for the graph request types, which
+//!   `RequestType::get_command` builds as a [`Cmd`] marked with
+//!   [`Cmd::set_typed_graph_call`]. `Client::send_command` sees the mark,
+//!   checks the command in `prepare`, sends it and returns
+//!   [`GraphReply::into_value`], the versioned tagged form the bindings decode
+//!   (specified in the `value` module).
+//! - Rust callers build a [`GraphQuery`], checked when built, and pass it to
+//!   `Client::send_graph_command`, which returns the [`GraphReply`] itself.
+//!
+//! Both paths check the graph name and the query in one function. Raw
+//! `GRAPH.*` custom commands are never marked, so they go out unchanged and
+//! keep their raw replies.
 //!
 //! # Limits
 //!
@@ -28,7 +32,7 @@ mod error;
 mod value;
 
 use redis::cluster_routing::RoutingInfo;
-use redis::{Cmd, Value, cmd};
+use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use decode::decode;
 pub(crate) use error::GraphError;
@@ -39,11 +43,81 @@ pub(crate) use error::GraphError;
 pub use decode::decode_query_reply;
 pub use value::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphStatistics, GraphValue};
 
-/// A command named `name`, marked as a typed graph call. `name` must be
-/// `GRAPH.QUERY` or `GRAPH.RO_QUERY`, uppercase, and the caller adds exactly two
-/// arguments, the graph name and the query; anything else fails in
-/// `prepare` with a `ClientError`, before anything is sent.
-pub fn typed_command(name: &str) -> Cmd {
+/// Which typed graph query a [`GraphQuery`] runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphQueryKind {
+    /// `GRAPH.QUERY`: any Cypher query, reads and writes. It goes to the
+    /// graph's primary.
+    Query,
+    /// `GRAPH.RO_QUERY`: a read-only query; the server rejects a write. It
+    /// follows the client's read-from setting, so it can go to a replica.
+    RoQuery,
+}
+
+impl GraphQueryKind {
+    fn command_name(self) -> &'static str {
+        match self {
+            GraphQueryKind::Query => "GRAPH.QUERY",
+            GraphQueryKind::RoQuery => "GRAPH.RO_QUERY",
+        }
+    }
+}
+
+/// A typed graph query for `Client::send_graph_command`: the command, the
+/// graph name and the query text. The name and the query are checked when it
+/// is built, so a `GraphQuery` is always one core can send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphQuery {
+    kind: GraphQueryKind,
+    graph: Vec<u8>,
+    query: Vec<u8>,
+}
+
+impl GraphQuery {
+    /// A query of `kind` on `graph`.
+    ///
+    /// # Errors
+    ///
+    /// `ClientError` when the graph name or the query holds a NUL byte, which
+    /// FalkorDB would cut them at.
+    pub fn new(
+        kind: GraphQueryKind,
+        graph: impl Into<Vec<u8>>,
+        query: impl Into<Vec<u8>>,
+    ) -> RedisResult<Self> {
+        let (graph, query) = (graph.into(), query.into());
+        check_text(&graph, &query)?;
+        Ok(GraphQuery { kind, graph, query })
+    }
+
+    /// Which command the query runs.
+    pub fn kind(&self) -> GraphQueryKind {
+        self.kind
+    }
+
+    /// The graph name.
+    pub fn graph(&self) -> &[u8] {
+        &self.graph
+    }
+
+    /// The query text.
+    pub fn query(&self) -> &[u8] {
+        &self.query
+    }
+
+    /// The server command: the query's command, graph name and text, plus the
+    /// `--compact` reply form [`decode_query_reply`] decodes.
+    pub(crate) fn to_cmd(&self) -> Cmd {
+        let mut cmd = cmd(self.kind.command_name());
+        cmd.arg(&self.graph).arg(&self.query).arg("--compact");
+        cmd
+    }
+}
+
+/// A command named `name`, marked as a typed graph call, as
+/// `RequestType::get_command` builds the graph request types. The caller adds
+/// the graph name and the query; `prepare` checks them.
+pub(crate) fn typed_command(name: &str) -> Cmd {
     let mut cmd = cmd(name);
     cmd.set_typed_graph_call(true);
     cmd
@@ -53,13 +127,27 @@ fn argument_error(detail: impl Into<String>) -> GraphError {
     GraphError::Invalid(detail.into())
 }
 
-/// Checks a typed graph call's arguments and routing, and completes the
-/// server command.
+/// The check both paths share: FalkorDB cuts the graph name
+/// (FalkorDB/FalkorDB#4138) and the query at their first NUL byte, so the
+/// query would run on another graph, in a slot this name doesn't hash to, or
+/// only its part before the NUL would run. Raw `GRAPH.*` commands are sent as
+/// given.
+fn check_text(graph: &[u8], query: &[u8]) -> Result<(), GraphError> {
+    for (text, what) in [(graph, "graph name"), (query, "query")] {
+        if text.contains(&0) {
+            return Err(argument_error(format!("a {what} can't contain a NUL byte")));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a marked command from the bindings and completes it in place, so
+/// that path copies neither the graph name nor the query.
 ///
-/// A query takes exactly the graph name and the query text; core adds
-/// `--compact`, the reply form [`decode_query_reply`] decodes. It goes to one
-/// node: a multi-node route would merge the nodes' replies into a form that
-/// isn't a query reply.
+/// It takes exactly the graph name and the query text, checked as
+/// [`GraphQuery::new`] checks them; core adds `--compact`, the reply form
+/// [`decode_query_reply`] decodes. It goes to one node: a multi-node route
+/// would merge the nodes' replies into a form that isn't a query reply.
 pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> Result<(), GraphError> {
     if !cmd.is_typed_graph_call()
         || !matches!(cmd.arg_idx(0), Some(b"GRAPH.QUERY" | b"GRAPH.RO_QUERY"))
@@ -71,25 +159,13 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> Result<()
             "a graph query goes to one node; route it to a single node",
         ));
     }
-    // FalkorDB cuts the graph name (FalkorDB/FalkorDB#4138) and the query at
-    // their first NUL byte: the query would run on another graph, in a slot
-    // this name doesn't hash to, or only its part before the NUL would run.
-    // Raw `GRAPH.*` commands are sent as given.
-    for (idx, what) in [(1, "graph name"), (2, "query")] {
-        if cmd.arg_idx(idx).is_some_and(|arg| arg.contains(&0)) {
-            return Err(argument_error(format!("a {what} can't contain a NUL byte")));
-        }
-    }
     let args = cmd.args_iter().len() - 1;
-    // Already prepared: a caller sending the same `Cmd` again.
-    if args == 3 && cmd.arg_idx(3) == Some(b"--compact".as_slice()) {
-        return Ok(());
-    }
-    if args != 2 {
+    let (Some(graph), Some(query), 2) = (cmd.arg_idx(1), cmd.arg_idx(2), args) else {
         return Err(argument_error(format!(
             "a graph query takes a graph name and a query, got {args} arguments"
         )));
-    }
+    };
+    check_text(graph, query)?;
     cmd.arg("--compact");
     Ok(())
 }
@@ -139,6 +215,48 @@ mod tests {
         let mut cloned = typed_command("GRAPH.QUERY");
         cloned.arg("g");
         assert!(cloned.clone().is_typed_graph_call());
+    }
+
+    #[test]
+    fn a_graph_query_checks_its_text_when_built() {
+        let query = GraphQuery::new(GraphQueryKind::RoQuery, "social", "RETURN 1").unwrap();
+        assert_eq!(query.kind(), GraphQueryKind::RoQuery);
+        assert_eq!(query.graph(), b"social");
+        assert_eq!(query.query(), b"RETURN 1");
+        let cases: [(&[u8], &[u8], &str); 2] = [
+            (b"victim\0x", b"RETURN 1", "graph name"),
+            (b"g", b"MATCH (n) RETURN n\0 CREATE (:N)", "query"),
+        ];
+        for (graph, text, what) in cases {
+            let err = GraphQuery::new(GraphQueryKind::Query, graph, text).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert!(
+                err.to_string()
+                    .contains(&format!("a {what} can't contain a NUL")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_graph_query_builds_its_server_command() {
+        for (kind, name) in [
+            (GraphQueryKind::Query, "GRAPH.QUERY"),
+            (GraphQueryKind::RoQuery, "GRAPH.RO_QUERY"),
+        ] {
+            let cmd = GraphQuery::new(kind, "social", "RETURN 1")
+                .unwrap()
+                .to_cmd();
+            assert_eq!(
+                args(&cmd),
+                [
+                    name.as_bytes(),
+                    b"social".as_slice(),
+                    b"RETURN 1",
+                    b"--compact"
+                ]
+            );
+        }
     }
 
     #[test]
@@ -197,17 +315,15 @@ mod tests {
     }
 
     #[test]
-    fn prepare_twice_leaves_one_compact() {
-        let mut cmd = typed_command("GRAPH.QUERY");
-        cmd.arg("g").arg("RETURN 1");
-        prepare(&mut cmd, None).unwrap();
-        prepare(&mut cmd, None).unwrap();
-        assert_eq!(args(&cmd).len(), 4);
-    }
-
-    #[test]
     fn prepare_rejects_other_argument_counts() {
-        for extra in [&[][..], &["g"], &["g", "RETURN 1", "TIMEOUT", "5"]] {
+        // A third argument is refused even when it is `--compact`: core adds
+        // that itself.
+        for extra in [
+            &[][..],
+            &["g"],
+            &["g", "RETURN 1", "--compact"],
+            &["g", "RETURN 1", "TIMEOUT", "5"],
+        ] {
             let mut cmd = typed_command("GRAPH.QUERY");
             for a in extra {
                 cmd.arg(*a);

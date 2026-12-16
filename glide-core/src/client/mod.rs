@@ -1663,7 +1663,7 @@ impl Client {
             // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
             if cmd.is_typed_graph_call() {
                 return self
-                    .send_graph_command_ungated(cmd, routing)
+                    .send_typed_graph_call(cmd, routing)
                     .await
                     .map(crate::graph::GraphReply::into_value);
             }
@@ -1687,25 +1687,23 @@ impl Client {
         self.reconcile_iam_before_dispatch().await
     }
 
-    /// Sends a typed graph call and returns core's decoded reply. Glide-core's
+    /// Sends a typed graph query and returns core's decoded reply. Glide-core's
     /// Rust callers use it (the Rust client, which converts the reply to its
-    /// own types); the other bindings send the same marked command through
-    /// [`Self::send_command`], which returns the tagged form of this reply.
-    ///
-    /// `cmd` must be marked with `Cmd::set_typed_graph_call`, as
-    /// [`crate::graph::typed_command`] builds it.
+    /// own types); the other bindings send a marked command of the graph
+    /// request types through [`Self::send_command`], which returns the tagged
+    /// form of this reply. `routing`, when given, names the one node to send
+    /// it to; otherwise the routing table picks it.
     ///
     /// # Errors
     ///
     /// A typed call fails in one of four ways, which differ in whether the
     /// query reached the server, and so in whether sending it again is safe:
     ///
-    /// - **Not sent**, `ClientError` "Invalid typed graph command" or
-    ///   "Unsupported typed graph command": `cmd` isn't marked, isn't a
-    ///   `GRAPH.QUERY` or `GRAPH.RO_QUERY` with exactly a graph name and a query,
-    ///   has a NUL byte in its graph name or query, `routing` names several
-    ///   nodes, or a raw `MULTI` is open on the client. A corrected call can be
-    ///   sent.
+    /// - **Not sent**, `ClientError` "Unsupported typed graph command": a raw
+    ///   `MULTI` is open on the client. Send it again once the transaction is
+    ///   closed. (A NUL byte in the graph name or the query is refused by
+    ///   [`crate::graph::GraphQuery::new`], and `routing` can name only one
+    ///   node.)
     /// - **Sent and queued**, `ClientError` "Typed graph command queued in a
     ///   transaction": the client's tracking missed a transaction open on the
     ///   connection (a raw `DISCARD` the server rejected, a `MULTI` only some
@@ -1723,17 +1721,30 @@ impl Client {
     /// bindings get their own error codes (#8280).
     pub async fn send_graph_command(
         &mut self,
+        query: &crate::graph::GraphQuery,
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<crate::graph::GraphReply> {
+        let mut cmd = query.to_cmd();
+        self.admit(&cmd).await?;
+        self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode))
+            .await
+    }
+
+    /// The graph hook for a marked command from the bindings, already
+    /// admitted: checks and completes it, then sends it.
+    async fn send_typed_graph_call(
+        &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
-        self.admit(cmd).await?;
-        self.send_graph_command_ungated(cmd, routing).await
+        crate::graph::prepare(cmd, routing.as_ref())?;
+        self.send_graph_query(cmd, routing).await
     }
 
-    /// The graph hook: completes the server command, sends it through the
-    /// normal path (routing table, request timeout) and decodes the reply. An
-    /// error reply returns before decoding.
-    async fn send_graph_command_ungated(
+    /// Sends a complete, admitted graph query through the normal path (routing
+    /// table, request timeout) and decodes the reply. An error reply returns
+    /// before decoding.
+    async fn send_graph_query(
         &mut self,
         cmd: &mut Cmd,
         routing: Option<RoutingInfo>,
@@ -1741,9 +1752,8 @@ impl Client {
         // The server would only queue the query, and `EXEC` would return its
         // reply undecoded.
         if self.multi_active.load(Ordering::Acquire) {
-            crate::graph::refuse_typed(cmd, "while a raw MULTI is open")?;
+            return Err(crate::graph::GraphError::Unsupported("while a raw MULTI is open").into());
         }
-        crate::graph::prepare(cmd, routing.as_ref())?;
         let cmd_name = CmdName::of(cmd);
         let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
         // The check above reads client-side tracking, which can miss an open

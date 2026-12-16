@@ -21,7 +21,10 @@
 mod constants;
 mod utilities;
 
-use glide_core::graph::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphValue, decode_query_reply};
+use glide_core::graph::{
+    GRAPH_REPLY_FORMAT_VERSION, GraphQuery, GraphQueryKind, GraphReply, GraphValue,
+    decode_query_reply,
+};
 use redis::Value;
 use serde_json::{Value as Json, json};
 
@@ -494,12 +497,13 @@ mod graph_query {
         block_on_all(async {
             let mut client = connect(servers, protocol).await;
             let graph = graph_name("decoded");
-            let mut cmd = typed(
-                RequestType::GraphQuery,
-                &graph,
+            let query = GraphQuery::new(
+                GraphQueryKind::Query,
+                graph.as_str(),
                 "CREATE (:P {v: 1}), (:P {v: 2}) WITH 1 AS one RETURN one, [0.5, 'x'] AS l",
-            );
-            let reply = client.send_graph_command(&mut cmd, None).await.unwrap();
+            )
+            .unwrap();
+            let reply = client.send_graph_command(&query, None).await.unwrap();
             assert_eq!(reply.columns, ["one", "l"]);
             assert_eq!(
                 reply.rows,
@@ -514,13 +518,6 @@ mod graph_query {
             assert_eq!(reply.statistics.nodes_created(), 2);
             assert_eq!(reply.statistics.properties_set(), 2);
             assert_eq!(reply.statistics.labels_added(), 1);
-
-            // A raw command isn't a typed call.
-            let err = client
-                .send_graph_command(&mut raw(&["GRAPH.QUERY", &graph, "RETURN 1"]), None)
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ClientError);
             delete(&mut client, &graph).await;
         });
     }
