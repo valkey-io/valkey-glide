@@ -2014,9 +2014,19 @@ pub(crate) mod shared_client_tests {
             shared_server: true,
             ..Default::default()
         };
+        read_only_scope_on(config, key).await
+    }
+
+    /// [`read_only_scope`] on the server `config` describes.
+    async fn read_only_scope_on(
+        config: TestConfiguration,
+        key: &str,
+    ) -> (ScopeHandle, redis::RedisError, TestBasics) {
+        use protobuf::Message as _;
         let checker = setup_test_basics(false, config.clone()).await;
         let bytes = scope_request_bytes(&checker.server, &config);
-        let mut request = create_connection_request(&[get_shared_server_address(false)], &config);
+        let mut request =
+            glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
         request.read_only = Some(true);
         let mut parent = Client::new(request.into(), None).await.unwrap();
         let parent_err = parent
@@ -2039,6 +2049,12 @@ pub(crate) mod shared_client_tests {
         block_on_all(async move {
             let key = generate_random_string(10);
             let (scope, parent_err, mut checker) = read_only_scope(&key).await;
+            let id = match scope.send("CLIENT", &mut [b"ID".to_vec()]).await {
+                Ok(Value::Int(id)) => id,
+                other => panic!(
+                    "expected CLIENT ID through the scope to return an integer, got {other:?}"
+                ),
+            };
             let err = scope
                 .send("set", &mut [key.clone().into_bytes(), b"v".to_vec()])
                 .await
@@ -2052,6 +2068,15 @@ pub(crate) mod shared_client_tests {
                     .await,
                 Ok(Value::Int(0)),
                 "the rejected scope write must not reach the server"
+            );
+            let mut list = cmd("CLIENT");
+            list.arg("LIST").arg("ID").arg(id);
+            let scope_client = checker.client.send_command(&mut list, None).await;
+            let scope_client: String =
+                redis::from_owned_redis_value(scope_client.unwrap()).unwrap();
+            assert!(
+                scope_client.contains(" cmd=client"),
+                "nothing must follow CLIENT ID on the scope connection: {scope_client}"
             );
             scope.release();
         });
@@ -2069,6 +2094,142 @@ pub(crate) mod shared_client_tests {
                 scope.send("GET", &mut [key.into_bytes()]).await,
                 Ok(Value::Nil)
             );
+            scope.release();
+        });
+    }
+
+    /// A scope of a read-only standalone client accepts the transaction commands
+    /// in any letter case and runs a transaction of reads.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_runs_transaction_of_reads() {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope(&key).await;
+            let k = || vec![key.clone().into_bytes()];
+            assert_eq!(scope.send("watch", &mut k()).await, Ok(Value::Okay));
+            assert_eq!(scope.send("unwatch", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("discard", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            assert_eq!(
+                scope.send("get", &mut k()).await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            assert_eq!(
+                scope.send("exec", &mut []).await,
+                Ok(Value::Array(vec![Value::Nil]))
+            );
+            scope.release();
+        });
+    }
+
+    /// A write rejected inside MULTI fails with the parent's error and aborts the
+    /// transaction the way the server does for a command it refuses to queue:
+    /// later commands still queue, and EXEC fails with the server's own EXECABORT.
+    /// `unanswered` holds the scope's GET behind a read on a paused server, and the
+    /// write must still fail within the request timeout.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_write_aborts_transaction(#[values(false, true)] unanswered: bool) {
+        block_on_all(async move {
+            let key = generate_random_string(10);
+            let config = TestConfiguration {
+                shared_server: !unanswered,
+                ..Default::default()
+            };
+            let (scope, parent_err, mut checker) = read_only_scope_on(config, &key).await;
+            assert_eq!(scope.send("multi", &mut []).await, Ok(Value::Okay));
+            if unanswered {
+                // A paused server refuses a GET with no key at once, so the GET
+                // only goes unanswered queued behind a command the pause holds.
+                let mut pause = cmd("CLIENT");
+                pause.arg("PAUSE").arg(2000);
+                checker.client.send_command(&mut pause, None).await.unwrap();
+                let held = scope.send("GET", &mut [key.clone().into_bytes()]).await;
+                assert!(held.is_err_and(|e| e.is_timeout()));
+            }
+            let started = std::time::Instant::now();
+            let rejected = scope
+                .send("SET", &mut [key.into_bytes(), b"v".to_vec()])
+                .await
+                .expect_err("rejected");
+            assert!(started.elapsed() < DEFAULT_RESPONSE_TIMEOUT * 4);
+            assert_eq!(rejected.to_string(), parent_err.to_string());
+            // Once the server answers again.
+            retry(|| {
+                let mut client = checker.client.clone();
+                async move { client.send_command(&mut cmd("PING"), None).await.ok() }
+            })
+            .await;
+            assert_eq!(
+                scope
+                    .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
+                    .await,
+                Ok(Value::SimpleString("QUEUED".to_string()))
+            );
+            let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
+
+            // The server's own EXECABORT, for a command it refused to queue.
+            checker
+                .client
+                .send_command(&mut cmd("MULTI"), None)
+                .await
+                .unwrap();
+            let _ = checker.client.send_command(&mut cmd("GET"), None).await;
+            let server_err = checker
+                .client
+                .send_command(&mut cmd("EXEC"), None)
+                .await
+                .expect_err("the server aborts the transaction");
+            assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
+            assert_eq!(err.to_string(), server_err.to_string());
+            scope.release();
+        });
+    }
+
+    /// A re-AUTH pending when a rejected write aborts a scoped transaction runs
+    /// once, after EXEC.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_scope_reauths_after_aborted_transaction() {
+        block_on_all(async move {
+            let password = "ReallySecurePassword".to_string();
+            let config = TestConfiguration {
+                shared_server: false,
+                connection_info: Some(RedisConnectionInfo {
+                    username: Some("scopeuser".to_string()),
+                    password: Some(password.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let key = generate_random_string(10);
+            let (scope, _, _checker) = read_only_scope_on(config, &key).await;
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            let mut parent = scope.client.clone();
+            parent
+                .update_connection_password(Some(password), true)
+                .await
+                .unwrap();
+            let mut set = [key.into_bytes(), b"v".to_vec()];
+            scope.send("SET", &mut set).await.expect_err("rejected");
+            scope.send("EXEC", &mut []).await.expect_err("aborted");
+
+            // Sent with no parent client, so reading the count re-authenticates nothing.
+            let auth_calls = || async {
+                let info = [b"commandstats".to_vec()];
+                let raw =
+                    glide_core::scope::execute_scope_command(scope.scope_id, "INFO", &info, None);
+                auth_calls_from_info(raw.await.unwrap())
+            };
+            let before = auth_calls().await;
+            scope.send("PING", &mut []).await.unwrap();
+            assert_eq!(auth_calls().await - before, 1, "one re-AUTH, after EXEC");
             scope.release();
         });
     }
@@ -2503,6 +2664,247 @@ pub(crate) mod shared_client_tests {
             if let Some(blpop) = blpop {
                 assert!(blpop.await.expect("join").is_err());
             }
+        });
+    }
+
+    /// A pooled client built from the test server's request, borrowed from a pool of one.
+    async fn borrowed_pooled_client(
+        server: &BackingServer,
+        configuration: &TestConfiguration,
+    ) -> (std::sync::Arc<glide_core::pool::PoolMutex>, u64, Client) {
+        use protobuf::Message as _;
+        let bytes = scope_request_bytes(server, configuration);
+        let request =
+            glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
+        let client = Client::new(request.into(), None)
+            .await
+            .expect("pooled client connects");
+        let pool_arc = std::sync::Arc::new(glide_core::pool::PoolMutex::new(
+            glide_core::pool::ClientPool::new(glide_core::pool::PoolConfig {
+                max_size: 1,
+                min_idle: 0,
+                idle_timeout: std::time::Duration::from_secs(300),
+                request_timeout: std::time::Duration::from_secs(1),
+                test_on_borrow: false,
+                connection_request: bytes,
+                is_async: true,
+                configured_database_id: 0,
+                abandon_timeout: std::time::Duration::from_secs(300),
+            })
+            .expect("valid pool config"),
+        ));
+        let client_id = {
+            let mut pool = pool_arc.lock();
+            let id = pool.add_client(client.clone());
+            assert_eq!(pool.try_acquire(), id as i64);
+            id
+        };
+        (pool_arc, client_id, client)
+    }
+
+    fn slot_route(use_cluster: bool, slot: u16) -> Option<RoutingInfo> {
+        use_cluster.then(|| {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                slot,
+                SlotAddr::Master,
+            )))
+        })
+    }
+
+    /// The server-side id of `client`'s connection to the node owning `slot`.
+    async fn connection_id_for_slot(client: &mut Client, use_cluster: bool, slot: u16) -> i64 {
+        match client
+            .send_command(
+                &mut cmd("CLIENT").arg("ID").to_owned(),
+                slot_route(use_cluster, slot),
+            )
+            .await
+        {
+            Ok(Value::Int(id)) => id,
+            other => panic!("unexpected CLIENT ID reply: {other:?}"),
+        }
+    }
+
+    /// The `CLIENT LIST` line for `conn_id` on the node owning `slot`, empty once it is gone.
+    async fn client_list_line(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+    ) -> String {
+        let mut list = cmd("CLIENT");
+        list.arg("LIST").arg("ID").arg(conn_id);
+        match client
+            .send_command(&mut list, slot_route(use_cluster, slot))
+            .await
+        {
+            Ok(Value::BulkString(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(Value::VerbatimString { text, .. }) => text,
+            other => panic!("unexpected CLIENT LIST reply: {other:?}"),
+        }
+    }
+
+    /// Polls until the server shows `conn_id` running `command`.
+    async fn wait_until_running(
+        client: &mut Client,
+        use_cluster: bool,
+        slot: u16,
+        conn_id: i64,
+        command: &str,
+    ) {
+        let field = format!("cmd={command} ");
+        for _ in 0..40 {
+            if client_list_line(client, use_cluster, slot, conn_id)
+                .await
+                .contains(&field)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("precondition: connection {conn_id} never showed {field}");
+    }
+
+    /// Releasing a pooled client with a blocking command in flight closes its
+    /// socket, so the server drops the waiter instead of letting it take later data.
+    /// A-B: pre-fix the socket stays open with BLPOP blocked.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_released_pooled_client_closes_socket_under_blocking_command(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(use_cluster, config.clone()).await;
+            let key = generate_random_string(10);
+            let slot = glide_core::pool::slot_for_key(key.as_bytes());
+            let (pool_arc, client_id, mut pooled) =
+                borrowed_pooled_client(&test_basics.server, &config).await;
+            let conn_id = connection_id_for_slot(&mut pooled, use_cluster, slot).await;
+
+            // What a binding does around a blocking dispatch.
+            glide_core::pool::get_blocking_flag(client_id)
+                .expect("pooled client has a flag")
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let blpop = tokio::spawn(async move {
+                pooled
+                    .send_command(cmd("BLPOP").arg(key).arg(0), None)
+                    .await
+            });
+            wait_until_running(&mut test_basics.client, use_cluster, slot, conn_id, "blpop").await;
+
+            glide_core::pool::release_client_async(pool_arc, client_id).await;
+
+            assert_eq!(
+                blocked_blpop_clients_after_settle(
+                    &mut test_basics.client,
+                    use_cluster,
+                    slot,
+                    conn_id
+                )
+                .await,
+                0,
+                "the released client's socket is still open with BLPOP blocked"
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), blpop)
+                .await
+                .expect("the blocked send returns once its socket closes")
+                .expect("join");
+            assert!(result.is_err(), "BLPOP on a killed socket: {result:?}");
+        });
+    }
+
+    /// The same for `XREADGROUP ... BLOCK 0`: an entry added after the release
+    /// stays out of the released consumer's pending list. A-B: pre-fix the orphaned
+    /// read takes it, so the PEL holds 1.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_released_pooled_client_xreadgroup_takes_no_later_entry() {
+        block_on_all(async {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(false, config.clone()).await;
+            let stream = generate_random_string(10);
+            test_basics
+                .client
+                .send_command(
+                    cmd("XGROUP")
+                        .arg("CREATE")
+                        .arg(&stream)
+                        .arg("g")
+                        .arg("$")
+                        .arg("MKSTREAM"),
+                    None,
+                )
+                .await
+                .expect("XGROUP CREATE");
+            let (pool_arc, client_id, mut pooled) =
+                borrowed_pooled_client(&test_basics.server, &config).await;
+            let conn_id = connection_id_for_slot(&mut pooled, false, 0).await;
+
+            glide_core::pool::get_blocking_flag(client_id)
+                .expect("pooled client has a flag")
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            let read_stream = stream.clone();
+            let read = tokio::spawn(async move {
+                pooled
+                    .send_command(
+                        cmd("XREADGROUP")
+                            .arg("GROUP")
+                            .arg("g")
+                            .arg("c")
+                            .arg("BLOCK")
+                            .arg(0)
+                            .arg("STREAMS")
+                            .arg(read_stream)
+                            .arg(">"),
+                        None,
+                    )
+                    .await
+            });
+            wait_until_running(&mut test_basics.client, false, 0, conn_id, "xreadgroup").await;
+
+            glide_core::pool::release_client_async(pool_arc, client_id).await;
+            for _ in 0..40 {
+                if client_list_line(&mut test_basics.client, false, 0, conn_id)
+                    .await
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            test_basics
+                .client
+                .send_command(cmd("XADD").arg(&stream).arg("*").arg("f").arg("v"), None)
+                .await
+                .expect("XADD");
+
+            let pending = match test_basics
+                .client
+                .send_command(cmd("XPENDING").arg(&stream).arg("g"), None)
+                .await
+            {
+                Ok(Value::Array(summary)) => summary.into_iter().next(),
+                other => panic!("unexpected XPENDING reply: {other:?}"),
+            };
+            assert_eq!(
+                pending,
+                Some(Value::Int(0)),
+                "the released consumer took an entry added after release"
+            );
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+                .await
+                .expect("the blocked read returns once its socket closes")
+                .expect("join");
+            assert!(result.is_err(), "XREADGROUP on a killed socket: {result:?}");
         });
     }
 
@@ -3991,10 +4393,19 @@ pub(crate) mod shared_client_tests {
             let mut select_cmd = redis::Cmd::new();
             select_cmd.arg("SELECT").arg("5");
 
+            // Client IDs are per node, so in cluster mode pin CLIENT INFO to a single node.
+            // With random routing, IDs from different nodes can coincide or differ spuriously.
+            let client_info_route = use_cluster.then(|| {
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    0,
+                    SlotAddr::Master,
+                )))
+            });
+
             // Verify initial connection is to database 0
             let initial_client_info_response = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await
                 .unwrap();
 
@@ -4023,7 +4434,7 @@ pub(crate) mod shared_client_tests {
             // Verify we're now on database 5
             let post_select_client_info_response = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await
                 .unwrap();
 
@@ -4045,7 +4456,7 @@ pub(crate) mod shared_client_tests {
             // Try to send another command - this should trigger reconnection
             let res = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await;
             match res {
                 Err(err) => {
@@ -4073,8 +4484,8 @@ pub(crate) mod shared_client_tests {
                     assert!(client_info.contains("db=5"));
                 }
                 Ok(response) => {
-                    // Command succeeded — reconnection completed within the timeout.
-                    // Extract new client ID and verify it changed (new connection).
+                    // Command succeeded, so it ran on a new connection: the server stops serving
+                    // a killed connection once CLIENT KILL replies. Verify the client ID changed.
                     let new_client_info = match response {
                         Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).to_string(),
                         Value::VerbatimString { text, .. } => text,
