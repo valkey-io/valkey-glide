@@ -127,16 +127,16 @@ export namespace GlideClientConfiguration {
         context?: any;
 
         /**
-         * Decoder to use for pub/sub messages on this subscription.
+         * Decoder for incoming pub/sub messages. It applies to every message the client
+         * receives, including those of channels subscribed later with `subscribe()`, and
+         * does not affect command replies or subscription acknowledgements. Defaults to the
+         * client's `defaultDecoder`.
          *
-         * When set to `Decoder.Bytes`, messages are delivered as `Buffer` objects
-         * regardless of the client's `defaultDecoder`. Use this when channels carry
-         * binary payloads (e.g. msgpack, compressed data) without changing the
-         * decoder for all other commands on the client.
+         * Use `Decoder.Bytes` to receive messages as `Buffer`s, for binary payloads, without
+         * changing `defaultDecoder` for other commands.
          *
-         * When omitted, the client's `defaultDecoder` is used. If the default is
-         * `Decoder.String` and a message is not valid UTF-8, the message is still
-         * delivered — as a `Buffer` — rather than being dropped.
+         * With `Decoder.String`, a message, channel or pattern that is not valid UTF-8 is
+         * delivered as a `Buffer` instead of being dropped.
          */
         decoder?: Decoder;
     }

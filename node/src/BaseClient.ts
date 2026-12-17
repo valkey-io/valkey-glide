@@ -397,15 +397,6 @@ export type MutualTls =
  */
 const MAX_UINT32 = 2 ** 32 - 1;
 
-/**
- * Strict UTF-8 decoder for pub/sub fields. `fatal` makes it throw on invalid
- * input; `ignoreBOM` keeps a leading U+FEFF as part of the payload.
- */
-const PUBSUB_UTF8_DECODER = new TextDecoder("utf-8", {
-    fatal: true,
-    ignoreBOM: true,
-});
-
 /** The largest reconnect jitter the core accepts. */
 const MAX_JITTER_PERCENT = 100;
 
@@ -1569,9 +1560,21 @@ function getRequestErrorClass(
     return RequestError;
 }
 
+/**
+ * An incoming pub/sub message.
+ *
+ * Each field is decoded with the decoder in effect for the message: the one passed to
+ * {@link BaseClient.tryGetPubSubMessage}, then the `decoder` of `pubsubSubscriptions`, then the
+ * client's `defaultDecoder`. With `Decoder.String`, a field that is not valid UTF-8 is delivered
+ * as a `Buffer` instead of being dropped, so any field can be a `Buffer` even on a client that
+ * uses strings.
+ */
 export interface PubSubMsg {
+    /** The message payload. */
     message: GlideString;
+    /** The channel the message was published to. */
     channel: GlideString;
+    /** The pattern that matched `channel`, for pattern subscriptions; otherwise `null`. */
     pattern?: GlideString | null;
 }
 
@@ -1817,9 +1820,9 @@ export class BaseClient {
         const [callback, context] = this.getPubsubCallbackAndContext(
             this.config,
         );
-        const pubsubDecoder = this.getPubsubDecoder(this.config);
 
         if (callback) {
+            const pubsubDecoder = this.getPubsubDecoder();
             const pubsubMessage = this.notificationToPubSubMessageSafe(
                 response,
                 pubsubDecoder,
@@ -2432,10 +2435,11 @@ export class BaseClient {
         return [null, null];
     }
 
-    getPubsubDecoder(
-        config: GlideClientConfiguration | GlideClusterClientConfiguration,
-    ): Decoder | undefined {
-        return config.pubsubSubscriptions?.decoder;
+    private getPubsubDecoder(): Decoder | undefined {
+        return (
+            this.config as
+                GlideClientConfiguration | GlideClusterClientConfiguration
+        ).pubsubSubscriptions?.decoder;
     }
 
     public async getPubSubMessage(): Promise<PubSubMsg> {
@@ -2486,7 +2490,7 @@ export class BaseClient {
         }
 
         // Per-call decoder overrides the subscription decoder, which overrides defaultDecoder.
-        const effectiveDecoder = decoder ?? this.getPubsubDecoder(this.config);
+        const effectiveDecoder = decoder ?? this.getPubsubDecoder();
 
         let msg: PubSubMsg | null = null;
         this.completePubSubFuturesSafe();
@@ -2507,27 +2511,25 @@ export class BaseClient {
     ): PubSubMsg | null {
         let msg: PubSubMsg | null = null;
         const responsePointer = pushNotification.respPointer;
-        // Resolve the effective decoder: explicit arg > subscription decoder
-        // already folded in by processPush > client default.
-        const effectiveDecoder = decoder ?? this.defaultDecoder;
-        const isStringDecoder = effectiveDecoder === Decoder.String;
+        // `decoder` is already resolved by the caller: per-call decoder, then the
+        // subscription decoder. The client's `defaultDecoder` is the last fallback.
+        const isStringDecoder =
+            (decoder ?? this.defaultDecoder) === Decoder.String;
 
         if (responsePointer) {
-            // Always decode as bytes first: the native Box::from_raw consumes
-            // the pointer on the first call, so we must never call the native
-            // function twice on the same pointer. If the caller wants strings,
-            // we convert valid UTF-8 buffers to strings here in JS-land, and
-            // leave non-UTF-8 payloads as Buffers rather than dropping them.
+            // The native layer decodes the fields. With a string decoder, a field that is
+            // not valid UTF-8 comes back as a Buffer instead of throwing, so the message
+            // is delivered. The pointer is consumed by this single call.
             const nextPushNotificationValue =
                 typeof responsePointer === "number"
                     ? (valueFromPointer(
                           responsePointer,
-                          false, // always bytes from native
+                          isStringDecoder,
                       ) as Record<string, unknown>)
                     : (valueFromSplitPointer(
                           responsePointer.high,
                           responsePointer.low,
-                          false, // always bytes from native
+                          isStringDecoder,
                       ) as Record<string, unknown>);
 
             const messageKind = nextPushNotificationValue["kind"];
@@ -2537,37 +2539,20 @@ export class BaseClient {
                 messageKind === "PMessage" ||
                 messageKind === "SMessage"
             ) {
-                const rawValues = nextPushNotificationValue[
+                const values = nextPushNotificationValue[
                     "values"
-                ] as Buffer[];
-
-                // Convert each Buffer to a string if the decoder wants strings
-                // and the bytes are valid UTF-8; otherwise keep as Buffer.
-                const decodeField = (buf: Buffer): GlideString => {
-                    if (!isStringDecoder) return buf;
-
-                    try {
-                        return PUBSUB_UTF8_DECODER.decode(buf);
-                    } catch {
-                        Logger.log(
-                            "debug",
-                            "PubSub decoder",
-                            "Non-UTF-8 pub/sub field; delivering as Buffer",
-                        );
-                        return buf;
-                    }
-                };
+                ] as GlideString[];
 
                 if (messageKind === "PMessage") {
                     msg = {
-                        message: decodeField(rawValues[2]),
-                        channel: decodeField(rawValues[1]),
-                        pattern: decodeField(rawValues[0]),
+                        message: values[2],
+                        channel: values[1],
+                        pattern: values[0],
                     };
                 } else {
                     msg = {
-                        message: decodeField(rawValues[1]),
-                        channel: decodeField(rawValues[0]),
+                        message: values[1],
+                        channel: values[0],
                         pattern: null,
                     };
                 }
@@ -2577,7 +2562,7 @@ export class BaseClient {
         return msg;
     }
     completePubSubFuturesSafe() {
-        const pubsubDecoder = this.getPubsubDecoder(this.config);
+        const pubsubDecoder = this.getPubsubDecoder();
 
         while (
             this.pendingPushNotification.length > 0 &&
