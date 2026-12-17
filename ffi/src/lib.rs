@@ -4916,11 +4916,22 @@ pub unsafe extern "C" fn close_client(client_adapter_ptr: *const c_void) {
         glide_core::scope::unregister_client(client_id);
     }
 
+    // SAFETY: the caller's reference is still held until the decrement below.
+    let adapter = unsafe { &*(client_adapter_ptr as *const ClientAdapter) };
+
+    // A command in flight holds its own reference, so the decrement alone would leave it, and
+    // a command blocked on the server, attached until the server answers. Kill the client on
+    // the runtime that runs its spawned tasks.
+    let client = adapter.core.client.clone();
+    adapter
+        .background_runtime
+        .as_ref()
+        .unwrap_or(&adapter.runtime)
+        .spawn(async move { client.kill().await });
+
     // Revoke RDMA regions so the server can no longer reach the caller's memory.
     #[cfg(feature = "rdma")]
     {
-        // SAFETY: the caller's reference is still held until the decrement below.
-        let adapter = unsafe { &*(client_adapter_ptr as *const ClientAdapter) };
         if let Err(error) = adapter.core.client.close_rdma() {
             glide_logger::log_error(
                 "close_client",
