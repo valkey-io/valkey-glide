@@ -501,7 +501,12 @@ export async function waitFor(
 
     while (Date.now() - start < timeout) {
         if (await condition()) {
-            return;
+            // A success seen after the deadline is late.
+            if (Date.now() - start <= timeout) {
+                return;
+            }
+
+            break;
         }
 
         await new Promise((resolve) => setTimeout(resolve, interval));

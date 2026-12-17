@@ -1095,11 +1095,15 @@ public class TestUtilities {
 
         do {
             if (condition.call()) {
-                return;
+                // A success seen after the deadline is late.
+                if (System.nanoTime() - deadline <= 0) {
+                    return;
+                }
+                break;
             }
 
             Thread.sleep(sleep);
-        } while (System.nanoTime() < deadline);
+        } while (System.nanoTime() - deadline < 0);
 
         fail(failure);
     }
