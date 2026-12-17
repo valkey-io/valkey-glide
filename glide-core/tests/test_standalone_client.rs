@@ -881,10 +881,11 @@ mod standalone_client_tests {
     const SCAN_REPLY: &str = "*2\r\n$1\r\n0\r\n*0\r\n";
     fn cursor_command(name: &str) -> redis::Cmd {
         let mut command = redis::cmd(name);
-        if name != "SCAN" {
-            command.arg("key");
-        }
-        command.arg("0");
+        match name {
+            "SCAN" => command.arg("0"),
+            "FT.AGGREGATE" => command.arg("index").arg("*").arg("WITHCURSOR"),
+            _ => command.arg("key").arg("0"),
+        };
         command
     }
     /// Sends `CURSOR_CALLS` calls of `command` and returns how many each server received.
@@ -916,7 +917,7 @@ mod standalone_client_tests {
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_cursor_commands_use_primary_with_read_from_strategy(
-        #[values("SCAN", "HSCAN", "SSCAN", "ZSCAN")] name: &str,
+        #[values("SCAN", "HSCAN", "SSCAN", "ZSCAN", "FT.AGGREGATE")] name: &str,
         #[values(ReadFrom::PreferReplica, ReadFrom::AllNodes)] read_from: ReadFrom,
     ) {
         let servers = create_primary_mock_with_replicas(2);
@@ -925,6 +926,19 @@ mod standalone_client_tests {
         connection_request.read_from = read_from.into();
         let received = send_cursor_calls(&servers, connection_request, &cursor_command(name));
         assert_eq!(received, [CURSOR_CALLS, 0, 0]);
+    }
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_ft_aggregate_without_cursor_reads_from_replicas() {
+        let servers = create_primary_mock_with_replicas(2);
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        let mut aggregate = redis::cmd("FT.AGGREGATE");
+        aggregate.arg("index").arg("*");
+        let received = send_cursor_calls(&servers, connection_request, &aggregate);
+        assert_eq!(received, [0, CURSOR_CALLS / 2, CURSOR_CALLS / 2]);
     }
     // There is no primary in read-only mode, so a scan stays on the first node instead.
     #[rstest]
