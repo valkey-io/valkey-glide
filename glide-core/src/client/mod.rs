@@ -1750,7 +1750,10 @@ impl Client {
     /// undecoded.
     fn refuse_graph_query_in_multi(&self) -> RedisResult<()> {
         if self.multi_active.load(Ordering::Acquire) {
-            return Err(crate::graph::GraphError::Unsupported("while a raw MULTI is open").into());
+            return Err(crate::graph::GraphError::Unsupported(
+                crate::graph::UnsupportedPlace::OpenMulti,
+            )
+            .into());
         }
         Ok(())
     }
@@ -2218,7 +2221,7 @@ impl Client {
         defer_reauth: bool,
     ) -> RedisResult<Value> {
         // This path skips the graph hook, so a typed graph call can't go here.
-        crate::graph::refuse_typed(cmd, "on a scoped connection")?;
+        crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::ScopedConnection)?;
         // Re-authenticate when the credential rotated (generation advanced since
         // this connection last applied one). `defer_reauth` skips it where AUTH
         // can't run — an open transaction (queued, corrupting the EXEC reply) or
@@ -2661,7 +2664,7 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
-                crate::graph::refuse_typed(cmd, "in a batch")?;
+                crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::Batch)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -2776,7 +2779,7 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
-                crate::graph::refuse_typed(cmd, "in a batch")?;
+                crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::Batch)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -4512,7 +4515,9 @@ impl Client {
     /// [`prepare_for_borrow`](Self::prepare_for_borrow)'s re-AUTH defer,
     /// `multi_seen`/`watch_seen` for the release reset. A single `MULTI` that the
     /// server rejects puts `multi_active` back after its reply (see
-    /// `send_command_ungated`); `multi_seen` stays set. `send_transaction` is not
+    /// `send_command_ungated`); `multi_seen` stays set. A `MULTI` sent in a
+    /// non-atomic batch stays tracked as open even when rejected (#8281), which
+    /// errs on the side of an open transaction. `send_transaction` is not
     /// tracked: redis-rs adds its MULTI/EXEC bracket at pack time, outside
     /// `cmd_iter()`, so it always closes, and the server rejects a WATCH inside it.
     /// `upper_name` is the command's `Routable::command()` bytes.
@@ -4783,10 +4788,11 @@ impl Client {
         // `update_state_for_command`), so it assumes sequential use within a borrow:
         // it reflects intended transaction state, except that a MULTI the server
         // rejects puts it back afterwards (`send_command_ungated`; not a cluster
-        // MULTI sent to several nodes); the scope path doesn't, yet. A borrower that
-        // fires commands concurrently on one borrowed client, or whose EXEC or
-        // DISCARD fails without a server reply (a timeout), can momentarily desync
-        // the flag — both self-heal on release.
+        // MULTI sent to several nodes). Neither a MULTI in a batch nor the scope
+        // path puts it back yet (#8281). A borrower that fires commands
+        // concurrently on one borrowed client, or whose EXEC or DISCARD fails
+        // without a server reply (a timeout), can momentarily desync the flag —
+        // both self-heal on release.
         if self.multi_active.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -6089,7 +6095,7 @@ mod tests {
     #[test]
     fn test_a_typed_graph_call_is_refused_in_either_batch() {
         let typed = || {
-            let mut cmd = crate::graph::typed_command("GRAPH.QUERY");
+            let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
             cmd.arg("g").arg("RETURN 1");
             cmd
         };
@@ -6125,7 +6131,7 @@ mod tests {
     }
 
     fn marked_graph_query() -> Cmd {
-        let mut cmd = crate::graph::typed_command("GRAPH.QUERY");
+        let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
         cmd.arg("g").arg("RETURN 1");
         cmd
     }
@@ -6177,12 +6183,18 @@ mod tests {
         assert!(client.is_lazy(), "nothing was sent");
     }
 
-    /// `send_graph_command` runs the same admission checks as `send_command`.
+    /// `send_graph_command` calls `admit`, the checks `send_command` runs, before
+    /// its open-MULTI refusal. With `multi_active` set, only `admit` can answer
+    /// `ClientClosed`: without it the MULTI refusal answers first, and the
+    /// discarded check in `get_or_initialize_client` is never reached.
     #[test]
     fn test_send_graph_command_is_refused_on_a_discarded_pool_client() {
         use crate::graph::{GraphQuery, GraphQueryKind};
         let mut client = create_test_client();
         client.mark_pool_discarded();
+        client
+            .multi_active
+            .store(true, std::sync::atomic::Ordering::Release);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let query = GraphQuery::new(GraphQueryKind::RoQuery, "g", "RETURN 1").unwrap();
         let err = rt

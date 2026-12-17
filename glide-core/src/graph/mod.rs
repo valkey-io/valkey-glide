@@ -19,8 +19,9 @@
 //!
 //! # Limits
 //!
-//! - Typed calls can't be batched, sent on a scoped connection or sent while
-//!   a raw `MULTI` is open yet; raw `GRAPH.*` commands can.
+//! - Typed calls can't be batched or sent on a scoped connection yet; raw
+//!   `GRAPH.*` commands can. While a raw `MULTI` is open a typed call is
+//!   refused: close the transaction with `EXEC` or `DISCARD` first.
 //! - The reply parser caps a reply at 100 nested RESP levels. A compact list
 //!   or map takes two, so a value nested about 49 levels deep exceeds it.
 //! - The bindings path decodes the reply into [`GraphValue`]s and then builds
@@ -35,7 +36,7 @@ use redis::cluster_routing::RoutingInfo;
 use redis::{Cmd, RedisResult, Value, cmd};
 
 pub(crate) use decode::decode_reply;
-pub(crate) use error::{GraphError, GraphResult};
+pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 
 /// Decodes a compact `GRAPH.QUERY` or `GRAPH.RO_QUERY` reply, as the graph
 /// hook does. Public only for the shared fixture tests; not a stable API.
@@ -57,11 +58,23 @@ pub enum GraphQueryKind {
 }
 
 impl GraphQueryKind {
+    /// Every kind, for matching a command name back to its kind. A new kind
+    /// goes here too, or `prepare` refuses it.
+    const ALL: [GraphQueryKind; 2] = [GraphQueryKind::Query, GraphQueryKind::RoQuery];
+
+    /// The server command, the one place each name is spelled.
     fn command_name(self) -> &'static str {
         match self {
             GraphQueryKind::Query => "GRAPH.QUERY",
             GraphQueryKind::RoQuery => "GRAPH.RO_QUERY",
         }
+    }
+
+    /// The kind whose server command is `name`, matched exactly.
+    fn from_command_name(name: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.command_name().as_bytes() == name)
     }
 }
 
@@ -119,11 +132,11 @@ impl GraphQuery {
     }
 }
 
-/// A command named `name`, marked as a typed graph call, as
+/// The server command for `kind`, marked as a typed graph call, as
 /// `RequestType::get_command` builds the graph request types. The caller adds
 /// the graph name and the query; `prepare` checks them.
-pub(crate) fn typed_command(name: &str) -> Cmd {
-    let mut cmd = cmd(name);
+pub(crate) fn typed_command(kind: GraphQueryKind) -> Cmd {
+    let mut cmd = cmd(kind.command_name());
     cmd.set_typed_graph_call(true);
     cmd
 }
@@ -156,7 +169,10 @@ fn check_text(graph: &[u8], query: &[u8]) -> GraphResult<()> {
 /// would merge the nodes' replies into a form that isn't a query reply.
 pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResult<()> {
     if !cmd.is_typed_graph_call()
-        || !matches!(cmd.arg_idx(0), Some(b"GRAPH.QUERY" | b"GRAPH.RO_QUERY"))
+        || cmd
+            .arg_idx(0)
+            .and_then(GraphQueryKind::from_command_name)
+            .is_none()
     {
         return Err(argument_error("not a typed graph command"));
     }
@@ -178,9 +194,10 @@ pub(crate) fn prepare(cmd: &mut Cmd, routing: Option<&RoutingInfo>) -> GraphResu
 
 /// Fails a typed graph call bound for `place`, before anything is sent:
 /// batches and scoped connections skip the graph hook, so it would go out
-/// without `--compact` and its reply would come back undecoded. Raw `GRAPH.*` commands go
-/// there as before.
-pub(crate) fn refuse_typed(cmd: &Cmd, place: &'static str) -> GraphResult<()> {
+/// without `--compact` and its reply would come back undecoded. Raw `GRAPH.*`
+/// commands go there as before. For the places that skip the hook (`Batch`,
+/// `ScopedConnection`); the hook refuses `OpenMulti` itself.
+pub(crate) fn refuse_typed(cmd: &Cmd, place: UnsupportedPlace) -> GraphResult<()> {
     if cmd.is_typed_graph_call() {
         return Err(GraphError::Unsupported(place));
     }
@@ -215,9 +232,9 @@ mod tests {
 
     #[test]
     fn typed_command_is_marked_and_a_raw_one_is_not() {
-        assert!(typed_command("GRAPH.QUERY").is_typed_graph_call());
+        assert!(typed_command(GraphQueryKind::Query).is_typed_graph_call());
         assert!(!cmd("GRAPH.QUERY").is_typed_graph_call());
-        let mut cloned = typed_command("GRAPH.QUERY");
+        let mut cloned = typed_command(GraphQueryKind::Query);
         cloned.arg("g");
         assert!(cloned.clone().is_typed_graph_call());
     }
@@ -266,8 +283,11 @@ mod tests {
 
     #[test]
     fn prepare_appends_compact_to_a_query() {
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY"] {
-            let mut cmd = typed_command(name);
+        for (kind, name) in [
+            (GraphQueryKind::Query, "GRAPH.QUERY"),
+            (GraphQueryKind::RoQuery, "GRAPH.RO_QUERY"),
+        ] {
+            let mut cmd = typed_command(kind);
             cmd.arg("social").arg("RETURN 1");
             prepare(&mut cmd, None).unwrap();
             assert_eq!(
@@ -329,7 +349,7 @@ mod tests {
             &["g", "RETURN 1", "--compact"],
             &["g", "RETURN 1", "TIMEOUT", "5"],
         ] {
-            let mut cmd = typed_command("GRAPH.QUERY");
+            let mut cmd = typed_command(GraphQueryKind::Query);
             for a in extra {
                 cmd.arg(*a);
             }
@@ -340,11 +360,21 @@ mod tests {
 
     #[test]
     fn prepare_rejects_a_command_that_is_not_a_typed_graph_query() {
-        // Another graph command, an unmarked query, a lowercase name.
+        // Another graph command, an unmarked query, a lowercase name, a name
+        // with the query's name as a prefix or with a trailing space, an empty
+        // name.
+        let marked = |name| {
+            let mut cmd = cmd(name);
+            cmd.set_typed_graph_call(true);
+            cmd
+        };
         for mut cmd in [
-            typed_command("GRAPH.DELETE"),
+            marked("GRAPH.DELETE"),
             cmd("GRAPH.QUERY"),
-            typed_command("graph.query"),
+            marked("graph.query"),
+            marked("GRAPH.QUERYX"),
+            marked("GRAPH.QUERY "),
+            marked(""),
         ] {
             cmd.arg("g").arg("RETURN 1");
             assert_eq!(
@@ -360,9 +390,9 @@ mod tests {
             (b"victim\0x", b"RETURN 1", "graph name"),
             (b"g", b"MATCH (n) RETURN n\0 CREATE (:N)", "query"),
         ];
-        for name in ["GRAPH.QUERY", "GRAPH.RO_QUERY"] {
+        for kind in GraphQueryKind::ALL {
             for (graph, query, what) in cases {
-                let mut cmd = typed_command(name);
+                let mut cmd = typed_command(kind);
                 cmd.arg(graph).arg(query);
                 let err = RedisError::from(prepare(&mut cmd, None).unwrap_err());
                 assert_eq!(err.kind(), ErrorKind::ClientError);
@@ -382,7 +412,7 @@ mod tests {
             MultipleNodeRoutingInfo, ResponsePolicy, Route, SingleNodeRoutingInfo, SlotAddr,
         };
         let query = || {
-            let mut cmd = typed_command("GRAPH.RO_QUERY");
+            let mut cmd = typed_command(GraphQueryKind::RoQuery);
             cmd.arg("g").arg("RETURN 1");
             cmd
         };
@@ -407,9 +437,13 @@ mod tests {
     fn a_typed_call_is_refused_where_the_hook_does_not_run() {
         let mut raw = cmd("GRAPH.QUERY");
         raw.arg("g").arg("RETURN 1");
-        assert!(refuse_typed(&raw, "in a batch").is_ok());
+        assert!(refuse_typed(&raw, UnsupportedPlace::Batch).is_ok());
         let err = RedisError::from(
-            refuse_typed(&typed_command("GRAPH.QUERY"), "in a batch").unwrap_err(),
+            refuse_typed(
+                &typed_command(GraphQueryKind::Query),
+                UnsupportedPlace::Batch,
+            )
+            .unwrap_err(),
         );
         assert_eq!(err.kind(), ErrorKind::ClientError);
         assert!(

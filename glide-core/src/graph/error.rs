@@ -2,6 +2,8 @@
 
 //! How a typed graph call fails.
 
+use std::fmt;
+
 use redis::{ErrorKind, RedisError, ServerError};
 
 /// What a typed graph call's checks, send and decode return.
@@ -16,9 +18,8 @@ pub(crate) type GraphResult<T> = Result<T, GraphError>;
 pub(crate) enum GraphError {
     /// Not sent: the call itself is wrong (its name, arguments or route).
     Invalid(String),
-    /// Not sent: a valid call where typed calls aren't supported yet: in a
-    /// batch, on a scoped connection, or while a raw `MULTI` is open.
-    Unsupported(&'static str),
+    /// Not sent: a valid call where typed calls aren't supported.
+    Unsupported(UnsupportedPlace),
     /// Sent, and queued by the server in a transaction the client's tracking
     /// missed: `EXEC` will run it. Sending it again queues a second copy.
     Queued,
@@ -28,6 +29,41 @@ pub(crate) enum GraphError {
     /// The server's own error, unchanged: a Cypher error, or `GRAPH.RO_QUERY`
     /// given a write.
     Server(RedisError),
+}
+
+/// Where a valid typed graph call can't be sent. Its `Display` is the error
+/// message's detail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsupportedPlace {
+    /// A pipeline or a transaction: batches skip the graph hook.
+    Batch,
+    /// A scoped connection, which also skips the graph hook.
+    ScopedConnection,
+    /// A raw `MULTI` is open: the server would only queue the query, and
+    /// `EXEC` would return its reply undecoded.
+    OpenMulti,
+}
+
+impl fmt::Display for UnsupportedPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const RAW_INSTEAD: &str = "yet; send a raw GRAPH.* command there instead";
+        match self {
+            UnsupportedPlace::Batch => {
+                write!(
+                    f,
+                    "a typed graph command can't be sent in a batch {RAW_INSTEAD}"
+                )
+            }
+            UnsupportedPlace::ScopedConnection => write!(
+                f,
+                "a typed graph command can't be sent on a scoped connection {RAW_INSTEAD}"
+            ),
+            UnsupportedPlace::OpenMulti => f.write_str(
+                "a typed graph command can't be sent while a raw MULTI is open; close the \
+                 transaction with EXEC or DISCARD first",
+            ),
+        }
+    }
 }
 
 impl From<ServerError> for GraphError {
@@ -47,9 +83,7 @@ impl From<GraphError> for RedisError {
             GraphError::Unsupported(place) => RedisError::from((
                 ErrorKind::ClientError,
                 "Unsupported typed graph command",
-                format!(
-                    "a typed graph command can't be sent {place} yet; send a raw GRAPH.* command there instead"
-                ),
+                place.to_string(),
             )),
             GraphError::Queued => RedisError::from((
                 ErrorKind::ClientError,
@@ -83,9 +117,19 @@ mod tests {
                 "Invalid typed graph command",
             ),
             (
-                GraphError::Unsupported("in a batch"),
+                GraphError::Unsupported(UnsupportedPlace::Batch),
                 ErrorKind::ClientError,
-                "can't be sent in a batch",
+                "can't be sent in a batch yet; send a raw GRAPH.* command there instead",
+            ),
+            (
+                GraphError::Unsupported(UnsupportedPlace::ScopedConnection),
+                ErrorKind::ClientError,
+                "can't be sent on a scoped connection yet; send a raw GRAPH.* command there instead",
+            ),
+            (
+                GraphError::Unsupported(UnsupportedPlace::OpenMulti),
+                ErrorKind::ClientError,
+                "can't be sent while a raw MULTI is open; close the transaction with EXEC or DISCARD first",
             ),
             (
                 GraphError::Queued,

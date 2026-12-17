@@ -1192,8 +1192,12 @@ impl RequestType {
             RequestType::FtList => Some(cmd("FT._LIST")),
             RequestType::FtProfile => Some(cmd("FT.PROFILE")),
             RequestType::FtSearch => Some(cmd("FT.SEARCH")),
-            RequestType::GraphQuery => Some(crate::graph::typed_command("GRAPH.QUERY")),
-            RequestType::GraphRoQuery => Some(crate::graph::typed_command("GRAPH.RO_QUERY")),
+            RequestType::GraphQuery => Some(crate::graph::typed_command(
+                crate::graph::GraphQueryKind::Query,
+            )),
+            RequestType::GraphRoQuery => Some(crate::graph::typed_command(
+                crate::graph::GraphQueryKind::RoQuery,
+            )),
             RequestType::FunctionDelete => Some(get_two_word_command("FUNCTION", "DELETE")),
             RequestType::FunctionDump => Some(get_two_word_command("FUNCTION", "DUMP")),
             RequestType::FunctionFlush => Some(get_two_word_command("FUNCTION", "FLUSH")),
