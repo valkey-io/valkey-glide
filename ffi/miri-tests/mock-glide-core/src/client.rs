@@ -87,6 +87,15 @@ impl Client {
         todo!()
     }
 
+    pub async fn invoke_script_cmd(
+        &mut self,
+        _hash: &str,
+        _eval: Cmd,
+        _routing: Option<RoutingInfo>,
+    ) -> redis::RedisResult<Value> {
+        todo!()
+    }
+
     pub async fn update_connection_password(
         &mut self,
         _password: Option<String>,
@@ -197,4 +206,8 @@ impl MonitorClient {
     pub async fn stop_async(self) {}
 
     pub fn stop(&mut self) {}
+}
+
+pub fn eval_cmd(_hash: &str, _keys: &Vec<&[u8]>, _args: &Vec<&[u8]>) -> Cmd {
+    todo!()
 }
