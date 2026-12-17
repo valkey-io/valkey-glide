@@ -123,6 +123,7 @@ fn standalone_request_defaults() {
     assert!(req.client_name.is_none());
     assert!(!req.lazy_connect);
     assert!(req.inflight_requests_limit.is_none());
+    assert!(req.recovery_requests_queue_size.is_none());
 }
 
 #[test]
@@ -134,6 +135,8 @@ fn cluster_request_defaults() {
     assert_eq!(req.protocol, Some(redis::ProtocolVersion::RESP3));
     // Default periodic checks are Enabled.
     assert!(matches!(req.periodic_checks, Some(PeriodicCheck::Enabled)));
+    // Leave the default queue size to glide-core.
+    assert!(req.recovery_requests_queue_size.is_none());
 }
 
 // ---- TLS modes -------------------------------------------------------
@@ -659,6 +662,24 @@ fn periodic_checks_from_conversions() {
 #[test]
 fn periodic_checks_default_is_enabled() {
     assert_eq!(PeriodicChecks::default(), PeriodicChecks::Enabled);
+}
+
+// ---- recovery request queue size (cluster only) ---------------------
+
+#[test]
+fn recovery_requests_queue_size_zero() {
+    let req = GlideClusterClientConfiguration::with_address("h", 1)
+        .recovery_requests_queue_size(0)
+        .to_request();
+    assert_eq!(req.recovery_requests_queue_size, Some(0));
+}
+
+#[test]
+fn recovery_requests_queue_size_custom() {
+    let req = GlideClusterClientConfiguration::with_address("h", 1)
+        .recovery_requests_queue_size(42)
+        .to_request();
+    assert_eq!(req.recovery_requests_queue_size, Some(42));
 }
 
 // ---- pub/sub subscriptions ------------------------------------------

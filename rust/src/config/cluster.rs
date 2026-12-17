@@ -36,6 +36,8 @@ pub struct GlideClusterClientConfiguration {
     pub periodic_checks: PeriodicChecks,
     /// Maximum number of concurrent in-flight requests.
     pub inflight_requests_limit: Option<u32>,
+    /// Maximum number of buffered requests during a recovery.
+    pub recovery_requests_queue_size: Option<u32>,
     /// Defer connecting until the first command is issued.
     pub lazy_connect: bool,
     /// Pub/Sub subscriptions to establish on connect.
@@ -71,6 +73,7 @@ impl GlideClusterClientConfiguration {
             protocol: ProtocolVersion::default(),
             periodic_checks: PeriodicChecks::Enabled,
             inflight_requests_limit: None,
+            recovery_requests_queue_size: None,
             lazy_connect: false,
             pubsub_subscriptions: None,
             force_pubsub_channel: false,
@@ -195,10 +198,18 @@ impl GlideClusterClientConfiguration {
         self
     }
 
+    /// Set the maximum number of requests buffered during cluster recovery.
+    /// Defaults to 1000. Set to 0 to disable buffering.
+    pub fn recovery_requests_queue_size(mut self, queue_size: u32) -> Self {
+        self.recovery_requests_queue_size = Some(queue_size);
+        self
+    }
+
     pub(crate) fn to_request(&self) -> ConnectionRequest {
         let mut req = self.common_request();
         req.cluster_mode_enabled = true;
         req.periodic_checks = Some(self.periodic_checks.to_core());
+        req.recovery_requests_queue_size = self.recovery_requests_queue_size;
         req
     }
 }
