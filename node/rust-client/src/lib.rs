@@ -1103,8 +1103,6 @@ pub(crate) async fn create_handle_for_client(
                 &wake_tsfn_worker,
             );
         }
-
-        // Message loop has exited (channel closed by handle.close()).
     });
 
     handle_rx
@@ -1716,8 +1714,6 @@ pub fn create_direct_client<'a>(
                 &wake_tsfn_worker,
             );
         }
-
-        // Message loop has exited (channel closed by handle.close()).
     });
 
     Ok(promise)
