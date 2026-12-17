@@ -496,6 +496,8 @@ impl ClientWrapper {
 pub struct LazyClient {
     config: ConnectionRequest,
     push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
+    /// The error of the last connect attempt, for the commands that waited through it.
+    last_failure: Option<Arc<RedisError>>,
 }
 
 /// Immutable shared state of a [`Client`], held behind a single `Arc` so that
@@ -575,6 +577,10 @@ pub struct ClientShared {
     /// Set by `kill()`. A lazy client checks it before connecting so a command queued
     /// before `close()` cannot open a connection afterwards.
     killed: AtomicBool,
+    /// Lazy connect attempts that failed. A command reads it before it waits for the client,
+    /// so one that waited through a failed attempt fails with that attempt's error instead
+    /// of starting another: commands queued behind an attempt share it.
+    lazy_connect_failures: AtomicU64,
     // Whether this client is in read-only mode (immutable).
     read_only: bool,
     search_coordinator: bool,
@@ -1446,6 +1452,8 @@ impl Client {
         // non-send calls (scripts, scans, AUTH) fail too. Scopes use their own
         // connection and check the parent in `scope.rs`.
         self.reject_if_pool_discarded()?;
+        // Read before waiting: a connect attempt in progress holds the lock.
+        let failures_seen = self.lazy_connect_failures.load(Ordering::Acquire);
         {
             let guard = self.internal_client.read().await;
             if !matches!(&*guard, ClientWrapper::Lazy(_)) {
@@ -1478,6 +1486,13 @@ impl Client {
                 ErrorKind::ClientClosed,
                 "Client was closed before the lazy connection was established",
             )));
+        }
+        if let ClientWrapper::Lazy(lazy_client) = &*guard
+            && let Some(err) = &lazy_client.last_failure
+            && self.lazy_connect_failures.load(Ordering::Acquire) != failures_seen
+        {
+            // This command waited through that attempt.
+            return Err(err.clone_mostly("Lazy connect failed"));
         }
         let iam_manager_ref = self.iam_token_manager.as_ref();
         if let ClientWrapper::Lazy(_) = &*guard {
@@ -1522,13 +1537,26 @@ impl Client {
                     ClientWrapper::Standalone(client)
                 })
             };
-            let real_client = tokio::time::timeout(timeout, create).await.map_err(|_| {
-                RedisError::from((
-                    ErrorKind::IoError,
-                    "Lazy connect failed",
-                    "connection attempt timed out".to_string(),
-                ))
-            })??;
+            let created = tokio::time::timeout(timeout, create)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RedisError::from((
+                        ErrorKind::IoError,
+                        "Lazy connect failed",
+                        "connection attempt timed out".to_string(),
+                    )))
+                });
+            let real_client = match created {
+                Ok(real_client) => real_client,
+                Err(err) => {
+                    if let ClientWrapper::Lazy(lazy_client) = &mut *guard {
+                        lazy_client.last_failure =
+                            Some(Arc::new(err.clone_mostly("Lazy connect failed")));
+                    }
+                    self.lazy_connect_failures.fetch_add(1, Ordering::Release);
+                    return Err(err);
+                }
+            };
 
             // Replace the lazy client with the real client
             *guard = real_client;
@@ -4030,6 +4058,7 @@ impl Client {
                 Arc::new(RwLock::new(ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request.clone(),
                     push_sender: push_sender.clone(),
+                    last_failure: None,
                 }))));
 
             let initial_subscriptions = request.pubsub_subscriptions.clone();
@@ -4129,6 +4158,7 @@ impl Client {
                     multi_active: Arc::new(AtomicBool::new(false)),
                     is_cluster: request.cluster_mode_enabled,
                     killed: AtomicBool::new(false),
+                    lazy_connect_failures: AtomicU64::new(0),
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
                     cert_material: cert_material_cell.clone(),
@@ -4181,6 +4211,7 @@ impl Client {
                 ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request,
                     push_sender,
+                    last_failure: None,
                 }))
             } else if request.cluster_mode_enabled {
                 let (client, cert_material_manager, cert_material) = create_cluster_client(
@@ -4548,6 +4579,7 @@ impl Client {
             ClientWrapper::Lazy(Box::new(LazyClient {
                 config: ConnectionRequest::default(),
                 push_sender: None,
+                last_failure: None,
             }))
         };
         // The replaced wrapper is killed too: the `try_read` above fails while a
@@ -5037,6 +5069,7 @@ impl Client {
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
                 killed: AtomicBool::new(false),
+                lazy_connect_failures: AtomicU64::new(0),
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
@@ -5088,6 +5121,7 @@ pub fn create_test_glide_client() -> Client {
     let lazy_client = LazyClient {
         config,
         push_sender: None,
+        last_failure: None,
     };
 
     // A throwaway runtime just to create the pubsub synchronizer.
@@ -5126,6 +5160,7 @@ pub fn create_test_glide_client() -> Client {
             multi_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_cluster: false,
             killed: AtomicBool::new(false),
+            lazy_connect_failures: AtomicU64::new(0),
             read_only: false,
             search_coordinator: false,
             cert_material: Arc::default(),
@@ -6396,6 +6431,7 @@ mod tests {
         let lazy_client = LazyClient {
             config,
             push_sender: None,
+            last_failure: None,
         };
 
         // Create runtime to initialize a stub pubsub synchronizer
@@ -6435,6 +6471,7 @@ mod tests {
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
                 killed: AtomicBool::new(false),
+                lazy_connect_failures: AtomicU64::new(0),
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
@@ -8150,24 +8187,34 @@ mod tests {
         }
     }
 
-    /// A lazy client's first connect is bounded like an eager creation: against a server
-    /// that accepts the connection but never answers INFO REPLICATION, the queued command
-    /// fails once the connection timeout and its margin pass, instead of waiting forever.
+    /// A lazy client's first connect is bounded like an eager creation, and the commands
+    /// queued behind it share it: against a server that accepts the connection but never
+    /// answers INFO REPLICATION, or a port nothing listens on, every queued command fails with
+    /// the attempt's error once it gives up, instead of each running an attempt in turn. A
+    /// command sent after that starts a new attempt.
+    #[rstest::rstest]
     #[tokio::test]
-    async fn lazy_connect_to_a_server_that_never_answers_fails() {
+    async fn commands_queued_on_a_lazy_connect_share_its_failure(
+        #[values(true, false)] server_listens: bool,
+    ) {
         use std::sync::Arc;
+        use std::time::Instant;
         use tokio::sync::Notify;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_as_a_primary_holding(
-            listener,
-            Some(HeldReply {
-                name: b"INFO",
-                received: Arc::new(Notify::new()),
-                release: Arc::new(Notify::new()),
-                closed: Arc::new(Notify::new()),
-            }),
-        ));
+        if server_listens {
+            tokio::spawn(serve_as_a_primary_holding(
+                listener,
+                Some(HeldReply {
+                    name: b"INFO",
+                    received: Arc::new(Notify::new()),
+                    release: Arc::new(Notify::new()),
+                    closed: Arc::new(Notify::new()),
+                }),
+            ));
+        } else {
+            drop(listener);
+        }
         let request = ConnectionRequest {
             addresses: vec![NodeAddress {
                 host: "127.0.0.1".to_string(),
@@ -8178,21 +8225,45 @@ mod tests {
             ..Default::default()
         };
         let bound = super::creation_timeout(&request);
-        let mut client = Client::new(request, None).await.expect("a lazy client");
+        let client = Client::new(request, None).await.expect("a lazy client");
+        let ping = |mut client: Client| async move {
+            let started = Instant::now();
+            let reply = client.send_command(&mut redis::cmd("PING"), None).await;
+            (reply.map_err(|err| err.to_string()), started.elapsed())
+        };
 
-        let started = std::time::Instant::now();
-        let reply = tokio::time::timeout(
-            bound + Duration::from_secs(5),
-            client.send_command(&mut redis::cmd("PING"), None),
-        )
-        .await
-        .expect("the lazy connect gives up");
+        let queued: Vec<_> = (0..3).map(|_| tokio::spawn(ping(client.clone()))).collect();
+        let replies = tokio::time::timeout(bound * 4, futures::future::join_all(queued))
+            .await
+            .expect("the lazy connect gives up");
+        let replies: Vec<_> = replies.into_iter().map(Result::unwrap).collect();
+        let (first, first_elapsed) = &replies[0];
+        assert!(first.is_err(), "PING without a connection: {first:?}");
+        if server_listens {
+            assert!(
+                *first_elapsed >= bound,
+                "gave up after {first_elapsed:?}, before the {bound:?} bound"
+            );
+        }
+        for (reply, elapsed) in &replies {
+            assert_eq!(
+                reply, first,
+                "every queued command fails with the attempt's error"
+            );
+            assert!(
+                *elapsed <= bound + Duration::from_millis(500),
+                "failed after {elapsed:?}, beyond one attempt's {bound:?} bound"
+            );
+        }
+
+        let (reply, elapsed) = ping(client.clone()).await;
         assert!(reply.is_err(), "PING without a connection: {reply:?}");
-        assert!(
-            started.elapsed() >= bound,
-            "gave up after {:?}, before the {bound:?} bound",
-            started.elapsed()
-        );
+        if server_listens {
+            assert!(
+                elapsed >= bound,
+                "failed after {elapsed:?}: a later command makes its own attempt"
+            );
+        }
     }
 
     /// A lazy connect that gives up closes the connection it opened: a server that never
