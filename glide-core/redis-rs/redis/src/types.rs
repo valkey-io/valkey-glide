@@ -1381,8 +1381,7 @@ impl RedisError {
     ///
     /// The `ioerror_description` parameter will be prepended to the message in
     /// case an `IoError` is found.
-    #[cfg(feature = "connection-manager")] // Used to avoid "unused method" warning
-    pub(crate) fn clone_mostly(&self, ioerror_description: &'static str) -> Self {
+    pub fn clone_mostly(&self, ioerror_description: &'static str) -> Self {
         let repr = match self.repr {
             ErrorRepr::WithDescription(kind, desc) => ErrorRepr::WithDescription(kind, desc),
             ErrorRepr::WithDescriptionAndDetail(kind, desc, ref detail) => {
