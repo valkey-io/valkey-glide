@@ -740,6 +740,11 @@ fn record_if_timed_out<T>(result: &RedisResult<T>) {
     }
 }
 
+/// The error a request fails with once the user closed the client.
+fn client_closed() -> RedisError {
+    RedisError::from((ErrorKind::ClientClosed, "Client was closed"))
+}
+
 /// How long creating a client, eagerly or on a lazy client's first command, may take: the
 /// connection timeout plus a margin, so the connection logic inside can finish before this
 /// outer timeout fires.
@@ -1570,10 +1575,7 @@ impl Client {
                 if self.killed.load(Ordering::Acquire)
                     && (err.is_unrecoverable_error() || err.is_connection_dropped()) =>
             {
-                Err(RedisError::from((
-                    ErrorKind::ClientClosed,
-                    "Client was closed",
-                )))
+                Err(client_closed())
             }
             result => result,
         }
@@ -2603,7 +2605,7 @@ impl Client {
 
         // The SCANs have no response timeout and try_scan retries without limit, so
         // this is the only bound on the call.
-        run_with_timeout(Some(self.request_timeout), async move {
+        let result = run_with_timeout(Some(self.request_timeout), async move {
             match client {
                 ClientWrapper::Standalone(_) => {
                     unreachable!("Cluster scan is not supported in standalone mode")
@@ -2622,7 +2624,8 @@ impl Client {
                 ClientWrapper::Lazy(_) => unreachable!("Lazy client should have been initialized"),
             }
         })
-        .await
+        .await;
+        self.closed_if_killed(result)
     }
 
     fn get_transaction_values(
@@ -2944,7 +2947,19 @@ impl Client {
             if let Some(db) = Self::applied_db_change(&db_changes, &result) {
                 self.apply_batch_db_change(db).await;
             }
-            self.closed_if_killed(result)
+            // A cluster batch carries a command that kill() cut off as an error value, which
+            // `raise_on_error` turns into an extension error, so closed_if_killed sees neither.
+            let cut_off = match &result {
+                Ok(Value::Array(values)) => {
+                    values.iter().any(|v| matches!(v, Value::ServerError(_)))
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            };
+            if cut_off && self.killed.load(Ordering::Acquire) {
+                return Err(client_closed());
+            }
+            result
         })
     }
 
