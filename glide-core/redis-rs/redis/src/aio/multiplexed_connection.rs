@@ -719,7 +719,7 @@ where
         }
 
         // The flag is left to the destructor, which runs when this `Err` ends the
-        // driver.
+        // driver, so the caller woken here may read `false` until then.
         if *self_.response_sync_lost {
             let err = RedisError::from((
                 crate::ErrorKind::ProtocolDesync,
