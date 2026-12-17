@@ -471,13 +471,13 @@ class TestGlideClients:
         client = create_sync_client(request, cluster_mode, client_name=name)
         errors: List[Exception] = []
 
-        def blpop() -> None:
+        def _blpop() -> None:
             try:
                 client.blpop([name], 0)
             except Exception as e:
                 errors.append(e)
 
-        def connections(flag: str = "") -> int:
+        def _connections(flag: str = "") -> int:
             if isinstance(observer, GlideClusterClient):
                 replies = observer.custom_command(["CLIENT", "LIST"], AllNodes())
                 text = b"".join(cast(Mapping[bytes, bytes], replies).values())
@@ -490,14 +490,14 @@ class TestGlideClients:
             )
 
         try:
-            blocked = threading.Thread(target=blpop, daemon=True)
+            blocked = threading.Thread(target=_blpop, daemon=True)
             blocked.start()
-            sync_wait_for(lambda: connections("b") > 0, "the client never blocked")
+            sync_wait_for(lambda: _connections("b") > 0, "the client never blocked")
 
             client.close()
 
             sync_wait_for(
-                lambda: connections() == 0,
+                lambda: _connections() == 0,
                 "the closed client is still attached 1 s after close()",
                 timeout=1,
             )
