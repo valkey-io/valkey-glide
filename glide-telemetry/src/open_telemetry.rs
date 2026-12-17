@@ -1248,6 +1248,12 @@ impl GlideOpenTelemetry {
     }
 
     /// Shut down the tracer and meter providers, flushing pending telemetry.
+    ///
+    /// Traces and metrics share a single five-second deadline. OTLP exporters
+    /// need the Tokio runtime used by [`Self::initialise`] to keep running.
+    /// Calling this on that runtime's only thread or in a forked child can
+    /// prevent export until the deadline expires. In that case shutdown
+    /// returns without guaranteeing delivery of pending telemetry.
     pub fn shutdown() {
         use std::sync::mpsc::RecvTimeoutError;
 
