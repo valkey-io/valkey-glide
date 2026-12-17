@@ -503,7 +503,9 @@ impl StandaloneClient {
                     .map_err(|err| (address.endpoint(), err))
                 }
             })
-            .buffer_unordered(node_count);
+            // In order, so that `nodes` follows the configured addresses. Read-only and static
+            // mode treat the first one as the primary.
+            .buffered(node_count);
 
         let mut nodes = Vec::with_capacity(node_count);
         let mut addresses_and_errors = Vec::with_capacity(node_count);

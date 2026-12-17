@@ -955,6 +955,43 @@ mod standalone_client_tests {
         received.sort();
         assert_eq!(received, [0, 0, CURSOR_CALLS]);
     }
+    // The unreachable node refuses its first connection before the healthy one is ready,
+    // but the scan must still go to the first configured address.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_cursor_commands_use_the_first_configured_node() {
+        let server = create_replica_only_mock();
+        let unreachable_port = get_listener_on_available_port()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut addresses = get_mock_addresses(std::slice::from_ref(&server));
+        addresses.push(redis::ConnectionAddr::Tcp(
+            "127.0.0.1".to_string(),
+            unreachable_port,
+        ));
+        // No retries, so the unreachable node fails at once.
+        let configuration = TestConfiguration {
+            connection_retry_strategy: Some(
+                glide_core::connection_request::ConnectionRetryStrategy {
+                    number_of_retries: 0,
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        };
+        let mut connection_request = create_connection_request(&addresses, &configuration);
+        connection_request.read_only = Some(true);
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        connection_request.request_timeout = 1000;
+        let received = send_cursor_calls(
+            std::slice::from_ref(&server),
+            connection_request,
+            &cursor_command("HSCAN"),
+        );
+        assert_eq!(received, [CURSOR_CALLS]);
+    }
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
