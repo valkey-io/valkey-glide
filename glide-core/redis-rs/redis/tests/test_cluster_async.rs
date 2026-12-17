@@ -2122,6 +2122,20 @@ mod cluster_async {
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_disable_management_connections_checks_topology_during_blocking_command() {
+        check_topology_during_blocking_command(Duration::from_secs(30));
+    }
+
+    /// The connection's response timeout is shorter than the BLPOP, which has its own: a
+    /// topology query that waits behind the BLPOP must not time out with it and let the next
+    /// check send another.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_short_response_timeout_during_blocking_command(
+    ) {
+        check_topology_during_blocking_command(Duration::from_millis(300));
+    }
+
+    fn check_topology_during_blocking_command(response_timeout: Duration) {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
             3,
             0,
@@ -2130,7 +2144,7 @@ mod cluster_async {
                     .disable_management_connections(true)
                     .periodic_topology_checks(Duration::from_millis(100))
                     .connection_timeout(Duration::from_millis(200))
-                    .response_timeout(Duration::from_secs(30))
+                    .response_timeout(response_timeout)
             },
             false,
         );
@@ -2181,7 +2195,11 @@ mod cluster_async {
             // must not send it more: each would stay in the connection's pipeline until the BLPOP
             // returns.
             let mut blocked = connection.clone();
-            let blpop = async move { blocked.blpop::<_, Vec<String>>("blocking-key", 0.0).await };
+            // The BLPOP's own timeout outlasts the test, whatever the connection's.
+            let mut blpop_cmd = cmd("BLPOP");
+            blpop_cmd.arg("blocking-key").arg(0);
+            blpop_cmd.set_response_timeout(Some(Duration::from_secs(30)));
+            let blpop = async move { blpop_cmd.query_async::<_, Vec<String>>(&mut blocked).await };
             // Wait for a number of answered queries rather than counting them in a fixed window:
             // each check that picks the blocked node costs a connection timeout, so how many are
             // answered in a given time varies from run to run.
