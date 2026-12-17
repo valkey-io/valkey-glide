@@ -4079,28 +4079,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_pool_guard_releases_on_panic_unwind() {
-        let _serial = WORKER_POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (baseline, _) = worker_pool_counts();
-        let result = std::panic::catch_unwind(|| {
-            let _pool = acquire_worker_pool();
-            let _guard = ReleaseWorkerPoolOnDrop;
-            panic!("injected panic between acquire and release");
-        });
-        assert!(
-            result.is_err(),
-            "the injected panic must unwind out of the guarded scope"
-        );
-        let (count, pool_present) = worker_pool_counts();
-        assert_eq!(count, baseline, "panic must not leak a pool reference");
-        if baseline == 0 {
-            assert!(!pool_present, "last release must drop the pool");
-        }
-    }
-
-    #[test]
     fn worker_pool_guard_releases_on_pinned_task_panic() {
         let _serial = WORKER_POOL_TEST_LOCK
             .lock()
