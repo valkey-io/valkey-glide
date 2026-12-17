@@ -5,6 +5,7 @@ name: NPM - Continuous Deployment
 on:
     pull_request:
         paths:
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/json_matrices/**
             - .github/workflows/npm-cd.yml
             - .github/actions/install-protoc/action.yml
@@ -36,7 +37,6 @@ jobs:
         environment: AWS_ACTIONS
         outputs:
             release_version: ${{ steps.get-params.outputs.release_version }}
-            npm_tag: ${{ steps.get-params.outputs.npm_tag }}
             platform_matrix: ${{ steps.load-platform-matrix.outputs.platform_matrix }}
             should_publish: ${{ steps.get-params.outputs.should_publish }}
         steps:
@@ -107,41 +107,20 @@ jobs:
                     echo "::error::Invalid tag format. Expected vX.Y.Z or vX.Y.Z-rcN"; exit 1
                   fi
 
-            - name: Determine npm tag
-              id: determine-npm-tag
-              shell: bash
-              env:
-                  RELEASE: ${{ steps.pull-request-params.outputs.release_version || steps.workflow-dispatch-params.outputs.release_version || steps.tag-push-params.outputs.release_version }}
-              run: |
-                  # npm-tag logic - simple latest/next determination
-                  if [[ "$RELEASE" == *-rc* ]]; then
-                    # Any release candidate version gets "next" tag
-                    TAG="next"
-                  else
-                    # Regular releases get "latest" tag
-                    TAG="latest"
-                  fi
-
-                  echo "Using npm tag: $TAG"
-                  echo "npm_tag=$TAG" >> "$GITHUB_OUTPUT"
-
             - name: Consolidate build parameters
               id: get-params
               shell: bash
               env:
                   RELEASE_VERSION: ${{ steps.pull-request-params.outputs.release_version || steps.workflow-dispatch-params.outputs.release_version || steps.tag-push-params.outputs.release_version }}
-                  NPM_TAG: ${{ steps.determine-npm-tag.outputs.npm_tag }}
                   SHOULD_PUBLISH: ${{ steps.pull-request-params.outputs.should_publish || steps.workflow-dispatch-params.outputs.should_publish || steps.tag-push-params.outputs.should_publish }}
               run: |
                   {
                       echo "release_version=$RELEASE_VERSION"
-                      echo "npm_tag=$NPM_TAG"
                       echo "should_publish=$SHOULD_PUBLISH"
                   } >> "$GITHUB_OUTPUT"
 
                   echo "Final build parameters:"
                   echo "- Version: $RELEASE_VERSION"
-                  echo "- NPM Tag: $NPM_TAG"
                   echo "- Publish: $SHOULD_PUBLISH"
 
             - name: Load Platform Matrix
@@ -284,6 +263,14 @@ jobs:
                   echo "Built native module for ${{ matrix.TARGET }}:"
                   ls -la ../${{ matrix.TARGET }}/
 
+                  # napi has already baked the version into native.js.
+                  git checkout -- package.json
+
+            - name: Ensure native build leaves the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Node native module build for ${{ matrix.TARGET }}
+
             - name: Smoke test native module
               if: ${{ matrix.OS != 'windows' }}
               working-directory: ./node
@@ -314,6 +301,13 @@ jobs:
         environment: AWS_ACTIONS
         if: github.repository_owner == 'valkey-io' && needs.get-build-parameters.outputs.should_publish == 'true'
         needs: [get-build-parameters, build-native-modules]
+        # Publishes from the release lines that share this group (release-2.6, release-2.7 and main) run one at a time,
+        # queued in order and never cancelled. Each job keeps the slot until npm serves its new tag, so the next
+        # release reads the tag after it.
+        concurrency:
+            group: npm-publish
+            cancel-in-progress: false
+            queue: max
         runs-on: ubuntu-24.04
         outputs:
             release_package_artifact_name: "release-packages-${{ github.run_id }}"
@@ -357,6 +351,11 @@ jobs:
               shell: bash
               run: |
                   npm ci
+
+            - name: Ensure worktree is clean before package assembly
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: npm release package assembly baseline
 
             # Setup npm package directories using NAPI-RS artifacts command
             - name: Setup npm package directories
@@ -433,6 +432,67 @@ jobs:
                   sed -i 's/"version": "0\.0\.0"/"version": "'"${NAPI_RS_VERSION_FROM_TAG}"'"/' package.json
                   echo "Base package version is now: $(jq -r .version package.json)"
 
+            - name: Validate npm package assembly changes
+              shell: bash
+              run: |
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+                  unexpected_paths=()
+                  while IFS= read -r -d '' path; do
+                      case "$path" in
+                          # The base package is assembled from scratch in this directory.
+                          node/npm/glide/*)
+                              ;;
+                          # Setup npm package directories copies LICENSE and README into every platform directory.
+                          node/npm/*/package.json|\
+                          node/npm/*/README.md|\
+                          node/npm/*/LICENSE)
+                              ;;
+                          *)
+                              unexpected_paths+=("$path")
+                              ;;
+                      esac
+                  done < "$changed_paths_file"
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                      echo "::error::npm package assembly changed files outside its generated packages."
+                      git status --short --untracked-files=all | sed -n '1,200p'
+                      printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                      exit 1
+                  fi
+
+            # Pick the dist-tag right before publishing, not when the run starts, so a newer release
+            # that published while this run was building is compared against.
+            - name: Determine npm tag
+              id: determine-npm-tag
+              if: ${{ needs.get-build-parameters.outputs.should_publish == 'true' }}
+              shell: bash
+              env:
+                  RELEASE: ${{ needs.get-build-parameters.outputs.release_version }}
+              run: |
+                  # RCs get "next" and releases get "latest", unless an older line is being published:
+                  # then the version gets next-MAJOR.MINOR or latest-MAJOR.MINOR and the shared tag is left alone
+                  if [[ "$RELEASE" == *-rc* ]]; then
+                    BASE_TAG="next"
+                  else
+                    BASE_TAG="latest"
+                  fi
+                  # Read the dist-tags endpoint, which npm does not cache; `npm view` reads a copy cached for up to 5 minutes
+                  if ! DIST_TAGS=$(curl -fsS --max-time 30 --retry 3 --retry-max-time 120 "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags") \
+                    || ! CURRENT=$(jq -r --arg tag "$BASE_TAG" '.[$tag] // empty' <<<"$DIST_TAGS") || [[ -z "$CURRENT" ]]; then
+                    echo "::error::Could not read dist-tags.${BASE_TAG} of @valkey/valkey-glide from npm"; exit 1
+                  fi
+                  echo "Published ${BASE_TAG}: $CURRENT"
+                  LOWER=$(printf '%s\n%s' "$RELEASE" "$CURRENT" | sort -V | head -n1)
+                  if [[ "$LOWER" == "$RELEASE" && "$RELEASE" != "$CURRENT" ]]; then
+                    MINOR=$(echo "$RELEASE" | cut -d. -f1-2)
+                    TAG="${BASE_TAG}-${MINOR}"
+                  else
+                    TAG="$BASE_TAG"
+                  fi
+                  echo "Using npm tag: $TAG"
+                  echo "npm_tag=$TAG" >> "$GITHUB_OUTPUT"
+
             # Run napi prepublish explicitly from node/ before npm publish.
             # This must run from the project root (node/) — not from node/npm/glide/ —
             # because napi v3 enforces a workspace boundary check that requires a
@@ -447,7 +507,7 @@ jobs:
               env:
                   NAPI_RS_VERSION_FROM_TAG: ${{ needs.get-build-parameters.outputs.release_version }}
                   # napi prepublish has no --tag flag; set the dist-tag via npm config env instead.
-                  npm_config_tag: ${{ needs.get-build-parameters.outputs.npm_tag }}
+                  npm_config_tag: ${{ steps.determine-npm-tag.outputs.npm_tag }}
               run: |
                   node_modules/.bin/napi prepublish \
                     --package-json-path npm/glide/package.json \
@@ -462,7 +522,7 @@ jobs:
               shell: bash
               working-directory: ./node/npm/glide
               env:
-                  NPM_TAG: ${{ needs.get-build-parameters.outputs.npm_tag }}
+                  NPM_TAG: ${{ steps.determine-npm-tag.outputs.npm_tag }}
                   NPM_CONFIG_PROVENANCE: true
               run: |
                   package_name=$(jq -r .name package.json)
@@ -473,6 +533,24 @@ jobs:
                   fi
 
                   echo "Packages published successfully"
+
+            # Keep the npm-publish slot until npm serves the new tag, so the next queued release reads it.
+            # Warn instead of failing on timeout: the packages are already published.
+            - name: Wait for npm to serve the new tag
+              if: ${{ needs.get-build-parameters.outputs.should_publish == 'true' }}
+              shell: bash
+              env:
+                  NPM_TAG: ${{ steps.determine-npm-tag.outputs.npm_tag }}
+                  RELEASE: ${{ needs.get-build-parameters.outputs.release_version }}
+              run: |
+                  deadline=$(( $(date +%s) + 900 ))
+                  until [[ "$(curl -fsS --max-time 30 "https://registry.npmjs.org/-/package/@valkey%2fvalkey-glide/dist-tags" | jq -r --arg tag "$NPM_TAG" '.[$tag] // empty')" == "$RELEASE" ]]; do
+                    if (( $(date +%s) >= deadline )); then
+                      echo "::warning::npm does not show ${NPM_TAG}=${RELEASE} after 15 minutes"; exit 0
+                    fi
+                    sleep 15
+                  done
+                  echo "npm serves ${NPM_TAG}=${RELEASE}"
 
     test-published-release:
         needs: [get-build-parameters, prepare-and-publish]
@@ -495,6 +573,7 @@ jobs:
               run: |
                   apk update
                   apk add bash git python3 jq
+                  git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
             - name: Checkout (via action)
               if: ${{ !(matrix.TARGET == 'aarch64-unknown-linux-musl') }}
@@ -565,6 +644,14 @@ jobs:
                       echo "::error::Neither Valkey nor Redis server found"; exit 1
                   fi
 
+            - name: Ensure worktree is clean before release-candidate smoke tests
+              # The packages are already published, and a failure would make deprecate-on-failure
+              # deprecate them; a dirty tree is a workflow defect, so this and the validator below only warn.
+              continue-on-error: true
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: npm release-candidate smoke-test baseline for ${{ matrix.TARGET }}
+
             - name: Run utils/node Tests
               if: ${{ matrix.build_type != 'windows' }}
               working-directory: utils/release-candidate-testing/node
@@ -614,6 +701,33 @@ jobs:
                   NAPI_RS_ENFORCE_VERSION_CHECK=1 node -e "require('@valkey/valkey-glide')"
                   npm run build:utils
                   npm test
+
+            - name: Validate release-candidate worktree changes
+              continue-on-error: true
+              shell: bash
+              run: |
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+                  unexpected=0
+                  while IFS= read -r -d '' path; do
+                      case "$path" in
+                          utils/release-candidate-testing/node/package.json|\
+                          utils/release-candidate-testing/node/package-lock.json)
+                              ;;
+                          *)
+                              unexpected=1
+                              ;;
+                      esac
+                  done < "$changed_paths_file"
+
+                  if [[ "$unexpected" -ne 0 ]]; then
+                      echo "::group::Worktree status (first 200 entries)"
+                      git status --short --untracked-files=all | sed -n '1,200p'
+                      echo "::endgroup::"
+                      echo "::error::npm release-candidate smoke tests changed paths outside their package manifest and lockfile. Reproduce the smoke test locally and commit any required source or metadata updates separately."
+                      exit 1
+                  fi
 
     cleanup-artifacts:
         needs: [test-published-release, get-build-parameters]

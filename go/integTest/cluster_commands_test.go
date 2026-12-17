@@ -4,6 +4,7 @@ package integTest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -3159,6 +3160,25 @@ func (suite *GlideTestSuite) TestBatchWithSingleNodeRoute() {
 		assert.NoError(suite.T(), err)
 		assert.Contains(suite.T(), res[0], "# Replication", "isAtomic = %v", isAtomic)
 	}
+}
+
+func (suite *GlideTestSuite) TestSlotIdRouteRejectsOutOfRangeSlot() {
+	client := suite.defaultClusterClient()
+	t := suite.T()
+	// The FFI unit tests cover each out-of-range value; this checks the error Go returns.
+	route := config.NewSlotIdRoute(config.SlotTypePrimary, 70000)
+	message := "Invalid slot ID: 70000."
+
+	_, err := client.CustomCommandWithRoute(context.Background(), []string{"PING"}, route)
+	assert.IsType(t, errors.New(""), err)
+	assert.ErrorContains(t, err, message)
+
+	batch := pipeline.NewClusterBatch(false).
+		InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
+	opts := pipeline.NewClusterBatchOptions().WithRoute(route)
+	_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts)
+	assert.IsType(t, errors.New(""), err)
+	assert.ErrorContains(t, err, message)
 }
 
 func (suite *GlideTestSuite) TestClusterScanEarlyTermination() {
