@@ -79,6 +79,119 @@ mod cluster_client_tests {
         });
     }
 
+    /// A pooled IAM client's re-AUTH goes to every node, but a transaction is
+    /// open on one: that node's QUEUED must fail the borrow instead of hiding
+    /// behind the other nodes' OK. The transaction is opened on each node in
+    /// turn, so whichever node's reply comes last, some round would hide it.
+    #[rstest]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_iam_reauth_queued_on_one_node_fails_the_borrow() {
+        block_on_all(async {
+            // IAM sends its token over TLS only.
+            let mut test_basics = setup_cluster_with_replicas(
+                TestConfiguration {
+                    shared_server: false,
+                    use_tls: true,
+                    ..Default::default()
+                },
+                1,
+                3,
+            )
+            .await;
+            let cluster = test_basics.cluster.as_ref().unwrap();
+            let addresses = cluster.get_server_addresses();
+            // An IAM user the server accepts with any token.
+            let mut acl = redis::cmd("ACL");
+            acl.arg("SETUSER")
+                .arg("iam-user")
+                .arg("on")
+                .arg("nopass")
+                .arg("~*")
+                .arg("&*")
+                .arg("+@all");
+            test_basics
+                .client
+                .send_command(
+                    &mut acl,
+                    Some(RoutingInfo::MultiNode((
+                        MultipleNodeRoutingInfo::AllNodes,
+                        None,
+                    ))),
+                )
+                .await
+                .unwrap();
+
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                use_tls: true,
+                request_timeout: Some(10000),
+                ..Default::default()
+            };
+            let mut request: glide_core::client::ConnectionRequest =
+                create_connection_request(&addresses, &configuration).into();
+            let provider: glide_core::iam::CredentialsProvider = std::sync::Arc::new(|| {
+                Ok((
+                    "test_access_key".to_string(),
+                    "test_secret_key".to_string(),
+                    None,
+                    None,
+                ))
+            });
+            request.authentication_info = Some(glide_core::client::AuthenticationInfo {
+                username: Some("iam-user".to_string()),
+                password: None,
+                iam_config: Some(glide_core::client::IamAuthenticationConfig {
+                    cluster_name: "test-cluster".to_string(),
+                    region: "us-east-1".to_string(),
+                    service_type: glide_core::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds: None,
+                    credentials_provider: Some(provider),
+                }),
+            });
+            let mut client = Client::new(request, None).await.unwrap();
+
+            for address in &addresses {
+                let (redis::ConnectionAddr::Tcp(host, port)
+                | redis::ConnectionAddr::TcpTls { host, port, .. }) = address
+                else {
+                    panic!("unexpected address {address:?}");
+                };
+                let route = || {
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                        host: host.clone(),
+                        port: *port,
+                    }))
+                };
+                // A transaction the client doesn't track: the rejected DISCARD
+                // clears the client's flag, but the server keeps it open.
+                client
+                    .send_command(&mut redis::cmd("MULTI"), route())
+                    .await
+                    .unwrap();
+                let mut discard = redis::cmd("DISCARD");
+                discard.arg("extra");
+                client
+                    .send_command(&mut discard, route())
+                    .await
+                    .unwrap_err();
+
+                client.refresh_iam_token().await.unwrap();
+                let err = client
+                    .prepare_for_borrow()
+                    .await
+                    .expect_err("the re-AUTH was queued on one node");
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("queued"), "{err}");
+
+                // Close the transaction, dropping the queued AUTH.
+                client
+                    .send_command(&mut redis::cmd("DISCARD"), route())
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_send_routing_to_all_primaries() {
