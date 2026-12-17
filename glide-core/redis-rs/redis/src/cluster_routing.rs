@@ -1180,7 +1180,9 @@ impl RoutingInfo {
 /// Returns `true` for the scan commands. A cursor is only valid on the node that
 /// issued it, so every call of one scan must reach the same node.
 pub fn is_cursor_cmd(cmd: &[u8]) -> bool {
-    matches!(cmd, b"SCAN" | b"HSCAN" | b"SSCAN" | b"ZSCAN")
+    [&b"SCAN"[..], b"HSCAN", b"SSCAN", b"ZSCAN"]
+        .iter()
+        .any(|name| cmd.eq_ignore_ascii_case(name))
 }
 
 /// Returns true if the given `routable` represents a readonly command.

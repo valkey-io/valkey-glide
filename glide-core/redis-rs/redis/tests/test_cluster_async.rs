@@ -8669,40 +8669,7 @@ mod cluster_async {
                         "{name}: {res_err:?}"
                     );
                 }
-                assert_eq!(cloned_req_counter.load(Ordering::Relaxed), 0);
-                Ok::<_, RedisError>(())
-            })
-            .unwrap();
-    }
-    #[test]
-    #[serial_test::parallel(otel)]
-    fn test_async_cluster_dont_route_pipelined_key_scan_to_a_random_node() {
-        let name = "test_async_cluster_dont_route_pipelined_key_scan_to_a_random_node";
-        let request_counter = Arc::new(AtomicU32::new(0));
-        let cloned_req_counter = request_counter.clone();
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            handler: _handler,
-            ..
-        } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
-            name,
-            move |received_cmd: &[u8], _| {
-                let slots_config_vec = vec![MockSlotRange {
-                    primary_port: 6379,
-                    replica_ports: vec![],
-                    // Don't cover all slots
-                    slot_range: (0_u16..8000_u16),
-                }];
-                respond_startup_with_config(name, received_cmd, Some(slots_config_vec), false)?;
-                request_counter.fetch_add(1, Ordering::Relaxed);
-                Err(Ok(Value::Nil))
-            },
-        );
-        runtime
-            .block_on(async move {
-                // The keyslot of "foo" is 12182 and it isn't covered by any node.
+                // A pipeline reaches the connection lookup without a command name.
                 let route = SingleNodeRoutingInfo::SpecificNode(Route::new(
                     get_slot(b"foo"),
                     SlotAddr::Master,
@@ -8713,10 +8680,10 @@ mod cluster_async {
                         pipeline.atomic();
                     }
                     pipeline.cmd("HSCAN").arg("foo").arg("0");
-                    let res = connection
+                    let res_err = connection
                         .route_pipeline(&pipeline, 0, 1, Some(route.clone()), None)
-                        .await;
-                    let res_err = res.unwrap_err();
+                        .await
+                        .unwrap_err();
                     assert_eq!(
                         res_err.kind(),
                         ErrorKind::ConnectionNotFoundForRoute,

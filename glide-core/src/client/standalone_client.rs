@@ -1242,7 +1242,7 @@ impl StandaloneClient {
         }
         self.send_request_to_single_node(
             cmd,
-            is_readonly_cmd(cmd_bytes) && !is_cursor_cmd(cmd_bytes),
+            is_readonly_cmd(cmd_bytes) && !uses_cursor(cmd, cmd_bytes),
         )
         .await
     }
@@ -1756,9 +1756,12 @@ fn requires_primary_pipeline_routing(command: &redis::Cmd, command_name: &[u8]) 
                 | b"SHUTDOWN"
                 | b"SPUBLISH"
         )
-        // Cursor commands: the next call must reach the same node, and a
-        // round-robin strategy may pick another replica.
-        || is_cursor_cmd(command_name)
+        || uses_cursor(command, command_name)
+}
+/// Whether the next call of `command` must reach the node that issued its cursor, which a
+/// round-robin read strategy cannot guarantee.
+fn uses_cursor(command: &redis::Cmd, command_name: &[u8]) -> bool {
+    is_cursor_cmd(command_name)
         // `FT.AGGREGATE ... WITHCURSOR`, which cluster routing sends to a primary.
         || (matches!(command_name, b"FT.AGGREGATE" | b"FT.SEARCH")
             && matches!(

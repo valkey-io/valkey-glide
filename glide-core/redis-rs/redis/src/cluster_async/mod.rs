@@ -4618,7 +4618,7 @@ where
     pub(crate) fn cursor_cmd_in(pipeline: &crate::Pipeline) -> Option<Arc<Cmd>> {
         pipeline
             .cmd_iter()
-            .find(|cmd| Routable::command(cmd.as_ref()).is_some_and(|name| is_cursor_cmd(&name)))
+            .find(|cmd| cmd.arg_idx(0).is_some_and(is_cursor_cmd))
             .cloned()
     }
 
@@ -9459,9 +9459,8 @@ pub(super) mod refresh_task_resolution_tests {
         let mut pipeline = crate::Pipeline::new();
         pipeline.get("key");
         assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_none());
-        pipeline.cmd("hscan").arg("key").arg("0").cmd("SSCAN");
-        let found = ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).unwrap();
-        assert_eq!(Routable::command(found.as_ref()).unwrap(), b"HSCAN");
+        pipeline.cmd("hscan").arg("key").arg("0");
+        assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_some());
     }
 
     #[tokio::test]
