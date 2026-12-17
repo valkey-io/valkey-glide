@@ -1531,10 +1531,23 @@ async fn get_connection_and_replication_info(
         return Ok((reconnecting_connection, None));
     }
 
-    match multiplexed_connection
+    // A creation that times out drops this future while INFO REPLICATION waits; nothing else
+    // owns the connection then, and its driver would keep the socket open for the reply.
+    struct KillIfDropped<'a>(Option<&'a ReconnectingConnection>);
+    impl Drop for KillIfDropped<'_> {
+        fn drop(&mut self) {
+            if let Some(connection) = self.0 {
+                connection.kill();
+            }
+        }
+    }
+    let mut guard = KillIfDropped(Some(&reconnecting_connection));
+    let reply = multiplexed_connection
         .send_packed_command(redis::cmd("INFO").arg("REPLICATION"))
-        .await
-    {
+        .await;
+    guard.0 = None;
+    drop(guard);
+    match reply {
         Ok(replication_status) => Ok((reconnecting_connection, Some(replication_status))),
         Err(err) => Err(Box::new((reconnecting_connection, err))),
     }

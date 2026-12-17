@@ -7996,10 +7996,12 @@ mod tests {
 
     /// Lets a test hold one command's reply: the server signals `received` when
     /// a command named `name` arrives, then waits for `release` before replying.
+    /// It signals `closed` if the client closes the connection meanwhile.
     struct HeldReply {
         name: &'static [u8],
         received: std::sync::Arc<tokio::sync::Notify>,
         release: std::sync::Arc<tokio::sync::Notify>,
+        closed: std::sync::Arc<tokio::sync::Notify>,
     }
 
     /// [`serve_as_a_primary`], except that the reply to `held`'s command waits
@@ -8025,7 +8027,19 @@ mod tests {
                         let upper = name.to_ascii_uppercase();
                         if let Some(held) = held.as_ref().filter(|h| h.name == upper) {
                             held.received.notify_one();
-                            held.release.notified().await;
+                            // Keep reading while the reply is held, so a close is seen.
+                            loop {
+                                tokio::select! {
+                                    _ = held.release.notified() => break,
+                                    read = socket.read(&mut chunk) => match read {
+                                        Ok(read @ 1..) => pending.extend_from_slice(&chunk[..read]),
+                                        _ => {
+                                            held.closed.notify_one();
+                                            return;
+                                        }
+                                    },
+                                }
+                            }
                         }
                         let reply: &[u8] = match upper.as_slice() {
                             b"PING" => b"+PONG\r\n",
@@ -8128,6 +8142,7 @@ mod tests {
                 name: b"INFO",
                 received: Arc::new(Notify::new()),
                 release: Arc::new(Notify::new()),
+                closed: Arc::new(Notify::new()),
             }),
         ));
         let request = ConnectionRequest {
@@ -8157,6 +8172,49 @@ mod tests {
         );
     }
 
+    /// A lazy connect that gives up closes the connection it opened: a server that never
+    /// answers the creation's INFO REPLICATION (standalone) or CLUSTER SLOTS (cluster) is not
+    /// left holding a socket per attempt.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn timed_out_lazy_connect_closes_its_connection(#[values(false, true)] cluster: bool) {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: if cluster {
+                    &b"CLUSTER"[..]
+                } else {
+                    &b"INFO"[..]
+                },
+                received: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                closed: closed.clone(),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: cluster,
+            lazy_connect: true,
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None).await.expect("a lazy client");
+
+        let reply = client.send_command(&mut redis::cmd("PING"), None).await;
+        assert!(reply.is_err(), "PING without a connection: {reply:?}");
+        tokio::time::timeout(Duration::from_secs(1), closed.notified())
+            .await
+            .expect("the attempt that gave up closes its connection");
+    }
+
     /// The standalone request future holds its in-flight slot for as long as the
     /// request is outstanding, not only up to the write: while the server holds
     /// the reply one slot is taken, and it comes back once the reply arrives.
@@ -8174,6 +8232,7 @@ mod tests {
                 name: b"SET",
                 received: received.clone(),
                 release: release.clone(),
+                closed: Arc::new(Notify::new()),
             }),
         ));
         let request = ConnectionRequest {
@@ -8237,6 +8296,7 @@ mod tests {
                 name: b"BLPOP",
                 received: received.clone(),
                 release: release.clone(),
+                closed: Arc::new(Notify::new()),
             }),
         ));
         let address = NodeAddress {
