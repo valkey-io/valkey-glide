@@ -662,3 +662,7 @@ jobs:
                   cargo-toml-folder: java
                   github-token: ${{ secrets.GITHUB_TOKEN }}
               name: lint java rust
+
+            - name: test java rust
+              working-directory: ./java
+              run: cargo test --locked --lib
