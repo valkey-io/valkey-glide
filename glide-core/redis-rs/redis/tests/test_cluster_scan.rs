@@ -31,39 +31,21 @@ mod test_cluster_scan_async {
             )
             .await;
 
-        let timeout = Duration::from_secs(10);
-        let mut invalid = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            sleep(Duration::from_millis(500)).await;
-
-            let now = Instant::now();
-            if now.elapsed() > timeout {
-                return Err("Timeout while waiting for slots to be deleted");
-            }
-
             let slot_distribution =
                 cluster.get_slots_ranges_distribution(&cluster.get_cluster_nodes().await);
-            for (_, _, _, slot_ranges) in slot_distribution {
-                println!("slot_ranges: {slot_ranges:?}");
-                for slot_range in slot_ranges {
-                    let (slot_start, slot_end) = (slot_range[0], slot_range[1]);
-
-                    println!("slot_start: {slot_start}, slot_end: {slot_end}");
-                    if slot_start >= start && slot_start <= end {
-                        invalid = true;
-                        continue;
-                    }
-                    if slot_end >= start && slot_end <= end {
-                        invalid = true;
-                        continue;
-                    }
-                }
+            let deleted = slot_distribution
+                .iter()
+                .flat_map(|(_, _, _, slot_ranges)| slot_ranges)
+                .all(|slot_range| slot_range[1] < start || slot_range[0] > end);
+            if deleted {
+                return Ok(());
             }
-
-            if invalid {
-                continue;
+            if Instant::now() > deadline {
+                return Err("Timeout while waiting for slots to be deleted");
             }
-            return Ok(());
+            sleep(Duration::from_millis(100)).await;
         }
     }
 
