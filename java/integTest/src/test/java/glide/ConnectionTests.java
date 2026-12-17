@@ -921,7 +921,12 @@ public class ConnectionTests {
                     () -> getClientCount(observer, named(name)) == 0,
                     "the closed client is still attached 1 s after close()",
                     1000);
-            assertThrows(ExecutionException.class, () -> blpop.get(5, TimeUnit.SECONDS));
+            ExecutionException cutOff =
+                    assertThrows(ExecutionException.class, () -> blpop.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(ClosingException.class, cutOff.getCause());
+            assertTrue(
+                    cutOff.getCause().getMessage().contains("Client was closed"),
+                    cutOff.getCause().getMessage());
         }
     }
 
