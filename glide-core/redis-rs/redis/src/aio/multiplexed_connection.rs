@@ -1793,6 +1793,49 @@ mod tests {
         (connection, command_rx, response_tx, driver)
     }
 
+    /// A connection whose driver exited on a protocol desync reads closed. The
+    /// driver is spawned and awaited as a caller would, so this also covers the
+    /// drop of the finished driver future.
+    #[tokio::test]
+    async fn desync_failure_marks_the_connection_closed_once_the_driver_exits() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+
+        let fenced = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let mut command = crate::cmd("GET");
+                command.arg("key").set_fenced(true);
+                connection.send_packed_command(&command).await
+            }
+        });
+        command_rx
+            .recv()
+            .await
+            .expect("fenced command must be sent");
+        response_tx
+            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
+            .unwrap();
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        let desynced = fenced
+            .await
+            .unwrap()
+            .expect_err("a fence answered with something other than PONG must fail");
+        assert_eq!(desynced.kind(), crate::ErrorKind::ProtocolDesync);
+
+        let next = connection
+            .send_packed_command(&crate::cmd("PING"))
+            .await
+            .expect_err("a command after a desync must fail");
+        assert_eq!(next.kind(), crate::ErrorKind::ProtocolDesync);
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("driver must exit after failing a command on a desynced connection")
+            .expect("driver task must not panic");
+
+        assert!(connection.is_closed());
+    }
+
     /// A waker that records `flag` the first time it is woken. `oneshot::Sender::send`
     /// wakes the registered receiver synchronously, so the recorded value is what a
     /// caller woken by the request's failure would read.
