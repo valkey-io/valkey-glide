@@ -259,7 +259,7 @@ jobs:
                 # The FalkorDB image tag, here so the job name and FALKORDB_IMAGE
                 # share it. Only FalkorDB 6.x on Valkey is supported; 4.x (a Redis
                 # module) is not tested. Pinned by version; bump it in a reviewed PR.
-                falkordb: ["6.2.1"]
+                falkordb: ["6.4.0"]
                 # "bundled" is the Valkey that the FalkorDB image ships (9.2). The
                 # others are pinned by patch version; bump them in a reviewed PR.
                 valkey: ${{ fromJSON((inputs.full-matrix == true || github.event_name == 'schedule') && '["7.2.16", "8.0.13", "8.1.12", "9.0.8", "bundled"]' || '["bundled"]') }}

@@ -7,7 +7,7 @@
 //! they need the servers that `utils/start-falkordb-docker.sh` starts:
 //!
 //! ```sh
-//! IMAGE=falkordb/falkordb:6.2.1 utils/start-falkordb-docker.sh
+//! IMAGE=falkordb/falkordb:6.4.0 utils/start-falkordb-docker.sh
 //! source utils/.falkordb-endpoints.env
 //! cd glide-core && cargo test --features proto --test test_graph_query -- --include-ignored
 //! ```

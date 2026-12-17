@@ -27,8 +27,9 @@ form itself is specified in `glide-core/src/graph/value.rs`.
 ## `cases`
 
 - `name`, `command` (`GRAPH.QUERY` or `GRAPH.RO_QUERY`) and `query`.
-- `server_reply`: FalkorDB 6.2.1's compact reply, captured under RESP2. RESP3
-  sends the same values; the server test checks both.
+- `server_reply`: the compact reply, captured from FalkorDB 6.2.1 under RESP2.
+  FalkorDB 6.4.0, the version CI runs, sends the same, and so does RESP3; the
+  server test checks both protocols against the running server.
 - `tagged`: what glide-core returns the bindings for that reply.
 - `expected`: the decoded value every binding must produce:
   - `columns`: the column names.
