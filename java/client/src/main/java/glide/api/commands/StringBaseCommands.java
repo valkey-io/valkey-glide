@@ -67,7 +67,8 @@ public interface StringBaseCommands {
      * <p>With a {@link glide.api.models.configuration.ClientSideCache} whose {@code fastPath} is
      * enabled, a cache hit returns an already completed future, so non-async stages run on the
      * calling thread. A hit is served even at the in-flight requests limit, with the circuit breaker
-     * open, or while reconnecting.
+     * open, or while reconnecting. Server-assisted caches, compression and OpenTelemetry keep {@code
+     * GET} on the regular path.
      *
      * @see <a href="https://valkey.io/commands/get/">valkey.io</a> for details.
      * @param key The <code>key</code> to retrieve from the database.
@@ -91,7 +92,8 @@ public interface StringBaseCommands {
      * <p>With a {@link glide.api.models.configuration.ClientSideCache} whose {@code fastPath} is
      * enabled, a cache hit returns an already completed future, so non-async stages run on the
      * calling thread. A hit is served even at the in-flight requests limit, with the circuit breaker
-     * open, or while reconnecting.
+     * open, or while reconnecting. Server-assisted caches, compression and OpenTelemetry keep {@code
+     * GET} on the regular path.
      *
      * @see <a href="https://valkey.io/commands/get/">valkey.io</a> for details.
      * @param key The <code>key</code> to retrieve from the database.
