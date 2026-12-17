@@ -1158,9 +1158,11 @@ mod cluster_client_tests {
         });
     }
 
-    /// A multi-slot command whose part has no connection sleeps before its retry
-    /// (at least 1.28 s, past the request timeout): it is diagnosed as waiting to
-    /// retry, not as queued behind client backpressure.
+    /// A command whose primary was killed keeps failing and waiting for its next
+    /// retry, past the request timeout: it is diagnosed as waiting to retry, not
+    /// as queued behind client backpressure. It is a single-key command because a
+    /// multi-slot command is not retried as a whole: its parts retry on their own,
+    /// so it reads sent.
     #[rstest]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
     fn test_timeout_diagnosis_of_a_command_waiting_to_retry() {
@@ -1175,12 +1177,12 @@ mod cluster_client_tests {
                 },
             )
             .await;
-            let keys: Vec<String> = (0..30).map(|i| format!("key{i}")).collect();
-            // Kill the primary of the first key's slot; it has no replica.
+            let key = "key0";
+            // Kill the primary of the key's slot; it has no replica.
             let mut info = redis::cmd("INFO");
             info.arg("SERVER");
             let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(keys[0].as_bytes()),
+                redis::cluster_topology::get_slot(key.as_bytes()),
                 SlotAddr::Master,
             )));
             let info: String = redis::from_owned_redis_value(
@@ -1200,14 +1202,14 @@ mod cluster_client_tests {
                     .unwrap()
                     .success()
             );
-            let mget = || {
-                let mut cmd = redis::cmd("MGET");
-                cmd.arg(&keys);
+            let get = || {
+                let mut cmd = redis::cmd("GET");
+                cmd.arg(key);
                 cmd
             };
             let retried = |line: &str| line.contains(" retries=");
             let line =
-                timeout_diagnosis(&mut client, &capture, "MGET", retried, mget, || async {}).await;
+                timeout_diagnosis(&mut client, &capture, "GET", retried, get, || async {}).await;
             assert!(
                 line.contains("cause=WaitingToRetry") && line.contains("phase=Queued"),
                 "{line}"
