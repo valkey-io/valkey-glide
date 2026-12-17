@@ -2,6 +2,7 @@
 name = "valkey-glide"
 dynamic = ["version"]
 description = "Valkey GLIDE Async client. Supports Valkey and Redis OSS."
+readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     # Note: If you add a base dependency here, make sure to also add it to glide-async/requirements.txt
