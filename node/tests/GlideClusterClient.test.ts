@@ -3464,7 +3464,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Set test data and perform GET operations
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
                     await client_for_testing_az.set(key, "testvalue");
 
                     for (let i = 0; i < get_calls; i++) {
@@ -3655,7 +3655,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Perform GET operations against slot 12182.
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
 
                     for (let i = 0; i < get_calls; i++) {
                         await client_for_testing_az.get(key);
@@ -4427,6 +4427,60 @@ describe("GlideClusterClient", () => {
             const info =
                 (await client.clientTrackingInfo()) as ClientTrackingInfo;
             assertClientTrackingInfo(info, true);
+        },
+        TIMEOUT,
+    );
+
+    // Both route types run the same check, so one replica ID shows it is called.
+    it.each([
+        ...[16384, -1, 2 ** 32, 1.5].map((id) => ({
+            type: "primarySlotId" as const,
+            id,
+        })),
+        { type: "replicaSlotId" as const, id: 16384 },
+    ])(
+        "rejects $type route to invalid slot ID $id",
+        async (route) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            // The exact class and message: TimeoutError and others extend
+            // RequestError, and the native layer words its rejection differently.
+            const rejection = (request: Promise<unknown>) =>
+                request.then(
+                    () => undefined,
+                    (error: Error) => [error.constructor, error.message],
+                );
+            const expected = [
+                RequestError,
+                `Invalid slot ID: ${route.id}. Slot ID must be between 0 and 16383`,
+            ];
+
+            expect(
+                await rejection(client.customCommand(["PING"], { route })),
+            ).toEqual(expected);
+        },
+        TIMEOUT,
+    );
+
+    it.each([0, 16383])(
+        "accepts slot ID %p at the edge of the slot range",
+        async (slot) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+
+            expect(
+                await client.customCommand(["PING"], {
+                    route: { type: "primarySlotId", id: slot },
+                }),
+            ).toEqual("PONG");
         },
         TIMEOUT,
     );
