@@ -1554,12 +1554,29 @@ impl Client {
     ///
     /// Unlike dropping the client, this does not wait for in-flight requests: a blocking
     /// command (`XREADGROUP ... BLOCK`, `BLPOP`, ...) is cut off and the server discards it.
-    /// Pending requests fail with a connection error. The client must not be used afterwards.
+    /// Pending requests fail with `ClientClosed`. The client must not be used afterwards.
     pub async fn kill(&self) {
         // Set first: a lazy client that has not connected yet checks this flag under the
         // write lock in get_or_initialize_client and refuses to connect.
         self.killed.store(true, Ordering::Release);
         self.internal_client.read().await.kill();
+    }
+
+    /// A request that [`Self::kill`] cut off fails as a closed client, not as a disconnect
+    /// the client would reconnect from.
+    fn closed_if_killed<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
+        match result {
+            Err(err)
+                if self.killed.load(Ordering::Acquire)
+                    && (err.is_unrecoverable_error() || err.is_connection_dropped()) =>
+            {
+                Err(RedisError::from((
+                    ErrorKind::ClientClosed,
+                    "Client was closed",
+                )))
+            }
+            result => result,
+        }
     }
 
     /// Internal command execution logic. Borrows the command for the request's
@@ -2121,7 +2138,7 @@ impl Client {
             cb.on_result(is_error, error_kind, current_inflight);
         }
 
-        result
+        self.closed_if_killed(result)
     }
 
     /// Execute a command on a provided dedicated connection (for isolated execution).
@@ -2660,7 +2677,7 @@ impl Client {
             if let Some(db) = Self::applied_db_change(&db_changes, &result) {
                 self.apply_batch_db_change(db).await;
             }
-            result
+            self.closed_if_killed(result)
         })
     }
 
@@ -2806,7 +2823,7 @@ impl Client {
             if let Some(db) = Self::applied_db_change(&db_changes, &result) {
                 self.apply_batch_db_change(db).await;
             }
-            result
+            self.closed_if_killed(result)
         })
     }
 

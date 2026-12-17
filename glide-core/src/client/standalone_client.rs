@@ -1275,12 +1275,20 @@ impl StandaloneClient {
             .await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {
-                log_warn(
-                    "pipeline request",
-                    format!("received disconnect error `{err}`"),
-                );
-                reconnecting_connection
-                    .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
+                if reconnecting_connection.is_dropped() {
+                    // Expected when the client was closed while this batch was in flight.
+                    log_debug(
+                        "pipeline request",
+                        format!("batch cut off by close: `{err}`"),
+                    );
+                } else {
+                    log_warn(
+                        "pipeline request",
+                        format!("received disconnect error `{err}`"),
+                    );
+                    reconnecting_connection
+                        .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
+                }
                 Err(err)
             }
             _ => result,
