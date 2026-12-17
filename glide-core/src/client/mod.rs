@@ -8002,9 +8002,10 @@ mod tests {
         );
     }
 
-    /// Answer every command the way a standalone primary would, well enough for a
-    /// client to connect and send: `PING` gets `PONG`, `INFO` reports the master
-    /// role, and anything else gets `OK`.
+    /// Answer every command the way a primary would, well enough for a standalone or
+    /// cluster client to connect and send: `PING` gets `PONG`, `INFO` reports the
+    /// master role, `CLUSTER` (SLOTS) maps every slot to this server, and anything
+    /// else gets `OK`.
     async fn serve_as_a_primary(listener: tokio::net::TcpListener) {
         serve_as_a_primary_holding(listener, None).await
     }
@@ -8027,11 +8028,17 @@ mod tests {
     ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let held = held.map(std::sync::Arc::new);
+        let port = listener.local_addr().unwrap().port();
+        let slots: std::sync::Arc<[u8]> =
+            format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n")
+                .into_bytes()
+                .into();
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
             let held = held.clone();
+            let slots = slots.clone();
             tokio::spawn(async move {
                 let mut pending = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -8059,6 +8066,7 @@ mod tests {
                         let reply: &[u8] = match upper.as_slice() {
                             b"PING" => b"+PONG\r\n",
                             b"INFO" => b"$13\r\nrole:master\r\n\r\n",
+                            b"CLUSTER" => &slots,
                             _ => b"+OK\r\n",
                         };
                         if socket.write_all(reply).await.is_err() {
@@ -8228,6 +8236,103 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), closed.notified())
             .await
             .expect("the attempt that gave up closes its connection");
+    }
+
+    /// A request that `kill()` cuts off fails as a closed client on every send path, not
+    /// as a disconnect the client would reconnect from.
+    #[rstest::rstest]
+    #[case(false, "command")]
+    #[case(false, "pipeline")]
+    #[case(false, "transaction")]
+    #[case(false, "script")]
+    #[case(true, "command")]
+    #[case(true, "pipeline")]
+    #[case(true, "transaction")]
+    #[case(true, "script")]
+    #[case(true, "scan")]
+    #[tokio::test]
+    async fn request_cut_off_by_kill_fails_as_client_closed(
+        #[case] cluster: bool,
+        #[case] path: &str,
+    ) {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: match path {
+                    "transaction" => &b"EXEC"[..],
+                    "script" => &b"EVALSHA"[..],
+                    "scan" => &b"SCAN"[..],
+                    _ => &b"SET"[..],
+                },
+                received: received.clone(),
+                release: Arc::new(Notify::new()),
+                closed: Arc::new(Notify::new()),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: cluster,
+            // Far longer than the test holds the reply, so only the kill ends it.
+            request_timeout: Some(30_000),
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.expect("connects");
+
+        let mut sender = client.clone();
+        let path = path.to_string();
+        let request = tokio::spawn(async move {
+            let mut set = redis::cmd("SET");
+            set.arg("key").arg("value");
+            let mut batch = redis::pipe();
+            batch.add_command(set.clone());
+            match path.as_str() {
+                "command" => sender.send_command(&mut set, None).await,
+                // Not raising: a cluster batch then returns the cut-off command as a value.
+                "pipeline" => {
+                    sender
+                        .send_pipeline(
+                            &batch,
+                            None,
+                            false,
+                            None,
+                            redis::PipelineRetryStrategy::default(),
+                        )
+                        .await
+                }
+                "transaction" => {
+                    batch.atomic();
+                    sender.send_transaction(&batch, None, None, true).await
+                }
+                "script" => sender.invoke_script("hash", &vec![], &vec![], None).await,
+                _ => {
+                    sender
+                        .cluster_scan(&redis::ScanStateRC::new(), Default::default())
+                        .await
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the request");
+
+        client.kill().await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("the kill ends the request")
+            .expect("the request task does not panic");
+        assert_eq!(
+            reply.map_err(|err| err.kind()),
+            Err(redis::ErrorKind::ClientClosed)
+        );
     }
 
     /// The standalone request future holds its in-flight slot for as long as the
