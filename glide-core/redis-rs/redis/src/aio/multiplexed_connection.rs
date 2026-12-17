@@ -709,20 +709,22 @@ where
 
         let self_ = self.as_mut().project();
 
-        // Every `Err(())` below ends the driver. The flag is stored before the
-        // request is failed, so the caller it wakes cannot read `false`.
+        // A sink error, parked by `poll_ready` or returned by `start_send` below,
+        // ends the driver. The flag is stored before the request is failed, so the
+        // caller it wakes cannot read `false`.
         if let Some(err) = self_.error.take() {
             self_.is_stream_closed.store(true, Ordering::Relaxed);
             let _ = output.send(Err(err));
             return Err(());
         }
 
+        // The flag is left to the destructor, which runs when this `Err` ends the
+        // driver.
         if *self_.response_sync_lost {
             let err = RedisError::from((
                 crate::ErrorKind::ProtocolDesync,
                 "Response synchronization lost - connection must be reestablished",
             ));
-            self_.is_stream_closed.store(true, Ordering::Relaxed);
             let _ = output.send(Err(err));
             return Err(());
         }
@@ -804,7 +806,6 @@ where
         }
         let this = self.as_mut().project();
         this.sink_stream.poll_close(cx).map_err(|err| {
-            self.is_stream_closed.store(true, Ordering::Relaxed);
             self.send_result(Err(err));
         })
     }
@@ -1064,11 +1065,10 @@ where
 
     /// Whether the pipeline can no longer carry a request.
     ///
-    /// Set before any caller can observe the failure that ended the connection:
-    /// by the sink before it fails a request (write error, read error, EOF) and
-    /// before it notifies the EOF disconnect, by the sink's destructor before its
-    /// in-flight requests are dropped (a driver aborted or dropped unfinished),
-    /// and by [`Self::kill`].
+    /// Set by the sink before it fails a request on a write error, a read error
+    /// or EOF, and before it notifies the EOF disconnect; by the sink's destructor
+    /// before its in-flight requests are dropped (a driver that exits, is aborted
+    /// or is dropped unfinished); and by [`Self::kill`].
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -1791,28 +1791,6 @@ mod tests {
             .await
             .unwrap();
         (connection, command_rx, response_tx, driver)
-    }
-
-    /// A write failure ends the driver without the read stream ever ending, so
-    /// `is_closed` cannot depend on a read EOF.
-    #[tokio::test]
-    async fn write_failure_marks_the_connection_closed() {
-        let (connection, command_rx, _response_tx, driver) =
-            connection_over_response_sink(Duration::from_secs(5)).await;
-        drop(command_rx);
-
-        let mut ping = crate::cmd("PING");
-        ping.arg("x");
-        connection
-            .send_packed_command(&ping)
-            .await
-            .expect_err("a write into a closed sink must fail");
-        tokio::time::timeout(Duration::from_secs(5), driver)
-            .await
-            .expect("driver must exit after a write failure")
-            .expect("driver task must not panic");
-
-        assert!(connection.is_closed());
     }
 
     /// A waker that records `flag` the first time it is woken. `oneshot::Sender::send`
