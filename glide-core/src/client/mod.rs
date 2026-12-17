@@ -740,6 +740,13 @@ fn record_if_timed_out<T>(result: &RedisResult<T>) {
     }
 }
 
+/// How long creating a client, eagerly or on a lazy client's first command, may take: the
+/// connection timeout plus a margin, so the connection logic inside can finish before this
+/// outer timeout fires.
+fn creation_timeout(request: &ConnectionRequest) -> Duration {
+    request.get_connection_timeout() + Duration::from_millis(500)
+}
+
 async fn run_with_timeout<T>(
     timeout: Option<Duration>,
     future: impl futures::Future<Output = RedisResult<T>> + Send,
@@ -1469,42 +1476,54 @@ impl Client {
         }
         let iam_manager_ref = self.iam_token_manager.as_ref();
         if let ClientWrapper::Lazy(_) = &*guard {
-            // Create the appropriate client based on configuration
-            let real_client = if config.cluster_mode_enabled {
-                // Create cluster client
-                let (client, cert_material_manager, cert_material) = create_cluster_client(
-                    config,
-                    push_sender,
-                    iam_manager_ref,
-                    self.pubsub_synchronizer.clone(),
-                    None,
-                )
-                .await?;
-                let _ = self.cert_material.set(cert_material);
-                ClientWrapper::Cluster {
-                    client,
-                    _cert_material_manager: cert_material_manager,
-                }
-            } else {
-                // Create standalone client
-                let client = StandaloneClient::create_client(
-                    config,
-                    push_sender,
-                    iam_manager_ref,
-                    Some(self.pubsub_synchronizer.clone()),
-                )
-                .await
-                // TODO #7653: Return a connection error, not a request error.
-                .map_err(|e| {
-                    RedisError::from((
-                        ErrorKind::IoError,
-                        "Standalone connect failed",
-                        format!("{e:?}"),
-                    ))
-                })?;
-                let _ = self.cert_material.set(client.cert_material().clone());
-                ClientWrapper::Standalone(client)
+            // Bounded like an eager creation: a server that accepts the connection but never
+            // answers would otherwise hold the write lock, and every queued command, forever.
+            let timeout = creation_timeout(&config);
+            let create = async {
+                // Create the appropriate client based on configuration
+                Ok::<_, RedisError>(if config.cluster_mode_enabled {
+                    // Create cluster client
+                    let (client, cert_material_manager, cert_material) = create_cluster_client(
+                        config,
+                        push_sender,
+                        iam_manager_ref,
+                        self.pubsub_synchronizer.clone(),
+                        None,
+                    )
+                    .await?;
+                    let _ = self.cert_material.set(cert_material);
+                    ClientWrapper::Cluster {
+                        client,
+                        _cert_material_manager: cert_material_manager,
+                    }
+                } else {
+                    // Create standalone client
+                    let client = StandaloneClient::create_client(
+                        config,
+                        push_sender,
+                        iam_manager_ref,
+                        Some(self.pubsub_synchronizer.clone()),
+                    )
+                    .await
+                    // TODO #7653: Return a connection error, not a request error.
+                    .map_err(|e| {
+                        RedisError::from((
+                            ErrorKind::IoError,
+                            "Standalone connect failed",
+                            format!("{e:?}"),
+                        ))
+                    })?;
+                    let _ = self.cert_material.set(client.cert_material().clone());
+                    ClientWrapper::Standalone(client)
+                })
             };
+            let real_client = tokio::time::timeout(timeout, create).await.map_err(|_| {
+                RedisError::from((
+                    ErrorKind::IoError,
+                    "Lazy connect failed",
+                    "connection attempt timed out".to_string(),
+                ))
+            })??;
 
             // Replace the lazy client with the real client
             *guard = real_client;
@@ -3806,8 +3825,7 @@ impl Client {
         // Open the fabric before connecting, or fail fast with the root cause.
         let rdma_fabric = crate::rdma::open(&request.rdma)?;
 
-        // Add buffer to connection_timeout to allow inner connection logic to fully execute before the outer timeout triggers
-        let client_creation_timeout = request.get_connection_timeout() + Duration::from_millis(500);
+        let client_creation_timeout = creation_timeout(&request);
 
         log_info(
             "Connection configuration",
@@ -7822,6 +7840,50 @@ mod tests {
                 "a stale tracker on a reused Cmd is released by the standalone send"
             );
         }
+    }
+
+    /// A lazy client's first connect is bounded like an eager creation: against a server
+    /// that accepts the connection but never answers INFO REPLICATION, the queued command
+    /// fails once the connection timeout and its margin pass, instead of waiting forever.
+    #[tokio::test]
+    async fn lazy_connect_to_a_server_that_never_answers_fails() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"INFO",
+                received: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            ..Default::default()
+        };
+        let bound = super::creation_timeout(&request);
+        let mut client = Client::new(request, None).await.expect("a lazy client");
+
+        let started = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            bound + Duration::from_secs(5),
+            client.send_command(&mut redis::cmd("PING"), None),
+        )
+        .await
+        .expect("the lazy connect gives up");
+        assert!(reply.is_err(), "PING without a connection: {reply:?}");
+        assert!(
+            started.elapsed() >= bound,
+            "gave up after {:?}, before the {bound:?} bound",
+            started.elapsed()
+        );
     }
 
     /// The standalone request future holds its in-flight slot for as long as the
