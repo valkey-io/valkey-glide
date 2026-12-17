@@ -460,19 +460,6 @@ public abstract class BaseClient
     protected static final String[] EMPTY_STRING_ARRAY = new String[0];
     protected static final GlideString[] EMPTY_GLIDE_STRING_ARRAY = new GlideString[0];
 
-    /**
-     * The client-side cache fast path for {@code GET}, on unless {@code
-     * GLIDE_CLIENT_SIDE_CACHE_FAST_PATH=0} or {@code -Dglide.clientSideCache.fastPath=false}.
-     */
-    private static final boolean CLIENT_SIDE_CACHE_FAST_PATH =
-            isNotDisabled(System.getenv("GLIDE_CLIENT_SIDE_CACHE_FAST_PATH"))
-                    && isNotDisabled(System.getProperty("glide.clientSideCache.fastPath"));
-
-    /** True unless {@code value} is {@code 0} or {@code false} (unset means enabled). */
-    private static boolean isNotDisabled(String value) {
-        return value == null || !("0".equals(value.trim()) || "false".equalsIgnoreCase(value.trim()));
-    }
-
     // Client components
     protected final CommandManager commandManager;
     protected final ConnectionManager connectionManager;
@@ -521,10 +508,7 @@ public abstract class BaseClient
         this.commandManager = builder.commandManager;
         this.messageHandler = builder.messageHandler;
         this.subscriptionConfiguration = builder.subscriptionConfiguration;
-        this.cacheFastPath =
-                CLIENT_SIDE_CACHE_FAST_PATH
-                        && connectionManager != null
-                        && connectionManager.isClientSideCacheEnabled();
+        this.cacheFastPath = connectionManager != null && connectionManager.isCacheFastPathEnabled();
     }
 
     /**

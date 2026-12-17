@@ -51,7 +51,7 @@ public class ConnectionManager {
 
     private int maxInflightRequests = 0;
     private int requestTimeoutMs = 5000;
-    private boolean clientSideCacheEnabled = false;
+    private boolean cacheFastPathEnabled = false;
     private ServerCredentials credentials;
     private volatile boolean isClosed = false;
 
@@ -84,7 +84,7 @@ public class ConnectionManager {
         this.credentials = credentials;
         this.connectionRequestBytes = connectionRequestBytes;
         this.poolBorrowed = true;
-        // clientSideCacheEnabled stays false on purpose: pooled clients skip the GET cache fast
+        // cacheFastPathEnabled stays false on purpose: pooled clients skip the GET cache fast
         // path, which the native side declines for them anyway.
     }
 
@@ -106,7 +106,10 @@ public class ConnectionManager {
                         }
 
                         // Cache the values other methods on this manager read back.
-                        this.clientSideCacheEnabled = configuration.getClientSideCache() != null;
+                        ClientSideCache cache = configuration.getClientSideCache();
+                        // The native side declines server-assisted hits; skip the JNI call too.
+                        this.cacheFastPathEnabled =
+                                cache != null && cache.isFastPath() && !cache.isServerAssisted();
                         this.maxInflightRequests =
                                 configuration.getInflightRequestsLimit() != null
                                         ? configuration.getInflightRequestsLimit()
@@ -247,9 +250,12 @@ public class ConnectionManager {
         return requestTimeoutMs;
     }
 
-    /** Whether the client was configured with a client-side cache. */
-    public boolean isClientSideCacheEnabled() {
-        return clientSideCacheEnabled;
+    /**
+     * Whether {@code GET} may answer client-side cache hits on the calling thread: a cache is
+     * configured with {@code fastPath} on and server-assisted caching off.
+     */
+    public boolean isCacheFastPathEnabled() {
+        return cacheFastPathEnabled;
     }
 
     /** Get the serialized ConnectionRequest bytes for scope pool creation. */

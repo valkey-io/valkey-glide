@@ -508,6 +508,9 @@ pub struct ClientShared {
     pubsub_synchronizer: Arc<dyn PubSubSynchronizer>,
     // Optional client-side cache
     client_side_cache: Option<Arc<dyn GlideCache>>,
+    // Whether the cache is server-assisted (CLIENT TRACKING). Its invalidation pushes race a
+    // read from `peek_cached_string`, so that peek declines.
+    server_assisted_cache: bool,
     // Per-client latency tracker for timeout diagnostics
     latency_tracker: Arc<crate::timeout_watchdog::LatencyTracker>,
     // Optional Client-wide circuit breaker
@@ -2299,12 +2302,15 @@ impl Client {
     /// Returns the cached value for `GET key`, or `None` to send the command as usual (which
     /// counts the miss and fills the cache). A hit uses no connection, so it is served whatever
     /// the in-flight limit, the circuit breaker or the connection state.
-    /// Declines while compression is on (the cache holds compressed bytes), while the client
-    /// is lazy, pooled or discarded, and while a raw MULTI is open.
+    /// Declines for a server-assisted cache (an invalidation push can race the read, so it could
+    /// return a value another client already overwrote), while compression is on (the cache holds
+    /// compressed bytes), while the client is lazy, pooled or discarded, and while a raw MULTI is
+    /// open.
     /// Call [`Self::record_cache_hit`] once the value is served.
     pub fn peek_cached_string(&self, key: &[u8]) -> Option<bytes::Bytes> {
         let cache = self.client_side_cache.as_ref()?;
-        if self.is_compression_enabled()
+        if self.server_assisted_cache
+            || self.is_compression_enabled()
             || self.is_pool_managed.load(Ordering::Acquire)
             || self.pool_discarded.load(Ordering::Acquire)
             || self.multi_active.load(Ordering::Acquire)
@@ -3826,6 +3832,10 @@ impl Client {
                 config.enable_metrics,
             )
         });
+        let server_assisted_cache = request
+            .client_side_cache
+            .as_ref()
+            .is_some_and(|config| config.server_assisted);
 
         tokio::time::timeout(client_creation_timeout, async move {
             // Create shared, thread-safe wrapper for the internal client that starts as lazy
@@ -3880,6 +3890,7 @@ impl Client {
                     compression_manager: compression_manager.clone(),
                     pubsub_synchronizer: pubsub_synchronizer.clone(),
                     client_side_cache,
+                    server_assisted_cache,
                     #[cfg(feature = "rdma")]
                     rdma_fabric: rdma_fabric.clone(),
                     #[cfg(feature = "rdma")]
@@ -4813,6 +4824,7 @@ impl Client {
                 compression_manager: None,
                 pubsub_synchronizer,
                 client_side_cache: None,
+                server_assisted_cache: false,
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
@@ -4901,6 +4913,7 @@ pub fn create_test_glide_client() -> Client {
             compression_manager: None,
             pubsub_synchronizer,
             client_side_cache: None,
+            server_assisted_cache: false,
             latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
             circuit_breaker: None,
             current_database: Arc::new(AtomicU32::new(0)),
@@ -6095,6 +6108,7 @@ mod tests {
                 compression_manager: None,
                 pubsub_synchronizer,
                 client_side_cache: None,
+                server_assisted_cache: false,
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),

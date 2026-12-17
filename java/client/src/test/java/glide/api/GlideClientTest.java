@@ -769,10 +769,10 @@ public class GlideClientTest {
         assertEquals(value, payload);
     }
 
-    /** A client whose connection was configured with a client-side cache. */
+    /** A client whose connection has the client-side cache {@code GET} fast path enabled. */
     private GlideClient clientWithClientSideCache() {
         ConnectionManager connectionManager = mock(ConnectionManager.class);
-        when(connectionManager.isClientSideCacheEnabled()).thenReturn(true);
+        when(connectionManager.isCacheFastPathEnabled()).thenReturn(true);
         return new GlideClient(
                 new BaseClient.ClientBuilder(connectionManager, commandManager, null, null));
     }

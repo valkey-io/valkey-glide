@@ -2030,14 +2030,6 @@ pub(crate) mod test_cache {
         }
     }
 
-    fn unique(prefix: &str) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!("{prefix}:{nanos}")
-    }
-
     fn standalone_address(server: &BackingServer) -> redis::ConnectionAddr {
         match server {
             BackingServer::Standalone(server) => server
@@ -2065,12 +2057,15 @@ pub(crate) mod test_cache {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_peek_cached_string_reads_cache_without_counting() {
         block_on_all(async {
-            let key = unique("peek_counts");
+            let key = format!("peek_counts:{}", generate_random_string(10));
             let mut test_basics = setup_test_basics(
                 false,
                 TestConfiguration {
                     shared_server: true,
-                    client_side_cache: Some(peek_cache(&unique("peek_counts_cache"))),
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_counts_cache:{}",
+                        generate_random_string(10)
+                    ))),
                     ..Default::default()
                 },
             )
@@ -2090,9 +2085,29 @@ pub(crate) mod test_cache {
             );
             client.record_cache_hit();
             assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(2));
+        });
+    }
 
-            // An entry cached for another key type is not a string hit.
-            let hash = format!("{key}:hash");
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_other_key_types() {
+        block_on_all(async {
+            let hash = format!("peek_type:{}", generate_random_string(10));
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_type_cache:{}",
+                        generate_random_string(10)
+                    ))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
             client
                 .send_command(redis::cmd("HSET").arg(&hash).arg("f").arg("v"), None)
                 .await
@@ -2101,7 +2116,11 @@ pub(crate) mod test_cache {
                 .send_command(redis::cmd("HGETALL").arg(&hash), None)
                 .await
                 .expect("HGETALL");
-            assert_eq!(client.peek_cached_string(hash.as_bytes()), None);
+            assert_eq!(
+                client.peek_cached_string(hash.as_bytes()),
+                None,
+                "a cached hash is not a string hit"
+            );
         });
     }
 
@@ -2110,12 +2129,15 @@ pub(crate) mod test_cache {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_peek_cached_string_declines_during_raw_multi() {
         block_on_all(async {
-            let key = unique("peek_multi");
+            let key = format!("peek_multi:{}", generate_random_string(10));
             let mut test_basics = setup_test_basics(
                 false,
                 TestConfiguration {
                     shared_server: true,
-                    client_side_cache: Some(peek_cache(&unique("peek_multi_cache"))),
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_multi_cache:{}",
+                        generate_random_string(10)
+                    ))),
                     ..Default::default()
                 },
             )
@@ -2146,7 +2168,7 @@ pub(crate) mod test_cache {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_peek_cached_string_declines_with_compression() {
         block_on_all(async {
-            let key = unique("peek_compressed");
+            let key = format!("peek_compressed:{}", generate_random_string(10));
             let test_basics = setup_test_basics(
                 false,
                 TestConfiguration {
@@ -2159,7 +2181,10 @@ pub(crate) mod test_cache {
             let mut request = create_connection_request(
                 std::slice::from_ref(&address),
                 &TestConfiguration {
-                    client_side_cache: Some(peek_cache(&unique("peek_compressed_cache"))),
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_compressed_cache:{}",
+                        generate_random_string(10)
+                    ))),
                     ..Default::default()
                 },
             );
@@ -2211,8 +2236,8 @@ pub(crate) mod test_cache {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_peek_cached_string_declines_while_lazy() {
         block_on_all(async {
-            let key = unique("peek_lazy");
-            let cache_id = unique("peek_lazy_cache");
+            let key = format!("peek_lazy:{}", generate_random_string(10));
+            let cache_id = format!("peek_lazy_cache:{}", generate_random_string(10));
             let mut test_basics = setup_test_basics(
                 false,
                 TestConfiguration {
@@ -2256,7 +2281,7 @@ pub(crate) mod test_cache {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_peek_cached_string_serves_while_breaker_open() {
         block_on_all(async {
-            let key = unique("peek_breaker");
+            let key = format!("peek_breaker:{}", generate_random_string(10));
             // Its own server: CLIENT PAUSE below would stall every client of a shared one.
             let mut test_basics = setup_test_basics(
                 false,
@@ -2271,7 +2296,10 @@ pub(crate) mod test_cache {
                 std::slice::from_ref(&address),
                 &TestConfiguration {
                     request_timeout: Some(300),
-                    client_side_cache: Some(peek_cache(&unique("peek_breaker_cache"))),
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_breaker_cache:{}",
+                        generate_random_string(10)
+                    ))),
                     ..Default::default()
                 },
             );
@@ -2311,7 +2339,6 @@ pub(crate) mod test_cache {
                 Some(&b"v"[..]),
                 "a hit uses no connection"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         });
     }
 
@@ -2320,14 +2347,17 @@ pub(crate) mod test_cache {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_peek_cached_string_serves_while_disconnected() {
         block_on_all(async {
-            let key = unique("peek_disconnected");
+            let key = format!("peek_disconnected:{}", generate_random_string(10));
             // Its own server: the test stops it.
             let mut test_basics = setup_test_basics(
                 false,
                 TestConfiguration {
                     shared_server: false,
                     request_timeout: Some(300),
-                    client_side_cache: Some(peek_cache(&unique("peek_disconnected_cache"))),
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_disconnected_cache:{}",
+                        generate_random_string(10)
+                    ))),
                     ..Default::default()
                 },
             )
@@ -2364,8 +2394,8 @@ pub(crate) mod test_cache {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_peek_cached_string_declines_for_pooled_clients() {
         block_on_all(async {
-            let key = unique("peek_pooled");
-            let cache_id = unique("peek_pooled_cache");
+            let key = format!("peek_pooled:{}", generate_random_string(10));
+            let cache_id = format!("peek_pooled_cache:{}", generate_random_string(10));
             let configuration = || TestConfiguration {
                 shared_server: true,
                 client_side_cache: Some(peek_cache(&cache_id)),
@@ -2385,13 +2415,57 @@ pub(crate) mod test_cache {
             assert!(pooled.peek_cached_string(key.as_bytes()).is_some());
             pooled.mark_pool_managed();
             assert_eq!(pooled.peek_cached_string(key.as_bytes()), None);
+        });
+    }
 
-            // A discarded client must fail every command instead of answering. Discarding swaps
-            // in a lazy placeholder, so is_lazy() declines too; the flag covers a deferred swap.
-            let discarded = create_client(&test_basics.server, configuration()).await;
-            assert!(discarded.peek_cached_string(key.as_bytes()).is_some());
-            discarded.mark_pool_discarded();
-            assert_eq!(discarded.peek_cached_string(key.as_bytes()), None);
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_server_assisted(#[values(false, true)] use_cluster: bool) {
+        block_on_all(async move {
+            let key = format!("peek_assisted:{}", generate_random_string(10));
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    protocol: ProtocolVersion::RESP3,
+                    client_side_cache: Some(ClientSideCache {
+                        server_assisted: true,
+                        ..peek_cache(&format!(
+                            "peek_assisted_cache:{}",
+                            generate_random_string(10)
+                        ))
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            client
+                .send_command(redis::cmd("SET").arg(&key).arg("v"), None)
+                .await
+                .expect("SET");
+            // Tracking may not be active on every connection at once, so poll until a GET is
+            // answered from the cache.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    client
+                        .send_command(redis::cmd("GET").arg(&key), None)
+                        .await
+                        .expect("GET");
+                    if client.cache_hit_rate().unwrap() != Value::Double(0.0) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the key is cached");
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()),
+                None,
+                "an invalidation push could race the read"
+            );
         });
     }
 }

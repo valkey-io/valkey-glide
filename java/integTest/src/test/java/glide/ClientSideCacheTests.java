@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -50,14 +51,33 @@ import org.junit.jupiter.params.provider.ValueSource;
 public class ClientSideCacheTests {
 
     /** Creates test clients with cache configuration for both standalone and cluster modes. */
-    @SneakyThrows
     public static Stream<Arguments> getCacheEnabledClients() {
+        return cacheEnabledClients(false);
+    }
+
+    /** Like {@link #getCacheEnabledClients()}, with the {@code GET} fast path enabled. */
+    public static Stream<Arguments> getFastPathCacheClients() {
+        return cacheEnabledClients(true);
+    }
+
+    @SneakyThrows
+    private static Stream<Arguments> cacheEnabledClients(boolean fastPath) {
         // Create separate cache instances to avoid sharing between standalone and cluster clients
         ClientSideCache standaloneCache =
-                ClientSideCache.builder().maxCacheKb(1L).entryTtlMs(60000L).enableMetrics(true).build();
+                ClientSideCache.builder()
+                        .maxCacheKb(1L)
+                        .entryTtlMs(60000L)
+                        .enableMetrics(true)
+                        .fastPath(fastPath)
+                        .build();
 
         ClientSideCache clusterCache =
-                ClientSideCache.builder().maxCacheKb(1L).entryTtlMs(60000L).enableMetrics(true).build();
+                ClientSideCache.builder()
+                        .maxCacheKb(1L)
+                        .entryTtlMs(60000L)
+                        .enableMetrics(true)
+                        .fastPath(fastPath)
+                        .build();
 
         GlideClient standaloneClient =
                 GlideClient.createClient(commonClientConfig().clientSideCache(standaloneCache).build())
@@ -669,12 +689,6 @@ public class ClientSideCacheTests {
         assertEquals(OK, clientA.set(key, "v1").get());
         assertEquals("v1", clientA.get(key).get()); // miss, populates cache
         assertEquals("v1", clientA.get(key).get()); // hit
-        // The fast path serves the hit, and must still see the invalidation below.
-        if (fastPathOn()) {
-            waitFor(
-                    () -> clientA.get(key).isDone(),
-                    "Expected the cached GET to complete on the calling thread");
-        }
 
         // Client B modifies the key — triggers server invalidation to Client A
         BaseClient clientB =
@@ -738,7 +752,7 @@ public class ClientSideCacheTests {
 
     /** A GET answered by the client-side cache completes on the calling thread. */
     @ParameterizedTest(autoCloseArguments = true)
-    @MethodSource("getCacheEnabledClients")
+    @MethodSource("getFastPathCacheClients")
     @SneakyThrows
     public void test_cache_hit_completes_without_dispatch(BaseClient client) {
         String key = "fast_path_key_" + getRandomString(10);
@@ -761,15 +775,25 @@ public class ClientSideCacheTests {
             assertTrue(binaryHit.isDone(), "A binary cache hit should complete without a dispatch");
         }
         assertArrayEquals(binaryValue, binaryHit.get().getBytes());
+    }
 
-        // 2 misses + 2 hits, each counted once.
-        assertEquals(4L, client.getCacheTotalLookups().get());
+    /** A hit served on the calling thread is counted once, as on the regular path. */
+    @ParameterizedTest(autoCloseArguments = true)
+    @MethodSource("getFastPathCacheClients")
+    @SneakyThrows
+    public void test_cache_fast_path_hit_counted_once(BaseClient client) {
+        String key = "fast_path_count_key_" + getRandomString(10);
+        assertEquals(OK, client.set(key, "value").get());
+        assertEquals("value", client.get(key).get()); // miss, fills the cache
+        assertEquals("value", client.get(key).get()); // hit
+
+        assertEquals(2L, client.getCacheTotalLookups().get());
         assertEquals(0.5, client.getCacheHitRate().get(), 0.001);
     }
 
     /** A String GET of a cached value that is not valid UTF-8 behaves as it does uncached. */
     @ParameterizedTest(autoCloseArguments = true)
-    @MethodSource("getCacheEnabledClients")
+    @MethodSource("getFastPathCacheClients")
     @SneakyThrows
     public void test_cache_non_utf8_value_string_get_matches_uncached(BaseClient client) {
         String key = "non_utf8_key_" + getRandomString(10);
@@ -797,7 +821,48 @@ public class ClientSideCacheTests {
     @ValueSource(booleans = {false, true})
     @SneakyThrows
     public void test_cache_hit_served_at_inflight_limit(boolean clusterMode) {
+        ClientSideCache cache =
+                ClientSideCache.builder().maxCacheKb(1024L).entryTtlMs(60000L).fastPath(true).build();
+        assertCachedGetAtInflightLimit(clusterMode, cache, fastPathOn());
+    }
+
+    /** The fast path is off by default, so a cached GET is refused at the in-flight limit. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @SneakyThrows
+    public void test_cache_hit_refused_at_inflight_limit_by_default(boolean clusterMode) {
         ClientSideCache cache = ClientSideCache.builder().maxCacheKb(1024L).entryTtlMs(60000L).build();
+        assertCachedGetAtInflightLimit(clusterMode, cache, false);
+    }
+
+    /**
+     * A server-assisted cache never answers on the calling thread, even with the fast path enabled
+     * (an invalidation push could race the read), so its hits are refused at the in-flight limit.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @SneakyThrows
+    public void test_server_assisted_cache_hit_refused_at_inflight_limit(boolean clusterMode) {
+        ClientSideCache cache =
+                ClientSideCache.builder()
+                        .maxCacheKb(1024L)
+                        .entryTtlMs(60000L)
+                        .enableMetrics(true)
+                        .serverAssisted(true)
+                        .fastPath(true)
+                        .build();
+        assertCachedGetAtInflightLimit(clusterMode, cache, false);
+    }
+
+    /**
+     * Fills {@code cache} through one client, then GETs the key from a second client on the same
+     * cache whose only in-flight slot is taken: the hit is served if {@code expectServed}, refused
+     * otherwise.
+     */
+    @SneakyThrows
+    private static void assertCachedGetAtInflightLimit(
+            boolean clusterMode, ClientSideCache cache, boolean expectServed) {
+        // Server-assisted caching needs RESP3, the default.
         // A reply completes before its in-flight slot is released, so the limited client sends
         // only the BLPOP. A second client on the same cache fills it.
         BaseClient filler =
@@ -822,15 +887,24 @@ public class ClientSideCacheTests {
                 String key = "inflight_key_" + getRandomString(10);
                 assertEquals(OK, filler.set(key, "value").get());
                 assertEquals("value", filler.get(key).get()); // miss, fills the shared cache
+                if (cache.isServerAssisted()) {
+                    // Tracking may not be active on every connection at once; polling needs metrics.
+                    assertTrue(cache.isEnableMetrics(), "a server-assisted cache here needs metrics");
+                    waitFor(
+                            () -> {
+                                assertEquals("value", filler.get(key).get());
+                                return filler.getCacheHitRate().get() > 0;
+                            },
+                            "Expected the key to be cached");
+                }
 
                 // Hold the only in-flight slot.
                 CompletableFuture<String[]> blocked = client.blpop(new String[] {key + ":list"}, 1);
-                ExecutionException rejected =
-                        assertThrows(ExecutionException.class, () -> client.get(key + ":uncached").get());
-                assertInstanceOf(RequestException.class, rejected.getCause());
-                assertTrue(rejected.getCause().getMessage().contains("maximum inflight requests"));
-                if (fastPathOn()) {
+                assertRefusedAtInflightLimit(() -> client.get(key + ":uncached").get());
+                if (expectServed) {
                     assertEquals("value", client.get(key).get());
+                } else {
+                    assertRefusedAtInflightLimit(() -> client.get(key).get());
                 }
                 assertNull(blocked.get());
             } finally {
@@ -841,13 +915,24 @@ public class ClientSideCacheTests {
         }
     }
 
+    private static void assertRefusedAtInflightLimit(Executable get) {
+        ExecutionException rejected = assertThrows(ExecutionException.class, get);
+        assertInstanceOf(RequestException.class, rejected.getCause());
+        assertTrue(rejected.getCause().getMessage().contains("maximum inflight requests"));
+    }
+
     /** The cache holds compressed bytes, so a cached GET must still return the original value. */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     @SneakyThrows
     public void test_cache_with_compression_returns_original_value(boolean clusterMode) {
         ClientSideCache cache =
-                ClientSideCache.builder().maxCacheKb(1024L).entryTtlMs(60000L).enableMetrics(true).build();
+                ClientSideCache.builder()
+                        .maxCacheKb(1024L)
+                        .entryTtlMs(60000L)
+                        .enableMetrics(true)
+                        .fastPath(true)
+                        .build();
         CompressionConfiguration compression = CompressionConfiguration.builder().enabled(true).build();
         BaseClient client =
                 clusterMode
@@ -883,7 +968,10 @@ public class ClientSideCacheTests {
         }
     }
 
-    /** The fast path is off once another test class in this JVM has initialized OpenTelemetry. */
+    /**
+     * Whether a cache with {@code fastPath(true)} can serve hits in this JVM: OpenTelemetry, once
+     * another test class has initialized it, keeps every GET on the regular path.
+     */
     private static boolean fastPathOn() {
         return !OpenTelemetry.isInitialized();
     }

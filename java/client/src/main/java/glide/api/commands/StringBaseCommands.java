@@ -64,6 +64,11 @@ public interface StringBaseCommands {
      * Gets the value associated with the given <code>key</code>, or <code>null</code> if no such
      * <code>key</code> exists.
      *
+     * <p>With a {@link glide.api.models.configuration.ClientSideCache} whose {@code fastPath} is
+     * enabled, a cache hit returns an already completed future, so non-async stages run on the
+     * calling thread. A hit is served even at the in-flight requests limit, with the circuit breaker
+     * open, or while reconnecting.
+     *
      * @see <a href="https://valkey.io/commands/get/">valkey.io</a> for details.
      * @param key The <code>key</code> to retrieve from the database.
      * @return If <code>key</code> exists, returns the <code>value</code> of <code>key</code> as a
@@ -82,6 +87,11 @@ public interface StringBaseCommands {
     /**
      * Gets the value associated with the given <code>key</code>, or <code>null</code> if no such
      * <code>key</code> exists.
+     *
+     * <p>With a {@link glide.api.models.configuration.ClientSideCache} whose {@code fastPath} is
+     * enabled, a cache hit returns an already completed future, so non-async stages run on the
+     * calling thread. A hit is served even at the in-flight requests limit, with the circuit breaker
+     * open, or while reconnecting.
      *
      * @see <a href="https://valkey.io/commands/get/">valkey.io</a> for details.
      * @param key The <code>key</code> to retrieve from the database.
