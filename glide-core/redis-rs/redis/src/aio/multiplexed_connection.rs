@@ -41,6 +41,9 @@ const VECTORED_SINK_HIGH_WATERMARK: usize = 512 * 1024;
 /// Max iovec entries per `write_vectored` call (typical kernel UIO_MAXIOV is
 /// 1024; 64 keeps the stack array small while amortizing syscalls well).
 const MAX_WRITE_SLICES: usize = 64;
+/// Reply-driven gather (`PipelineSink::poll_flush`): a flush of fewer requests than this, made
+/// while callers just woken by replies have not sent their next request yet, first yields once.
+const GATHER_MAX_BATCH: usize = 16;
 
 pin_project! {
     /// Send-side zero-copy sink: queues the segments of packed commands and
@@ -336,6 +339,12 @@ pin_project! {
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
+        // Reply-driven gather (see `PipelineSink::poll_flush`): requests queued on the socket
+        // since the last completed flush; requests completed by `poll_read` since then, less the
+        // messages pulled since; and whether this flush already yielded.
+        unflushed: usize,
+        woken: usize,
+        gather_yielded: bool,
     }
 
         impl<T> PinnedDrop for PipelineSink<T> {
@@ -386,6 +395,9 @@ where
             cache,
             tracking_on,
             progress,
+            unflushed: 0,
+            woken: 0,
+            gather_yielded: false,
         }
     }
 
@@ -412,7 +424,14 @@ where
             // A response (or push) arrived from the server: record liveness so
             // producers blocked on a full channel can tell "slow" from "dead".
             self.progress.fetch_add(1, Ordering::Relaxed);
+            // A request leaves `in_flight` only when its last reply arrives: count it as a
+            // caller woken by this read (see `poll_flush`). Pushes and partial pipeline
+            // replies leave the length unchanged.
+            let in_flight = self.in_flight.len();
             self.as_mut().send_result(item);
+            if self.in_flight.len() < in_flight {
+                *self.as_mut().project().woken += 1;
+            }
         }
     }
 
@@ -686,6 +705,9 @@ where
             .project()
             .progress
             .fetch_add(1, Ordering::Relaxed);
+        // One of the callers woken by replies has sent its next request (see `poll_flush`).
+        let woken = self.as_mut().project().woken;
+        *woken = woken.saturating_sub(1);
 
         // If there is nothing to receive our output we do not need to send the message as it is
         // ambiguous whether the message will be sent anyway. Helps shed some load on the
@@ -726,6 +748,7 @@ where
                 // from shifting every later reply, e.g. by closing the connection when a request
                 // times out.
                 self_.in_flight.push_back(entry);
+                *self_.unflushed += 1;
                 Ok(())
             }
             Err(err) => {
@@ -739,6 +762,36 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut task::Context,
     ) -> Poll<Result<(), Self::Error>> {
+        // Reply-driven gather. `Forward` flushes as soon as the channel is empty, so a flush
+        // carries only the requests already queued when this task runs. On a multi-thread
+        // runtime, when `poll_read` hands replies to N callers, the last one woken runs next
+        // from the worker's LIFO slot, and its send puts this task in that slot, so this task
+        // runs before the other N - 1 callers and flushes one request. At zero RTT that repeats:
+        // about one request per write, and a server that answers each read at once keeps the
+        // connection in that mode (measured locally: 0.7 server reads per GET instead of 0.03,
+        // and 5x lower throughput, on one TLS connection with 128 tasks on 8 workers).
+        // So while callers woken by the last replies have not sent their next request yet
+        // (`woken`), a small flush first yields once: the self-wake puts this task at the back of
+        // the worker's queue (tokio reschedules a task woken during its own poll as a yield), so
+        // those callers usually run and send first, and the next poll drains the channel and
+        // flushes. One yield per flush at most; a batch of `GATHER_MAX_BATCH` flushes at once.
+        // A sequential caller gets one reply and sends one request, so `woken` is back at 0 and
+        // it never yields; nor does a connection whose replies have not come (a blocking command,
+        // pubsub). On a current-thread runtime the woken callers are queued ahead of this task
+        // anyway and have sent by the time it runs. Cluster node connections get their requests
+        // in batches from the cluster event loop, so `woken` rarely stays above 0 there.
+        // A count left over from callers that do not send again (they gave up, or are done)
+        // costs at most this one yield, before the next flush resets it.
+        let this = self.as_mut().project();
+        if *this.unflushed > 0
+            && *this.unflushed < GATHER_MAX_BATCH
+            && *this.woken > 0
+            && !*this.gather_yielded
+        {
+            *this.gather_yielded = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         let flush_result = self
             .as_mut()
             .project()
@@ -748,6 +801,14 @@ where
                 self.as_mut().send_result(Err(err));
             })?;
         if flush_result.is_ready() {
+            // The gather window ends with a flush that wrote requests. A flush with nothing to
+            // write (the task woke to read) keeps the count of callers still to send.
+            let this = self.as_mut().project();
+            if *this.unflushed > 0 {
+                *this.unflushed = 0;
+                *this.woken = 0;
+                *this.gather_yielded = false;
+            }
             self.poll_read(cx)
         } else {
             // Flush is blocked (TCP send buffer full). Drain incoming responses
@@ -3408,5 +3469,384 @@ mod tests {
         assert!(sink.queue.is_empty());
         assert_eq!(sink.queued_bytes, 0);
         assert_eq!(sink.writer, expected);
+    }
+
+    /// The socket under a [`GatherHarness`]: returns the replies the test queues, and records
+    /// how many commands each flush that wrote something carried.
+    #[derive(Default)]
+    struct GatherSink {
+        replies: VecDeque<RedisResult<Value>>,
+        unflushed: usize,
+        flushes: Vec<usize>,
+        /// The next this many flushes return `Pending` (a full socket send buffer).
+        pending_flushes: usize,
+    }
+
+    impl Stream for GatherSink {
+        type Item = RedisResult<Value>;
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.get_mut().replies.pop_front() {
+                Some(reply) => Poll::Ready(Some(reply)),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl Sink<Vec<u8>> for GatherSink {
+        type Error = RedisError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Vec<u8>) -> Result<(), Self::Error> {
+            self.get_mut().unflushed += 1;
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            let this = self.get_mut();
+            if this.pending_flushes > 0 {
+                this.pending_flushes -= 1;
+                return Poll::Pending;
+            }
+            if this.unflushed > 0 {
+                this.flushes.push(std::mem::take(&mut this.unflushed));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Counts the wakes of the waker it backs.
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Drives a `PipelineSink` by hand, as `Forward` does: `send` is a message pulled from the
+    /// channel, `flush` is the call `Forward` makes when the channel is empty. No runtime, so
+    /// the order of events is the test's.
+    struct GatherHarness {
+        sink: Pin<Box<PipelineSink<GatherSink>>>,
+        wakes: Arc<WakeCount>,
+        waker: std::task::Waker,
+    }
+
+    impl GatherHarness {
+        fn new() -> Self {
+            let sink = PipelineSink::new::<Vec<u8>>(
+                GatherSink::default(),
+                Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            );
+            let wakes = Arc::new(WakeCount::default());
+            let waker = futures::task::waker(wakes.clone());
+            Self {
+                sink: Box::pin(sink),
+                wakes,
+                waker,
+            }
+        }
+
+        fn send(&mut self) -> oneshot::Receiver<RedisResult<Value>> {
+            self.send_expecting(None)
+        }
+
+        /// A pipeline of `replies` commands, answered by one reply each.
+        fn send_pipeline(&mut self, replies: usize) -> oneshot::Receiver<RedisResult<Value>> {
+            self.send_expecting(Some(replies))
+        }
+
+        fn send_expecting(
+            &mut self,
+            pipeline_response_count: Option<usize>,
+        ) -> oneshot::Receiver<RedisResult<Value>> {
+            let (output, receiver) = oneshot::channel();
+            self.sink
+                .as_mut()
+                .start_send(PipelineMessage {
+                    input: crate::cmd("PING").get_packed_command(),
+                    output,
+                    pipeline_response_count,
+                    is_transaction: false,
+                    is_fenced: false,
+                    asking: false,
+                })
+                .unwrap();
+            receiver
+        }
+
+        fn set_pending_flushes(&mut self, count: usize) {
+            self.sink
+                .as_mut()
+                .project()
+                .sink_stream
+                .get_mut()
+                .pending_flushes = count;
+        }
+
+        /// `poll_flush`; it is `Pending` once the socket has no more replies to read.
+        fn flush(&mut self) {
+            let mut cx = Context::from_waker(&self.waker);
+            assert!(self.sink.as_mut().poll_flush(&mut cx).is_pending());
+        }
+
+        fn queue_reply(&mut self, reply: Value) {
+            self.sink
+                .as_mut()
+                .project()
+                .sink_stream
+                .get_mut()
+                .replies
+                .push_back(Ok(reply));
+        }
+
+        fn flushes(&mut self) -> Vec<usize> {
+            self.sink
+                .as_mut()
+                .project()
+                .sink_stream
+                .get_mut()
+                .flushes
+                .clone()
+        }
+
+        fn wakes(&self) -> usize {
+            self.wakes.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// After replies reach two callers, the first one's request does not flush alone: the
+    /// writer yields once, the second caller's request arrives, and one flush carries both.
+    #[test]
+    fn test_flush_after_replies_waits_for_the_woken_callers() {
+        let mut h = GatherHarness::new();
+        let mut first = h.send();
+        let mut second = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![2]);
+
+        // The socket becomes readable: the writer reads both replies, waking both callers.
+        h.queue_reply(Value::Okay);
+        h.queue_reply(Value::Okay);
+        h.flush();
+        assert_eq!(first.try_recv().unwrap(), Ok(Value::Okay));
+        assert_eq!(second.try_recv().unwrap(), Ok(Value::Okay));
+        // With nothing to write, the writer does not yield.
+        h.flush();
+        assert_eq!(h.wakes(), 0);
+
+        // The first caller sends: the writer yields (a self-wake) instead of flushing.
+        let _third = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![2]);
+        assert_eq!(h.wakes(), 1);
+
+        // The second caller sends before the writer runs again; one flush carries both.
+        let _fourth = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![2, 2]);
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// The gather yields at most once per flush, so a caller woken by a reply that never sends
+    /// again does not hold back the others.
+    #[test]
+    fn test_flush_after_replies_yields_at_most_once() {
+        let mut h = GatherHarness::new();
+        let _requests: Vec<_> = (0..3).map(|_| h.send()).collect();
+        h.flush();
+        for _ in 0..3 {
+            h.queue_reply(Value::Okay);
+        }
+        h.flush();
+
+        // Three callers woken, one sends: one yield, then the flush goes out alone.
+        let _next = h.send();
+        h.flush();
+        assert_eq!(h.wakes(), 1);
+        h.flush();
+        assert_eq!(h.flushes(), vec![3, 1]);
+        assert_eq!(h.wakes(), 1);
+
+        // That flush closed the window: the next request flushes at once.
+        let _last = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![3, 1, 1]);
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// A sequential caller (one request, its reply, the next request) never yields: each reply
+    /// wakes one caller and its next request is what it was waiting for.
+    #[test]
+    fn test_sequential_caller_flushes_without_yielding() {
+        let mut h = GatherHarness::new();
+        let mut request = h.send();
+        h.flush();
+        for round in 1..=5 {
+            h.queue_reply(Value::Okay);
+            h.flush();
+            assert_eq!(request.try_recv().unwrap(), Ok(Value::Okay));
+            request = h.send();
+            h.flush();
+            assert_eq!(h.flushes(), vec![1; round + 1]);
+        }
+        assert_eq!(h.wakes(), 0);
+    }
+
+    /// With only a blocking command in flight, a request flushes at once: no reply reached a
+    /// caller, so there is no one to wait for. Pushes that answer no request (pubsub messages)
+    /// do not count as replies.
+    #[test]
+    fn test_flush_with_no_reply_delivered_does_not_yield() {
+        let mut h = GatherHarness::new();
+        let mut blocking = h.send(); // e.g. BLPOP, or a subscriber waiting for messages
+        h.flush();
+        h.queue_reply(Value::Push {
+            kind: PushKind::Message,
+            data: vec![],
+        });
+        h.flush();
+        assert!(blocking.try_recv().is_err());
+
+        let _request = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![1, 1]);
+        assert_eq!(h.wakes(), 0);
+    }
+
+    /// Sends 17 requests and reads their 17 replies, so 17 callers are woken, then queues
+    /// `queued` new requests and flushes. The literals pin the batch cap of 16: a different
+    /// `GATHER_MAX_BATCH` fails one of the two tests below.
+    fn flush_after_seventeen_replies(queued: usize) -> GatherHarness {
+        let mut h = GatherHarness::new();
+        let _requests: Vec<_> = (0..17).map(|_| h.send()).collect();
+        h.flush();
+        for _ in 0..17 {
+            h.queue_reply(Value::Okay);
+        }
+        h.flush();
+        let _batch: Vec<_> = (0..queued).map(|_| h.send()).collect();
+        h.flush();
+        h
+    }
+
+    /// Fifteen requests are one short of a full batch, so the writer still yields once for the
+    /// woken callers that have not sent yet.
+    #[test]
+    fn test_batch_below_the_cap_still_yields() {
+        let mut h = flush_after_seventeen_replies(15);
+        assert_eq!(h.flushes(), vec![17]);
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// A batch of 16 requests flushes at once even while woken callers have not all sent yet.
+    #[test]
+    fn test_full_batch_flushes_without_yielding() {
+        let mut h = flush_after_seventeen_replies(16);
+        assert_eq!(h.flushes(), vec![17, 16]);
+        assert_eq!(h.wakes(), 0);
+    }
+
+    /// Replies read on two wakes with nothing to write in between both count: a flush that
+    /// writes nothing does not end the gather window.
+    #[test]
+    fn test_replies_read_across_two_wakes_both_count() {
+        let mut h = GatherHarness::new();
+        let _requests: Vec<_> = (0..2).map(|_| h.send()).collect();
+        h.flush();
+        h.queue_reply(Value::Okay);
+        h.flush();
+        h.queue_reply(Value::Okay);
+        h.flush();
+
+        // Two callers woken, one sends: the writer waits for the other.
+        let _next = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![2]);
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// A pipeline counts as one caller woken, once its last reply arrives.
+    #[test]
+    fn test_pipeline_counts_once_its_last_reply_arrives() {
+        let mut h = GatherHarness::new();
+        let mut pipeline = h.send_pipeline(3);
+        let mut single = h.send();
+        h.flush();
+
+        // Two of the pipeline's replies: no caller is woken, so a request flushes at once.
+        h.queue_reply(Value::Okay);
+        h.queue_reply(Value::Okay);
+        h.flush();
+        assert!(pipeline.try_recv().is_err());
+        let _unrelated = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![2, 1]);
+        assert_eq!(h.wakes(), 0);
+
+        // Its last reply and the single command's reply wake two callers.
+        h.queue_reply(Value::Okay);
+        h.queue_reply(Value::Okay);
+        h.flush();
+        assert_eq!(
+            pipeline.try_recv().unwrap(),
+            Ok(Value::Array(vec![Value::Okay; 3]))
+        );
+        assert_eq!(single.try_recv().unwrap(), Ok(Value::Okay));
+        let _next = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![2, 1]);
+        assert_eq!(h.wakes(), 1);
+    }
+
+    /// A flush held back by a full send buffer after the yield does not yield again, and once
+    /// it completes the next gather window yields again.
+    #[test]
+    fn test_flush_blocked_after_the_yield_does_not_yield_again() {
+        let mut h = GatherHarness::new();
+        let _requests: Vec<_> = (0..4).map(|_| h.send()).collect();
+        h.flush();
+        h.queue_reply(Value::Okay);
+        h.queue_reply(Value::Okay);
+        h.flush();
+
+        let _third = h.send();
+        h.set_pending_flushes(1);
+        h.flush(); // yields
+        h.flush(); // the send buffer is full
+        assert_eq!(h.flushes(), vec![4]);
+        h.flush();
+        assert_eq!(h.flushes(), vec![4, 1]);
+        assert_eq!(h.wakes(), 1);
+
+        h.queue_reply(Value::Okay);
+        h.queue_reply(Value::Okay);
+        h.flush();
+        let _fourth = h.send();
+        h.flush();
+        assert_eq!(h.flushes(), vec![4, 1]);
+        assert_eq!(h.wakes(), 2);
     }
 }
