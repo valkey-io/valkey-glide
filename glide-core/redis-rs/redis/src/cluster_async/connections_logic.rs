@@ -455,7 +455,7 @@ async fn create_and_setup_user_connection<C>(
     glide_connection_options: GlideConnectionOptions,
 ) -> RedisResult<ConnectionDetails<C>>
 where
-    C: ConnectionLike + Connect + Send + 'static,
+    C: ConnectionLike + Connect + Clone + Send + 'static,
 {
     let mut connection: ConnectionDetails<C> = create_connection(
         node,
@@ -474,8 +474,20 @@ async fn setup_user_connection<C>(
     params: ClusterParams,
 ) -> RedisResult<()>
 where
-    C: ConnectionLike + Connect + Send + 'static,
+    C: ConnectionLike + Connect + Clone + Send + 'static,
 {
+    // Every caller drops a connection whose setup fails. A check that failed or timed out, or a
+    // setup that was cancelled, leaves a reply owed, and the dropped connection's driver would
+    // keep the socket open for it, so the connection is killed unless the setup finishes.
+    struct KillIfDropped<C: Connect>(Option<C>);
+    impl<C: Connect> Drop for KillIfDropped<C> {
+        fn drop(&mut self) {
+            if let Some(conn) = &self.0 {
+                conn.kill();
+            }
+        }
+    }
+    let mut guard = KillIfDropped(Some(conn_details.conn.clone()));
     let read_from_replicas =
         params.read_from_replicas != ReadFromReplicaStrategy::AlwaysFromPrimary;
     let connection_timeout = params.connection_timeout;
@@ -486,6 +498,7 @@ where
             .query_async::<_, ()>(&mut conn_details.conn)
             .await?;
     }
+    guard.0 = None;
 
     Ok(())
 }
