@@ -327,7 +327,8 @@ async fn create_connection(
                         | redis::ErrorKind::InvalidClientConfig
                         | redis::ErrorKind::RESP3NotSupported
                 ) || e.to_string().contains("NOAUTH")
-                    || e.to_string().contains("WRONGPASS");
+                    || e.to_string().contains("WRONGPASS")
+                    || e.is_tls_certificate_error();
                 if is_permanent {
                     RetryError::permanent(e)
                 } else {
