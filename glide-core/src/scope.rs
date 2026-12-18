@@ -287,6 +287,7 @@ pub async fn execute_scope_command(
     // would attempt AUTH while the server is still in the old mode.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
+    let tracked_before_command = conn.state.before_command();
     update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
 
     // Cluster mode: validate slot consistency (skip in standalone — no slots).
@@ -373,11 +374,14 @@ pub async fn execute_scope_command(
         conn.state.must_discard = true;
     }
     // A re-AUTH queued in a transaction the state lost track of (a DISCARD the
-    // server rejected clears `multi_active` but leaves it open). Mark it open, so
-    // later commands defer the re-AUTH until EXEC or DISCARD instead of queuing
-    // more, and release sends DISCARD. When the command was the caller's own EXEC
-    // or DISCARD, it wasn't sent either, and the retry goes through.
+    // server rejected clears `multi_active` but leaves it open). The command wasn't
+    // sent, so undo what it recorded (a SELECT, a subscription, CLIENT TRACKING or
+    // SETNAME), or release would skip the matching reset. Then mark the transaction
+    // open, so later commands defer the re-AUTH until EXEC or DISCARD instead of
+    // queuing more, and release sends DISCARD. When the command was the caller's
+    // own EXEC or DISCARD, the retry goes through.
     if matches!(&result, Err(e) if crate::client::is_queued_reauth(e)) {
+        conn.state.undo_command(tracked_before_command);
         conn.state.multi_active = true;
     }
 

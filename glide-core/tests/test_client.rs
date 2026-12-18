@@ -2243,6 +2243,16 @@ pub(crate) mod shared_client_tests {
     /// the transaction and leave the connection on the old credential.
     #[cfg(feature = "proto")]
     async fn scope_with_a_queued_reauth() -> (ScopeHandle, Vec<u8>, TestBasics) {
+        scope_with_a_queued_reauth_on(&[], ("PING", vec![])).await
+    }
+
+    /// [`scope_with_a_queued_reauth`], running `before` first and failing `refused`
+    /// instead of PING.
+    #[cfg(feature = "proto")]
+    async fn scope_with_a_queued_reauth_on(
+        before: &[(&str, Vec<Vec<u8>>)],
+        refused: (&str, Vec<Vec<u8>>),
+    ) -> (ScopeHandle, Vec<u8>, TestBasics) {
         let password = "ReallySecurePassword".to_string();
         let config = TestConfiguration {
             shared_server: false,
@@ -2256,6 +2266,10 @@ pub(crate) mod shared_client_tests {
         let test_basics = setup_test_basics(false, config.clone()).await;
         let bytes = scope_request_bytes(&test_basics.server, &config);
         let scope = ScopeHandle::setup(test_basics.client.clone(), bytes.clone(), 0).await;
+        for (name, args) in before {
+            let mut args = args.clone();
+            scope.send(name, &mut args).await.unwrap();
+        }
         assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
         scope
             .send("DISCARD", &mut [b"extra".to_vec()])
@@ -2268,8 +2282,9 @@ pub(crate) mod shared_client_tests {
             .await
             .unwrap();
 
+        let (name, mut args) = refused;
         let err = scope
-            .send("PING", &mut [])
+            .send(name, &mut args)
             .await
             .expect_err("a queued re-AUTH fails the command");
         assert_eq!(err.kind(), redis::ErrorKind::ClientError, "got: {err}");
@@ -2342,6 +2357,58 @@ pub(crate) mod shared_client_tests {
                 glide_core::scope::send_scope_command(next, "PING", &mut [], &scope.client).await,
                 Ok(Value::SimpleString("PONG".to_string())),
                 "the next borrow is outside the transaction"
+            );
+            glide_core::scope::release_scope(next, scope.client_id, &runtime);
+        });
+    }
+
+    /// A command refused by a queued re-AUTH wasn't sent, so the scope doesn't
+    /// record it: a refused `SELECT 0` after `SELECT 5` leaves the connection
+    /// tracked on database 5, and release moves it back to 0.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_command_refused_by_a_queued_reauth_is_not_tracked() {
+        block_on_all(async move {
+            let (scope, bytes, _test_basics) = scope_with_a_queued_reauth_on(
+                &[("SELECT", vec![b"5".to_vec()])],
+                ("SELECT", vec![b"0".to_vec()]),
+            )
+            .await;
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
+            let runtime = tokio::runtime::Handle::current();
+            struct Unregister(u64);
+            impl Drop for Unregister {
+                fn drop(&mut self) {
+                    glide_core::scope::unregister_client(self.0);
+                }
+            }
+            let _unregister = Unregister(scope.client_id);
+            glide_core::scope::release_scope(scope.scope_id, scope.client_id, &runtime);
+            scope.released.set(true);
+            retry(|| async { (scope.pool.lock().idle.len() == 1).then_some(()) }).await;
+
+            let next =
+                acquire_scope_within(scope.client_id, &bytes, std::time::Duration::from_secs(5))
+                    .await
+                    .expect("the released connection is lent again");
+            let info = glide_core::scope::send_scope_command(
+                next,
+                "CLIENT",
+                &mut [b"INFO".to_vec()],
+                &scope.client,
+            )
+            .await
+            .unwrap();
+            let info = match info {
+                Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
+                Value::VerbatimString { text, .. } => text,
+                other => panic!("CLIENT INFO: {other:?}"),
+            };
+            assert!(
+                info.split_whitespace().any(|field| field == "db=0"),
+                "release restored database 0: {info}"
             );
             glide_core::scope::release_scope(next, scope.client_id, &runtime);
         });
