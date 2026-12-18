@@ -758,12 +758,9 @@ impl BatchRouting<'_> {
         .await
         .map_err(|err| (OperationTarget::NotFound, err))?;
         if follows {
-            // Under a replica read strategy every connection was sent READONLY, so the random node
-            // may be a replica that answers its slot's reads itself but redirects the writes: a
-            // read there would not wait for an earlier write. The slot's commands go to a primary
-            // instead, which runs them all in order or redirects them all. With no primary
-            // connected they stay on the fallback node, where a read added with its own route to
-            // the primary can be answered before the batch's write lands, as for a single command.
+            // Under a replica read strategy every connection was sent READONLY, so a replica
+            // answers its slot's reads itself but redirects the writes. A primary runs or redirects
+            // them all in order; with none connected, the slot stays on the fallback node.
             let primary = {
                 let container = core.conn_lock.read();
                 (container.read_from_replica_strategy != ReadFromReplicaStrategy::AlwaysFromPrimary
@@ -927,10 +924,8 @@ where
     Ok(())
 }
 
-/// Whether `cmd`, sent to its slot's primary, is redirected with MOVED by every other node, so the
-/// batch records and reuses its slot's node. `get_connection` keeps any other command, such as
-/// SPUBLISH, CLUSTER COUNTKEYSINSLOT or a script called with no keys and added with its own route,
-/// on its slot's owner. A keyless search query under `search_coordinator` goes to a random slot.
+/// Whether the batch records and reuses the node of `cmd`'s slot: every other node redirects `cmd`
+/// with MOVED, and it is not a keyless search query, which `search_coordinator` sends to any slot.
 fn follows_slot_node(cmd: &Cmd, search_coordinator: bool) -> bool {
     RoutingInfo::is_redirected_by_other_nodes(cmd)
         && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))

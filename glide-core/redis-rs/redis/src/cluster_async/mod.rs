@@ -4656,11 +4656,9 @@ where
                     // Step 2: Handle cases where no connection is found for the route.
                     // - For key-based commands, attempt redirection to a random node,
                     //   hopefully to be redirected afterwards by a MOVED error.
-                    // - For any other command, such as a management command or a script called
-                    //   with no keys, avoid attempting redirection to a random node as it wouldn't
-                    //   result in MOVED hints and can lead to unwanted results (e.g., sending
-                    //   management command to a different node than the user asked for); instead,
-                    //   raise the error.
+                    // - For any other command, avoid attempting redirection to a random node
+                    //   as it wouldn't result in MOVED hints and can lead to unwanted results
+                    //   (e.g., sending management command to a different node than the user asked for); instead, raise the error.
                     if cmd
                         .as_deref()
                         .is_some_and(|cmd| !RoutingInfo::is_redirected_by_other_nodes(cmd))
