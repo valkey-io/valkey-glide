@@ -137,6 +137,14 @@ EXCLUDED_TESTS = {
         "dropped_client_gone",
         # Async clients refuse a scope in a forked child; sync clients rebuild theirs
         "test_scope_on_inherited_client_raises_in_child",
+        # Helper names only (exact-match set, not substrings): `_CountingProvider.sync`,
+        # `_CountingProvider.asynchronous` and the nested `provider` coroutines. The
+        # sync tests use their own helpers; the sync client has no async providers.
+        "asynchronous",
+        "provider",
+        "refresh_failed",
+        "sync",
+        "test_async_provider_without_a_running_loop_is_rejected",
     ],
     "sync_only": [
         "test_sync_fork",
@@ -150,6 +158,8 @@ EXCLUDED_TESTS = {
         "test_scope_on_inherited_client_in_child",
         # RDMA is sync-only, and async clients refuse it at creation
         "test_pool_rejects_rdma_config",
+        # The sync client cannot run an async provider; the async pool accepts one.
+        "test_pool_rejects_async_credential_provider_before_native_call",
         # `closed` exists so RDMA callers can tell whether a region can be
         # registered again; RDMA is sync-only, so the async client has no twin.
         "test_sync_closed_reports_whether_the_client_was_closed",

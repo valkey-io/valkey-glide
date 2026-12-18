@@ -606,9 +606,12 @@ class IamAuthConfig:
         refresh_interval_seconds (Optional[int]): Optional token refresh interval.
             If omitted, the core uses 300 seconds (5 minutes).
         credential_provider (Optional[GlideCredentialProvider]): Optional custom
-            AWS credential source. Direct clients use it instead of the default
-            AWS credential chain. Python client pools do not support custom
-            providers.
+            AWS credential source. Clients and client pools use it instead of
+            the default AWS credential chain. A pool shares one provider across
+            all its clients, so it must be safe to call from several threads.
+            The sync pool needs a synchronous provider. The async pool accepts
+            either kind and runs an async provider on the event loop that
+            created the pool.
     """
 
     def __init__(
