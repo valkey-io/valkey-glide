@@ -8311,6 +8311,77 @@ mod tests {
             .expect("the attempt that gave up closes its connection");
     }
 
+    /// A creation that gives up closes every node it collected, including one whose first
+    /// connect failed and whose redial waits on its PING probe, so that node's socket and
+    /// reconnect task do not outlive the creation.
+    #[tokio::test]
+    async fn creation_that_gives_up_closes_a_redialling_node() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+        let address = |listener: &tokio::net::TcpListener| NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+            unix_socket_path: None,
+        };
+        // The first node never answers INFO REPLICATION, so the creation gives up.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = vec![address(&silent)];
+        tokio::spawn(serve_as_a_primary_holding(
+            silent,
+            Some(HeldReply {
+                name: b"INFO",
+                received: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                closed: Arc::new(Notify::new()),
+            }),
+        ));
+        // The second refuses its first two connections, so its first connect fails, and its
+        // redial reaches the third, which never answers the PING probe.
+        let redialled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = [addresses, vec![address(&redialled)]].concat();
+        let (probed, closed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let held = HeldReply {
+            name: b"PING",
+            received: probed.clone(),
+            release: Arc::new(Notify::new()),
+            closed: closed.clone(),
+        };
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = redialled.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut pending, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    while let Ok(read @ 1..) = socket.read(&mut chunk).await {
+                        pending.extend_from_slice(&chunk[..read]);
+                        while let Some((_, used)) = first_command_name(&pending) {
+                            pending.drain(..used);
+                            let refusal = b"-NOAUTH Authentication required.\r\n";
+                            if socket.write_all(refusal).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+            serve_as_a_primary_holding(redialled, Some(held)).await
+        });
+        let request = ConnectionRequest {
+            addresses,
+            ..Default::default()
+        };
+
+        let creation = tokio::spawn(Client::new(request, None));
+        tokio::time::timeout(Duration::from_secs(5), probed.notified())
+            .await
+            .expect("the redial sends its PING probe");
+        let created = creation.await.expect("the creation does not panic");
+        assert!(created.is_err(), "the creation gives up");
+        tokio::time::timeout(Duration::from_secs(1), closed.notified())
+            .await
+            .expect("the redialling node is closed");
+    }
+
     /// A request that `kill()` cuts off fails as a closed client on every send path, not
     /// as a disconnect the client would reconnect from.
     #[rstest::rstest]

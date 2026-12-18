@@ -504,7 +504,29 @@ impl StandaloneClient {
             })
             .buffer_unordered(node_count);
 
-        let mut nodes = Vec::with_capacity(node_count);
+        // A creation that fails or is cancelled drops the nodes it collected, and a node still
+        // redialling keeps its reconnect task and socket alive, so they are killed unless the
+        // client takes them.
+        struct KillUnlessKept(Vec<ReconnectingConnection>);
+        impl Drop for KillUnlessKept {
+            fn drop(&mut self) {
+                for node in &self.0 {
+                    node.kill();
+                }
+            }
+        }
+        impl std::ops::Deref for KillUnlessKept {
+            type Target = Vec<ReconnectingConnection>;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl std::ops::DerefMut for KillUnlessKept {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+        let mut nodes = KillUnlessKept(Vec::with_capacity(node_count));
         let mut addresses_and_errors = Vec::with_capacity(node_count);
         let mut primary_index = if read_only || node_discovery_mode == NodeDiscoveryMode::Static {
             Some(0)
@@ -812,7 +834,7 @@ impl StandaloneClient {
         Ok(Self {
             inner: Arc::new(DropWrapper {
                 primary_index,
-                nodes,
+                nodes: std::mem::take(&mut nodes.0),
                 read_from,
                 database_sync,
                 read_only,
