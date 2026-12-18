@@ -877,6 +877,121 @@ mod standalone_client_tests {
         );
     }
 
+    const CURSOR_CALLS: u16 = 4;
+    const SCAN_REPLY: &str = "*2\r\n$1\r\n0\r\n*0\r\n";
+    fn cursor_command(name: &str) -> redis::Cmd {
+        let mut command = redis::cmd(name);
+        match name {
+            "SCAN" => command.arg("0"),
+            "FT.AGGREGATE" => command.arg("index").arg("*").arg("WITHCURSOR"),
+            _ => command.arg("key").arg("0"),
+        };
+        command
+    }
+    /// Sends `CURSOR_CALLS` calls of `command` and returns how many each server received.
+    fn send_cursor_calls(
+        servers: &[ServerMock],
+        connection_request: glide_core::connection_request::ConnectionRequest,
+        command: &redis::Cmd,
+    ) -> Vec<u16> {
+        for server in servers {
+            for _ in 0..CURSOR_CALLS {
+                server.add_response(command, SCAN_REPLY.to_string());
+            }
+        }
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            for _ in 0..CURSOR_CALLS {
+                client.send_command(command).await.unwrap();
+            }
+        });
+        servers
+            .iter()
+            .map(|server| server.get_number_of_received_commands())
+            .collect()
+    }
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_cursor_commands_use_primary_with_read_from_strategy(
+        #[values("SCAN", "HSCAN", "SSCAN", "ZSCAN", "FT.AGGREGATE")] name: &str,
+        #[values(ReadFrom::PreferReplica, ReadFrom::AllNodes)] read_from: ReadFrom,
+    ) {
+        let servers = create_primary_mock_with_replicas(2);
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_from = read_from.into();
+        let received = send_cursor_calls(&servers, connection_request, &cursor_command(name));
+        assert_eq!(received, [CURSOR_CALLS, 0, 0]);
+    }
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_ft_aggregate_without_cursor_reads_from_replicas() {
+        let servers = create_primary_mock_with_replicas(2);
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        let mut aggregate = redis::cmd("FT.AGGREGATE");
+        aggregate.arg("index").arg("*");
+        let received = send_cursor_calls(&servers, connection_request, &aggregate);
+        assert_eq!(received, [0, CURSOR_CALLS / 2, CURSOR_CALLS / 2]);
+    }
+    // There is no primary in read-only mode, so a scan stays on the first node instead.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_cursor_commands_stay_on_one_node_when_read_only() {
+        let servers: Vec<_> = (0..3).map(|_| create_replica_only_mock()).collect();
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_only = Some(true);
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        let mut received =
+            send_cursor_calls(&servers, connection_request, &cursor_command("HSCAN"));
+        received.sort();
+        assert_eq!(received, [0, 0, CURSOR_CALLS]);
+    }
+    // The unreachable node refuses its first connection before the healthy one is ready,
+    // but the scan must still go to the first configured address.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_cursor_commands_use_the_first_configured_node() {
+        let server = create_replica_only_mock();
+        let unreachable_port = get_listener_on_available_port()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut addresses = get_mock_addresses(std::slice::from_ref(&server));
+        addresses.push(redis::ConnectionAddr::Tcp(
+            "127.0.0.1".to_string(),
+            unreachable_port,
+        ));
+        // No retries, so the unreachable node fails at once.
+        let configuration = TestConfiguration {
+            connection_retry_strategy: Some(
+                glide_core::connection_request::ConnectionRetryStrategy {
+                    number_of_retries: 0,
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        };
+        let mut connection_request = create_connection_request(&addresses, &configuration);
+        connection_request.read_only = Some(true);
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        connection_request.request_timeout = 1000;
+        let received = send_cursor_calls(
+            std::slice::from_ref(&server),
+            connection_request,
+            &cursor_command("HSCAN"),
+        );
+        assert_eq!(received, [CURSOR_CALLS]);
+    }
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]

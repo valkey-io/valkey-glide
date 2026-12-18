@@ -11,7 +11,8 @@ use glide_logger::log_warn;
 use glide_telemetry::Telemetry;
 use redis::aio::ConnectionLike;
 use redis::cluster_routing::{
-    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_readonly_cmd,
+    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_cursor_cmd,
+    is_readonly_cmd,
 };
 use redis::{AddressResolver, PushInfo, RedisError, RedisResult, RetryStrategy, Value};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -502,7 +503,9 @@ impl StandaloneClient {
                     .map_err(|err| (address.endpoint(), err))
                 }
             })
-            .buffer_unordered(node_count);
+            // In order, so that `nodes` follows the configured addresses. Read-only and static
+            // mode treat the first one as the primary.
+            .buffered(node_count);
 
         let mut nodes = Vec::with_capacity(node_count);
         let mut addresses_and_errors = Vec::with_capacity(node_count);
@@ -1215,8 +1218,11 @@ impl StandaloneClient {
             }
             return self.send_request_to_all_nodes(cmd, response_policy).await;
         }
-        self.send_request_to_single_node(cmd, is_readonly_cmd(cmd_bytes))
-            .await
+        self.send_request_to_single_node(
+            cmd,
+            is_readonly_cmd(cmd_bytes) && !uses_cursor(cmd, cmd_bytes),
+        )
+        .await
     }
 
     /// Sends a batch to one node. A non-atomic batch of only read-only commands
@@ -1728,9 +1734,12 @@ fn requires_primary_pipeline_routing(command: &redis::Cmd, command_name: &[u8]) 
                 | b"SHUTDOWN"
                 | b"SPUBLISH"
         )
-        // Cursor commands: the next call must reach the same node, and a
-        // round-robin strategy may pick another replica.
-        || matches!(command_name, b"SCAN" | b"HSCAN" | b"SSCAN" | b"ZSCAN")
+        || uses_cursor(command, command_name)
+}
+/// Whether the next call of `command` must reach the node that issued its cursor, which a
+/// round-robin read strategy cannot guarantee.
+fn uses_cursor(command: &redis::Cmd, command_name: &[u8]) -> bool {
+    is_cursor_cmd(command_name)
         // `FT.AGGREGATE ... WITHCURSOR`, which cluster routing sends to a primary.
         || (matches!(command_name, b"FT.AGGREGATE" | b"FT.SEARCH")
             && matches!(
