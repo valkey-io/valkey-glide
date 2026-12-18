@@ -8270,10 +8270,12 @@ mod tests {
 
     /// A lazy connect that gives up closes the connection it opened: a server that never
     /// answers the creation's INFO REPLICATION (standalone), or the cluster connection check's
-    /// PING or CLUSTER SLOTS, is not left holding a socket per attempt.
+    /// PING, READONLY (when reading from replicas) or CLUSTER SLOTS, is not left holding a
+    /// socket per attempt.
     #[rstest::rstest]
     #[case(false, &b"INFO"[..])]
     #[case(true, &b"PING"[..])]
+    #[case(true, &b"READONLY"[..])]
     #[case(true, &b"CLUSTER"[..])]
     #[tokio::test]
     async fn timed_out_lazy_connect_closes_its_connection(
@@ -8302,6 +8304,8 @@ mod tests {
             }],
             cluster_mode_enabled: cluster,
             lazy_connect: true,
+            // The connection check sends READONLY only when reading from replicas.
+            read_from: (unanswered == b"READONLY").then_some(ReadFrom::PreferReplica),
             ..Default::default()
         };
         let mut client = Client::new(request, None).await.expect("a lazy client");
