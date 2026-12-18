@@ -159,11 +159,6 @@ matrix_test!(zrangebyscore_withscores, c, {
         .unwrap();
     let r: Vec<(String, usize)> = c.zrangebyscore_withscores(&k, "2", "+inf").await.unwrap();
     assert_eq!(r, vec![("b".to_string(), 2), ("d".to_string(), 3)]);
-    let v: glide::ValkeyValue =
-        glide::AsyncCommands::zrangebyscore_withscores(&c, &k, "-inf", "+inf")
-            .await
-            .unwrap();
-    assert_eq!(v, score_map(&[("a", 1.0), ("b", 2.0), ("d", 3.0)]));
 });
 
 // TODO #7641:
@@ -258,10 +253,6 @@ matrix_test!(zrevrange_withscores, c, {
         .unwrap();
     let r: Vec<(String, f64)> = c.zrevrange_withscores(&k, 0, -1).await.unwrap();
     assert_eq!(r, vec![("b".to_string(), 2.5), ("a".to_string(), 1.0)]);
-    let v: glide::ValkeyValue = glide::AsyncCommands::zrevrange_withscores(&c, &k, 0, -1)
-        .await
-        .unwrap();
-    assert_eq!(v, score_map(&[("b", 2.5), ("a", 1.0)]));
 });
 
 matrix_test!(zrevrangebyscore_withscores, c, {
@@ -275,11 +266,6 @@ matrix_test!(zrevrangebyscore_withscores, c, {
         .await
         .unwrap();
     assert_eq!(r, vec![("b".to_string(), 2.5), ("a".to_string(), 1.0)]);
-    let v: glide::ValkeyValue =
-        glide::AsyncCommands::zrevrangebyscore_withscores(&c, &k, "+inf", "-inf")
-            .await
-            .unwrap();
-    assert_eq!(v, score_map(&[("b", 2.5), ("a", 1.0)]));
 });
 
 matrix_test!(zrevrangebyscore_limit_withscores, c, {
@@ -828,21 +814,6 @@ async fn score_source<C: AsyncTypedCommands>(c: &C) -> String {
             .await
             .unwrap();
     k
-}
-
-/// Builds the ordered member/score map glide-core returns for a `WITHSCORES` range reply.
-fn score_map(pairs: &[(&str, f64)]) -> glide::ValkeyValue {
-    glide::ValkeyValue::Map(
-        pairs
-            .iter()
-            .map(|&(m, s)| {
-                (
-                    glide::ValkeyValue::BulkString(m.as_bytes().to_vec().into()),
-                    glide::ValkeyValue::Double(s),
-                )
-            })
-            .collect(),
-    )
 }
 
 /// Creates `z1 = {a: 1, b: 2}` and `z2 = {b: 10, d: 3}` in one slot,

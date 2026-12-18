@@ -568,6 +568,50 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_withscores_range_replies_are_maps(
+        #[values(false, true)] use_cluster: bool,
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    protocol,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            let key = generate_random_string(10);
+            send_response_option_command(client, &["ZADD", &key, "1", "a", "2.5", "b"]).await;
+            let a = (response_option_string("a"), Value::Double(1.0));
+            let b = (response_option_string("b"), Value::Double(2.5));
+            let ascending = Value::Map(vec![a.clone(), b.clone()]);
+            let descending = Value::Map(vec![b, a]);
+            for (args, expected) in [
+                (
+                    ["ZRANGEBYSCORE", &key, "-inf", "+inf", "WITHSCORES"],
+                    &ascending,
+                ),
+                (
+                    ["ZREVRANGEBYSCORE", &key, "+inf", "-inf", "WITHSCORES"],
+                    &descending,
+                ),
+                (["ZREVRANGE", &key, "0", "-1", "WITHSCORES"], &descending),
+            ] {
+                assert_eq!(
+                    &send_response_option_command(client, &args).await,
+                    expected,
+                    "{args:?}"
+                );
+            }
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_client_handle_concurrent_workload_without_dropping_or_changing_values(
         #[values(false, true)] use_tls: bool,
         #[values(false, true)] use_cluster: bool,
