@@ -12,8 +12,8 @@
  *   3. Wraps the handle in a `GlideClient` / `GlideClusterClient` for callers.
  *
  * Pool clients are created without a pub/sub push channel (pub/sub is not
- * supported on pooled connections).  State reset (DISCARD + UNWATCH + SELECT)
- * on release is performed by `release_client_async` inside Rust.
+ * supported on pooled connections).  On release, `release_client_async` inside
+ * Rust resets only the state the borrow changed (MULTI, WATCH, database).
  *
  * Scope commands (WATCH/MULTI/EXEC via IsolatedScope) go through the Rust
  * glide-core::scope module for per-connection state tracking and slot pinning.
@@ -266,8 +266,8 @@ export class ClientPool {
     /**
      * Release a client back to the pool.
      *
-     * State reset (DISCARD + UNWATCH + SELECT) is performed in Rust before
-     * returning the connection to idle.  The handle is stopped without
+     * Rust resets only the state the borrow changed (MULTI, WATCH, database)
+     * before returning the connection to idle.  The handle is stopped without
      * unregistering the client from the scope registry (so the next acquire
      * can reuse the same underlying connection).
      */
@@ -280,6 +280,7 @@ export class ClientPool {
         }
 
         this.activeClients.delete(client);
+        client.rejectPendingCalls("Pooled client was returned to the pool");
 
         // Stop the handle's worker thread without removing from scope registry.
         // This is pool-safe: the underlying Client remains registered so that
@@ -344,6 +345,14 @@ export class ClientPool {
         if (!this.closed) {
             this.closed = true;
             poolDestroy(this.poolId);
+
+            for (const client of this.activeClients) {
+                client.rejectPendingCalls("Pool was closed");
+                // `closed` is set, so the close() override runs BaseClient.close().
+                void client.close();
+            }
+
+            this.activeClients.clear();
 
             // Clean up the address resolver registration if one was used.
             // Pool paths use get() (not remove()), so the entry persists until

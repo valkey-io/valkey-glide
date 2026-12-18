@@ -104,6 +104,9 @@ message RdmaConfig {
     // Fabric domain to pin to when a host has more than one card.
     // Unset takes the first the provider returns.
     optional string interface = 3;
+    // Open the fabric able to register device memory, such as CUDA memory, as well
+    // as host memory. The provider must offer FI_HMEM.
+    optional bool device_memory = 4;
 }
 
 message PubSubChannelsOrPatterns
@@ -183,6 +186,7 @@ message ConnectionRequest {
     // to create_client and do not set this field.
     optional string credential_provider_key = 35;
     optional RdmaConfig rdma_config = 36;
+    bool search_coordinator = 37;
 }
 
 // Configuration for automatic reloading of the mTLS client certificate and key

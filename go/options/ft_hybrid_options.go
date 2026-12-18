@@ -22,29 +22,14 @@ type FtHybridVsimFilter struct {
 	// this forces the wire-level counted VSIM FILTER form, required for the server to recognise
 	// POLICY at all.
 	Policy constants.HybridFilterPolicy
-	// BatchSize tunes how many candidates POLICY BATCHES draws per batch. Requires
-	// Policy=[constants.HybridFilterPolicyBatches]. The value is accepted but currently
-	// discarded by the server (valkey-search issue #1457), so this currently has no observable
-	// effect; included for forward compatibility and because the server still validates its
-	// presence/ordering against Policy.
-	BatchSize *int
 }
 
-// toArgs returns the arguments for the VSIM FILTER clause: the server's counted form when
-// Policy or BatchSize is set, or the uncounted extension form otherwise.
 func (f *FtHybridVsimFilter) toArgs() ([]string, error) {
-	if f.BatchSize != nil && f.Policy != constants.HybridFilterPolicyBatches {
-		return nil, errors.New("BatchSize requires Policy=HybridFilterPolicyBatches")
-	}
 	subArgs := []string{}
 	if f.Policy != "" {
 		subArgs = append(subArgs, "POLICY", string(f.Policy))
 	}
-	if f.BatchSize != nil {
-		subArgs = append(subArgs, "BATCH_SIZE", strconv.Itoa(*f.BatchSize))
-	}
 	if len(subArgs) == 0 {
-		// Uncounted extension: a bare expression, no POLICY/BATCH_SIZE possible in this form.
 		return []string{"FILTER", f.Expression}, nil
 	}
 	tokenCount := 1 + len(subArgs)
@@ -116,17 +101,12 @@ type FtHybridVsimArm struct {
 	// must be set.
 	VectorParam string
 	// K is the number of nearest neighbours to return. Optional on the wire -- omitting the
-	// whole KNN block (which happens when K, EfRuntime and ShardKRatio are all unset) defaults
-	// to 10 server-side, the same default RediSearch documents for FT.HYBRID's VSIM clause.
+	// whole KNN block (which happens when K and EfRuntime are both unset) defaults
+	// to 10 server-side.
 	K *int
 	// EfRuntime is the HNSW search-time effort parameter. Only valid when the KNN block is
 	// written (RANGE is not currently supported by this typed API).
 	EfRuntime *int
-	// ShardKRatio tunes how much of K each shard returns during a cluster fanout. Parsed and
-	// accepted but does not change query results, only how much work each shard does to produce
-	// them -- accepted here so a query written for RediSearch is not rejected by this client
-	// either.
-	ShardKRatio *float64
 	// YieldScoreAs exposes this arm's score (the vector distance) under the given column name.
 	// See [FtHybridSearchArm.YieldScoreAs] for the LOAD-clause restriction that applies
 	// identically here.
@@ -172,16 +152,13 @@ func (a *FtHybridVsimArm) ToArgs(generatedParamName string) ([]string, error) {
 	}
 
 	args := []string{"VSIM", "@" + a.Field, paramRef}
-	if a.K != nil || a.EfRuntime != nil || a.ShardKRatio != nil {
+	if a.K != nil || a.EfRuntime != nil {
 		subArgs := []string{}
 		if a.K != nil {
 			subArgs = append(subArgs, "K", strconv.Itoa(*a.K))
 		}
 		if a.EfRuntime != nil {
 			subArgs = append(subArgs, "EF_RUNTIME", strconv.Itoa(*a.EfRuntime))
-		}
-		if a.ShardKRatio != nil {
-			subArgs = append(subArgs, "SHARD_K_RATIO", strconv.FormatFloat(*a.ShardKRatio, 'g', -1, 64))
 		}
 		args = append(args, "KNN", strconv.Itoa(len(subArgs)))
 		args = append(args, subArgs...)
@@ -287,8 +264,7 @@ func (c *FtHybridLinear) ToArgs() ([]string, error) {
 // YieldScoreAs alias (if any), a positional default "@__arm<i>_score", and (for this SEARCH+VSIM
 // two-arm shape) "@__search_score" / "@__vector_score" specifically.
 //
-// This is a valkey-search extension not present in RediSearch's FT.HYBRID (included here anyway
-// rather than dropped).
+// This is a valkey-search extension.
 type FtHybridFunction struct {
 	// Expr is the fusion expression, as a raw string (e.g. "@__search_score + @__vector_score"
 	// or, with explicit arm aliases, "@ss + @vs").
@@ -360,9 +336,8 @@ type FtHybridOptions struct {
 	// WithCursor requests a paged reply. See [FtWithCursor].
 	WithCursor *FtWithCursor
 	// LocalOnly restricts the query to the local shard rather than fanning out across the
-	// cluster. This is a valkey-search extension not present in RediSearch's FT.HYBRID (included
-	// here anyway rather than dropped). LOCALONLY is accepted anywhere in this tail BEFORE PARAMS
-	// (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument
+	// cluster. This is a valkey-search extension. LOCALONLY is accepted anywhere in this tail
+	// BEFORE PARAMS (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument
 	// `LOCALONLY`") once PARAMS has been parsed, regardless of what follows PARAMS. ToArgs always
 	// emits it before Params and Clauses (PARAMS always follows it immediately), so this
 	// restriction is handled transparently regardless of the order this struct's fields were set
@@ -381,8 +356,6 @@ type FtHybridOptions struct {
 	Dialect *int
 }
 
-// mergeParams merges Params with an internally generated VSIM PARAMS entry, returning an error
-// if the generated name collides with a caller-supplied one.
 func (o *FtHybridOptions) mergeParams(generatedVsimParamName, generatedVsimParamValue string) ([]FtAggregateParam, error) {
 	merged := make([]FtAggregateParam, 0, len(o.Params)+1)
 	merged = append(merged, o.Params...)
@@ -411,8 +384,6 @@ func (o *FtHybridOptions) ToArgs(generatedVsimParamName, generatedVsimParamValue
 	}
 	args := []string{}
 	if o.LocalOnly {
-		// Must come before PARAMS -- see the docstring above. ToArgs always emits it this early
-		// regardless of field-set order, so this restriction is handled transparently.
 		args = append(args, "LOCALONLY")
 	}
 	if o.LoadAll {
@@ -434,9 +405,6 @@ func (o *FtHybridOptions) ToArgs(generatedVsimParamName, generatedVsimParamValue
 		}
 	}
 	if o.Clauses != nil {
-		// Must come after PARAMS -- a leading FILTER clause emitted right after the VSIM arm
-		// would otherwise be claimed by the server's VSIM parser as a VSIM pre-filter instead.
-		// See the docstring above.
 		for _, clause := range o.Clauses {
 			args = append(args, clause.ftAggregateClauseArgs()...)
 		}

@@ -204,13 +204,13 @@ public abstract class BaseClientConfiguration {
      */
     private final AddressResolver addressResolver;
 
-    /*
+    /**
      * Configuration for automatic transparent compression of values.
      *
      * <p>When set, values sent to the server will be compressed using the specified backend if they
      * meet the minimum size threshold. Compressed values are automatically decompressed on retrieval.
      *
-     * <p><b>Note:</b> This feature is experimental. Currently only applies to GET and SET commands.
+     * <p>See {@link CompressionConfiguration} for the supported commands.
      *
      * @see CompressionConfiguration
      */
