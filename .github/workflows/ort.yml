@@ -267,7 +267,7 @@ jobs:
                     echo "No unapproved packages found."
                   fi
 
-            - name: Put back the target's ORT action
+            - name: Discard the workflow revision's ORT action
               if: ${{ !cancelled() }}
               run: |
                   # The restored action is the workflow's copy, not part of the target's tree.
