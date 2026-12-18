@@ -313,6 +313,9 @@ async fn create_connection(
         cert_params_provider: None,
     };
 
+    // The error of the last attempt that failed before the timeout, so a timeout can report it
+    // instead of only `timed out`. An attempt that itself timed out adds nothing, so it isn't kept.
+    let last_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     // Wrap retry loop in timeout so total time respects connection_timeout
     let action = || async {
         client
@@ -331,6 +334,9 @@ async fn create_connection(
                 if is_permanent {
                     RetryError::permanent(e)
                 } else {
+                    if !e.is_timeout() {
+                        *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                    }
                     RetryError::transient(e)
                 }
             })
@@ -362,7 +368,14 @@ async fn create_connection(
         err => {
             let err: RedisError = match err {
                 Ok(Err(e)) => e,
-                _ => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                _ => match last_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(last) => std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out, last error before the timeout: {last}"),
+                    )
+                    .into(),
+                    None => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                },
             };
             log_warn(
                 "connection creation",
