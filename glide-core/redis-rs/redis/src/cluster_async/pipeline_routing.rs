@@ -689,8 +689,8 @@ impl BatchRouting<'_> {
             None => self.mapped_slot_nodes(pipeline_map, &core),
         };
         // A read that may go to a replica is not promised to see the batch's writes, and following
-        // it would send a later write to that replica. A read of a slot with no replicas goes to
-        // the primary, so it follows.
+        // it would send a later write to that replica. A read of a slot with no replicas, or of a
+        // slot the slot map does not list, never goes to a replica, so it follows.
         let follows = follows_slot_node(cmd, self.search_coordinator)
             && core.conn_lock.read().route_reaches_primary(&route);
         let node_by_slot = self.node_by_slot.insert(node_by_slot);
