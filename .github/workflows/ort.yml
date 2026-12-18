@@ -78,7 +78,7 @@ jobs:
                   ref: ${{ env.TARGET_BRANCH }}
                   repository: ${{ github.event.pull_request.head.repo.full_name }}
                   token: ${{ secrets.GITHUB_TOKEN }}
-                  fetch-depth: 0 # Fetch all history for all branches and tags
+                  fetch-depth: ${{ github.event_name == 'pull_request' && 1 || 0 }}
 
             - name: Setup target commit
               run: |
