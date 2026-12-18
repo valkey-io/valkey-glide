@@ -1012,9 +1012,10 @@ pub struct ConnectionState {
     /// server-side waiter armed. A still-set connection is discarded on release;
     /// clean protocol errors clear it so the connection is reused.
     pub blocking_in_flight: bool,
-    /// Set when a rotation re-AUTH (IAM or password) failed. The generation bookmark
-    /// advances only on success, so reusing this connection would retry the same
-    /// failing AUTH.
+    /// Set after failed reauthentication, an unconfirmed transaction transition
+    /// (`MULTI`, `DISCARD`, `EXEC`, `RESET`), or when a transaction rejection
+    /// could not be confirmed. Reuse would retry a failed AUTH or return a
+    /// connection closed to prevent an untracked transaction or a partial commit.
     pub must_discard: bool,
 }
 
@@ -1085,7 +1086,7 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
         "WATCH" => state.watch_active = true,
         "UNWATCH" => state.watch_active = false,
         "MULTI" => state.multi_active = true,
-        "EXEC" | "DISCARD" => {
+        "EXEC" | "DISCARD" | "RESET" => {
             state.watch_active = false;
             state.multi_active = false;
         }
@@ -1651,8 +1652,8 @@ impl ScopePool {
             };
             self.idle.push_back(idle_conn);
         } else {
-            // An armed waiter or a failed re-auth is unrecoverable by any
-            // cleanup command, so discard rather than return to idle.
+            // Cleanup cannot recover an armed waiter, a failed re-auth, or a
+            // socket closed after an unconfirmed transaction transition.
             if conn.state.blocking_in_flight || conn.state.must_discard {
                 conn.connection.kill();
                 saturating_dec(&self.total_count);
