@@ -845,31 +845,31 @@ async fn handle_pipeline_single_node_routing<C>(
 where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
-    let (address, conn) = match routing {
-        InternalSingleNodeRouting::SpecificNode(route) => {
-            match batch_routing.connected_owner(&core, &route) {
-                Some((address, conn)) => (address, conn.await),
-                None => {
-                    batch_routing
-                        .fallback_node(pipeline_map, route, core, &cmd)
-                        .await?
-                }
+    if let InternalSingleNodeRouting::SpecificNode(route) = routing {
+        let (addr, conn) = match batch_routing.connected_owner(&core, &route) {
+            Some((addr, conn)) => (addr, conn.await),
+            None => {
+                batch_routing
+                    .fallback_node(pipeline_map, route, core, &cmd)
+                    .await?
             }
+        };
+        add_command_to_node_pipeline_map(pipeline_map, addr, conn, cmd, index, None, false, false);
+        return Ok(());
+    }
+
+    if matches!(routing, InternalSingleNodeRouting::Random) && !pipeline_map.is_empty() {
+        // Adds the command to a random existing node pipeline in the pipeline map
+        let mut rng = rand::rng();
+        if let Some(node_context) = pipeline_map.values_mut().choose(&mut rng) {
+            node_context.add_command(cmd, index, None, false);
+            return Ok(());
         }
-        routing => {
-            if matches!(routing, InternalSingleNodeRouting::Random) && !pipeline_map.is_empty() {
-                // Adds the command to a random existing node pipeline in the pipeline map
-                let mut rng = rand::rng();
-                if let Some(node_context) = pipeline_map.values_mut().choose(&mut rng) {
-                    node_context.add_command(cmd, index, None, false);
-                    return Ok(());
-                }
-            }
-            ClusterConnInner::get_connection(routing, core, Some(cmd.clone()))
-                .await
-                .map_err(|err| (OperationTarget::NotFound, err))?
-        }
-    };
+    }
+
+    let (address, conn) = ClusterConnInner::get_connection(routing, core, Some(cmd.clone()))
+        .await
+        .map_err(|err| (OperationTarget::NotFound, err))?;
 
     add_command_to_node_pipeline_map(pipeline_map, address, conn, cmd, index, None, false, false);
     Ok(())
