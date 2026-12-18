@@ -8267,11 +8267,17 @@ mod tests {
     }
 
     /// A lazy connect that gives up closes the connection it opened: a server that never
-    /// answers the creation's INFO REPLICATION (standalone) or CLUSTER SLOTS (cluster) is not
-    /// left holding a socket per attempt.
+    /// answers the creation's INFO REPLICATION (standalone), or the cluster connection check's
+    /// PING or CLUSTER SLOTS, is not left holding a socket per attempt.
     #[rstest::rstest]
+    #[case(false, &b"INFO"[..])]
+    #[case(true, &b"PING"[..])]
+    #[case(true, &b"CLUSTER"[..])]
     #[tokio::test]
-    async fn timed_out_lazy_connect_closes_its_connection(#[values(false, true)] cluster: bool) {
+    async fn timed_out_lazy_connect_closes_its_connection(
+        #[case] cluster: bool,
+        #[case] unanswered: &'static [u8],
+    ) {
         use std::sync::Arc;
         use tokio::sync::Notify;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8280,11 +8286,7 @@ mod tests {
         tokio::spawn(serve_as_a_primary_holding(
             listener,
             Some(HeldReply {
-                name: if cluster {
-                    &b"CLUSTER"[..]
-                } else {
-                    &b"INFO"[..]
-                },
+                name: unanswered,
                 received: Arc::new(Notify::new()),
                 release: Arc::new(Notify::new()),
                 closed: closed.clone(),
