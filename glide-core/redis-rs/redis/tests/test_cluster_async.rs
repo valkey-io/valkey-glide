@@ -7090,6 +7090,60 @@ mod cluster_async {
         }
     }
 
+    /// The error of a fan-out node that has no connection.
+    fn connection_not_found() -> RedisResult<Value> {
+        Err(RedisError::from((
+            ErrorKind::ConnectionNotFoundForRoute,
+            "mock",
+        )))
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_resend_unsafe_fan_out_is_not_sent_again_after_a_missing_connection() {
+        // One node answers and the other has no connection. Sending the command to
+        // both again would run it twice on the node that answered.
+        for (name, command) in [
+            (
+                "test_async_cluster_graph_udf_load_is_not_sent_again_after_a_missing_connection",
+                cmd("GRAPH.UDF").arg("LOAD").arg("lib").arg("code").clone(),
+            ),
+            (
+                "test_async_cluster_function_load_is_not_sent_again_after_a_missing_connection",
+                cmd("FUNCTION").arg("LOAD").arg("code").clone(),
+            ),
+            (
+                "test_async_cluster_function_delete_is_not_sent_again_after_a_missing_connection",
+                cmd("FUNCTION").arg("DELETE").arg("lib").clone(),
+            ),
+            (
+                "test_async_cluster_function_restore_is_not_sent_again_after_a_missing_connection",
+                cmd("FUNCTION").arg("RESTORE").arg("payload").clone(),
+            ),
+        ] {
+            let (result, received) =
+                query_graph_after_one_error(name, command, connection_not_found);
+            assert_eq!(
+                result.unwrap_err().kind(),
+                ErrorKind::ConnectionNotFoundForRoute,
+                "{name}"
+            );
+            assert_eq!(received, 2, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fan_out_is_sent_again_after_a_missing_connection() {
+        let (result, received) = query_graph_after_one_error(
+            "test_async_cluster_fan_out_is_sent_again_after_a_missing_connection",
+            cmd("FUNCTION").arg("FLUSH").clone(),
+            connection_not_found,
+        );
+        assert_eq!(result, Ok(Value::Okay));
+        assert_eq!(received, 4);
+    }
+
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_graph_read_is_retried_after_an_io_error() {
