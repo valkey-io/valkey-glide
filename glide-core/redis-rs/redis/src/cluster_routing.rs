@@ -952,7 +952,6 @@ impl RoutingInfo {
             | RouteBy::ThirdArg
             | RouteBy::SecondArgAfterKeyCount
             | RouteBy::ThirdArgAfterKeyCount
-            | RouteBy::SecondArgSlot
             | RouteBy::StreamsIndex
             | RouteBy::MultiShard(_) => {
                 if matches!(cmd, b"SPUBLISH") {
@@ -973,12 +972,33 @@ impl RoutingInfo {
                     true
                 }
             }
-            RouteBy::AllNodes
+            // Any node runs a command routed by a slot argument, such as CLUSTER
+            // COUNTKEYSINSLOT, on its own data or config instead of replying MOVED.
+            RouteBy::SecondArgSlot
+            | RouteBy::AllNodes
             | RouteBy::AllPrimaries
             | RouteBy::Random
             | RouteBy::RandomPrimary
             | RouteBy::Undefined => false,
         }
+    }
+
+    /// Returns true if `r` counts as a command that a node not owning its slot redirects with a
+    /// MOVED error, so it may go to a random node when the slot's owner has no connection: a
+    /// key-based command called with a key, or a command with no name to route by. This leaves
+    /// out a command routed by a slot argument, such as CLUSTER COUNTKEYSINSLOT, and a script
+    /// called with no keys.
+    pub(crate) fn is_redirected_by_other_nodes<R>(r: &R) -> bool
+    where
+        R: Routable + ?Sized,
+    {
+        Routable::command(r).map_or(true, |name| {
+            Self::is_key_routing_command(&name)
+                && !matches!(
+                    Self::for_routable(r),
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
+                )
+        })
     }
 
     /// Returns true when `r` is a search query that any shard can coordinate and that
