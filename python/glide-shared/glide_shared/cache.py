@@ -36,8 +36,9 @@ class ClientSideCache:
     uses Time-To-Live (TTL) based expiration, where entries are automatically
     removed after a specified duration.
 
-    Cached entries expire based on TTL. Server-side key changes are not propagated
-    to the cache, so values may become stale before TTL expires.
+    By default, cached entries expire based on TTL only, so values may become stale
+    if updated on the server before the TTL expires. To have the server invalidate
+    entries when keys change, enable ``server_assisted``.
     Expiration is lazy — entries are removed when accessed after their TTL, not
     proactively in the background.
     Supported read commands: GET, MGET, HGETALL, SMEMBERS. An MGET response may
