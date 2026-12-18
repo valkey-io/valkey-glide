@@ -184,6 +184,9 @@ class TestGlideClients:
 
         assert client._is_closed
 
+    # Run one 64 MiB transfer at a time. Concurrent ones hit transport errors
+    # on the small macOS runners: https://github.com/valkey-io/valkey-glide/issues/7720
+    @pytest.mark.xdist_group("large_values")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_send_and_receive_large_values(self, request, cluster_mode, protocol):
