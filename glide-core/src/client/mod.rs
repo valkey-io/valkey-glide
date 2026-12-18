@@ -731,6 +731,19 @@ fn record_timeout_error() {
     }
 }
 
+/// Detail of the error returned, on the scope and pooled paths, when a rotation
+/// re-AUTH is answered QUEUED; [`is_queued_reauth`] matches on it. The known cause
+/// is a DISCARD the server refused: the refusal flags the transaction, so EXEC
+/// answers EXECABORT and the queued AUTH never runs.
+const QUEUED_REAUTH_DETAIL: &str = "if EXEC commits, its reply includes the AUTH's; the first command after EXEC or DISCARD re-authenticates";
+
+/// Whether `error` is a rotation re-AUTH that a transaction queued instead of
+/// running, on a scope connection or a pooled client: the command was not sent,
+/// and a transaction the caller lost track of is open.
+pub(crate) fn is_queued_reauth(error: &RedisError) -> bool {
+    error.kind() == ErrorKind::ClientError && error.detail() == Some(QUEUED_REAUTH_DETAIL)
+}
+
 /// Counts `result` in `glide.timeout_errors` if it failed by timing out.
 fn record_if_timed_out<T>(result: &RedisResult<T>) {
     if matches!(result, Err(e) if e.is_timeout()) {
@@ -2211,6 +2224,10 @@ impl Client {
     /// Rotation detection here uses `last_auth_generation` (owned by the caller)
     /// instead of the shared `token_changed` flag — see `IAMTokenManager::token_generation`.
     ///
+    /// A re-AUTH the server answers QUEUED fails the command without sending it,
+    /// with an error `is_queued_reauth` recognizes, and leaves the bookmark: a
+    /// transaction the caller lost track of is open on the connection.
+    ///
     /// Note: OTel spans and inflight tracking are not applied here because scoped
     /// connections operate outside the multiplexer's pipeline. OTel support for
     /// scopes is tracked as a follow-up enhancement.
@@ -2319,10 +2336,14 @@ impl Client {
         convert_to_expected_type(processed_value, expected_type)
     }
 
-    /// Send a rotation re-AUTH on a scope connection. Both failure modes come back
-    /// as `AuthenticationFailed` so the caller discards the connection; the server
-    /// never produces this kind itself, so it can't be confused with a command's
-    /// own auth error.
+    /// Send a rotation re-AUTH on a scope connection. An error reply or a timeout
+    /// comes back as `AuthenticationFailed` so the caller discards the connection;
+    /// the server never produces this kind itself, so it can't be confused with a
+    /// command's own auth error.
+    ///
+    /// An AUTH answered QUEUED, in a transaction the scope doesn't know is open,
+    /// hasn't run: it comes back as the [`is_queued_reauth`] error, so the caller's
+    /// bookmark stays and the connection, which is still sound, is kept.
     async fn reauth_connection(
         &self,
         connection: &mut redis::aio::MultiplexedConnection,
@@ -2335,6 +2356,11 @@ impl Client {
         )
         .await
         {
+            Ok(Ok(Value::SimpleString(status))) if status == "QUEUED" => Err(RedisError::from((
+                ErrorKind::ClientError,
+                "scope re-authentication was queued in an open transaction; the command was not sent",
+                QUEUED_REAUTH_DETAIL.to_string(),
+            ))),
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(RedisError::from((
                 ErrorKind::AuthenticationFailed,
@@ -4793,7 +4819,7 @@ impl Client {
     /// means the connection could not be re-authenticated and the command fails
     /// rather than running on a stale-auth connection. That includes a re-AUTH a
     /// node answers QUEUED, in a transaction the client didn't know was open: it
-    /// hasn't run, and the transaction's EXEC reply will include it.
+    /// hasn't run, and if EXEC commits, its reply includes the AUTH's.
     ///
     /// Concurrency: all clones share one `ClientShared`, and the FFI dispatches
     /// parallel commands on separate tasks, so several commands can enter here at
@@ -4888,8 +4914,7 @@ impl Client {
             return Err(RedisError::from((
                 ErrorKind::ClientError,
                 "IAM borrow re-authentication was queued in an open transaction; the command was not sent",
-                "EXEC's reply will include the AUTH's; the first command after EXEC or DISCARD re-authenticates"
-                    .to_string(),
+                QUEUED_REAUTH_DETAIL.to_string(),
             )));
         }
 

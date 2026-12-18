@@ -2234,6 +2234,119 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A scope whose last command failed because its re-AUTH was answered QUEUED,
+    /// in a transaction the scope doesn't know is open.
+    ///
+    /// The scope clears its transaction flag on `DISCARD extra` before sending it,
+    /// and the server rejects it, so the transaction stays open. The re-AUTH is then
+    /// queued instead of run. Counting it as applied would send the command into
+    /// the transaction and leave the connection on the old credential.
+    #[cfg(feature = "proto")]
+    async fn scope_with_a_queued_reauth() -> (ScopeHandle, Vec<u8>, TestBasics) {
+        let password = "ReallySecurePassword".to_string();
+        let config = TestConfiguration {
+            shared_server: false,
+            connection_info: Some(RedisConnectionInfo {
+                username: Some("scopeuser".to_string()),
+                password: Some(password.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let test_basics = setup_test_basics(false, config.clone()).await;
+        let bytes = scope_request_bytes(&test_basics.server, &config);
+        let scope = ScopeHandle::setup(test_basics.client.clone(), bytes.clone(), 0).await;
+        assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+        scope
+            .send("DISCARD", &mut [b"extra".to_vec()])
+            .await
+            .expect_err("the server rejects DISCARD with an argument");
+        // An immediate AUTH advances the generation; a store-only update doesn't.
+        let mut parent = scope.client.clone();
+        parent
+            .update_connection_password(Some(password), true)
+            .await
+            .unwrap();
+
+        let err = scope
+            .send("PING", &mut [])
+            .await
+            .expect_err("a queued re-AUTH fails the command");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "got: {err}");
+        assert!(
+            err.to_string().contains("re-authentication was queued"),
+            "got: {err}"
+        );
+        (scope, bytes, test_basics)
+    }
+
+    /// After a queued re-AUTH, the scope knows the transaction is open: DISCARD
+    /// reaches the server, and the next command re-authenticates.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_reauth_queued_in_an_untracked_transaction() {
+        block_on_all(async move {
+            let (scope, _bytes, _test_basics) = scope_with_a_queued_reauth().await;
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
+            // Sent with no parent client, so reading the count re-authenticates nothing.
+            let auth_calls = || async {
+                let info = [b"commandstats".to_vec()];
+                let raw =
+                    glide_core::scope::execute_scope_command(scope.scope_id, "INFO", &info, None);
+                auth_calls_from_info(raw.await.unwrap())
+            };
+            let before = auth_calls().await;
+            assert_eq!(
+                scope.send("PING", &mut []).await,
+                Ok(Value::SimpleString("PONG".to_string()))
+            );
+            assert_eq!(
+                auth_calls().await - before,
+                1,
+                "the re-AUTH ran after DISCARD"
+            );
+            scope.release();
+        });
+    }
+
+    /// A scope released right after a queued re-AUTH sends DISCARD on release, so
+    /// the next borrow of its connection is outside the transaction.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_released_after_a_queued_reauth_leaves_no_transaction() {
+        block_on_all(async move {
+            let (scope, bytes, _test_basics) = scope_with_a_queued_reauth().await;
+            let runtime = tokio::runtime::Handle::current();
+            // Released without unregistering the client, so its pool can lend the
+            // connection again; the guard unregisters it even if an assertion fails.
+            struct Unregister(u64);
+            impl Drop for Unregister {
+                fn drop(&mut self) {
+                    glide_core::scope::unregister_client(self.0);
+                }
+            }
+            let _unregister = Unregister(scope.client_id);
+            glide_core::scope::release_scope(scope.scope_id, scope.client_id, &runtime);
+            scope.released.set(true);
+            retry(|| async { (scope.pool.lock().idle.len() == 1).then_some(()) }).await;
+
+            let next =
+                acquire_scope_within(scope.client_id, &bytes, std::time::Duration::from_secs(5))
+                    .await
+                    .expect("the released connection is lent again");
+            assert_eq!(
+                glide_core::scope::send_scope_command(next, "PING", &mut [], &scope.client).await,
+                Ok(Value::SimpleString("PONG".to_string())),
+                "the next borrow is outside the transaction"
+            );
+            glide_core::scope::release_scope(next, scope.client_id, &runtime);
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]

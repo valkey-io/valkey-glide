@@ -372,6 +372,14 @@ pub async fn execute_scope_command(
     if matches!(&result, Err(e) if e.kind() == redis::ErrorKind::AuthenticationFailed) {
         conn.state.must_discard = true;
     }
+    // A re-AUTH queued in a transaction the state lost track of (a DISCARD the
+    // server rejected clears `multi_active` but leaves it open). Mark it open, so
+    // later commands defer the re-AUTH until EXEC or DISCARD instead of queuing
+    // more, and release sends DISCARD. When the command was the caller's own EXEC
+    // or DISCARD, it wasn't sent either, and the retry goes through.
+    if matches!(&result, Err(e) if crate::client::is_queued_reauth(e)) {
+        conn.state.multi_active = true;
+    }
 
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an
