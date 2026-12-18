@@ -8,9 +8,9 @@
 //! - the Java client runtime, one per process (default 1);
 //! - the FFI async client runtime (Go, Python async), one per client (default 1);
 //! - the FFI sync client's background runtime (Python sync, PHP, Ruby), one per client (default 1);
-//! - the FFI pool runtime, one per process (default 2);
+//! - the FFI pool runtime, one per process (default 2, see [`pool_worker_threads`]);
 //! - the FFI monitor runtime, one per monitor client (default: Tokio's own default);
-//! - the Node pool runtime, one per process (default 2);
+//! - the Node pool runtime, one per process (default 2, see [`pool_worker_threads`]);
 //! - the Node client pool, one per process, and the socket listener's pool, one per listener
 //!   (used only by Python's PyO3 `start_socket_listener_external`), as the fallback after
 //!   `GLIDE_SOCKET_LISTENER_WORKERS` (default: the CPU count capped at 8; see
@@ -28,6 +28,10 @@ const TOKIO_WORKER_THREADS_ENV: &str = "GLIDE_TOKIO_WORKER_THREADS";
 
 /// Worker thread count when [`TOKIO_WORKER_THREADS_ENV`] is unset or unparsable.
 const DEFAULT_TOKIO_WORKER_THREADS: usize = 1;
+
+/// Worker thread count of the FFI and Node pool runtimes when [`TOKIO_WORKER_THREADS_ENV`] is
+/// unset or unparsable.
+const DEFAULT_POOL_WORKER_THREADS: usize = 2;
 
 /// Upper bound on an explicit [`TOKIO_WORKER_THREADS_ENV`], so a wrong value cannot overflow
 /// Tokio's thread sizing or the Java runtime's `worker_threads * 2` blocking-thread limit.
@@ -84,9 +88,14 @@ pub fn tokio_worker_threads() -> usize {
     tokio_worker_threads_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
 }
 
+/// The worker thread count for the FFI and Node pool runtimes, whose default is two workers, read
+/// from `GLIDE_TOKIO_WORKER_THREADS`.
+pub fn pool_worker_threads() -> usize {
+    tokio_worker_threads_override().unwrap_or(DEFAULT_POOL_WORKER_THREADS)
+}
+
 /// The explicit `GLIDE_TOKIO_WORKER_THREADS`, clamped to `1..=64`, or `None` when it is unset or
-/// unparsable. A runtime whose default is not one worker keeps that
-/// default on `None`.
+/// unparsable, so that a runtime whose default comes from Tokio keeps it.
 pub fn tokio_worker_threads_override() -> Option<usize> {
     parse_count(
         std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref(),

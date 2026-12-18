@@ -107,7 +107,7 @@ fn get_pool_runtime() -> &'static tokio::runtime::Runtime {
             PoolRuntime(Some(
                 worker_runtime(
                     "glide-pool",
-                    Some(glide_core::worker_pool::tokio_worker_threads_override().unwrap_or(2)),
+                    Some(glide_core::worker_pool::pool_worker_threads()),
                 )
                 .expect("Failed to create pool runtime"),
             ))
