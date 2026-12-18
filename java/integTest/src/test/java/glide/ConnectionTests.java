@@ -55,11 +55,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
@@ -832,6 +835,15 @@ public class ConnectionTests {
 
     /** Helper method to get client connection count for either standalone or cluster client. */
     private int getClientCount(BaseClient client) throws ExecutionException, InterruptedException {
+        return getClientCount(client, line -> true);
+    }
+
+    /**
+     * Helper method to count the connections whose CLIENT LIST line matches {@code line} for either
+     * standalone or cluster client.
+     */
+    private int getClientCount(BaseClient client, Predicate<String> line)
+            throws ExecutionException, InterruptedException {
         if (client instanceof GlideClusterClient) {
             // For cluster client, execute CLIENT LIST on all nodes
             ClusterValue<Object> result =
@@ -842,7 +854,7 @@ public class ConnectionTests {
             // Result will be a dict with node addresses as keys and CLIENT LIST output as values
             int totalCount = 0;
             for (Object nodeOutput : ((Map<String, Object>) result.getMultiValue()).values()) {
-                totalCount += getClientListOutputCount((String) nodeOutput);
+                totalCount += getClientListOutputCount((String) nodeOutput, line);
             }
 
             return totalCount;
@@ -850,16 +862,18 @@ public class ConnectionTests {
             // For standalone client, execute CLIENT LIST directly
             String result =
                     (String) ((GlideClient) client).customCommand(new String[] {"CLIENT", "LIST"}).get();
-            return getClientListOutputCount(result);
+            return getClientListOutputCount(result, line);
         }
     }
 
-    /** Helper method to parse CLIENT LIST output and return the number of clients. */
-    private int getClientListOutputCount(String output) {
+    /**
+     * Helper method to parse CLIENT LIST output and return the number of lines matching {@code line}.
+     */
+    private int getClientListOutputCount(String output, Predicate<String> line) {
         if (output == null || output.trim().isEmpty()) {
             return 0;
         }
-        return output.trim().split("\n").length;
+        return (int) Arrays.stream(output.trim().split("\n")).filter(line).count();
     }
 
     /**
@@ -877,6 +891,48 @@ public class ConnectionTests {
             // For standalone, always expect 1 new connection
             return 1;
         }
+    }
+
+    @SneakyThrows
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void close_detaches_a_client_with_a_blocked_command(boolean clusterMode) {
+        String name = "close-blocked-" + UUID.randomUUID();
+        try (BaseClient observer =
+                        clusterMode
+                                ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
+                                : GlideClient.createClient(commonClientConfig().build()).get();
+                BaseClient client =
+                        clusterMode
+                                ? GlideClusterClient.createClient(
+                                                commonClusterClientConfig().clientName(name).build())
+                                        .get()
+                                : GlideClient.createClient(commonClientConfig().clientName(name).build()).get()) {
+            CompletableFuture<String[]> blpop = client.blpop(new String[] {name}, 0);
+            waitFor(
+                    () ->
+                            getClientCount(observer, named(name).and(line -> line.matches(".* flags=\\S*b.*")))
+                                    > 0,
+                    "the client never blocked in BLPOP");
+
+            client.close();
+
+            waitFor(
+                    () -> getClientCount(observer, named(name)) == 0,
+                    "the closed client is still attached 1 s after close()",
+                    1000);
+            ExecutionException cutOff =
+                    assertThrows(ExecutionException.class, () -> blpop.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(ClosingException.class, cutOff.getCause());
+            assertTrue(
+                    cutOff.getCause().getMessage().contains("Client was closed"),
+                    cutOff.getCause().getMessage());
+        }
+    }
+
+    /** Matches the CLIENT LIST lines of the connections named {@code name}. */
+    private static Predicate<String> named(String name) {
+        return line -> line.contains(" name=" + name + " ");
     }
 
     @ParameterizedTest

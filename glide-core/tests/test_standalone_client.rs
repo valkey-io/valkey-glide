@@ -163,6 +163,39 @@ mod standalone_client_tests {
         });
     }
 
+    /// A creation that fails keeps the telemetry count: its node's first connect failed, so the
+    /// node was never counted, and killing it on the way out does not count it out.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_failed_creation_keeps_the_connection_count() {
+        block_on_all(async move {
+            // A port nothing listens on, so the first connect fails.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .expect("bind a free port");
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+                &Default::default(),
+            );
+            // Headroom: a decrement past zero saturates, which would hide a count-out.
+            glide_core::Telemetry::incr_total_connections(10);
+            let before = glide_core::Telemetry::total_connections();
+
+            let created =
+                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+
+            let counted_out = before - glide_core::Telemetry::total_connections();
+            glide_core::Telemetry::decr_total_connections(10);
+            assert!(created.is_err(), "nothing listens on the port");
+            assert_eq!(
+                counted_out, 0,
+                "a connection never counted is not counted out"
+            );
+        });
+    }
+
     /// A send waiting for a reconnect fails once the client is killed. A-B: hangs
     /// without the kill's signal, spins without `get_connection`'s dropped check.
     #[rstest]
@@ -2973,9 +3006,8 @@ mod standalone_client_tests {
             .unwrap();
             assert_eq!(connections_named(&mut admin, CLIENT_NAME).await, 1);
 
-            // The periodic connection check keeps a handle to the connection until its next
-            // tick (every 3 s), and the connection only starts closing once every handle is
-            // gone. The pause outlasts that, so the reply is still owed when it does.
+            // The pause outlasts the drop below, so the reply is still owed when the client
+            // goes.
             let mut pause = redis::cmd("CLIENT");
             pause.arg("PAUSE").arg(8000).arg("ALL");
             let _: () = pause.query_async(&mut admin).await.unwrap();
@@ -2999,6 +3031,50 @@ mod standalone_client_tests {
             assert!(
                 closed.is_ok(),
                 "the dropped client's connection is still open after the server answered"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::parallel]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_drop_closes_connection_at_once() {
+        // The periodic connection check holds the connection between its wakeups,
+        // every 3 s. Dropping the client must close the connection without waiting
+        // for the next one.
+        block_on_all(async {
+            const CLIENT_NAME: &str = "drop-closes-at-once";
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let request = create_connection_request(
+                std::slice::from_ref(&addr),
+                &TestConfiguration {
+                    client_name: Some(CLIENT_NAME.to_string()),
+                    ..Default::default()
+                },
+            );
+            let client = GlideClient::new(request.into(), None).await.unwrap();
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr,
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            assert_eq!(connections_named(&mut admin, CLIENT_NAME).await, 1);
+
+            drop(client);
+
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while connections_named(&mut admin, CLIENT_NAME).await > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "the dropped client's connection is still open 1 s later"
             );
         });
     }

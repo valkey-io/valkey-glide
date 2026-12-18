@@ -688,27 +688,7 @@ where
     /// The client must not be used afterwards. Never waits for the slot map's lock: while it
     /// is contended, the kill finishes on another thread.
     pub fn kill(&self) {
-        if let Some(mut connections) = self.inner_core.conn_lock.try_write() {
-            connections.kill();
-            return;
-        }
-        let core = self.inner_core.clone();
-        let kill = move || core.conn_lock.write().kill();
-        // Bindings may call this from a thread with no runtime.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            drop(runtime.spawn_blocking(kill));
-        } else {
-            if let Err(err) = std::thread::Builder::new().spawn(kill) {
-                // The caller cannot act on it: the connections stay open until the client drops.
-                log_warn_rate_limited!(
-                    "cluster",
-                    10,
-                    format!(
-                        "Could not start the thread that closes the cluster connections: {err}"
-                    )
-                );
-            }
-        }
+        kill_connections(&self.inner_core);
     }
 
     /// Routes an operation request to the appropriate handler.
@@ -907,6 +887,29 @@ impl<C: Connect + Clone + Send + 'static> Connections<C> {
         self.refresh_conn_state.clear_refresh_state();
         for node in self.connection_map().iter() {
             kill_node(&node);
+        }
+    }
+}
+
+/// [`ClusterConnection::kill`], also run on the connections of a creation that ends early.
+fn kill_connections<C: ConnectionLike + Connect + Clone + Send + Sync + 'static>(core: &Core<C>) {
+    if let Some(mut connections) = core.conn_lock.try_write() {
+        connections.kill();
+        return;
+    }
+    let core = core.clone();
+    let kill = move || core.conn_lock.write().kill();
+    // Bindings may call this from a thread with no runtime.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        drop(runtime.spawn_blocking(kill));
+    } else {
+        if let Err(err) = std::thread::Builder::new().spawn(kill) {
+            // The caller cannot act on it: the connections stay open until the client drops.
+            log_warn_rate_limited!(
+                "cluster",
+                10,
+                format!("Could not start the thread that closes the cluster connections: {err}")
+            );
         }
     }
 }
@@ -2484,6 +2487,19 @@ where
             connections_validation_handler: None,
             recovery_queue: std::collections::VecDeque::new(),
         };
+        // A creation that fails or times out ends here; nothing else owns these connections
+        // then, and one still owed a reply would keep its socket open.
+        struct KillIfDropped<'a, C: ConnectionLike + Connect + Clone + Send + Sync + 'static>(
+            Option<&'a Core<C>>,
+        );
+        impl<C: ConnectionLike + Connect + Clone + Send + Sync + 'static> Drop for KillIfDropped<'_, C> {
+            fn drop(&mut self) {
+                if let Some(core) = self.0 {
+                    kill_connections(core);
+                }
+            }
+        }
+        let mut guard = KillIfDropped(Some(&connection.inner));
         // Initial slots and subscriptions refresh
         Self::refresh_slots_and_subscriptions_with_retries(
             connection.inner.clone(),
@@ -2491,6 +2507,8 @@ where
             SlotRefreshTrigger::InitialConnection,
         )
         .await?;
+        guard.0 = None;
+        drop(guard);
 
         if let Some(duration) = topology_checks_interval {
             let periodic_task =

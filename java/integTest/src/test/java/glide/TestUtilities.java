@@ -1077,19 +1077,33 @@ public class TestUtilities {
      * @param condition A callable that returns {@code true} when the desired state is reached.
      * @param failure Message to include in the assertion if the timeout is exceeded.
      */
-    @SneakyThrows
     public static void waitFor(Callable<Boolean> condition, String failure) {
-        long sleep = 100;
-        long timeout = 10000;
+        waitFor(condition, failure, 10000);
+    }
 
-        while (timeout > 0) {
+    /**
+     * Waits until a condition is met.
+     *
+     * @param condition A callable that returns {@code true} when the desired state is reached.
+     * @param failure Message to include in the assertion if the timeout is exceeded.
+     * @param timeout How long to wait, in milliseconds.
+     */
+    @SneakyThrows
+    public static void waitFor(Callable<Boolean> condition, String failure, long timeout) {
+        long sleep = 100;
+        long deadline = System.nanoTime() + timeout * 1_000_000;
+
+        do {
             if (condition.call()) {
-                return;
+                // A success seen after the deadline is late.
+                if (System.nanoTime() - deadline <= 0) {
+                    return;
+                }
+                break;
             }
 
             Thread.sleep(sleep);
-            timeout -= sleep;
-        }
+        } while (System.nanoTime() - deadline < 0);
 
         fail(failure);
     }
