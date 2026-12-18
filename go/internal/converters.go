@@ -3,7 +3,6 @@
 package internal
 
 import (
-	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -526,7 +525,7 @@ func ConverterAndTypeChecker(
 	if reflect.TypeOf(data).Kind() == expectedType {
 		return converter(data)
 	}
-	if reflect.TypeOf(data) == reflect.TypeOf(errors.New("")) {
+	if _, ok := data.(error); ok {
 		// not converting a server error
 		return data, nil
 	}

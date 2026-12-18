@@ -114,7 +114,7 @@ func (client *Client) Exec(ctx context.Context, batch pipeline.StandaloneBatch, 
 //	  after all retries and reconnections have been executed. When set to `false`,
 //	  errors will be included as part of the batch response array, allowing the caller to process both
 //	  successful and failed commands together. In this case, error details will be provided as
-//	  instances of `RequestError`.
+//	  [error] values, such as [RequestError] for server errors.
 //	options - A [StandaloneBatchOptions] object containing execution options.
 //
 // Return value:
