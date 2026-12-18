@@ -89,7 +89,15 @@ def test_smoke_step_stops_at_each_native_failure(tmp_path, failed_command):
     result = subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
         cwd=tmp_path,
-        env={**os.environ, "PYTHON_VERSION": "3.12", "WHEEL_TAG": "win_arm64"},
+        # pwsh rewrites a startup profile in its cache directory on every run, and
+        # a concurrent pwsh that reads it mid-write crashes at startup. Give each
+        # test its own cache so parallel test workers never share that file.
+        env={
+            **os.environ,
+            "PYTHON_VERSION": "3.12",
+            "WHEEL_TAG": "win_arm64",
+            "XDG_CACHE_HOME": str(tmp_path),
+        },
         capture_output=True,
         text=True,
         timeout=30,
@@ -172,24 +180,19 @@ def test_windows_matrix(tmp_path, event):
     script = tmp_path / "matrix.ps1"
     script.write_text(textwrap.dedent(matrix_job.split("run: |\n", 1)[1]))
     output = tmp_path / "output"
-    # pwsh occasionally aborts at startup (killed by a signal, negative return
-    # code) before running any script code. Retry only that case so real script
-    # failures still fail the test immediately.
-    for _ in range(3):
-        output.unlink(missing_ok=True)
-        result = subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
-            env={
-                **os.environ,
-                "GITHUB_EVENT_NAME": event,
-                "GITHUB_OUTPUT": str(output),
-            },
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode >= 0:
-            break
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        env={
+            **os.environ,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_OUTPUT": str(output),
+            # Own pwsh cache, as in test_smoke_step_stops_at_each_native_failure.
+            "XDG_CACHE_HOME": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert result.returncode == 0, result.stderr
     name, value = output.read_text().strip().split("=", 1)
     assert name == "WINDOWS_MATRIX"
