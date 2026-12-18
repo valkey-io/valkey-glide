@@ -617,9 +617,14 @@ macro_rules! impl_common_config_builders {
                 self
             }
 
+            // TODO #8000: Keep `TlsConfig::InsecureTls` with a client identity in
+            // cluster mode.
             /// Set a client certificate + private key (both PEM) for **mutual TLS**.
             /// The server must be configured to require/verify client certificates.
-            /// Only meaningful together with [`TlsConfig::SecureTls`].
+            /// A non-empty identity needs TLS: with [`TlsConfig::NoTls`], connecting
+            /// fails with [`GlideError::Configuration`](crate::GlideError::Configuration).
+            /// In cluster mode it makes the client verify the server even with
+            /// [`TlsConfig::InsecureTls`].
             #[must_use]
             pub fn client_identity(
                 mut self,
@@ -654,8 +659,10 @@ macro_rules! impl_common_config_builders {
                 self
             }
 
-            // TODO #7665: Reject a limit of 0 with `GlideError::Configuration`.
             /// Set the maximum number of concurrent in-flight requests.
+            ///
+            /// Connecting with a limit of 0 fails with
+            /// [`GlideError::Configuration`](crate::GlideError::Configuration).
             pub fn inflight_requests_limit(mut self, limit: u32) -> Self {
                 self.inflight_requests_limit = Some(limit);
                 self
