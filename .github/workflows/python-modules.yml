@@ -187,6 +187,20 @@ jobs:
                     -k "graph" \
                     --async-backend=asyncio
 
+            - name: Ensure Python graph tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Python graph tests
+
+            - name: Server logs
+              if: failure()
+              run: |
+                  for name in $(docker ps -a --format '{{.Names}}' | grep '^glide-falkordb-'); do
+                      echo "::group::${name}"
+                      docker logs "$name" 2>&1 | tail -50
+                      echo "::endgroup::"
+                  done
+
     test-modules:
         if: github.repository_owner == 'valkey-io' && github.event_name == 'workflow_dispatch'
         environment: AWS_ACTIONS

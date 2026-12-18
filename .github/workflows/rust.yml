@@ -31,6 +31,8 @@ on:
             - .github/actions/lint-rust/action.yml
 
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
 
             # Exclusions
             - "!**/*.md"
@@ -61,6 +63,8 @@ on:
             - .github/actions/lint-rust/action.yml
 
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
 
             # Exclusions
             - "!**/*.md"
@@ -124,11 +128,63 @@ jobs:
               working-directory: ./rust
               run: |
                   cargo +"$NIGHTLY" public-api --simplified > "$RUNNER_TEMP/public-api.txt"
-                  # `redis` is the lib name of glide-core's redis-rs fork.
-                  if grep -nE '(glide_core|\bredis)::' "$RUNNER_TEMP/public-api.txt"; then
+                  # `redis` is the lib name of glide-core's redis-rs fork; the
+                  # glide_ crates are glide-core, glide-logger and glide-telemetry.
+                  if grep -nE '(\bglide_[a-z_]+|\bredis)::' "$RUNNER_TEMP/public-api.txt"; then
                       echo "::error::glide-core or redis-rs types appear in valkey-glide's public API (listed above)"
                       exit 1
                   fi
+
+    # The Rust client's typed graph queries against FalkorDB. glide-core's own
+    # graph job tests the decoding on every supported Valkey; this one checks
+    # the client's side on the latest image.
+    test-graph:
+        name: Graph - Rust client (FalkorDB ${{ matrix.falkordb }})
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        strategy:
+            matrix:
+                # Pinned by version, as in glide-core.yml's graph job; bump both
+                # together in a reviewed PR.
+                falkordb: ["6.4.0"]
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: ./.github/actions/install-rust
+
+            - uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Cache dependencies
+              uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+              with:
+                  cache-on-failure: true
+                  workspaces: ./rust
+
+            - uses: ./.github/actions/start-falkordb-docker
+              with:
+                  image: falkordb/falkordb:${{ matrix.falkordb }}
+
+            - name: Run Rust client graph tests
+              working-directory: ./rust
+              run: cargo test --locked --test it_graph -- --ignored
+
+            - name: Ensure Rust client graph tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Rust client graph tests
+
+            - name: Server logs
+              if: failure()
+              run: |
+                  for name in $(docker ps -a --format '{{.Names}}' | grep '^glide-falkordb-'); do
+                      echo "::group::${name}"
+                      docker logs "$name" 2>&1 | tail -50
+                      echo "::endgroup::"
+                  done
 
     tests:
         name: Test - ${{ matrix.engine.type }} ${{ matrix.engine.version }}, ${{ matrix.host.arch }}
