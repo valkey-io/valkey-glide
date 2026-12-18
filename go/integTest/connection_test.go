@@ -332,6 +332,18 @@ func (suite *GlideTestSuite) TestLazyConnectionEstablishesOnFirstCommand() {
 	})
 }
 
+func (suite *GlideTestSuite) TestLazyConnectionToDeadPortReturnsDisconnectError() {
+	client, err := glide.NewClient(
+		plaintextClientConfigFor(config.NodeAddress{Host: "127.0.0.1", Port: 1}).WithLazyConnect(true),
+	)
+	suite.Require().NoError(err)
+	defer client.Close()
+
+	_, err = client.Ping(context.Background())
+	var disconnectErr *glide.DisconnectError
+	suite.ErrorAs(err, &disconnectErr)
+}
+
 func (suite *GlideTestSuite) TestTcpNoDelayConfiguration() {
 	// Needs a dedicated plaintext server, and reaches for it inside a subtest, so it guards here.
 	skipIfTlsEnabled(suite)
