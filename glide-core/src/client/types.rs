@@ -42,6 +42,8 @@ pub struct ConnectionRequest {
     pub inflight_requests_limit: Option<u32>,
     pub recovery_requests_queue_size: Option<u32>,
     pub lazy_connect: bool,
+    /// Connect in the background; commands fail at once until connected.
+    pub connect_in_background: bool,
     pub refresh_topology_from_initial_nodes: bool,
     pub root_certs: Vec<Vec<u8>>,
     pub client_cert: Vec<u8>,
@@ -98,7 +100,7 @@ impl ConnectionRequest {
         {
             return Some(IncompatibleSetting::Compression);
         }
-        if self.lazy_connect {
+        if self.lazy_connect || self.connect_in_background {
             return Some(IncompatibleSetting::LazyConnect);
         }
         if self.read_only {
@@ -651,6 +653,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             inflight_requests_limit,
             recovery_requests_queue_size,
             lazy_connect,
+            connect_in_background: value.connect_in_background,
             refresh_topology_from_initial_nodes,
             root_certs,
             client_side_cache,

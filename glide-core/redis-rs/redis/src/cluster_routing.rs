@@ -127,7 +127,7 @@ impl MultipleNodeRoutingInfo {
     /// with the `Special` response policy or none.
     pub fn allows_partial_results(&self, response_policy: Option<ResponsePolicy>) -> bool {
         matches!(self, Self::AllNodes | Self::AllMasters)
-            && matches!(response_policy, None | Some(ResponsePolicy::Special))
+            && ResponsePolicy::keys_replies_by_node(response_policy)
     }
 }
 
@@ -632,6 +632,12 @@ where
 }
 
 impl ResponsePolicy {
+    /// Whether the reply to a command with `response_policy` sent to several nodes maps each
+    /// node's address to that node's reply, as for the `Special` response policy or none.
+    pub(crate) fn keys_replies_by_node(response_policy: Option<ResponsePolicy>) -> bool {
+        matches!(response_policy, None | Some(ResponsePolicy::Special))
+    }
+
     /// Parse the command for the matching response policy.
     pub fn for_command(cmd: &[u8]) -> Option<ResponsePolicy> {
         match cmd {
