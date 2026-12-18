@@ -128,6 +128,13 @@ def test_graph_malformed_cells_raise_request_error_naming_the_position():
         [3, True],
         [4, 1],
         [5, 1],
+        # An empty payload of the wrong type for a list or a map.
+        [6, b""],
+        [6, ""],
+        [6, {}],
+        [6, ()],
+        [10, []],
+        [10, b""],
         # A null with a payload; core always sends nil.
         [1, 5],
         # A tag that only compares equal to one.

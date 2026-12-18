@@ -230,10 +230,14 @@ def _decode(cell: Any) -> Any:
         raise RequestError(
             f"tag {tag}: unexpected payload type {type(payload).__name__}"
         )
-    if tag == _LIST:
+    if tag == _LIST and type(payload) is list:
         return [_decode(item) for item in payload]
-    if tag == _MAP:
+    if tag == _MAP and type(payload) is dict:
         return {_text(key): _decode(value) for key, value in payload.items()}
+    if tag in (_LIST, _MAP):
+        raise RequestError(
+            f"tag {tag}: unexpected payload type {type(payload).__name__}"
+        )
     raise RequestError(f"unknown graph value tag {tag}")
 
 
