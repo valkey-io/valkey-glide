@@ -87,6 +87,7 @@ import {
     TimeUnit,
     TimeoutError,
     ValkeyError,
+    DelexOptions,
     ZAddOptions,
     ZScanOptions,
     convertFieldsAndValuesToHashDataType,
@@ -107,6 +108,7 @@ import {
     createDecr,
     createDecrBy,
     createDel,
+    createDelEx,
     createDelIfEq,
     createDump,
     createExists,
@@ -289,6 +291,7 @@ import {
     createZUnion,
     createZUnionStore,
     dropOtelSpan,
+    freeLeakedValue,
     getStatistics,
     compressionConfigToProtobuf,
     toClientCreationError,
@@ -504,6 +507,22 @@ function validateReloadInterval(value: number | undefined): void {
     if (!Number.isInteger(value) || value <= 0 || value > MAX_UINT32) {
         throw new ConfigurationError(
             `mutualTls.reloadIntervalSeconds must be a positive integer no greater than ${MAX_UINT32}.`,
+        );
+    }
+}
+
+/**
+ * Rejects a slot ID outside 0 to 16383. protobufjs encodes the `int32` `slotId`
+ * modulo 2^32, so 2^32 would reach the core as slot 0 and 1.5 as slot 1, both
+ * valid. The core cannot reject what it never receives, so this check has to
+ * stay client-side.
+ *
+ * @internal
+ */
+function validateSlotId(id: number): void {
+    if (!Number.isInteger(id) || id < 0 || id > 16383) {
+        throw new RequestError(
+            `Invalid slot ID: ${id}. Slot ID must be between 0 and 16383`,
         );
     }
 }
@@ -1263,6 +1282,11 @@ export interface BaseClientConfiguration {
      * automatically compressed before being sent to the server and
      * decompressed when retrieved.
      *
+     * Some commands are rejected when compression is enabled because they
+     * operate on compressed bytes. For incompatible commands and their reasons,
+     * see
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
+     *
      * @example
      * ```typescript
      * const client = await GlideClient.createClient({
@@ -1525,6 +1549,10 @@ function getRequestErrorClass(
         return CircuitBreakerError;
     }
 
+    if (type === response.RequestErrorType.Closing) {
+        return ClosingError;
+    }
+
     if (type === response.RequestErrorType.Unspecified) {
         return RequestError;
     }
@@ -1553,6 +1581,26 @@ export interface PubSubMsg {
 type BaseOptions = RouteOption & DecoderOption;
 type WritePromiseOptions =
     BaseOptions | (BaseOptions & (ClusterBatchOptions | BatchOptions));
+
+/**
+ * @internal
+ * Errors inside a reply come from the native layer as plain `Error` objects
+ * whose `name` is the GLIDE error class. Gives such an error that class's
+ * prototype, so `instanceof` checks work. Other values are left as they are.
+ */
+export function restoreErrorPrototype(value: unknown): void {
+    // Compare by name: the native `Error` can come from another realm (e.g. jest's VM).
+    const error = value as Error | undefined;
+    if (error?.constructor?.name !== "Error") return;
+
+    if (error.name === "TimeoutError") {
+        Object.setPrototypeOf(error, TimeoutError.prototype);
+    } else if (error.name === "ConnectionError") {
+        Object.setPrototypeOf(error, ConnectionError.prototype);
+    } else if (error.name === "RequestError") {
+        Object.setPrototypeOf(error, RequestError.prototype);
+    }
+}
 
 /**
  * Base client interface for GLIDE
@@ -1659,15 +1707,17 @@ export class BaseClient {
                 }),
             });
         } else if (route.type === "primarySlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Primary,
                     slotId: route.id,
                 }),
             });
         } else if (route.type === "replicaSlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Replica,
                     slotId: route.id,
                 }),
@@ -1890,6 +1940,7 @@ export class BaseClient {
      * @param options - Optional settings for the write operation, including route, batch options and decoder.
      * @param isAtomic - Indicates whether the operation should be executed atomically (AKA as a Transaction, in the case of a batch). Defaults to `false`.
      * @param raiseOnError - Determines whether to raise an error if any of the commands fails, in the case of a Batch and not a single command. Defaults to `false`.
+     * @param allowPartialResults - Whether a single command sent to several nodes returns each node's reply or error instead of failing on the first node error. Defaults to `false`.
      * @returns A promise that resolves with the result of the command(s) or rejects with an error.
      */
     protected createWritePromise<T>(
@@ -1899,30 +1950,21 @@ export class BaseClient {
         isAtomic = false,
 
         raiseOnError = false,
+
+        allowPartialResults = false,
     ): Promise<T> {
         this.ensureClientIsUsable();
 
         if (!Array.isArray(command)) {
-            return this.sendCommand<T>(command, options);
+            return this.sendCommand<T>(command, options, allowPartialResults);
         }
 
         // Batch commands
         return this.sendBatch<T>(command, options, isAtomic, raiseOnError).then(
             (result: T) => {
                 // Patch error prototypes in batch results.
-                // The Rust NAPI layer returns errors as plain JS Error objects with
-                // name="RequestError". We need to re-class them as RequestError instances
-                // so that `instanceof RequestError` checks work correctly.
                 if (Array.isArray(result)) {
-                    for (const item of result) {
-                        if (
-                            item?.constructor?.name === "Error" &&
-                            /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
-                            (item as any).name === "RequestError"
-                        ) {
-                            Object.setPrototypeOf(item, RequestError.prototype);
-                        }
-                    }
+                    result.forEach(restoreErrorPrototype);
                 }
 
                 return result;
@@ -2061,6 +2103,7 @@ export class BaseClient {
     private sendCommand<T>(
         command: command_request.Command,
         options: WritePromiseOptions = {},
+        allowPartialResults = false,
     ): Promise<T> {
         let routeBytes: Uint8Array | undefined;
 
@@ -2127,6 +2170,7 @@ export class BaseClient {
                 argsPointerLow,
                 spanPtr,
                 routeBytes,
+                allowPartialResults,
             );
 
             if (command.argsVecPointer) {
@@ -2476,21 +2520,6 @@ export class BaseClient {
                         pattern: null,
                     };
                 }
-            } else if (
-                messageKind === "PSubscribe" ||
-                messageKind === "Subscribe" ||
-                messageKind === "SSubscribe" ||
-                messageKind === "Unsubscribe" ||
-                messageKind === "SUnsubscribe" ||
-                messageKind === "PUnsubscribe"
-            ) {
-                // pass
-            } else {
-                Logger.log(
-                    "error",
-                    "unknown notification",
-                    `Unknown notification: '${messageKind}'`,
-                );
             }
         }
 
@@ -9720,7 +9749,31 @@ export class BaseClient {
         return this.createWritePromise(createAppend(key, value));
     }
 
-    // TODO #7238: Add DELEX command support.
+    /**
+     * Deletes `key` if its value meets the given condition.
+     *
+     * @see {@link https://valkey.io/commands/delex/|valkey.io} for more details.
+     *
+     * @param key - The key to delete.
+     * @param options - The condition for deleting the key.
+     * @returns `true` if `key` was deleted, `false` otherwise.
+     *
+     * @example
+     * ```typescript
+     * await client.set("key", "value");
+     * console.log(await client.delex("key", { condition: "onlyIfEqual", value: "other_value" })); // Output: false
+     * console.log(await client.delex("key", { condition: "onlyIfNotEqual", value: "value" })); // Output: false
+     * console.log(await client.delex("key", { condition: "onlyIfEqual", value: "value" })); // Output: true
+     * ```
+     *
+     * @since Valkey 9.2.0
+     */
+    public async delex(
+        key: GlideString,
+        options: DelexOptions,
+    ): Promise<boolean> {
+        return this.createWritePromise(createDelEx(key, options));
+    }
 
     /**
      * Deletes `key` if its value equals `value`.
@@ -9728,10 +9781,8 @@ export class BaseClient {
      * @see {@link https://valkey.io/commands/delifeq/|valkey.io} for more details.
      *
      * @param key - The key to delete.
-     * @param value - The comparison value. The key is only deleted if its current value matches
-     *     exactly.
-     * @returns `true` if `key` was deleted, or `false` if `key` did not exist or its value did
-     *     not match `value`.
+     * @param value - The value to compare against the key.
+     * @returns `true` if `key` was deleted, `false` otherwise.
      *
      * @example
      * ```typescript
@@ -10433,20 +10484,34 @@ export class BaseClient {
     }
 
     /**
+     * @internal
+     * Rejects every pending call with a {@link ClosingError}. Settled slots are no-ops.
+     */
+    public rejectPendingCalls(errorMessage?: string): void {
+        this.promiseCallbackFunctions.forEach(([, reject]) => {
+            reject(new ClosingError(errorMessage || ""));
+        });
+    }
+
+    /**
      *  Terminate the client by closing all associated resources and any active promises.
      *  All open promises will be closed with an exception.
      * @param errorMessage - If defined, this error message will be passed along with the exceptions when closing all open promises.
      */
     public close(errorMessage?: string): void {
         this.isClosed = true;
-        this.promiseCallbackFunctions.forEach(([, reject]) => {
-            reject(new ClosingError(errorMessage || ""));
-        });
+        this.rejectPendingCalls(errorMessage);
 
         // Handle pubsub futures
         this.pubsubFutures.forEach(([, reject]) => {
             reject(new ClosingError(errorMessage || ""));
         });
+
+        // Free the native values of pushes that were never read.
+        for (const { respPointer } of this.pendingPushNotification.splice(0)) {
+            const { high, low } = respPointer as { high: number; low: number };
+            freeLeakedValue(high, low);
+        }
 
         // Drop the cached connection request so its credentials do not outlive
         // the client.

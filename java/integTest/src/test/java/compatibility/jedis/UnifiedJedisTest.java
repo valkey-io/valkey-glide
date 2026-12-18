@@ -4,6 +4,7 @@ package compatibility.jedis;
 import static glide.TestConfiguration.SERVER_VERSION;
 import static glide.TestConfiguration.STANDALONE_HOSTS;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -18,6 +19,7 @@ import redis.clients.jedis.params.BitPosParams;
 import redis.clients.jedis.params.ScanParams;
 import redis.clients.jedis.params.SortingParams;
 import redis.clients.jedis.resps.ScanResult;
+import redis.clients.jedis.util.CompareCondition;
 
 /**
  * UnifiedJedis standalone compatibility test that validates GLIDE UnifiedJedis functionality.
@@ -148,6 +150,31 @@ public class UnifiedJedisTest {
         // Verify keys are deleted
         assertNull(unifiedJedis.get(testKey2), "Key2 should not exist after deletion");
         assertNull(unifiedJedis.get(testKey3), "Key3 should not exist after deletion");
+    }
+
+    @Test
+    void delex_command() {
+        // Server-side DELEX semantics are covered by SharedCommandTests; this verifies that each
+        // delex overload forwards the condition and maps the reply to 1/0.
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "DELEX requires Valkey 9.2.0 or higher");
+
+        // String key: IFNE on a matching value keeps the key, IFEQ deletes it
+        String key = UUID.randomUUID().toString();
+        unifiedJedis.set(key, "value");
+        assertEquals(0, unifiedJedis.delex(key, CompareCondition.valueNe("value")));
+        assertEquals("value", unifiedJedis.get(key));
+        assertEquals(1, unifiedJedis.delex(key, CompareCondition.valueEq("value")));
+        assertFalse(unifiedJedis.exists(key));
+
+        // Binary key and value: non-UTF-8 bytes are sent unchanged
+        byte[] rawKey = {(byte) 0xC3, (byte) 0x28, (byte) 0xFF, 0x00, 0x7F};
+        byte[] rawValue = {(byte) 0xFF, (byte) 0xFE, 0x00, (byte) 0x80};
+        unifiedJedis.set(rawKey, rawValue);
+        assertEquals(0, unifiedJedis.delex(rawKey, CompareCondition.valueNe(rawValue)));
+        assertArrayEquals(rawValue, unifiedJedis.get(rawKey));
+        assertEquals(1, unifiedJedis.delex(rawKey, CompareCondition.valueEq(rawValue)));
+        assertFalse(unifiedJedis.exists(rawKey));
     }
 
     @Test

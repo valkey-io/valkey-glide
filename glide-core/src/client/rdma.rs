@@ -316,6 +316,26 @@ impl Client {
             .register(|| unsafe { rdma_fabric.register_device_raw(memory, runtime, owner) })
     }
 
+    /// [`Self::register_rdma_device_region_raw`] for host memory registered as
+    /// device memory, so tests run the device path without a GPU, on the tcp
+    /// provider. Only in builds with the `rdma-tcp-dev` feature.
+    ///
+    /// # Safety
+    ///
+    /// The same as [`Self::register_rdma_region_raw`].
+    #[cfg(feature = "rdma-tcp-dev")]
+    #[doc(hidden)]
+    pub unsafe fn register_rdma_system_as_device_raw(
+        &self,
+        memory: std::ptr::NonNull<[u8]>,
+        owner: impl Send + 'static,
+    ) -> Result<glide_rdma::RdmaBuffer<glide_rdma::Device>, redis::RedisError> {
+        let rdma_fabric = self.require_rdma_fabric()?;
+        // SAFETY: the caller upholds `register_system_as_device`'s contract.
+        self.rdma_regions
+            .register(|| unsafe { rdma_fabric.register_system_as_device(memory, owner) })
+    }
+
     /// Bytes of registered memory this client is holding back because transfers
     /// ended before the server was known to be done with them, so the server might
     /// still write into them. Only grows while the client lives.
@@ -560,11 +580,17 @@ impl Client {
         parse: fn(redis::Value) -> redis::RedisResult<glide_rdma::TransferReply>,
     ) -> RdmaOutcome<Option<glide_rdma::ReadReceipt>, M> {
         let mut command = crate::rdma::protocol::redis_command(&command);
+        let cmd_name = super::CmdName::of(&command);
+        // Keep the in-flight slot on `command` until this function returns, past
+        // a revoke that ends the dispatch while the transfer may still be in
+        // flight, and past the recall below.
+        let mut permit = permit;
+        permit.attach_slot_to(&mut command);
         let reply = tokio::select! {
             // A reply that is ready wins over a revoke that is also ready: the
             // transfer did finish, so the caller should hear that it did.
             biased;
-            reply = self.dispatch(permit, &mut command, None) => Some(reply),
+            reply = self.dispatch(permit, &mut command, cmd_name, None) => Some(reply),
             () = loan.revoked() => None,
         };
         match reply {

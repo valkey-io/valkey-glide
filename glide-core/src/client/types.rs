@@ -65,6 +65,7 @@ pub struct ConnectionRequest {
     pub node_discovery_mode: NodeDiscoveryMode,
     pub address_resolver: Option<Arc<dyn AddressResolver>>,
     pub client_circuit_breaker: Option<ClientCircuitBreakerConfig>,
+    pub search_coordinator: bool,
 }
 
 /// Default connection timeout used when not specified in the request.
@@ -292,6 +293,34 @@ pub enum ReadFrom {
     AZAffinityAllNodes(String),
 }
 
+impl ReadFrom {
+    /// Trims surrounding whitespace from the client availability zone, which must match a
+    /// node's `availability-zone` exactly. A zone that is empty after trimming counts as
+    /// missing: this logs a warning and falls back to `ReadFrom::PreferReplica`. Idempotent,
+    /// so every entry point can apply it.
+    pub(crate) fn with_trimmed_client_az(self) -> Self {
+        let (client_az, with_az): (String, fn(String) -> Self) = match self {
+            ReadFrom::AZAffinity(az) => (az, ReadFrom::AZAffinity),
+            ReadFrom::AZAffinityReplicasAndPrimary(az) => {
+                (az, ReadFrom::AZAffinityReplicasAndPrimary)
+            }
+            ReadFrom::AZAffinityAllNodes(az) => (az, ReadFrom::AZAffinityAllNodes),
+            other => return other,
+        };
+        let trimmed = client_az.trim();
+        if trimmed.is_empty() {
+            log_warn(
+                "types",
+                format!(
+                    "Failed to convert availability zone string: {client_az:?}. Falling back to `ReadFrom::PreferReplica`"
+                ),
+            );
+            return ReadFrom::PreferReplica;
+        }
+        with_az(trimmed.to_owned())
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Default, Debug)]
 #[repr(C)]
 pub enum TlsMode {
@@ -396,48 +425,13 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             protobuf::ReadFrom::PreferReplica => ReadFrom::PreferReplica,
             protobuf::ReadFrom::LowestLatency => todo!(),
             protobuf::ReadFrom::AllNodes => ReadFrom::AllNodes,
-            protobuf::ReadFrom::AZAffinity => {
-                if let Some(client_az) = chars_to_string_option(&value.client_az) {
-                    ReadFrom::AZAffinity(client_az)
-                } else {
-                    log_warn(
-                        "types",
-                        format!(
-                            "Failed to convert availability zone string: '{:?}'. Falling back to `ReadFrom::PreferReplica`",
-                            value.client_az
-                        ),
-                    );
-                    ReadFrom::PreferReplica
-                }
-            }
+            protobuf::ReadFrom::AZAffinity => ReadFrom::AZAffinity(value.client_az.to_string()),
             protobuf::ReadFrom::AZAffinityReplicasAndPrimary => {
-                if let Some(client_az) = chars_to_string_option(&value.client_az) {
-                    ReadFrom::AZAffinityReplicasAndPrimary(client_az)
-                } else {
-                    log_warn(
-                        "types",
-                        format!(
-                            "Failed to convert availability zone string: '{:?}'. Falling back to `ReadFrom::PreferReplica`",
-                            value.client_az
-                        ),
-                    );
-                    ReadFrom::PreferReplica
-                }
-            },
+                ReadFrom::AZAffinityReplicasAndPrimary(value.client_az.to_string())
+            }
             protobuf::ReadFrom::AZAffinityAllNodes => {
-                if let Some(client_az) = chars_to_string_option(&value.client_az) {
-                    ReadFrom::AZAffinityAllNodes(client_az)
-                } else {
-                    log_warn(
-                        "types",
-                        format!(
-                            "Failed to convert availability zone string: '{:?}'. Falling back to `ReadFrom::PreferReplica`",
-                            value.client_az
-                        ),
-                    );
-                    ReadFrom::PreferReplica
-                }
-            },
+                ReadFrom::AZAffinityAllNodes(value.client_az.to_string())
+            }
         });
 
         let client_name = chars_to_string_option(&value.client_name);
@@ -609,19 +603,13 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
                 }
             };
 
-            CompressionConfig {
-                enabled: proto_config.enabled,
-                backend,
-                compression_level: proto_config.compression_level,
-                min_compression_size: proto_config.min_compression_size as usize,
-                // Handle optional max_decompressed_size:
-                // - None (not set) = use default (512MB)
-                // - Some(n) = use n as the limit
-                max_decompressed_size: proto_config
-                    .max_decompressed_size
-                    .map(|size| size as usize)
-                    .or(Some(crate::compression::DEFAULT_MAX_DECOMPRESSED_SIZE)),
-            }
+            CompressionConfig::new(backend)
+                .with_enabled(proto_config.enabled)
+                .with_compression_level(proto_config.compression_level)
+                .with_min_compression_size(proto_config.min_compression_size as usize)
+                .with_max_decompressed_size(
+                    proto_config.max_decompressed_size.map(|size| size as usize),
+                )
         });
 
         let rdma = convert_rdma(value.rdma_config.as_ref());
@@ -674,6 +662,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             tcp_nodelay,
             pubsub_reconciliation_interval_ms,
             read_only,
+            search_coordinator: value.search_coordinator,
             node_discovery_mode,
             // Address resolver is not set from protobuf - it's set programmatically
             address_resolver: None,
@@ -741,6 +730,14 @@ mod tests {
                     "device_memory = {asked:?}"
                 );
             }
+        }
+
+        #[test]
+        fn search_coordinator_is_off_unless_requested() {
+            let mut proto_request = protobuf::ConnectionRequest::new();
+            assert!(!ConnectionRequest::from(proto_request.clone()).search_coordinator);
+            proto_request.search_coordinator = true;
+            assert!(ConnectionRequest::from(proto_request).search_coordinator);
         }
 
         #[test]
@@ -825,6 +822,10 @@ mod tests {
             assert_eq!(config.backend, CompressionBackendType::Zstd);
             assert_eq!(config.compression_level, Some(5));
             assert_eq!(config.min_compression_size, 128);
+            assert_eq!(
+                config.max_decompressed_size,
+                crate::compression::DEFAULT_MAX_DECOMPRESSED_SIZE
+            );
         }
 
         #[test]
@@ -841,6 +842,7 @@ mod tests {
             compression_config.backend = protobuf::CompressionBackend::LZ4.into();
             compression_config.compression_level = None;
             compression_config.min_compression_size = 64;
+            compression_config.max_decompressed_size = Some(1024);
 
             proto_request.compression_config = ::protobuf::MessageField::some(compression_config);
 
@@ -852,6 +854,7 @@ mod tests {
             assert_eq!(config.backend, CompressionBackendType::Lz4);
             assert_eq!(config.compression_level, None);
             assert_eq!(config.min_compression_size, 64);
+            assert_eq!(config.max_decompressed_size, 1024);
         }
 
         #[test]

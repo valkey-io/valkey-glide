@@ -368,6 +368,7 @@ pub use crate::types::{
     // utility functions
     from_redis_value,
     from_owned_redis_value,
+    bytes_into_vec,
 
     // error kinds
     ErrorKind,
@@ -388,6 +389,8 @@ pub use crate::types::{
     RedisWrite,
     ToRedisArgs,
     SERVER_ERROR_DESCRIPTION,
+    ServerError,
+    TIMEOUT_ERROR_CODE,
 
     // low level values
     Value,
@@ -396,6 +399,11 @@ pub use crate::types::{
     ProtocolVersion,
     AddressResolver,
 };
+
+/// Creates an extension error with the supplied code and detail.
+pub fn make_extension_error(code: String, detail: Option<String>) -> RedisError {
+    crate::types::make_extension_error(code, detail)
+}
 
 #[cfg(feature = "aio")]
 #[cfg_attr(docsrs, doc(cfg(feature = "aio")))]

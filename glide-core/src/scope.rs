@@ -135,6 +135,17 @@ pub enum ScopeSlot {
 /// cross-check the script's declared keys explicitly to keep it consistent with the
 /// multi-key `MultiSlot` commands above.
 pub fn scope_slot_for_command(cmd_name: &str, args: &[&[u8]]) -> ScopeSlot {
+    scope_slot_for_command_with_search_coordinator(cmd_name, args, false)
+}
+
+/// Same as [`scope_slot_for_command`]. When `search_coordinator` is true, keyless
+/// search queries leave the scope unconstrained instead of pinning it to the slot of
+/// their index name.
+pub fn scope_slot_for_command_with_search_coordinator(
+    cmd_name: &str,
+    args: &[&[u8]],
+    search_coordinator: bool,
+) -> ScopeSlot {
     use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo, SingleNodeRoutingInfo};
 
     // Scripts declare their keys explicitly (`EVAL script numkeys k1 k2 ...`); the
@@ -157,6 +168,10 @@ pub fn scope_slot_for_command(cmd_name: &str, args: &[&[u8]]) -> ScopeSlot {
     cmd.arg(cmd_name.as_bytes());
     for arg in args {
         cmd.arg(*arg);
+    }
+
+    if search_coordinator && RoutingInfo::is_keyless_search_query(&cmd) {
+        return ScopeSlot::Unconstrained;
     }
 
     match RoutingInfo::for_routable(&cmd) {
@@ -238,6 +253,9 @@ pub async fn execute_scope_command(
     client: Option<&Client>,
 ) -> RedisResult<Value> {
     crate::rdma::refuse_direct(cmd_name.as_bytes())?;
+    if let Some(parent) = client {
+        parent.reject_if_pool_discarded()?;
+    }
     let registry = get_scope_registry();
     let entry = match registry.get(&scope_id) {
         Some(e) => e.connection.clone(),
@@ -255,12 +273,12 @@ pub async fn execute_scope_command(
     for arg in args {
         cmd.arg(arg.as_slice());
     }
-    // Before any state tracking, so a rejected command leaves the scope untouched.
-    if let Some(c) = client {
-        c.reject_write_in_read_only(&cmd)?;
-    }
-
     let mut conn = entry.lock().await;
+
+    // Before any state tracking, so a rejected command leaves the tracked state untouched.
+    if let Some(c) = client {
+        reject_write_in_read_only_scope(c, &mut conn, cmd_name, &cmd).await?;
+    }
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
@@ -281,7 +299,12 @@ pub async fn execute_scope_command(
         None => false,
     };
     if is_cluster && !multi_active_before_command {
-        match scope_slot_for_command(cmd_name, &arg_refs) {
+        let search_coordinator = client.is_some_and(|c| c.search_coordinator());
+        match scope_slot_for_command_with_search_coordinator(
+            cmd_name,
+            &arg_refs,
+            search_coordinator,
+        ) {
             // No slot constraint (keyless, random/fan-out routing): nothing to check.
             ScopeSlot::Unconstrained => {}
             // The command's keys span slots; a single-connection scope cannot fan out.
@@ -367,6 +390,50 @@ pub async fn execute_scope_command(
     result
 }
 
+/// The read-only gate of a read-only standalone parent, applied to a scope.
+///
+/// The transaction commands write nothing themselves, so they pass, and each command queued
+/// between MULTI and EXEC is gated on its own. They cannot join `is_readonly_cmd`
+/// instead: that list also routes commands to replicas, and a read-only EXEC would
+/// send transactions there.
+///
+/// A write rejected while a MULTI is open never reaches the server, so EXEC would
+/// commit the rest of the queue. The scope sends a GET with no key in its place:
+/// the server refuses it before queueing it, and that refusal flags the transaction,
+/// so EXEC fails with the server's own EXECABORT, as if it had refused the write.
+/// Outside a transaction that refusal changes nothing.
+async fn reject_write_in_read_only_scope(
+    client: &Client,
+    conn: &mut ScopedConnection,
+    cmd_name: &str,
+    cmd: &Cmd,
+) -> RedisResult<()> {
+    if ["WATCH", "MULTI", "EXEC", "DISCARD", "UNWATCH"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(cmd_name))
+    {
+        return Ok(());
+    }
+    let Err(rejected) = client.reject_write_in_read_only(cmd) else {
+        return Ok(());
+    };
+    if conn.state.multi_active {
+        let ScopedConnection {
+            connection,
+            last_auth_generation,
+            ..
+        } = conn;
+        // The reply is the refusal. A GET the connection has written stays ahead of any
+        // EXEC, so even unanswered it flags the transaction first; one still unwritten
+        // when its request times out is dropped, and EXEC then commits the queue.
+        // Re-AUTH is deferred: inside the MULTI the server would only queue it.
+        let _ = client
+            .send_command_on_connection(&redis::cmd("GET"), connection, last_auth_generation, true)
+            .await;
+    }
+    Err(rejected)
+}
+
 /// Whether a failed blocking command may have left a server-side waiter armed or the
 /// connection in an unknown state.
 pub(crate) fn is_poisoning_error(e: &RedisError) -> bool {
@@ -401,6 +468,9 @@ pub async fn send_scope_command(
     args: &mut [Vec<u8>],
     client: &Client,
 ) -> RedisResult<Value> {
+    // A scope must not outlive its parent's borrow once the pool discards it.
+    client.reject_if_pool_discarded()?;
+
     // 1. Circuit breaker check
     if !client.is_circuit_breaker_healthy() {
         return Err(RedisError::from((
@@ -1591,7 +1661,10 @@ fn classify_acquire(
     // stale or unmapped slot never matches (or creates) a connection to the
     // wrong node. Unresolved never means "use the seed"; whether it means
     // "retry" depends on the cause (see `ScopeTargetUnresolved`).
-    let client = get_parent_client(pool.parent_client_id);
+    // A parent the pool discarded is as gone as an unregistered one; its
+    // registration lingers only until the binding drains the discard.
+    let client = get_parent_client(pool.parent_client_id)
+        .filter(|parent| parent.reject_if_pool_discarded().is_ok());
     let mut logs = Vec::new();
     let target = match try_resolve_scope_target(client.as_ref(), connection_slot) {
         Ok(target) => {
@@ -2882,6 +2955,43 @@ mod tests {
         );
     }
 
+    /// Once the pool discards a borrowed parent, its scopes are fenced like its
+    /// own commands, even while its registration lingers until the binding
+    /// drains the discard: no new scope, and no command on an existing one.
+    #[tokio::test]
+    async fn discarded_parent_cannot_acquire_or_use_a_scope() {
+        let client_id = 67_950_101_u64;
+        let (pool, held, request_bytes, endpoint) = held_single_slot_pool(client_id).await;
+        let parent = get_parent_client(client_id).expect("parent registered");
+        parent.mark_pool_discarded();
+
+        let sent = super::send_scope_command(held, "PING", &mut [], &parent).await;
+        assert!(pool.lock().release(held, crate::pool::get_scope_registry()));
+        let acquired = super::acquire_scope(
+            client_id,
+            request_bytes,
+            &tokio::runtime::Handle::current(),
+            None,
+            Duration::from_millis(500),
+        )
+        .await;
+        unregister_client(client_id);
+        get_client_scope_pools().remove(&client_id);
+        stop_endpoint(endpoint);
+
+        assert_eq!(
+            sent.expect_err("a scope of a discarded parent must not send")
+                .kind(),
+            redis::ErrorKind::ClientClosed
+        );
+        assert_eq!(
+            acquired,
+            Err(super::ScopeAcquireError::Terminal(
+                ScopeFailCause::ParentUnregistered
+            ))
+        );
+    }
+
     /// When nothing frees up, the error names the cause of the final attempt so
     /// the caller learns it was exhaustion, not some other retryable condition.
     #[tokio::test]
@@ -4155,6 +4265,78 @@ mod tests {
     // A cluster scope acquired for slot A must reject its very first keyed command
     // if that command hashes to a different slot, locally and before dispatch —
     // rather than accepting it unconstrained and only failing as a server MOVED.
+
+    #[test]
+    fn scope_slot_for_keyless_search_is_unconstrained_only_with_search_coordinator() {
+        use super::{
+            ScopeSlot, scope_slot_for_command, scope_slot_for_command_with_search_coordinator,
+        };
+        use crate::pool::slot_for_key;
+
+        for name in ["FT.SEARCH", "ft.search", "FT.AGGREGATE", "FT.PROFILE"] {
+            assert_eq!(
+                scope_slot_for_command_with_search_coordinator(name, &[b"idx", b"*"], true),
+                ScopeSlot::Unconstrained
+            );
+            assert_eq!(
+                scope_slot_for_command(name, &[b"idx", b"*"]),
+                ScopeSlot::Slot(slot_for_key(b"idx"))
+            );
+        }
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"*", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Unconstrained
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"*", b"INKEYS", b"1", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[
+                    b"idx",
+                    b"@f:$p",
+                    b"PARAMS",
+                    b"2",
+                    b"p",
+                    b"WITHCURSOR",
+                    b"DIALECT",
+                    b"2"
+                ],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator(
+                "FT.SEARCH",
+                &[b"idx", b"@f:$p", b"PARAMS", b"2", b"p", b"v", b"WITHCURSOR"],
+                true
+            ),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+        assert_eq!(
+            scope_slot_for_command_with_search_coordinator("FT.INFO", &[b"idx"], true),
+            ScopeSlot::Slot(slot_for_key(b"idx"))
+        );
+    }
 
     #[test]
     fn scope_slot_for_command_classifies_via_router() {

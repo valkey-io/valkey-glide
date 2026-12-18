@@ -245,9 +245,9 @@ pub type CompressionResult<T> = Result<T, CompressionError>;
 
 pub trait CompressionBackend: Send + Sync + fmt::Debug {
     fn compress(&self, data: &[u8], level: Option<i32>) -> CompressionResult<Vec<u8>>;
-    /// Decompress data with an optional size limit to prevent decompression bombs.
-    /// If max_size is Some and the decompressed data would exceed it, returns an error.
-    fn decompress(&self, data: &[u8], max_size: Option<usize>) -> CompressionResult<Vec<u8>>;
+    /// Decompress data with a size limit to prevent decompression bombs.
+    /// If the decompressed data would exceed `max_size`, returns an error.
+    fn decompress(&self, data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>>;
     fn is_compressed(&self, data: &[u8]) -> bool;
     fn backend_name(&self) -> &'static str;
     fn default_level(&self) -> Option<i32>;
@@ -314,8 +314,8 @@ pub struct CompressionConfig {
     pub compression_level: Option<i32>,
     pub min_compression_size: usize,
     /// Maximum allowed size for decompressed data to prevent decompression bombs.
-    /// Default is 512MB (matching Valkey's proto-max-bulk-len).
-    pub max_decompressed_size: Option<usize>,
+    /// Defaults to [`DEFAULT_MAX_DECOMPRESSED_SIZE`].
+    pub max_decompressed_size: usize,
 }
 
 impl CompressionConfig {
@@ -325,18 +325,13 @@ impl CompressionConfig {
             backend,
             compression_level: backend.default_level(),
             min_compression_size: 64,
-            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+            max_decompressed_size: DEFAULT_MAX_DECOMPRESSED_SIZE,
         }
     }
 
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            backend: CompressionBackendType::Zstd,
-            compression_level: None,
-            min_compression_size: 64,
-            max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
-        }
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
 
     pub fn with_compression_level(mut self, level: Option<i32>) -> Self {
@@ -350,9 +345,9 @@ impl CompressionConfig {
     }
 
     /// Set the maximum allowed decompressed size.
-    /// If None, no limit is enforced (used internally for testing).
+    /// If None, [`DEFAULT_MAX_DECOMPRESSED_SIZE`] is used.
     pub fn with_max_decompressed_size(mut self, size: Option<usize>) -> Self {
-        self.max_decompressed_size = size;
+        self.max_decompressed_size = size.unwrap_or(DEFAULT_MAX_DECOMPRESSED_SIZE);
         self
     }
 
@@ -372,12 +367,6 @@ impl CompressionConfig {
 
     pub fn should_compress(&self, data_size: usize) -> bool {
         self.enabled && data_size >= self.min_compression_size
-    }
-}
-
-impl Default for CompressionConfig {
-    fn default() -> Self {
-        Self::disabled()
     }
 }
 
@@ -516,17 +505,18 @@ impl CompressionManager {
 
         // Extract backend ID from header and route to appropriate backend
         if let Some(backend_id) = extract_backend_id(value) {
+            let max_size = self.config.max_decompressed_size;
+
             // If the data was compressed with our configured backend, use it
             // This respects the client's compression configuration
             let result = if backend_id == self.backend.backend_id() {
-                self.backend
-                    .decompress(value, self.config.max_decompressed_size)
+                self.backend.decompress(value, max_size)
             } else {
                 // Otherwise, use a static backend for decompression
                 // Static backends are shared and don't allocate on each call
                 // Return error if backend is not supported
                 let backend = get_backend_for_decompression(backend_id)?;
-                backend.decompress(value, self.config.max_decompressed_size)
+                backend.decompress(value, max_size)
             };
 
             // Update telemetry on successful decompression
@@ -604,7 +594,7 @@ pub mod zstd_backend {
             Ok(result)
         }
 
-        fn decompress(&self, data: &[u8], max_size: Option<usize>) -> CompressionResult<Vec<u8>> {
+        fn decompress(&self, data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>> {
             if !self.is_compressed(data) {
                 return Err(CompressionError::decompression_failed(
                     self.backend_name(),
@@ -616,9 +606,22 @@ pub mod zstd_backend {
             let compressed_data = &data[HEADER_SIZE..];
 
             // Use streaming decompression with size limit to prevent decompression bombs
-            if let Some(max) = max_size {
-                use std::io::Read;
-                let mut decoder = zstd::Decoder::new(compressed_data).map_err(|e| {
+            use std::io::Read;
+            let mut decoder = zstd::Decoder::new(compressed_data).map_err(|e| {
+                CompressionError::decompression_failed(
+                    self.backend_name(),
+                    data.len(),
+                    e.to_string(),
+                )
+            })?;
+
+            // Read with a size limit
+            let mut decompressed = Vec::new();
+            let mut buffer = [0u8; 8192];
+            let mut total_read = 0usize;
+
+            loop {
+                let bytes_read = decoder.read(&mut buffer).map_err(|e| {
                     CompressionError::decompression_failed(
                         self.backend_name(),
                         data.len(),
@@ -626,50 +629,24 @@ pub mod zstd_backend {
                     )
                 })?;
 
-                // Read with a size limit
-                let mut decompressed = Vec::new();
-                let mut buffer = [0u8; 8192];
-                let mut total_read = 0usize;
-
-                loop {
-                    let bytes_read = decoder.read(&mut buffer).map_err(|e| {
-                        CompressionError::decompression_failed(
-                            self.backend_name(),
-                            data.len(),
-                            e.to_string(),
-                        )
-                    })?;
-
-                    if bytes_read == 0 {
-                        break;
-                    }
-
-                    total_read += bytes_read;
-                    if total_read > max {
-                        return Err(CompressionError::size_limit_exceeded(
-                            self.backend_name(),
-                            data.len(),
-                            total_read,
-                            max,
-                        ));
-                    }
-
-                    decompressed.extend_from_slice(&buffer[..bytes_read]);
+                if bytes_read == 0 {
+                    break;
                 }
 
-                Ok(decompressed)
-            } else {
-                // No size limit - use the simpler decode_all
-                let decompressed_data = zstd::decode_all(compressed_data).map_err(|e| {
-                    CompressionError::decompression_failed(
+                total_read += bytes_read;
+                if total_read > max_size {
+                    return Err(CompressionError::size_limit_exceeded(
                         self.backend_name(),
                         data.len(),
-                        e.to_string(),
-                    )
-                })?;
+                        total_read,
+                        max_size,
+                    ));
+                }
 
-                Ok(decompressed_data)
+                decompressed.extend_from_slice(&buffer[..bytes_read]);
             }
+
+            Ok(decompressed)
         }
 
         fn is_compressed(&self, data: &[u8]) -> bool {
@@ -797,7 +774,7 @@ pub mod lz4_backend {
             Ok(result)
         }
 
-        fn decompress(&self, data: &[u8], max_size: Option<usize>) -> CompressionResult<Vec<u8>> {
+        fn decompress(&self, data: &[u8], max_size: usize) -> CompressionResult<Vec<u8>> {
             if !self.is_compressed(data) {
                 return Err(CompressionError::decompression_failed(
                     self.backend_name(),
@@ -842,14 +819,12 @@ pub mod lz4_backend {
 
             // Validate size against max_decompressed_size BEFORE allocation
             // This prevents decompression bombs where a malicious header claims a huge size
-            if let Some(max) = max_size
-                && original_size_u32 as usize > max
-            {
+            if original_size_u32 as usize > max_size {
                 return Err(CompressionError::size_limit_exceeded(
                     self.backend_name(),
                     data.len(),
                     original_size_u32 as usize,
-                    max,
+                    max_size,
                 ));
             }
 
@@ -1095,19 +1070,24 @@ pub fn decompress_mget_response(
 /// Decompress a batch (pipeline/transaction) response.
 ///
 /// This function processes the response from a batch operation and decompresses
-/// individual response values using magic header detection. It recursively handles
-/// nested arrays (like MGET responses within a batch).
+/// individual response values using magic header detection. Each element of the
+/// batch response is one command's reply; nested arrays within a reply (like an
+/// MGET response within a batch) are decompressed element by element.
 ///
 /// # Arguments
 /// * `response` - The batch response value (typically an array of responses)
 /// * `manager` - The compression manager to use for decompression
+/// * `raise_on_error` - If `false`, an oversized command reply becomes an in-place
+///   `Value::ServerError`; if `true`, the batch fails.
 ///
 /// # Returns
 /// * `Ok(Value)` - The processed response with decompressed values
-/// * `Err(SizeLimitExceeded)` - If decompressing an element would exceed the size limit
+/// * `Err(SizeLimitExceeded)` - If `raise_on_error` is `true` and decompressing an element
+///   would exceed the size limit, or if a non-array response would exceed it
 pub fn decompress_batch_response(
     response: redis::Value,
     manager: &CompressionManager,
+    raise_on_error: bool,
 ) -> Result<redis::Value, SizeLimitExceeded> {
     use redis::Value;
 
@@ -1115,21 +1095,59 @@ pub fn decompress_batch_response(
         return Ok(response);
     }
 
-    match response {
-        Value::Array(responses) => {
-            let mut processed_responses = Vec::with_capacity(responses.len());
-            for resp in responses {
-                // Recursively process nested arrays (e.g., MGET responses within a batch)
-                // We take ownership of resp to avoid cloning
-                let processed = match resp {
-                    Value::Array(_) => decompress_batch_response(resp, manager)?,
-                    other => decompress_single_value_response(other, manager)?,
-                };
-                processed_responses.push(processed);
-            }
-            Ok(Value::Array(processed_responses))
+    let Value::Array(replies) = response else {
+        // A non-array response has no per-command position to hold the error.
+        return decompress_single_value_response(response, manager);
+    };
+    let mut processed = Vec::with_capacity(replies.len());
+    for reply in replies {
+        processed.push(decompress_batch_reply_or_error(
+            reply,
+            manager,
+            raise_on_error,
+        )?);
+    }
+    Ok(Value::Array(processed))
+}
+
+fn decompress_batch_reply_or_error(
+    reply: redis::Value,
+    manager: &CompressionManager,
+    raise_on_error: bool,
+) -> Result<redis::Value, SizeLimitExceeded> {
+    match decompress_batch_reply(reply, manager) {
+        Err(limit) if !raise_on_error => {
+            let error = redis::make_extension_error(
+                "DecompressionError".to_string(),
+                Some(limit.to_string()),
+            );
+            // `Value` has no client-origin error variant, so keep this local failure in the
+            // command's result slot as a `ServerError`. Converting it back to `RedisError` makes
+            // `is_server_reply()` return true, but this path only passes its message to bindings;
+            // no caller uses that classification for the in-place error. See #7883.
+            Ok(redis::Value::ServerError(error.into()))
         }
-        // For non-array responses, try to decompress directly
+        result => result,
+    }
+}
+
+/// Decompresses one command's reply within a batch response, recursing into nested arrays.
+/// The reply fails as a whole if any of its elements would exceed the size limit, as the
+/// same command does outside a batch.
+fn decompress_batch_reply(
+    reply: redis::Value,
+    manager: &CompressionManager,
+) -> Result<redis::Value, SizeLimitExceeded> {
+    use redis::Value;
+
+    match reply {
+        Value::Array(values) => {
+            let mut processed = Vec::with_capacity(values.len());
+            for value in values {
+                processed.push(decompress_batch_reply(value, manager)?);
+            }
+            Ok(Value::Array(processed))
+        }
         other => decompress_single_value_response(other, manager),
     }
 }
@@ -1142,16 +1160,18 @@ pub fn decompress_batch_response(
 /// # Arguments
 /// * `value` - The batch response value to decompress
 /// * `manager` - Optional compression manager
+/// * `raise_on_error` - The batch's `raise_on_error` option; see `decompress_batch_response`
 ///
 /// # Returns
 /// * `Ok(Value)` - The decompressed value, or the original value if no manager
-/// * `Err(SizeLimitExceeded)` - If decompressing an element would exceed the size limit
+/// * `Err(SizeLimitExceeded)` - See `decompress_batch_response`
 pub fn try_decompress_batch_response(
     value: redis::Value,
     manager: Option<&CompressionManager>,
+    raise_on_error: bool,
 ) -> Result<redis::Value, SizeLimitExceeded> {
     match manager {
-        Some(mgr) => decompress_batch_response(value, mgr),
+        Some(mgr) => decompress_batch_response(value, mgr, raise_on_error),
         None => Ok(value),
     }
 }

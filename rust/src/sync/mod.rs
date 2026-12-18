@@ -17,7 +17,7 @@ use crate::client::{GlideClient, GlideClusterClient};
 use crate::config::{GlideClientConfiguration, GlideClusterClientConfiguration};
 use crate::executor::CustomCommand;
 use crate::pipeline_options::PipelineOptions;
-use crate::routes::Route;
+use crate::routes::{MultiNodeRoute, Route};
 use crate::write::ToValkeyArgs;
 use crate::{ValkeyResult, ValkeyValue};
 use std::future::Future;
@@ -193,6 +193,16 @@ impl SyncGlideClusterClient {
     /// Blocking `PING`.
     pub fn ping(&self) -> ValkeyResult<String> {
         runtime().block_on(AsyncTypedCommands::ping(&self.inner))
+    }
+
+    /// `INFO` with partial results (blocking). See
+    /// [`GlideClusterClient::info_with_partial_results`].
+    pub fn info_with_partial_results(
+        &self,
+        sections: &[crate::commands::options::InfoSection],
+        route: Option<MultiNodeRoute>,
+    ) -> ValkeyResult<std::collections::HashMap<String, ValkeyResult<String>>> {
+        runtime().block_on(self.inner.info_with_partial_results(sections, route))
     }
 }
 

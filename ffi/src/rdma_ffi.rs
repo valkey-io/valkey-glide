@@ -484,7 +484,7 @@ pub unsafe extern "C-unwind" fn register_rdma_region(
 ) -> *mut RdmaRegistration {
     // A panic must not unwind into the caller, which cannot handle it.
     let registration = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        register_region(client_adapter_ptr, memory, length, false)
+        register_region(client_adapter_ptr, memory, length, RegistrationKind::Host)
     }))
     .unwrap_or_else(|_| RdmaRegistration {
         error_message: into_c_string(
@@ -552,7 +552,7 @@ pub unsafe extern "C-unwind" fn register_rdma_cuda_region(
 ) -> *mut RdmaRegistration {
     // A panic must not unwind into the caller, which cannot handle it.
     let registration = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        register_region(client_adapter_ptr, memory, length, true)
+        register_region(client_adapter_ptr, memory, length, RegistrationKind::Cuda)
     }))
     .unwrap_or_else(|_| RdmaRegistration {
         error_message: into_c_string(
@@ -563,12 +563,41 @@ pub unsafe extern "C-unwind" fn register_rdma_cuda_region(
     Box::into_raw(Box::new(registration))
 }
 
-/// Register host memory, or with `device` CUDA memory.
+/// [`register_rdma_cuda_region`] for host memory registered as device memory, so
+/// tests drive the device path through the C API without a GPU, on the tcp
+/// provider. Not part of the C API: it is not exported, and exists only in builds
+/// with the `rdma-tcp-dev` feature.
+///
+/// # Safety
+///
+/// As [`register_rdma_region`].
+#[cfg(feature = "rdma-tcp-dev")]
+#[doc(hidden)]
+pub unsafe fn register_rdma_system_as_device_for_tests(
+    client_adapter_ptr: *const c_void,
+    memory: *mut u8,
+    length: usize,
+) -> *mut RdmaRegistration {
+    Box::into_raw(Box::new(register_region(
+        client_adapter_ptr,
+        memory,
+        length,
+        RegistrationKind::SystemAsDevice,
+    )))
+}
+
+enum RegistrationKind {
+    Host,
+    Cuda,
+    #[cfg(feature = "rdma-tcp-dev")]
+    SystemAsDevice,
+}
+
 fn register_region(
     client_adapter_ptr: *const c_void,
     memory: *mut u8,
     length: usize,
-    device: bool,
+    kind: RegistrationKind,
 ) -> RdmaRegistration {
     let failed = |message: String| RdmaRegistration {
         error_message: into_c_string(message),
@@ -587,7 +616,7 @@ fn register_region(
 
     #[cfg(not(feature = "rdma"))]
     {
-        let _ = device;
+        let _ = kind;
         failed(not_compiled_in())
     }
 
@@ -608,23 +637,25 @@ fn register_region(
             unsafe { std::ptr::NonNull::new_unchecked(memory) },
             length,
         );
+        let client = &adapter.core.client;
         // SAFETY: the caller guarantees the memory is valid and stays put until
         // `free_rdma_region` says it may be freed, which is once `owner` is
         // dropped. Plain memory is usable from any thread. The caller does not
         // touch it while a transfer runs, and this crate never holds a slice of
         // it past a transfer, nor ever of device memory.
-        let registered = if device {
-            unsafe {
-                adapter.core.client.register_rdma_device_region_raw(
-                    memory,
-                    glide_rdma::DeviceRuntime::Cuda,
-                    owner,
-                )
+        let registered = unsafe {
+            match kind {
+                RegistrationKind::Host => client
+                    .register_rdma_region_raw(memory, owner)
+                    .map(RegionBuffer::Host),
+                RegistrationKind::Cuda => client
+                    .register_rdma_device_region_raw(memory, glide_rdma::DeviceRuntime::Cuda, owner)
+                    .map(RegionBuffer::Device),
+                #[cfg(feature = "rdma-tcp-dev")]
+                RegistrationKind::SystemAsDevice => client
+                    .register_rdma_system_as_device_raw(memory, owner)
+                    .map(RegionBuffer::Device),
             }
-            .map(RegionBuffer::Device)
-        } else {
-            unsafe { adapter.core.client.register_rdma_region_raw(memory, owner) }
-                .map(RegionBuffer::Host)
         };
         match registered {
             Ok(buffer) => RdmaRegistration {
