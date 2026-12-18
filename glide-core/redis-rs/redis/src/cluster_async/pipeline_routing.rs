@@ -313,6 +313,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mapped_slot_nodes_judges_the_node_each_command_reached() {
+        // A batch command for slot A ("bar", 5061) was mapped to a node that is no longer a
+        // primary in the slot map, as when the slot map drops the replica a read went to. When
+        // the batch first falls back, it records the node of an earlier write but not of an
+        // earlier read, which a later write would otherwise follow.
+        let (primary_a, old_node, other) = (
+            "resolved-node:6380",
+            "resolved-node:6383",
+            "resolved-node:6382",
+        );
+        for (cmd, recorded) in [
+            (crate::cmd("GET").arg("bar").clone(), false),
+            (crate::cmd("SET").arg("bar").arg("1").clone(), true),
+        ] {
+            let core = core_with_slots(
+                vec![
+                    Slot::new(0, 8191, primary_a.to_owned(), vec![]),
+                    Slot::new(8192, 16383, other.to_owned(), vec![]),
+                ],
+                ReadFromReplicaStrategy::RoundRobin,
+            );
+            for (address, port) in [(primary_a, 6380), (old_node, 6383), (other, 6382)] {
+                complete_refresh(&core, address, port);
+            }
+            let conn = core
+                .conn_lock
+                .read()
+                .connection_for_address(old_node)
+                .unwrap()
+                .1;
+            let mut pipeline_map = NodePipelineMap::new();
+            add_command_to_node_pipeline_map(
+                &mut pipeline_map,
+                old_node.to_owned(),
+                conn.await,
+                Arc::new(cmd.clone()),
+                0,
+                None,
+                false,
+                false,
+            );
+            let mut pipeline = crate::pipe();
+            pipeline.add_command(cmd);
+            let routing = BatchRouting {
+                batch: &pipeline,
+                search_coordinator: false,
+                replica_reads: true,
+                node_by_slot: None,
+            };
+            let nodes = routing.mapped_slot_nodes(&pipeline_map, &core);
+            assert_eq!(
+                nodes.get(&5061).map(String::as_str),
+                recorded.then_some(old_node),
+                "recorded: {recorded}"
+            );
+        }
+    }
+
     #[test]
     fn only_commands_every_other_node_redirects_follow_the_slot_node() {
         // SET and a script called with a key reach their primary by key, and every other node
