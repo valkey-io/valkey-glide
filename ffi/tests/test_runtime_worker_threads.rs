@@ -27,8 +27,8 @@ fn set_worker_threads() {
 }
 
 /// Waits until `WORKER_THREADS` threads carry `name` (each worker names itself once it starts,
-/// which can be just after its runtime is built), then returns how many do.
-/// Linux cuts thread names to 15 bytes, so `name` is the cut form.
+/// which can be just after its runtime is built), checking every 5 ms for up to 5 s, then returns
+/// how many do. Linux cuts thread names to 15 bytes, so `name` is the cut form.
 fn threads_named(name: &str) -> usize {
     let count = || {
         std::fs::read_dir("/proc/self/task")
@@ -39,7 +39,7 @@ fn threads_named(name: &str) -> usize {
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while count() < WORKER_THREADS && Instant::now() < deadline {
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(5));
     }
     count()
 }
