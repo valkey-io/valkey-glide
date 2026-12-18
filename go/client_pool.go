@@ -303,8 +303,7 @@ func (p *ClientPool) GetClient(leaseID int64) (*PooledClient, error) {
 	client := &Client{
 		baseClient: baseClient{
 			coreClient:     unsafe.Pointer(adapterPtr),
-			pending:        make(map[uintptr]struct{}),
-			mu:             &sync.Mutex{},
+			mu:             newPooledClientLock(),
 			messageHandler: NewMessageHandler(nil, nil),
 		},
 		connReqBytes: p.connReq,

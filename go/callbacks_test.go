@@ -49,18 +49,12 @@ func TestCreateClientRegistersWithMessageHandler(t *testing.T) {
 // TestBeginRequestRegistersAndTracksRequest verifies that new requests are visible to both the FFI callback and Close.
 func TestBeginRequestRegistersAndTracksRequest(t *testing.T) {
 	resultChannel := make(chan payload, 1)
-	client := &baseClient{
-		pending: make(map[uintptr]struct{}),
-		mu:      &sync.Mutex{},
-	}
+	client := &baseClient{mu: &clientLock{}}
 
-	client.mu.Lock()
+	client.mu.RLock()
 	requestID := client.beginRequest(resultChannel)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
-	if _, ok := client.pending[requestID]; !ok {
-		t.Fatal("expected request to be tracked as pending")
-	}
 	registeredChannel, ok := takeRequest(requestID)
 	if !ok {
 		t.Fatal("expected request to be registered")
@@ -154,10 +148,7 @@ func BenchmarkRequestRegistryParallel(b *testing.B) {
 func TestLateSuccessCallbackAfterCancellationIsDropped(t *testing.T) {
 	resultChannel := make(chan payload, 1)
 	requestID := registerRequest(resultChannel)
-	client := &baseClient{
-		pending: map[uintptr]struct{}{requestID: {}},
-		mu:      &sync.Mutex{},
-	}
+	client := &baseClient{mu: &clientLock{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -230,7 +221,7 @@ func TestWaitForResponseDiscardsCallbackWinningCancellation(t *testing.T) {
 		t.Fatal("expected callback to claim the registered request")
 	}
 
-	client := &baseClient{mu: &sync.Mutex{}}
+	client := &baseClient{mu: &clientLock{}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -255,11 +246,8 @@ func TestWaitForResponseDiscardsCallbackWinningCancellation(t *testing.T) {
 // TestLateSuccessCallbackAfterClientCloseIsDropped verifies that Close discards late successes.
 func TestLateSuccessCallbackAfterClientCloseIsDropped(t *testing.T) {
 	resultChannel := make(chan payload, 1)
-	requestID := registerRequest(resultChannel)
-	client := &baseClient{
-		pending: map[uintptr]struct{}{requestID: {}},
-		mu:      &sync.Mutex{},
-	}
+	client := &baseClient{mu: &clientLock{}}
+	requestID := client.beginRequest(resultChannel)
 
 	client.failPendingRequests(NewClosingError("client closed"))
 	result := <-resultChannel
@@ -296,8 +284,7 @@ func TestHandlePubSubCallbackCopiesBeforeReturnAndCapturesHandler(t *testing.T) 
 		t.Fatal("test requires distinct callback and provider/resolver IDs")
 	}
 	client := &baseClient{
-		pending:        make(map[uintptr]struct{}),
-		mu:             &sync.Mutex{},
+		mu:             &clientLock{},
 		messageHandler: NewMessageHandler(nil, nil),
 		resolverID:     providerResolverID,
 	}
@@ -393,4 +380,151 @@ func TestHandlePubSubCallbackRejectsInvalidPointersAndLengths(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestClosedClientFailsOnlyItsOwnRequests verifies that Close fails the requests begun through any copy of the
+// client (Client and ClusterClient embed a copy of the baseClient that createClient built) and no other requests.
+func TestClosedClientFailsOnlyItsOwnRequests(t *testing.T) {
+	built := &baseClient{mu: &clientLock{}}
+	embedded := *built
+	other := &baseClient{mu: &clientLock{}}
+
+	ownChannel := make(chan payload, 1)
+	otherChannel := make(chan payload, 1)
+	ownID := embedded.beginRequest(ownChannel)
+	otherID := other.beginRequest(otherChannel)
+	unownedID := registerRequest(make(chan payload, 1))
+
+	built.failPendingRequests(NewClosingError("client closed"))
+
+	if result := <-ownChannel; result.error == nil {
+		t.Fatal("expected close to fail the request begun through the embedded copy")
+	}
+	if _, ok := takeRequest(ownID); ok {
+		t.Fatal("failed request must be removed from the registry")
+	}
+	if _, ok := takeRequest(otherID); !ok {
+		t.Fatal("another client's request must stay pending")
+	}
+	if _, ok := takeRequest(unownedID); !ok {
+		t.Fatal("a request without an owner must stay pending")
+	}
+}
+
+// TestPendingCountFollowsClaims verifies that a pooled client's pending count drops back to zero whichever way its
+// requests are claimed: by a reply, by a cancellation and by Close.
+func TestPendingCountFollowsClaims(t *testing.T) {
+	client := &baseClient{mu: newPooledClientLock()}
+	replied := make(chan payload, 1)
+	cancelled := make(chan payload, 1)
+	closed := make(chan payload, 1)
+	repliedID := client.beginRequest(replied)
+	cancelledID := client.beginRequest(cancelled)
+	client.beginRequest(closed)
+	if got := client.mu.pending.Load(); got != 3 {
+		t.Fatalf("pending = %d after three requests, want 3", got)
+	}
+
+	if _, ok := takeRequest(repliedID); !ok {
+		t.Fatal("expected the reply to claim its request")
+	}
+	if got := client.mu.pending.Load(); got != 2 {
+		t.Fatalf("pending = %d after a reply, want 2", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := client.waitForResponse(ctx, cancelledID, cancelled); err == nil {
+		t.Fatal("expected a cancelled wait to fail")
+	}
+	if got := client.mu.pending.Load(); got != 1 {
+		t.Fatalf("pending = %d after a cancellation, want 1", got)
+	}
+
+	client.mu.Lock()
+	client.failPendingRequests(NewClosingError("client closed"))
+	client.mu.Unlock()
+	if result := <-closed; result.error == nil {
+		t.Fatal("expected Close to fail the last request")
+	}
+	if got := client.mu.pending.Load(); got != 0 {
+		t.Fatalf("pending = %d after Close, want 0", got)
+	}
+}
+
+// TestFailPendingRequestsWithNothingPendingTakesNoShardLock verifies that returning a pooled client with nothing in
+// flight does not scan the registry: it completes while every shard is locked.
+func TestFailPendingRequestsWithNothingPendingTakesNoShardLock(t *testing.T) {
+	client := &baseClient{mu: newPooledClientLock()}
+	for i := range requestRegistry {
+		requestRegistry[i].mu.Lock()
+	}
+	done := make(chan struct{})
+	go func() {
+		client.mu.Lock()
+		client.failPendingRequests(NewClosingError("client closed"))
+		client.mu.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("failPendingRequests with nothing pending waited for a shard lock")
+	}
+	for i := range requestRegistry {
+		requestRegistry[i].mu.Unlock()
+	}
+	<-done
+}
+
+// BenchmarkReleaseWithOtherClientsPending measures failPendingRequests for a pooled client with nothing in flight
+// while 366 requests of another client are pending: the cost of returning a pooled client under load.
+func BenchmarkReleaseWithOtherClientsPending(b *testing.B) {
+	other := &baseClient{mu: &clientLock{}}
+	ids := make([]uintptr, 366)
+	for i := range ids {
+		ids[i] = other.beginRequest(make(chan payload, 1))
+	}
+	client := &baseClient{mu: newPooledClientLock()}
+	err := NewClosingError("pooled client was returned to the pool")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		client.mu.Lock()
+		client.failPendingRequests(err)
+		client.mu.Unlock()
+	}
+	b.StopTimer()
+	for _, id := range ids {
+		takeRequest(id)
+	}
+}
+
+// TestRequestRegistryRejectsStaleIDAfterSlotReuse verifies that the ID of a claimed request does not claim the next
+// request that reuses its slot.
+func TestRequestRegistryRejectsStaleIDAfterSlotReuse(t *testing.T) {
+	staleID := registerRequest(make(chan payload, 1))
+	staleShard, staleIndex, _ := splitRequestID(staleID)
+	if _, ok := takeRequest(staleID); !ok {
+		t.Fatal("expected registered request to be claimed")
+	}
+
+	for range 100 * requestRegistryShardCount {
+		requestID := registerRequest(make(chan payload, 1))
+		shard, index, _ := splitRequestID(requestID)
+		if shard != staleShard || index != staleIndex {
+			takeRequest(requestID)
+			continue
+		}
+		if requestID == staleID {
+			t.Fatal("a reused slot must get a new request ID")
+		}
+		if _, ok := takeRequest(staleID); ok {
+			t.Fatal("a stale request ID must not claim the request that reuses its slot")
+		}
+		if _, ok := takeRequest(requestID); !ok {
+			t.Fatal("expected the request that reuses the slot to be claimed")
+		}
+		return
+	}
+	t.Fatal("the slot was never reused")
 }
