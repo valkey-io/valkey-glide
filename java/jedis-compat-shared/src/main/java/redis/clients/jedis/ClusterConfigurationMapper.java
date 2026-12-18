@@ -180,7 +180,7 @@ public class ClusterConfigurationMapper {
         }
 
         // Handle SSL/TLS
-        if (jedisConfig.isSsl()) {
+        if (ConfigurationMapper.isTlsRequested(jedisConfig)) {
             builder.useTLS(true);
 
             if (credentialsBuilder == null) {
