@@ -288,6 +288,7 @@ pub async fn execute_scope_command(
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
     let tracked_before_command = conn.state.before_command();
+    let pinned_slot_before_command = conn.pinned_slot;
     update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
 
     // Cluster mode: validate slot consistency (skip in standalone — no slots).
@@ -375,13 +376,15 @@ pub async fn execute_scope_command(
     }
     // A re-AUTH queued in a transaction the state lost track of (a DISCARD the
     // server rejected clears `multi_active` but leaves it open). The command wasn't
-    // sent, so undo what it recorded (a SELECT, a subscription, CLIENT TRACKING or
-    // SETNAME), or release would skip the matching reset. Then mark the transaction
-    // open, so later commands defer the re-AUTH until EXEC or DISCARD instead of
-    // queuing more, and release sends DISCARD. When the command was the caller's
-    // own EXEC or DISCARD, the retry goes through.
+    // sent, so undo what it recorded: a SELECT, a subscription, CLIENT TRACKING or
+    // SETNAME, which release would otherwise skip resetting, and a first slot pin,
+    // which would fail a later key in another slot with CROSSSLOT. Then mark the
+    // transaction open, so later commands defer the re-AUTH until EXEC or DISCARD
+    // instead of queuing more, and release sends DISCARD. When the command was the
+    // caller's own EXEC or DISCARD, the retry goes through.
     if matches!(&result, Err(e) if crate::client::is_queued_reauth(e)) {
         conn.state.undo_command(tracked_before_command);
+        conn.pinned_slot = pinned_slot_before_command;
         conn.state.multi_active = true;
     }
 
