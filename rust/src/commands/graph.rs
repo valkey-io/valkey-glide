@@ -25,10 +25,18 @@
 //!
 //! This version decodes null, string, integer, boolean, double, list and map
 //! values. A query that returns a node, an edge, a path, a point, a vector or
-//! a temporal value fails with a [`GlideError::Request`] naming the column.
-//! The query still runs on the server, so a write is applied even when its
-//! result can't be decoded: return properties (`n.name`) rather than the
-//! node itself.
+//! a temporal value fails with a [`GlideError::Request`] that gives the
+//! cell's row and column by position. The query still runs on the server, so
+//! a write is applied even when its result can't be decoded: return
+//! properties (`n.name`) rather than the node itself.
+//!
+//! Every call waits for the client's request timeout (250 ms by default). A
+//! longer query fails with a [`GlideError::Timeout`] while it keeps running on
+//! the server, so a write's outcome is then unknown; use a client with a
+//! larger request timeout for long queries.
+//!
+//! While a raw `MULTI` is open on the client, a graph call fails without being
+//! sent.
 //!
 //! A graph name or a query that holds a NUL byte is refused before anything
 //! is sent, since FalkorDB would cut it there.
@@ -142,8 +150,10 @@ pub enum GraphValue {
     Double(f64),
     /// A list; each item keeps its own type.
     List(Vec<GraphValue>),
-    /// A map. Key order isn't kept.
-    Map(HashMap<String, GraphValue>),
+    /// A map, as key and value pairs in the server's key order. Keys are
+    /// unique. Read it as a `HashMap` with [`Row::get`] when the order
+    /// doesn't matter.
+    Map(Vec<(String, GraphValue)>),
 }
 
 impl GraphValue {
@@ -354,12 +364,13 @@ impl<'a> Row<'a> {
     ///
     /// The conversion is strict: an integer doesn't read as a `f64`, and a
     /// null reads only as an `Option`. A missing column or a type mismatch is
-    /// a [`GlideError::Request`] naming the column.
+    /// a [`GlideError::Request`]. It gives the column's position (from 0, as
+    /// `get` takes it), never its name: a column name can hold user data, as
+    /// in `RETURN 'secret'`.
     pub fn get<T: FromGraphValue>(&self, column: impl ColumnIndex) -> ValkeyResult<T> {
         let index = column.index_in(self.columns)?;
-        let name = &self.columns[index];
         T::from_graph_value(&self.values[index])
-            .map_err(|e| GlideError::Request(format!("graph column `{name}`: {}", e.message())))
+            .map_err(|e| GlideError::Request(format!("graph column {index}: {}", e.message())))
     }
 
     /// The row's values, in column order.
@@ -406,7 +417,10 @@ impl ColumnIndex for &str {
         columns
             .iter()
             .position(|c| c == self)
-            .ok_or_else(|| GlideError::Request(format!("the result has no graph column `{self}`")))
+            // The name isn't repeated: a column name can hold user data.
+            .ok_or_else(|| {
+                GlideError::Request("the result has no graph column with that name".to_string())
+            })
     }
 }
 
@@ -544,10 +558,7 @@ mod tests {
                 GraphValue::String("x".into()),
                 GraphValue::Null,
                 GraphValue::List(vec![GraphValue::Double(0.5), GraphValue::Double(1.5)]),
-                GraphValue::Map(HashMap::from([(
-                    "k".to_string(),
-                    GraphValue::Boolean(true),
-                )])),
+                GraphValue::Map(vec![("k".to_string(), GraphValue::Boolean(true))]),
             ]],
             statistics: GraphStatistics::default(),
         }
@@ -583,29 +594,31 @@ mod tests {
     }
 
     #[test]
-    fn conversions_are_strict_and_name_the_column() {
+    fn conversions_are_strict_and_name_the_column_by_position() {
         let res = result();
         let row = res.rows().next().unwrap();
+        // A column name can hold user data (`RETURN 'secret'`), so errors
+        // give the position `get` takes, never the name.
         for (err, expected) in [
             (
                 row.get::<f64>("i").unwrap_err(),
-                "graph column `i`: expected a double, got integer",
+                "graph column 0: expected a double, got integer",
             ),
             (
                 row.get::<i64>("z").unwrap_err(),
-                "graph column `z`: expected an integer, got null",
+                "graph column 2: expected an integer, got null",
             ),
             (
                 row.get::<String>(3).unwrap_err(),
-                "graph column `l`: expected a string, got list",
+                "graph column 3: expected a string, got list",
             ),
             (
                 row.get::<Vec<i64>>("l").unwrap_err(),
-                "graph column `l`: expected an integer, got double",
+                "graph column 3: expected an integer, got double",
             ),
             (
                 row.get::<bool>("s").unwrap_err(),
-                "graph column `s`: expected a boolean, got string",
+                "graph column 1: expected a boolean, got string",
             ),
         ] {
             assert!(
@@ -619,9 +632,13 @@ mod tests {
     fn a_missing_column_is_an_error() {
         let res = result();
         let row = res.rows().next().unwrap();
-        assert!(
-            matches!(row.get::<i64>("nope"), Err(GlideError::Request(m)) if m.contains("no graph column `nope`"))
-        );
+        match row.get::<i64>("secret") {
+            Err(GlideError::Request(m)) => {
+                assert!(m.contains("no graph column with that name"), "{m}");
+                assert!(!m.contains("secret"), "the name is echoed: {m}");
+            }
+            other => panic!("expected a request error, got {other:?}"),
+        }
         assert!(
             matches!(row.get::<i64>(5), Err(GlideError::Request(m)) if m.contains("out of range"))
         );
@@ -670,10 +687,166 @@ mod tests {
                 .unwrap()
                 .get::<GraphValue>("m")
                 .unwrap(),
-            GraphValue::Map(HashMap::from([(
+            GraphValue::Map(vec![(
                 "a".to_string(),
                 GraphValue::List(vec![GraphValue::Null, GraphValue::Boolean(false)])
-            )]))
+            )])
         );
+    }
+
+    /// Every case of the shared fixtures (glide-core/tests/graph_fixtures),
+    /// decoded by core and converted by this client: columns, rows, the key
+    /// order of maps, and the statistics each case lists.
+    #[test]
+    fn fixtures_convert_to_their_expected_values() {
+        use redis::Value;
+        use serde_json::Value as Json;
+
+        let fixtures: Json = serde_json::from_str(include_str!(
+            "../../../glide-core/tests/graph_fixtures/query_plain_values.json"
+        ))
+        .unwrap();
+
+        // `server_reply`'s typed JSON (see the fixtures' README).
+        fn resp(json: &Json) -> Value {
+            let (kind, v) = json.as_object().unwrap().iter().next().unwrap();
+            match kind.as_str() {
+                "nil" => Value::Nil,
+                "int" => Value::Int(v.as_i64().unwrap()),
+                "bulk" => Value::BulkString(v.as_str().unwrap().as_bytes().to_vec().into()),
+                "simple" => Value::SimpleString(v.as_str().unwrap().to_string()),
+                "double" => Value::Double(match v.as_str() {
+                    Some(text) => text.parse().unwrap(),
+                    None => v.as_f64().unwrap(),
+                }),
+                "bool" => Value::Boolean(v.as_bool().unwrap()),
+                "array" => Value::Array(v.as_array().unwrap().iter().map(resp).collect()),
+                "map" => Value::Map(
+                    v.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|pair| (resp(&pair[0]), resp(&pair[1])))
+                        .collect(),
+                ),
+                other => panic!("unknown typed JSON kind {other}"),
+            }
+        }
+
+        // An `expected` row value; maps compare in the order `server_reply`
+        // gives, so the client must keep the server's key order.
+        fn same(got: &GraphValue, want: &Json) -> bool {
+            match (got, want) {
+                (GraphValue::Null, Json::Null) => true,
+                (GraphValue::Boolean(g), Json::Bool(w)) => g == w,
+                (GraphValue::String(g), Json::String(w)) => g == w,
+                (GraphValue::Integer(g), Json::Number(w)) if !w.is_f64() => w.as_i64() == Some(*g),
+                (GraphValue::Double(g), Json::Number(w)) if w.is_f64() => {
+                    w.as_f64().unwrap().to_bits() == g.to_bits()
+                }
+                (GraphValue::Double(g), Json::Object(w)) => match w["double"].as_str().unwrap() {
+                    "inf" => *g == f64::INFINITY,
+                    "-inf" => *g == f64::NEG_INFINITY,
+                    "nan" => g.is_nan(),
+                    other => panic!("unknown non-finite double {other}"),
+                },
+                (GraphValue::List(g), Json::Array(w)) => {
+                    g.len() == w.len() && g.iter().zip(w).all(|(g, w)| same(g, w))
+                }
+                (GraphValue::Map(g), Json::Object(w)) => {
+                    g.len() == w.len()
+                        && g.iter().all(|(k, v)| w.get(k).is_some_and(|w| same(v, w)))
+                }
+                _ => false,
+            }
+        }
+
+        // The keys of a map in `server_reply`, in the server's order, at every
+        // depth, to check that the conversion keeps them.
+        fn map_keys(got: &GraphValue, out: &mut Vec<Vec<String>>) {
+            match got {
+                GraphValue::List(items) => items.iter().for_each(|v| map_keys(v, out)),
+                GraphValue::Map(entries) => {
+                    out.push(entries.iter().map(|(k, _)| k.clone()).collect());
+                    entries.iter().for_each(|(_, v)| map_keys(v, out));
+                }
+                _ => {}
+            }
+        }
+        fn core_map_keys(got: &glide_core::graph::GraphValue, out: &mut Vec<Vec<String>>) {
+            use glide_core::graph::GraphValue as Core;
+            match got {
+                Core::List(items) => items.iter().for_each(|v| core_map_keys(v, out)),
+                Core::Map(entries) => {
+                    out.push(entries.iter().map(|(k, _)| k.clone()).collect());
+                    entries.iter().for_each(|(_, v)| core_map_keys(v, out));
+                }
+                _ => {}
+            }
+        }
+
+        let cases = fixtures["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let reply = glide_core::graph::decode_query_reply(resp(&case["server_reply"]))
+                .unwrap_or_else(|e| panic!("{name}: core decode: {e}"));
+            let mut core_keys = Vec::new();
+            reply
+                .rows()
+                .iter()
+                .flatten()
+                .for_each(|v| core_map_keys(v, &mut core_keys));
+            let result = GraphResult::from_core(reply).unwrap();
+            let expected = &case["expected"];
+
+            let columns: Vec<&str> = expected["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect();
+            assert_eq!(result.columns(), columns, "{name}: columns");
+
+            let rows = expected["rows"].as_array().unwrap();
+            assert_eq!(result.len(), rows.len(), "{name}: row count");
+            let mut keys = Vec::new();
+            for (got, want) in result.rows().zip(rows) {
+                let want = want.as_array().unwrap();
+                assert_eq!(got.len(), want.len(), "{name}: cells");
+                for (g, w) in got.values().iter().zip(want) {
+                    assert!(same(g, w), "{name}: got {g:?}, want {w}");
+                    map_keys(g, &mut keys);
+                }
+            }
+            assert_eq!(keys, core_keys, "{name}: map key order");
+
+            let stats = result.statistics();
+            if let Some(want) = expected.get("statistics").and_then(Json::as_object) {
+                for (key, value) in want {
+                    let counter = |got: u64| assert_eq!(Some(got), value.as_u64(), "{name}: {key}");
+                    match key.as_str() {
+                        "cached_execution" => {
+                            assert_eq!(Some(stats.cached_execution()), value.as_bool(), "{name}")
+                        }
+                        "internal_execution_time" => assert_eq!(
+                            Some(stats.internal_execution_time()),
+                            value.as_f64(),
+                            "{name}"
+                        ),
+                        "labels_added" => counter(stats.labels_added()),
+                        "labels_removed" => counter(stats.labels_removed()),
+                        "nodes_created" => counter(stats.nodes_created()),
+                        "nodes_deleted" => counter(stats.nodes_deleted()),
+                        "properties_set" => counter(stats.properties_set()),
+                        "properties_removed" => counter(stats.properties_removed()),
+                        "relationships_created" => counter(stats.relationships_created()),
+                        "relationships_deleted" => counter(stats.relationships_deleted()),
+                        "indices_created" => counter(stats.indices_created()),
+                        "indices_deleted" => counter(stats.indices_deleted()),
+                        other => panic!("{name}: no client getter for statistic {other}"),
+                    }
+                }
+            }
+        }
     }
 }

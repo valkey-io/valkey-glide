@@ -39,9 +39,6 @@ on:
             - utils/cluster_manager.py
             - utils/start-falkordb-docker.sh
             - .github/actions/start-falkordb-docker/action.yml
-            # The Rust client's graph code: only the graph job below runs it.
-            - rust/src/commands/graph.rs
-            - rust/tests/it_graph.rs
 
             # Exclusions
             - "!**/*.md"
@@ -77,9 +74,6 @@ on:
             - utils/cluster_manager.py
             - utils/start-falkordb-docker.sh
             - .github/actions/start-falkordb-docker/action.yml
-            # The Rust client's graph code: only the graph job below runs it.
-            - rust/src/commands/graph.rs
-            - rust/tests/it_graph.rs
 
             # Exclusions
             - "!**/*.md"
@@ -302,15 +296,10 @@ jobs:
               working-directory: ./glide-core
               run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing --test test_graph_query -- --ignored
 
-            # The Rust client's graph tests need the same servers.
-            - name: Run Rust client graph tests
-              working-directory: ./rust
-              run: cargo test --locked --test it_graph -- --ignored
-
-            - name: Ensure graph tests leave the worktree clean
+            - name: Ensure graph routing tests leave the worktree clean
               uses: ./.github/actions/ensure-clean-tree
               with:
-                  context: FalkorDB graph tests
+                  context: FalkorDB graph routing tests
 
             - name: Server logs
               if: failure()

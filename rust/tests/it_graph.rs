@@ -107,7 +107,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         "{err:?}"
     );
 
-    // A node can't be decoded yet: an error naming the column.
+    // A node can't be decoded yet: an error giving the cell's position.
     let err = client
         .graph_ro_query(
             graph.as_str(),
