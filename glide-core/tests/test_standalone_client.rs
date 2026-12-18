@@ -2225,6 +2225,58 @@ mod standalone_client_tests {
         });
     }
 
+    /// A server certificate the client doesn't trust fails client creation at once with
+    /// the certificate error, instead of retrying until `connection_timeout` runs out.
+    /// Covers custom root certificates from another CA and the platform's root
+    /// certificates, which don't include the test CA.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_untrusted_server_certificate_fails_client_creation_at_once(
+        #[values(true, false)] custom_root_certs: bool,
+    ) {
+        block_on_all(async move {
+            let server_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            let server =
+                RedisServer::new_with_tls(true, Some(build_tls_file_paths(&server_tempdir)));
+            let server_addr = server.get_client_addr();
+            // Started, so the time bound below measures only the failed creation.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            let mut request = create_connection_request(
+                &[server_addr],
+                &TestConfiguration {
+                    use_tls: true,
+                    shared_server: false,
+                    ..Default::default()
+                },
+            );
+            request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
+            // Kept until the end of the test, so the certificate files stay on disk.
+            let client_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            if custom_root_certs {
+                let other_ca = build_tls_file_paths(&client_tempdir).read_ca_cert_as_bytes();
+                request.root_certs = vec![other_ca.into()];
+            }
+            request.connection_timeout = 5_000;
+
+            let start = std::time::Instant::now();
+            let err = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("client creation should fail"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "creation should fail at once, took {elapsed:?}: {err}"
+            );
+            assert!(
+                err.to_string().contains("certificate"),
+                "the error should name the certificate failure, got: {err}"
+            );
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
