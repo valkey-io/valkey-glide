@@ -485,14 +485,18 @@ impl ReconnectingConnection {
     }
 
     pub(super) fn mark_as_dropped(&self) {
+        // Under the state lock, so a redial that completes meanwhile is counted first or sees
+        // the flag and stays uncounted.
+        let state = self.inner.state.lock().unwrap();
         let was_dropped = self
             .inner
             .backend
             .client_dropped_flagged
             .swap(true, Ordering::Relaxed);
-        if !was_dropped {
-            // Update the telemetry for each connection that is dropped. A dropped connection
-            // will not be re-connected, so update the telemetry here
+        // A dropped connection will not be re-connected, so it leaves the telemetry here. Only a
+        // connected one is counted: a first connect that failed never was, and a reconnect after
+        // a drop already took it off.
+        if !was_dropped && matches!(*state, ConnectionState::Connected(_)) {
             Telemetry::decr_total_connections(1);
         }
     }
@@ -722,9 +726,10 @@ impl ReconnectingConnection {
                                 // section as the state.
                                 conn.live.store(Some(Arc::new(connection.clone())));
                                 *guard = ConnectionState::Connected(connection);
+                                // Under the lock, so a kill that finds `Connected` finds it
+                                // counted.
+                                Telemetry::incr_total_connections(1);
                             }
-
-                            Telemetry::incr_total_connections(1);
                             return;
                         }
                     }
