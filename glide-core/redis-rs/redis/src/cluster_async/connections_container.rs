@@ -313,7 +313,7 @@ impl RefreshConnectionStates {
 pub(crate) struct ConnectionsContainer<Connection> {
     connection_map: DashMap<String, ClusterNode<Connection>>,
     pub(crate) slot_map: SlotMap,
-    read_from_replica_strategy: ReadFromReplicaStrategy,
+    pub(crate) read_from_replica_strategy: ReadFromReplicaStrategy,
     topology_hash: TopologyHash,
     pub(crate) refresh_conn_state: RefreshConnectionStates,
 }

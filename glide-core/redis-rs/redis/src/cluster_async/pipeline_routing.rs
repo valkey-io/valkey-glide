@@ -360,7 +360,6 @@ mod tests {
             let routing = BatchRouting {
                 batch: &pipeline,
                 search_coordinator: false,
-                replica_reads: true,
                 node_by_slot: None,
             };
             let nodes = routing.mapped_slot_nodes(&pipeline_map, &core);
@@ -585,16 +584,10 @@ where
             entry.add_command(cmd.clone(), index, None, false);
         }
     } else {
-        let (search_coordinator, replica_reads) = core.get_cluster_param(|params| {
-            (
-                params.search_coordinator,
-                params.read_from_replicas != ReadFromReplicaStrategy::AlwaysFromPrimary,
-            )
-        });
+        let search_coordinator = core.get_cluster_param(|params| params.search_coordinator);
         let mut batch_routing = BatchRouting {
             batch: pipeline,
             search_coordinator,
-            replica_reads,
             node_by_slot: None,
         };
         for (index, cmd) in pipeline.cmd_iter().enumerate() {
@@ -683,8 +676,6 @@ struct BatchRouting<'a> {
     batch: &'a Pipeline,
     /// Whether keyless search queries go to a random slot.
     search_coordinator: bool,
-    /// Whether the client reads from replicas, so every connection was sent READONLY.
-    replica_reads: bool,
     /// Once a slot of the batch had no connected owner, the node each slot's primary was reached
     /// at.
     node_by_slot: Option<HashMap<u16, String>>,
@@ -773,15 +764,13 @@ impl BatchRouting<'_> {
             // instead, which runs them all in order or redirects them all. With no primary
             // connected they stay on the fallback node, where a read added with its own route to
             // the primary can be answered before the batch's write lands, as for a single command.
-            let primary = self
-                .replica_reads
-                .then(|| {
-                    let container = core.conn_lock.read();
-                    (!container.is_primary(&address))
-                        .then(|| container.all_primary_connections().choose(&mut rand::rng()))
-                        .flatten()
-                })
-                .flatten();
+            let primary = {
+                let container = core.conn_lock.read();
+                (container.read_from_replica_strategy != ReadFromReplicaStrategy::AlwaysFromPrimary
+                    && !container.is_primary(&address))
+                .then(|| container.all_primary_connections().choose(&mut rand::rng()))
+                .flatten()
+            };
             if let Some((primary, primary_conn)) = primary {
                 address = primary;
                 conn = primary_conn.await;
