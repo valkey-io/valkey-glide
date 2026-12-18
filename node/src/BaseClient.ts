@@ -791,7 +791,7 @@ export function convertGlideRecord(
 export function convertGlideRecordToRecord<T>(
     data: GlideRecord<T>,
 ): Record<string, T> {
-    const res: Record<string, T> = {};
+    const entries: [string, T][] = [];
 
     for (const pair of data) {
         let newVal = pair.value;
@@ -806,10 +806,11 @@ export function convertGlideRecordToRecord<T>(
             ) as T;
         }
 
-        res[pair.key as string] = newVal;
+        entries.push([pair.key as string, newVal]);
     }
 
-    return res;
+    // Unlike assignment, `Object.fromEntries` keeps a `__proto__` key as a regular entry.
+    return Object.fromEntries(entries);
 }
 
 /**
@@ -821,6 +822,7 @@ export function isGlideRecord(obj?: unknown): boolean {
         Array.isArray(obj) &&
         obj.length > 0 &&
         typeof obj[0] === "object" &&
+        obj[0] !== null &&
         "key" in obj[0] &&
         "value" in obj[0]
     );
@@ -829,9 +831,18 @@ export function isGlideRecord(obj?: unknown): boolean {
 /**
  * @internal
  * Check whether an object is a `GlideRecord[]` (see {@link GlideRecord}).
+ * Members after the first one may be empty, since an empty map is received as an empty array.
  */
 function isGlideRecordArray(obj?: unknown): boolean {
-    return Array.isArray(obj) && obj.length > 0 && isGlideRecord(obj[0]);
+    return (
+        Array.isArray(obj) &&
+        isGlideRecord(obj[0]) &&
+        obj.every(
+            (item) =>
+                isGlideRecord(item) ||
+                (Array.isArray(item) && item.length === 0),
+        )
+    );
 }
 
 /** Represents the return type of {@link xinfoStream} command. */
