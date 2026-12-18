@@ -2061,7 +2061,19 @@ where
         let future = match this.future.as_mut().project() {
             RequestStateProj::Future { future } => future,
             RequestStateProj::Sleep { sleep } => {
-                ready!(sleep.poll(cx));
+                if sleep.poll(cx).is_pending() {
+                    // The caller can give up during the wait (its request timeout fired). The
+                    // check above drops the request without a retry once its sender is closed,
+                    // but nothing else wakes a waiting request before the wait ends, and until
+                    // then it keeps its command and what that holds, such as glide-core's
+                    // in-flight slot. Ask to be woken when the caller gives up, so it is dropped
+                    // then.
+                    let request = this.request.as_mut().unwrap();
+                    return match request.sender.poll_closed(cx) {
+                        Poll::Ready(()) => Poll::Ready(Next::Done),
+                        Poll::Pending => Poll::Pending,
+                    };
+                }
                 return Next::Retry {
                     request: self.project().request.take().unwrap(),
                 }
@@ -10217,5 +10229,114 @@ pub(super) mod refresh_task_resolution_tests {
                 .is_none(),
             "a refresh task spawned before the kill installed its node"
         );
+    }
+
+    // ── a request waiting to be retried ─────────────────────────────────────────
+
+    /// Counts the wakes of the task that polls the requests.
+    struct WakeCounter(AtomicUsize);
+
+    impl futures::task::ArcWake for WakeCounter {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A request whose attempt found no connection for its route, holding one of `slots`, as
+    /// glide-core's in-flight slot is held on the cluster command.
+    fn request_with_no_connection<C>(
+        core: &Arc<InnerCore<C>>,
+        slots: &Arc<AtomicIsize>,
+    ) -> (Request<C>, oneshot::Receiver<RedisResult<Response>>) {
+        let mut cmd = crate::cmd("GET").arg("key").to_owned();
+        cmd.set_inflight_tracker(
+            InflightRequestTracker::try_new(slots.clone()).expect("a free slot"),
+        );
+        let (request, receiver) = pending_request(CmdArg::Cmd {
+            cmd: Arc::new(cmd),
+            routing: InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Random),
+            fan_out_deadline: None,
+        });
+        let error = RedisError::from((ErrorKind::ConnectionNotFoundForRoute, "test error"));
+        let request = Request {
+            retry_params: RetryParams::default(),
+            request: Some(request),
+            core: core.clone(),
+            future: RequestState::Future {
+                future: futures::future::ready(Err((OperationTarget::NotFound, error))).boxed(),
+            },
+        };
+        (request, receiver)
+    }
+
+    /// A request whose node has no connection waits out its retry wait (1,280 ms with the
+    /// default retry settings) before it is sent again. If its caller gives up during the wait,
+    /// the request is dropped then, with its command and the in-flight slot the command holds,
+    /// and is not retried; a request whose caller still waits is retried when the wait ends, as
+    /// before. A-B: without the wake in `Request::poll`'s `Sleep` arm, giving up wakes nothing
+    /// and the request keeps its slot until the wait ends.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_request_releases_its_slot_when_its_caller_gives_up() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = connection_inner(core.clone(), ConnectionState::PollComplete);
+        let slots = Arc::new(AtomicIsize::new(2));
+        let (abandoned, abandoned_receiver) = request_with_no_connection(&core, &slots);
+        let (awaited, mut awaited_receiver) = request_with_no_connection(&core, &slots);
+        connection.in_flight_requests.push(abandoned);
+        connection.in_flight_requests.push(awaited);
+        assert_eq!(slots.load(Ordering::SeqCst), 0);
+
+        let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = futures::task::waker(wakes.clone());
+        let mut cx = task::Context::from_waker(&waker);
+        let start = tokio::time::Instant::now();
+        assert!(
+            matches!(
+                connection.poll_complete(&mut cx),
+                Poll::Ready(PollFlushAction::RebuildSlots)
+            ),
+            "a request with no connection asks for a slot refresh"
+        );
+        assert_eq!(connection.in_flight_requests.len(), 2, "both wait to retry");
+        assert_eq!(slots.load(Ordering::SeqCst), 0);
+
+        // The caller of the first request gives up, for example at its request timeout.
+        let wakes_before = wakes.0.load(Ordering::SeqCst);
+        drop(abandoned_receiver);
+        assert!(
+            wakes.0.load(Ordering::SeqCst) > wakes_before,
+            "giving up wakes the waiting request"
+        );
+        tokio::time::advance(Duration::from_millis(5)).await;
+        assert!(connection.poll_complete(&mut cx).is_pending());
+        assert_eq!(
+            slots.load(Ordering::SeqCst),
+            1,
+            "the abandoned request releases its slot during its wait"
+        );
+        assert_eq!(connection.in_flight_requests.len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(1280));
+
+        // The other caller still waits: its request is retried, and answered, after the wait.
+        tokio::time::advance(Duration::from_millis(1270)).await;
+        assert!(connection.poll_complete(&mut cx).is_pending());
+        assert!(
+            awaited_receiver.try_recv().is_err(),
+            "not retried before the wait ends"
+        );
+        tokio::time::advance(Duration::from_millis(10)).await;
+        for _ in 0..10 {
+            if connection.in_flight_requests.is_empty() {
+                break;
+            }
+            let _ = connection.poll_complete(&mut cx);
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            awaited_receiver.try_recv(),
+            Ok(Ok(Response::Single(Value::Okay)))
+        ));
+        assert_eq!(slots.load(Ordering::SeqCst), 2);
     }
 }
