@@ -65,9 +65,11 @@ public class ClientSideCache {
      * sends invalidation messages when tracked keys are modified. Requires RESP3 protocol. Defaults
      * to false.
      *
-     * <p>ElastiCache Serverless does not support CLIENT TRACKING, so leave this disabled there.
-     * Without invalidation, a cached value can be stale for up to {@code entryTtlMs} after the key
-     * changes on the server, so choose a TTL no longer than the staleness you can accept.
+     * <p>ElastiCache Serverless does not support CLIENT TRACKING, so client creation fails if this
+     * is enabled there. Without invalidation, a cached value can be stale for up to
+     * {@code entryTtlMs} after the key changes on the server, so choose a TTL no longer than the
+     * staleness you can accept. With an {@code entryTtlMs} of 0, entries are never refreshed until
+     * evicted.
      */
     @Builder.Default private final boolean serverAssisted = false;
 

@@ -41,10 +41,11 @@ export interface ClientSideCacheConfig {
      * and the server sends invalidation messages when tracked keys are modified.
      * Requires RESP3 protocol. Defaults to false if not specified.
      *
-     * ElastiCache Serverless does not support CLIENT TRACKING, so leave this
-     * disabled there. Without invalidation, a cached value can be stale for up
-     * to `entryTtlMs` after the key changes on the server, so choose a TTL no
-     * longer than the staleness you can accept.
+     * ElastiCache Serverless does not support CLIENT TRACKING, so client
+     * creation fails if this is enabled there. Without invalidation, a cached
+     * value can be stale for up to `entryTtlMs` after the key changes on the
+     * server, so choose a TTL no longer than the staleness you can accept. With
+     * an `entryTtlMs` of 0, entries are never refreshed until evicted.
      */
     serverAssisted?: boolean;
 }

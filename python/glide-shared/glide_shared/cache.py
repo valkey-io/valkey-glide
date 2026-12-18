@@ -93,10 +93,11 @@ class ClientSideCache:
                 When enabled, GLIDE sends CLIENT TRACKING ON BCAST during connection setup
                 and the server sends invalidation messages when tracked keys are modified.
                 Requires RESP3 protocol.
-                ElastiCache Serverless does not support CLIENT TRACKING, so leave this
-                disabled there. Without invalidation, a cached value can be stale for up to
-                ``entry_ttl_ms`` after the key changes on the server, so choose a TTL no
-                longer than the staleness you can accept.
+                ElastiCache Serverless does not support CLIENT TRACKING, so client creation
+                fails if this is enabled there. Without invalidation, a cached value can be
+                stale for up to ``entry_ttl_ms`` after the key changes on the server, so
+                choose a TTL no longer than the staleness you can accept. With an
+                ``entry_ttl_ms`` of 0, entries are never refreshed until evicted.
 
         Returns:
             ClientSideCache: A new ClientSideCache instance.
