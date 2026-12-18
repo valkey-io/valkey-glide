@@ -690,9 +690,10 @@ pub fn pool_destroy(pool_id: i64) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Acquire a scope from the client's scope pool. Returns `Promise<number>` resolving
-/// to the scope id. The rejection message is prefixed with the `RequestErrorType`
-/// name from `ScopeAcquireError::request_error_type` followed by `: `, so the
-/// binding can pick its error class; napi offers no custom `code` field for that.
+/// to the scope id. The rejection message is prefixed with the numeric
+/// `RequestErrorType` from `ScopeAcquireError::request_error_type` followed by `: `,
+/// so the binding maps it with the same table as every other error; napi offers no
+/// custom `code` field for that.
 #[napi(ts_return_type = "Promise<number>")]
 pub fn scope_acquire<'a>(
     env: &'a Env,
@@ -719,7 +720,7 @@ pub fn scope_acquire<'a>(
         match result {
             Ok(scope_id) => deferred.resolve(move |_| Ok(scope_id as i64)),
             Err(err) => {
-                let code = format!("{:?}", err.request_error_type());
+                let code = err.request_error_type() as i32;
                 deferred.reject(Error::new(Status::GenericFailure, format!("{code}: {err}")));
             }
         }

@@ -896,7 +896,7 @@ fn scope_id_response(scope_id: u64) -> *mut CommandResponse {
 ///
 /// Waits inside the core for up to `timeout_ms` for a retryable cause to clear.
 /// The success response is an `Int` holding the scope id. The error type is
-/// `Timeout` when the deadline passes, `Disconnect` when the parent client is
+/// `Timeout` when the deadline passes, `Closing` when the parent client or pool is
 /// closed, `Unspecified` for a configuration problem the message describes.
 ///
 /// The timeout watchdog is armed one second past `timeout_ms` as a backstop, so
