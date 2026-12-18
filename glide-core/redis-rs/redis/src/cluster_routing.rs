@@ -983,9 +983,11 @@ impl RoutingInfo {
         }
     }
 
-    /// Returns true if a node that does not own the slot `r` is routed to answers it with a MOVED
-    /// error: a key-based command called with a key, or a command with no name to route by. A
-    /// script called with no keys runs on any node.
+    /// Returns true if `r` counts as a command that a node not owning its slot redirects with a
+    /// MOVED error, so it may go to a random node when the slot's owner has no connection: a
+    /// key-based command called with a key, or a command with no name to route by. This leaves
+    /// out a command routed by a slot argument, such as CLUSTER COUNTKEYSINSLOT, and a script
+    /// called with no keys.
     pub(crate) fn is_redirected_by_other_nodes<R>(r: &R) -> bool
     where
         R: Routable + ?Sized,
