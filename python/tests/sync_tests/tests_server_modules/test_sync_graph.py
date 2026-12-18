@@ -2,7 +2,7 @@
 """FalkorDB graph queries. Skipped unless the servers load the graph module, as
 the ones `utils/start-falkordb-docker.sh` starts do:
 
-    IMAGE=falkordb/falkordb:6.2.1 utils/start-falkordb-docker.sh
+    IMAGE=falkordb/falkordb:6.4.0 utils/start-falkordb-docker.sh
     source utils/.falkordb-endpoints.env
     python3 dev.py test --args -k graph \\
         --standalone-endpoints=${GRAPH_STANDALONE_ENDPOINTS%%,*} \\
@@ -76,6 +76,11 @@ class TestSyncGraph:
             glide_graph.ro_query(glide_sync_client, graph, "CREATE ()")
         with pytest.raises(RequestError, match="row 1, column 1.*node"):
             glide_graph.query(glide_sync_client, graph, "CREATE (n:N) RETURN n")
+        # FalkorDB would cut either at the NUL; core refuses it before sending.
+        with pytest.raises(RequestError, match="graph name can't contain a NUL byte"):
+            glide_graph.query(glide_sync_client, graph + "\x00x", "RETURN 1")
+        with pytest.raises(RequestError, match="query can't contain a NUL byte"):
+            glide_graph.query(glide_sync_client, graph, "RETURN '\x00'")
         result = glide_graph.ro_query(glide_sync_client, graph, "RETURN 1 AS one")
         assert result.rows == [[1]]
         glide_sync_client.custom_command(["GRAPH.DELETE", graph])

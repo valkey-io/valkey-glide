@@ -578,13 +578,10 @@ macro_rules! impl_graph_dispatch {
                 request: crate::commands::graph::GraphRequest,
             ) -> ValkeyFuture<'a, crate::commands::graph::GraphResult> {
                 let mut client = self.inner.clone();
-                let mut cmd = request.into_cmd();
+                let query = request.into_query();
                 Box::pin(async move {
-                    // Marks it for glide-core's graph hook, as get_command does
-                    // for the other bindings.
-                    cmd.as_redis_mut().set_typed_graph_call(true);
                     let reply = client
-                        .send_graph_command(cmd.as_redis_mut(), None)
+                        .send_graph_command(&query, None)
                         .await
                         .map_err(GlideError::from_redis_error)?;
                     crate::commands::graph::GraphResult::from_core(reply)

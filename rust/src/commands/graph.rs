@@ -30,16 +30,18 @@
 //! result can't be decoded: return properties (`n.name`) rather than the
 //! node itself.
 //!
+//! A graph name or a query that holds a NUL byte is refused before anything
+//! is sent, since FalkorDB would cut it there.
+//!
 //! Graph queries can't be added to a pipeline yet; send raw `GRAPH.*`
 //! commands there.
 
 use crate::ValkeyFuture;
 use crate::ValkeyResult;
-use crate::cmd::Cmd;
-use crate::cmd::cmd;
 use crate::error::GlideError;
 use crate::write::ToSingleValkeyArg;
 use async_trait::async_trait;
+use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
 
 /// Sends a typed graph command through glide-core's graph hook.
@@ -54,16 +56,30 @@ pub trait GraphDispatch {
 /// can't be sent through [`GraphDispatch`] as a typed call.
 #[doc(hidden)]
 pub struct GraphRequest {
-    cmd: Cmd,
+    query: GraphQuery,
 }
 
 impl GraphRequest {
-    fn new(cmd: Cmd) -> Self {
-        GraphRequest { cmd }
+    /// A `kind` query on `graph`. glide-core refuses a NUL byte in the graph
+    /// name or the query, which FalkorDB would cut them at.
+    fn new<K: ToSingleValkeyArg>(
+        kind: GraphQueryKind,
+        graph: K,
+        query: &str,
+    ) -> ValkeyResult<Self> {
+        // A `ToSingleValkeyArg` writes exactly one argument.
+        let graph = graph
+            .to_valkey_args()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        GraphQuery::new(kind, graph, query)
+            .map(|query| GraphRequest { query })
+            .map_err(GlideError::from_redis_error)
     }
 
-    pub(crate) fn into_cmd(self) -> Cmd {
-        self.cmd
+    pub(crate) fn into_query(self) -> GraphQuery {
+        self.query
     }
 }
 
@@ -89,10 +105,8 @@ pub trait GraphCommands: GraphDispatch {
         options: QueryOptions,
     ) -> ValkeyResult<GraphResult> {
         let QueryOptions {} = options;
-        self.glide_graph_command(GraphRequest::new(
-            cmd("GRAPH.QUERY").with_arg(graph).with_arg(query),
-        ))
-        .await
+        self.glide_graph_command(GraphRequest::new(GraphQueryKind::Query, graph, query)?)
+            .await
     }
 
     /// Runs a read-only Cypher query on `graph` (`GRAPH.RO_QUERY`). It follows
@@ -105,10 +119,8 @@ pub trait GraphCommands: GraphDispatch {
         options: QueryOptions,
     ) -> ValkeyResult<GraphResult> {
         let QueryOptions {} = options;
-        self.glide_graph_command(GraphRequest::new(
-            cmd("GRAPH.RO_QUERY").with_arg(graph).with_arg(query),
-        ))
-        .await
+        self.glide_graph_command(GraphRequest::new(GraphQueryKind::RoQuery, graph, query)?)
+            .await
     }
 }
 
@@ -256,16 +268,14 @@ pub struct GraphResult {
 
 impl GraphResult {
     pub(crate) fn from_core(reply: glide_core::graph::GraphReply) -> ValkeyResult<Self> {
+        let (columns, rows, statistics) = reply.into_parts();
         Ok(GraphResult {
-            columns: reply.columns,
-            rows: reply
-                .rows
+            columns,
+            rows: rows
                 .into_iter()
                 .map(|row| row.into_iter().map(GraphValue::from_core).collect())
                 .collect::<ValkeyResult<_>>()?,
-            statistics: GraphStatistics {
-                inner: reply.statistics,
-            },
+            statistics: GraphStatistics { inner: statistics },
         })
     }
 
@@ -504,6 +514,28 @@ impl<T: FromGraphValue> FromGraphValue for HashMap<String, T> {
 mod tests {
     use super::*;
 
+    /// glide-core refuses a NUL byte before anything is sent; the client
+    /// reports it as a request error.
+    #[test]
+    fn a_nul_byte_is_refused_before_sending() {
+        for (graph, query, what) in [
+            ("a\0b", "RETURN 1", "graph name"),
+            ("g", "RETURN '\0'", "query"),
+        ] {
+            match GraphRequest::new(GraphQueryKind::Query, graph, query) {
+                Err(GlideError::Request(m)) => {
+                    assert!(
+                        m.contains(&format!("a {what} can't contain a NUL byte")),
+                        "{m}"
+                    )
+                }
+                Err(other) => panic!("expected a request error, got {other:?}"),
+                Ok(_) => panic!("a NUL byte in the {what} was accepted"),
+            }
+        }
+        assert!(GraphRequest::new(GraphQueryKind::RoQuery, "g", "RETURN 1").is_ok());
+    }
+
     fn result() -> GraphResult {
         GraphResult {
             columns: vec!["i".into(), "s".into(), "z".into(), "l".into(), "m".into()],
@@ -597,7 +629,7 @@ mod tests {
 
     #[test]
     fn core_replies_convert_with_their_statistics() {
-        use glide_core::graph::{GraphReply, GraphValue as Core};
+        use redis::Value;
         let reply =
             glide_core::graph::decode_query_reply(redis::Value::Array(vec![redis::Value::Array(
                 vec![redis::Value::BulkString(
@@ -609,14 +641,27 @@ mod tests {
         assert_eq!(converted.statistics().nodes_created(), 2);
         assert!(converted.columns().is_empty());
 
-        let reply = GraphReply {
-            columns: vec!["m".into()],
-            rows: vec![vec![Core::Map(vec![(
-                "a".into(),
-                Core::List(vec![Core::Null, Core::Boolean(false)]),
-            )])]],
-            statistics: Default::default(),
-        };
+        // A compact reply with one map cell: {a: [null, false]}.
+        let cell = |tag: i64, payload: Value| Value::Array(vec![Value::Int(tag), payload]);
+        let map = cell(
+            10,
+            Value::Array(vec![
+                Value::BulkString(b"a".to_vec().into()),
+                cell(
+                    6,
+                    Value::Array(vec![cell(1, Value::Nil), cell(4, Value::Boolean(false))]),
+                ),
+            ]),
+        );
+        let reply = glide_core::graph::decode_query_reply(Value::Array(vec![
+            Value::Array(vec![Value::Array(vec![
+                Value::Int(1),
+                Value::BulkString(b"m".to_vec().into()),
+            ])]),
+            Value::Array(vec![Value::Array(vec![map])]),
+            Value::Array(vec![]),
+        ]))
+        .unwrap();
         let converted = GraphResult::from_core(reply).unwrap();
         assert_eq!(
             converted

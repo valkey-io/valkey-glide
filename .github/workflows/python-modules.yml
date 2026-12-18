@@ -176,7 +176,7 @@ jobs:
 
             - uses: ./.github/actions/start-falkordb-docker
               with:
-                  image: falkordb/falkordb:6.2.1
+                  image: falkordb/falkordb:6.4.0
 
             - name: Run graph tests
               working-directory: ./python
