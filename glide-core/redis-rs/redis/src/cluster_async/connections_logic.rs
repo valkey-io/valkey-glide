@@ -77,7 +77,9 @@ where
 /// Like [`get_or_create_conn`], but with `defer_management`, an existing node gets only its user
 /// connection checked. If that is healthy, the node is returned as is, with `true`, and the caller
 /// checks or adds its management connection with [`refresh_management_connection_until`], so that a
-/// slow or hanging management connection can't cost the node its user connection.
+/// slow or hanging management connection can't cost the node its user connection. Without
+/// management connections there is nothing to defer: the user connection is checked once, and the
+/// node is returned with `false`.
 pub(crate) async fn get_or_create_conn_deferring_management<C>(
     addr: &ReadyToDialAddress,
     node: Option<AsyncClusterNode<C>>,
@@ -92,7 +94,10 @@ where
     if let Some(node) = node {
         // We won't check whether the DNS address of this node has changed and now points to a new IP.
         // Instead, we depend on managed Redis services to close the connection for refresh if the node has changed.
-        let unhealthy = if defer_management && conn_type == RefreshConnectionType::AllConnections {
+        let unhealthy = if defer_management
+            && conn_type == RefreshConnectionType::AllConnections
+            && !params.disable_management_connections
+        {
             // Both checks start at once, as in `check_node_connections`, but only the user check
             // is waited for unless it fails.
             let (user_failed, management_failed) = {
@@ -181,6 +186,10 @@ pub(crate) async fn refresh_management_connection_until<C>(
 where
     C: ConnectionLike + Send + Clone + Sync + Connect + 'static,
 {
+    // The user connection was just checked, and is the only one.
+    if params.disable_management_connections {
+        return node;
+    }
     let user_only = AsyncClusterNode::new(node.user_connection.clone(), None);
     let refresh = get_or_create_conn(
         addr,
