@@ -3125,11 +3125,19 @@ where
                                 node,
                             );
                             // The slot map's reverse lookup gets the new connection's IP, as for
-                            // a node a slot refresh connects.
+                            // a node a slot refresh connects. `populate_ips` rebuilds the whole
+                            // IP and port index, so it runs only when the node's IP in the slot
+                            // map changes; the index is unchanged otherwise.
                             if let Some(ip) = ip {
-                                conn_lock
-                                    .slot_map
-                                    .populate_ips(vec![(address_clone_for_task.clone(), ip)]);
+                                let ip_changed = matches!(
+                                    conn_lock.slot_map.nodes_map().get(&address_clone_for_task),
+                                    Some(entry) if entry.0 != Some(ip)
+                                );
+                                if ip_changed {
+                                    conn_lock
+                                        .slot_map
+                                        .populate_ips(vec![(address_clone_for_task.clone(), ip)]);
+                                }
                             }
                         }
                     }
@@ -3930,6 +3938,17 @@ where
         (addr, result)
     }
 
+    /// Whether `node`'s user connection is made and its transport is open. The connection a
+    /// reconnect task puts in the map is made, so this does not wait; one that is still being
+    /// made counts as not usable.
+    fn has_open_user_connection(node: &AsyncClusterNode<C>) -> bool {
+        node.user_connection
+            .conn
+            .clone()
+            .now_or_never()
+            .is_some_and(|conn| !conn.is_closed())
+    }
+
     // Query a node to discover slot-> master mappings
     async fn refresh_slots_inner(
         inner: Arc<InnerCore<C>>,
@@ -4024,14 +4043,17 @@ where
         // has connected yet: the lost nodes are dialed here too, as when none is lost, rather than
         // install a topology with no connection. They stay in `lost_nodes`, so that a task which
         // connects while these dials run, and whose node's dial here fails, still has its
-        // connection installed.
+        // connection installed. A task's connection whose transport has closed since counts as
+        // none.
         let mut left_to_connected_tasks = false;
         if !lost_nodes.is_empty() && results.iter().all(|(_, result)| result.is_err()) {
             let task_connected = {
                 let conn_lock = inner.conn_lock.read();
-                lost_nodes
-                    .iter()
-                    .any(|addr| conn_lock.node_for_address(addr).is_some())
+                lost_nodes.iter().any(|addr| {
+                    conn_lock
+                        .node_for_address(addr)
+                        .is_some_and(|node| Self::has_open_user_connection(&node))
+                })
             };
             left_to_connected_tasks = task_connected;
             if !task_connected {
@@ -4075,70 +4097,103 @@ where
         refresh_task_resolution_tests::before_install_for_test(Arc::as_ptr(&inner) as usize);
 
         // Reset the current slot map and connection vector with the new ones
-        let mut write_guard = inner.conn_lock.write();
-        // Killed while the new connections were made: they are dropped unused.
-        if write_guard.closed {
-            return Err(client_closed_error());
-        }
-        let old_topology_hash = write_guard.get_current_topology_hash();
-        // A reconnect task that succeeded during this refresh put its node in the old map. Its
-        // connection's IP is registered as for the nodes this refresh connected, before the old
-        // map's IPs are carried over. A node the refresh dialed itself, with success, keeps that
-        // connection.
-        let mut carried_over_ips: Vec<(String, IpAddr)> = Vec::new();
-        for addr in &lost_nodes {
-            if new_connections.0.contains_key(addr) {
-                continue;
+        let orphaned = {
+            let mut write_guard = inner.conn_lock.write();
+            // Killed while the new connections were made: they are dropped unused.
+            if write_guard.closed {
+                return Err(client_closed_error());
             }
-            if let Some(node) = write_guard.node_for_address(addr) {
-                if let Some(ip) = node.user_connection.ip {
-                    carried_over_ips.push((addr.clone(), ip));
+            let old_topology_hash = write_guard.get_current_topology_hash();
+            // A reconnect task that succeeded during this refresh put its node in the old map. Its
+            // connection's IP is registered as for the nodes this refresh connected, before the old
+            // map's IPs are carried over. A node the refresh dialed itself, with success, keeps that
+            // connection. A task's connection whose transport has closed is not carried over.
+            let mut carried_over_ips: Vec<(String, IpAddr)> = Vec::new();
+            for addr in &lost_nodes {
+                if new_connections.0.contains_key(addr) {
+                    continue;
                 }
-                new_connections.0.insert(addr.clone(), node);
+                if let Some(node) = write_guard.node_for_address(addr) {
+                    if !Self::has_open_user_connection(&node) {
+                        continue;
+                    }
+                    if let Some(ip) = node.user_connection.ip {
+                        carried_over_ips.push((addr.clone(), ip));
+                    }
+                    new_connections.0.insert(addr.clone(), node);
+                }
             }
-        }
-        // The lost nodes were not dialed because a task's connection was in the map, and every
-        // such connection has since been removed (a replica's LOADING error removes its node by
-        // address): installing would leave no connection. The refresh fails instead, so that it
-        // is retried, and the retry dials the nodes that have neither a connection nor a task.
-        // A removed connection is not put back.
-        if left_to_connected_tasks && new_connections.0.is_empty() {
-            return Err(RedisError::from((
-                ErrorKind::IoError,
-                "Slot refresh found no usable connection",
-                format!("the connections of {lost_nodes:?} were removed during the refresh"),
-            )));
-        }
-        if !carried_over_ips.is_empty() {
-            new_slots.populate_ips(carried_over_ips);
-        }
-        let reconnecting =
-            std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
-        new_slots.carry_over_ips_from(&write_guard.slot_map);
-        let read_from_replicas =
-            inner.get_cluster_param(|params| params.read_from_replicas.clone());
-        write_guard.container = ConnectionsContainer::new(
-            new_slots,
-            new_connections,
-            read_from_replicas,
-            topology_hash,
-        );
-        write_guard.adopt_reconnect_tasks(reconnecting);
+            // The lost nodes were not dialed because a task's connection was in the map, and every
+            // such connection has since been removed (a replica's LOADING error removes its node by
+            // address, and a closed one is not carried over): installing would leave no connection.
+            // The refresh fails instead, so that it is retried, and the retry dials the nodes that
+            // have neither a connection nor a task. A removed connection is not put back.
+            if left_to_connected_tasks && new_connections.0.is_empty() {
+                return Err(RedisError::from((
+                    ErrorKind::IoError,
+                    "Slot refresh found no usable connection",
+                    format!("the connections of {lost_nodes:?} were removed during the refresh"),
+                )));
+            }
+            if !carried_over_ips.is_empty() {
+                new_slots.populate_ips(carried_over_ips);
+            }
+            let reconnecting =
+                std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
+            // A lost node left to its task that has neither a connection to install nor a task any
+            // more (the task connected and ended, and its connection was then removed or closed) is
+            // dialed by a new reconnect task once the topology is installed, as the refresh would
+            // have dialed it had it not been lost. A removed connection is not put back.
+            let orphaned: HashSet<ClusterAddress> = lost_nodes
+                .iter()
+                .filter(|addr| {
+                    !new_connections.0.contains_key(addr.as_str())
+                        && !reconnecting.contains_key(addr.as_str())
+                })
+                .map(|addr| ClusterAddress::ReadyToDial(addr.clone()))
+                .collect();
+            new_slots.carry_over_ips_from(&write_guard.slot_map);
+            let read_from_replicas =
+                inner.get_cluster_param(|params| params.read_from_replicas.clone());
+            write_guard.container = ConnectionsContainer::new(
+                new_slots,
+                new_connections,
+                read_from_replicas,
+                topology_hash,
+            );
+            write_guard.adopt_reconnect_tasks(reconnecting);
 
-        // Notify the PubSub synchronizer about the new topology (using same lock)
-        // Since handle_topology_refresh is sync, no other task can benefit from us
-        // holding a read lock instead - hence, we continue with the write lock.
-        if let Some(sync) = &inner.glide_connection_options.pubsub_synchronizer {
-            sync.handle_topology_refresh(&write_guard.slot_map);
-        }
+            // Notify the PubSub synchronizer about the new topology (using same lock)
+            // Since handle_topology_refresh is sync, no other task can benefit from us
+            // holding a read lock instead - hence, we continue with the write lock.
+            if let Some(sync) = &inner.glide_connection_options.pubsub_synchronizer {
+                sync.handle_topology_refresh(&write_guard.slot_map);
+            }
 
-        log_info_lazy!(
-            "slot_refresh",
-            format!(
-                "ConnectionsContainer replaced: old_topology_hash={:?}, new_topology_hash={:?}",
-                old_topology_hash, topology_hash
+            log_info_lazy!(
+                "slot_refresh",
+                format!(
+                    "ConnectionsContainer replaced: old_topology_hash={:?}, new_topology_hash={:?}",
+                    old_topology_hash, topology_hash
+                )
+            );
+            orphaned
+        };
+        if !orphaned.is_empty() {
+            log_info_lazy!(
+                "cluster",
+                format!(
+                    "refresh_slots: reconnecting lost nodes left with no connection: {orphaned:?}"
+                )
+            );
+            Self::trigger_refresh_connection_tasks(
+                inner,
+                orphaned,
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::Ignore,
             )
-        );
+            .await;
+        }
         Ok(())
     }
 
@@ -10397,27 +10452,89 @@ pub(super) mod refresh_task_resolution_tests {
     static SPLIT_REMOVED_GATE: Semaphore = Semaphore::const_new(0);
     static SPLIT_REMOVED_DIALS: AtomicUsize = AtomicUsize::new(0);
 
-    /// Run once by the next refresh of the core whose id it holds, after that refresh made its
-    /// connections and before it installs its topology.
+    /// A node of one test below. A dial to `port` is counted, notifies `dial_started`, waits for
+    /// `gate` and connects at `ip`. A connection to it fails every command but `CLUSTER SLOTS`
+    /// when `broken` is set, so it fails its health check. While `closed` is set, the
+    /// connections made to it report their transport closed and fail every command; the next
+    /// dial clears it.
+    struct GatedNode {
+        port: u16,
+        ip: [u8; 4],
+        broken: bool,
+        closed: std::sync::atomic::AtomicBool,
+        dials: AtomicUsize,
+        dial_started: Notify,
+        gate: Semaphore,
+    }
+    impl GatedNode {
+        const fn new(port: u16, ip: [u8; 4], broken: bool) -> Self {
+            Self {
+                port,
+                ip,
+                broken,
+                closed: std::sync::atomic::AtomicBool::new(false),
+                dials: AtomicUsize::new(0),
+                dial_started: Notify::const_new(),
+                gate: Semaphore::const_new(0),
+            }
+        }
+    }
+    static CLOSED_BEFORE_FALLBACK_CHECKED: GatedNode = GatedNode::new(7040, [10, 0, 0, 40], true);
+    static CLOSED_BEFORE_FALLBACK_LOST: GatedNode = GatedNode::new(7041, [10, 0, 0, 41], false);
+    static CLOSED_BEFORE_INSTALL_CHECKED: GatedNode = GatedNode::new(7042, [10, 0, 0, 42], true);
+    static CLOSED_BEFORE_INSTALL_LOST: GatedNode = GatedNode::new(7043, [10, 0, 0, 43], false);
+    static REMOVED_LOST_HEALTHY: GatedNode = GatedNode::new(7044, [10, 0, 0, 44], false);
+    static REMOVED_LOST_LOST: GatedNode = GatedNode::new(7045, [10, 0, 0, 45], false);
+    static UNCHANGED_IP_LOST: GatedNode = GatedNode::new(7046, [10, 0, 0, 46], false);
+
+    fn gated_node(port: u16) -> Option<&'static GatedNode> {
+        [
+            &CLOSED_BEFORE_FALLBACK_CHECKED,
+            &CLOSED_BEFORE_FALLBACK_LOST,
+            &CLOSED_BEFORE_INSTALL_CHECKED,
+            &CLOSED_BEFORE_INSTALL_LOST,
+            &REMOVED_LOST_HEALTHY,
+            &REMOVED_LOST_LOST,
+            &UNCHANGED_IP_LOST,
+        ]
+        .into_iter()
+        .find(|node| node.port == port)
+    }
+    /// Each is run once by the next refresh of the core whose id it holds, after that refresh
+    /// made its connections and before it installs its topology. One per core, so that tests
+    /// running at the same time keep their own.
     #[allow(clippy::type_complexity)]
-    static BEFORE_INSTALL_HOOK: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>> = Mutex::new(None);
+    static BEFORE_INSTALL_HOOK: Mutex<Vec<(usize, Box<dyn FnOnce() + Send>)>> =
+        Mutex::new(Vec::new());
 
     pub(super) fn before_install_for_test(core_id: usize) {
         let hook = {
-            let mut hook = BEFORE_INSTALL_HOOK
+            let mut hooks = BEFORE_INSTALL_HOOK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match hook.take() {
-                Some((id, run)) if id == core_id => Some(run),
-                other => {
-                    *hook = other;
-                    None
-                }
-            }
+            hooks
+                .iter()
+                .position(|(id, _)| *id == core_id)
+                .map(|index| hooks.swap_remove(index).1)
         };
         if let Some(run) = hook {
             run();
         }
+    }
+
+    fn set_before_install_hook<C>(core: &Arc<InnerCore<C>>, run: Box<dyn FnOnce() + Send>) {
+        BEFORE_INSTALL_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((Arc::as_ptr(core) as usize, run));
+    }
+
+    fn before_install_hook_ran<C>(core: &Arc<InnerCore<C>>) -> bool {
+        !BEFORE_INSTALL_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(id, _)| *id == Arc::as_ptr(core) as usize)
     }
 
     /// A node whose reconnect task and a refresh's fallback dial both dial it. Dials that start
@@ -10475,6 +10592,14 @@ pub(super) mod refresh_task_resolution_tests {
 
     impl ConnectionLike for SplitTopologyConnection {
         fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            if self.is_closed() {
+                return Box::pin(async move {
+                    Err(RedisError::from(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "test: closed",
+                    )))
+                });
+            }
             let is_slots = cmd
                 .get_packed_command()
                 .windows(5)
@@ -10494,7 +10619,10 @@ pub(super) mod refresh_task_resolution_tests {
                     shard(0, 8191, self.first),
                     shard(8192, 16383, self.second),
                 ])
-            } else if self.first == SPLIT_BROKEN_PORT || self.first == SPLIT_GATED_BROKEN_PORT {
+            } else if self.first == SPLIT_BROKEN_PORT
+                || self.first == SPLIT_GATED_BROKEN_PORT
+                || gated_node(self.first).is_some_and(|node| node.broken)
+            {
                 return Box::pin(async move {
                     Err(RedisError::from((ErrorKind::ResponseError, "test: broken")))
                 });
@@ -10519,7 +10647,7 @@ pub(super) mod refresh_task_resolution_tests {
         }
 
         fn is_closed(&self) -> bool {
-            false
+            gated_node(self.first).is_some_and(|node| node.closed.load(Ordering::SeqCst))
         }
     }
 
@@ -10554,6 +10682,17 @@ pub(super) mod refresh_task_resolution_tests {
                     std::future::pending::<()>().await;
                 }
                 let mut ip = None;
+                if let Some(node) = gated_node(port) {
+                    node.dials.fetch_add(1, Ordering::SeqCst);
+                    node.dial_started.notify_one();
+                    node.gate
+                        .acquire()
+                        .await
+                        .expect("test semaphore remains open")
+                        .forget();
+                    node.closed.store(false, Ordering::SeqCst);
+                    ip = Some(IpAddr::from(node.ip));
+                }
                 if let Some(node) = race_node(port) {
                     if !node.fallback.load(Ordering::SeqCst) {
                         node.task_dials.fetch_add(1, Ordering::SeqCst);
@@ -10771,13 +10910,10 @@ pub(super) mod refresh_task_resolution_tests {
             ExistingConnection::Ignore,
         )
         .await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !first_dial_started(&[7023, 7024]) {
-                tokio::task::yield_now().await;
-            }
+        wait_until("the reconnect tasks dial both nodes", || {
+            first_dial_started(&[7023, 7024])
         })
-        .await
-        .expect("the reconnect tasks dial both nodes");
+        .await;
 
         ClusterConnInner::refresh_slots_inner(core.clone(), 0, SlotRefreshTrigger::RuntimeRefresh)
             .await
@@ -10817,13 +10953,10 @@ pub(super) mod refresh_task_resolution_tests {
             ExistingConnection::Ignore,
         )
         .await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !first_dial_started(&[7025]) {
-                tokio::task::yield_now().await;
-            }
+        wait_until("the reconnect task dials the lost node", || {
+            first_dial_started(&[7025])
         })
-        .await
-        .expect("the reconnect task dials the lost node");
+        .await;
 
         ClusterConnInner::refresh_slots_inner(core.clone(), 0, SlotRefreshTrigger::RuntimeRefresh)
             .await
@@ -11010,13 +11143,10 @@ pub(super) mod refresh_task_resolution_tests {
             ExistingConnection::Ignore,
         )
         .await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !first_dial_started(&[7026]) {
-                tokio::task::yield_now().await;
-            }
+        wait_until("the reconnect task dials the lost node", || {
+            first_dial_started(&[7026])
         })
-        .await
-        .expect("the reconnect task dials the lost node");
+        .await;
 
         ClusterConnInner::refresh_slots_inner(core.clone(), 0, SlotRefreshTrigger::RuntimeRefresh)
             .await
@@ -11258,28 +11388,23 @@ pub(super) mod refresh_task_resolution_tests {
         // know as a primary, removes its connection.
         let weak_core = Arc::downgrade(&core);
         let removed = lost.clone();
-        *BEFORE_INSTALL_HOOK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((
-            Arc::as_ptr(&core) as usize,
+        set_before_install_hook(
+            &core,
             Box::new(move || {
                 let core = weak_core.upgrade().expect("the core is alive");
                 let retry_params = core.cluster_params.read().retry_params.clone();
                 ClusterConnInner::handle_loading_error(core, removed, 0, retry_params)
                     .now_or_never()
                     .expect("a replica's LOADING error is handled at once");
-            }) as Box<dyn FnOnce() + Send>,
-        ));
+            }),
+        );
         SPLIT_GATED_BROKEN_GATE.add_permits(100);
         let result = tokio::time::timeout(Duration::from_secs(1), refresh)
             .await
             .expect("the refresh ends")
             .expect("join");
         assert!(
-            BEFORE_INSTALL_HOOK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none(),
+            before_install_hook_ran(&core),
             "the LOADING error was handled before the install"
         );
         assert_eq!(
@@ -11287,11 +11412,20 @@ pub(super) mod refresh_task_resolution_tests {
             2,
             "the refresh dialed the lost node itself"
         );
-        assert!(
-            result.is_err(),
-            "the refresh reported success, with {} connection(s) in the installed map",
-            core.conn_lock.read().len()
-        );
+        // The error is one the production retry loop retries: it stops on the kinds it treats as
+        // permanent (AllConnectionsUnavailable, PermissionDenied, AuthenticationFailed,
+        // ClientClosed), and the retry below would then not happen.
+        match result {
+            Err(err) => assert_eq!(
+                err.kind(),
+                ErrorKind::IoError,
+                "the refresh failed with an error the retry loop does not retry: {err:?}"
+            ),
+            Ok(()) => panic!(
+                "the refresh reported success, with {} connection(s) in the installed map",
+                core.conn_lock.read().len()
+            ),
+        }
         assert!(
             core.conn_lock.read().node_for_address(&lost).is_none(),
             "the removed connection was put back"
@@ -11308,6 +11442,248 @@ pub(super) mod refresh_task_resolution_tests {
                 .connection_for_address(&lost)
                 .is_some(),
             "the lost node is not connected after the retry"
+        );
+    }
+
+    /// Starts a refresh of a core holding `checked`, whose topology is `checked` and `lost`, with
+    /// a reconnect task in progress for `lost`, after the task dialed it; waits until the refresh
+    /// dials `checked` and the task then connects `lost` and ends. Returns the core and the
+    /// refresh, which waits for `checked`'s gate.
+    async fn refresh_after_a_lost_node_reconnects(
+        checked: &'static GatedNode,
+        lost: &'static GatedNode,
+    ) -> (
+        Arc<InnerCore<SplitTopologyConnection>>,
+        tokio::task::JoinHandle<RedisResult<()>>,
+    ) {
+        let lost_addr = format!("127.0.0.1:{}", lost.port);
+        let core = core_with_node(
+            &format!("127.0.0.1:{}", checked.port),
+            SplitTopologyConnection {
+                first: checked.port,
+                second: lost.port,
+            },
+            Vec::new(),
+        );
+        core.cluster_params.write().connection_timeout = Duration::from_secs(2);
+        ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(lost_addr.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        // The task dials the user and the management connection; both wait for the gate.
+        wait_until("the reconnect task dials the lost node", || {
+            lost.dials.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        let refresh = tokio::spawn(ClusterConnInner::refresh_slots_inner(
+            core.clone(),
+            0,
+            SlotRefreshTrigger::RuntimeRefresh,
+        ));
+        // The refresh left the lost node to its task and dials the checked node (a broken node's
+        // new connection, or a healthy node's management connection); the dial waits.
+        tokio::time::timeout(Duration::from_secs(1), checked.dial_started.notified())
+            .await
+            .expect("the refresh dials the checked node");
+        lost.gate.add_permits(100);
+        wait_until("the reconnect task connects the lost node and ends", || {
+            let connections = core.conn_lock.read();
+            connections.node_for_address(&lost_addr).is_some()
+                && !connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .contains_key(&lost_addr)
+        })
+        .await;
+        (core, refresh)
+    }
+
+    /// The topology's only connected node fails its check, and the lost node's task connects
+    /// while that check runs, and its connection's transport then closes, before the refresh
+    /// decides whether to dial the lost node itself. The refresh dials it, as when the task has
+    /// not connected, rather than rely on the closed connection. A-B: when the decision looks
+    /// only at whether the map has the task's connection, the refresh does not dial the node and
+    /// installs the closed connection.
+    #[tokio::test]
+    async fn refresh_dials_a_lost_node_whose_task_connection_closed() {
+        let (checked, lost) = (
+            &CLOSED_BEFORE_FALLBACK_CHECKED,
+            &CLOSED_BEFORE_FALLBACK_LOST,
+        );
+        let lost_addr = format!("127.0.0.1:{}", lost.port);
+        let (core, refresh) = refresh_after_a_lost_node_reconnects(checked, lost).await;
+        lost.closed.store(true, Ordering::SeqCst);
+        checked.gate.add_permits(100);
+        tokio::time::timeout(Duration::from_secs(1), refresh)
+            .await
+            .expect("the refresh ends")
+            .expect("join")
+            .expect("the refresh succeeds");
+
+        assert!(
+            lost.dials.load(Ordering::SeqCst) > 2,
+            "the refresh did not dial the lost node whose task connection closed ({} dials, the task's)",
+            lost.dials.load(Ordering::SeqCst)
+        );
+        assert_eq!(primary_for_slot(&core, 16383), Some(lost_addr.clone()));
+        assert!(core
+            .conn_lock
+            .read()
+            .connection_for_address(&lost_addr)
+            .is_some());
+    }
+
+    /// The same, but the task's connection closes after the refresh decided not to dial the lost
+    /// node and before it installs its topology. The refresh fails with an error its retry loop
+    /// retries, rather than install the closed connection as the only one. A-B: when the install
+    /// checks only that the map has the task's connection, the refresh reports success.
+    #[tokio::test]
+    async fn refresh_retries_when_a_skipped_lost_nodes_connection_closes_before_install() {
+        let (checked, lost) = (&CLOSED_BEFORE_INSTALL_CHECKED, &CLOSED_BEFORE_INSTALL_LOST);
+        let (core, refresh) = refresh_after_a_lost_node_reconnects(checked, lost).await;
+        set_before_install_hook(
+            &core,
+            Box::new(|| {
+                CLOSED_BEFORE_INSTALL_LOST
+                    .closed
+                    .store(true, Ordering::SeqCst)
+            }),
+        );
+        checked.gate.add_permits(100);
+        let result = tokio::time::timeout(Duration::from_secs(1), refresh)
+            .await
+            .expect("the refresh ends")
+            .expect("join");
+        assert!(
+            lost.closed.load(Ordering::SeqCst),
+            "the connection closed before the install"
+        );
+        assert_eq!(
+            lost.dials.load(Ordering::SeqCst),
+            2,
+            "the refresh dialed the lost node itself"
+        );
+        match result {
+            Err(err) => assert_eq!(
+                err.kind(),
+                ErrorKind::IoError,
+                "the refresh failed with an error the retry loop does not retry: {err:?}"
+            ),
+            Ok(()) => panic!(
+                "the refresh reported success, installing {} connection(s), all closed",
+                core.conn_lock.read().len()
+            ),
+        }
+    }
+
+    /// The new topology names a lost node that the current one does not know as a primary. Its
+    /// reconnect task connects during the refresh and ends, and a LOADING error then removes its
+    /// connection before the install, while another node passed its check. The refresh starts a
+    /// new reconnect task for the node, which connects it, rather than install the node with
+    /// neither a connection nor a task. A-B: without that, the node stays unconnected.
+    #[tokio::test]
+    async fn refresh_reconnects_a_lost_node_whose_connection_was_removed_before_install() {
+        let (checked, lost) = (&REMOVED_LOST_HEALTHY, &REMOVED_LOST_LOST);
+        let lost_addr = format!("127.0.0.1:{}", lost.port);
+        let (core, refresh) = refresh_after_a_lost_node_reconnects(checked, lost).await;
+        let weak_core = Arc::downgrade(&core);
+        let removed = lost_addr.clone();
+        set_before_install_hook(
+            &core,
+            Box::new(move || {
+                let core = weak_core.upgrade().expect("the core is alive");
+                let retry_params = core.cluster_params.read().retry_params.clone();
+                ClusterConnInner::handle_loading_error(core, removed, 0, retry_params)
+                    .now_or_never()
+                    .expect("a replica's LOADING error is handled at once");
+            }),
+        );
+        checked.gate.add_permits(100);
+        tokio::time::timeout(Duration::from_secs(1), refresh)
+            .await
+            .expect("the refresh ends")
+            .expect("join")
+            .expect("the refresh succeeds");
+        assert!(
+            before_install_hook_ran(&core),
+            "the LOADING error was handled before the install"
+        );
+        assert_eq!(primary_for_slot(&core, 16383), Some(lost_addr.clone()));
+        wait_until("the lost node is connected again", || {
+            core.conn_lock
+                .read()
+                .connection_for_address(&lost_addr)
+                .is_some()
+        })
+        .await;
+        assert!(lost.dials.load(Ordering::SeqCst) > 2);
+    }
+
+    /// A reconnect task whose connection reports the IP the slot map already has for its node
+    /// leaves the slot map's IP and port index as it was. Here that IP and port are shared with
+    /// another address, so the index still resolves them to no node, and the node keeps its IP.
+    #[tokio::test]
+    async fn reconnect_task_at_an_unchanged_ip_keeps_the_ip_index() {
+        let node = &UNCHANGED_IP_LOST;
+        let lost = format!("127.0.0.1:{}", node.port);
+        let alias = format!("node.example:{}", node.port);
+        let ip = IpAddr::from(node.ip);
+        let core = core_with_node(
+            "127.0.0.1:7047",
+            SplitTopologyConnection {
+                first: 7047,
+                second: node.port,
+            },
+            Vec::new(),
+        );
+        core.conn_lock.write().slot_map = SlotMap::new(
+            vec![
+                Slot::new(0, 8191, lost.clone(), vec![alias.clone()]),
+                Slot::new(8192, 16383, "127.0.0.1:7047".to_owned(), vec![]),
+            ],
+            HashMap::from([(lost.clone(), ip), (alias.clone(), ip)]),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        assert_eq!(
+            core.conn_lock
+                .read()
+                .slot_map
+                .node_address_for_ip_and_port(ip, node.port),
+            None
+        );
+        ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(lost.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        node.gate.add_permits(100);
+        wait_until("the reconnect task connects the node", || {
+            core.conn_lock
+                .read()
+                .connection_for_address(&lost)
+                .is_some()
+        })
+        .await;
+        let connections = core.conn_lock.read();
+        assert_eq!(
+            connections
+                .slot_map
+                .node_address_for_ip_and_port(ip, node.port),
+            None,
+            "the shared IP and port resolve to one node"
+        );
+        assert_eq!(
+            connections
+                .slot_map
+                .nodes_map()
+                .get(&lost)
+                .and_then(|entry| entry.0),
+            Some(ip)
         );
     }
 }
