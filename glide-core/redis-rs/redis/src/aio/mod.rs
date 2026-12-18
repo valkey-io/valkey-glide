@@ -1,6 +1,9 @@
 //! Adds async IO support to redis.
 use crate::cmd::{cmd, Cmd};
-use crate::connection::{get_resp3_hello_command_error, RedisConnectionInfo};
+use crate::connection::{
+    get_resp3_hello_command_error, setup_command_error, RedisConnectionInfo, SELECT_REFUSED,
+    SETNAME_REFUSED,
+};
 use crate::pipeline::PipelineRetryStrategy;
 use crate::types::{
     ErrorKind, FromRedisValue, InfoDict, ProtocolVersion, RedisError, RedisFuture, RedisResult,
@@ -203,10 +206,14 @@ where
     if connection_info.db != 0 {
         match cmd("SELECT").arg(connection_info.db).query_async(con).await {
             Ok(Value::Okay) => (),
-            _ => fail!((
-                ErrorKind::ResponseError,
-                "Redis server refused to switch database"
-            )),
+            Err(e) => {
+                return Err(setup_command_error(
+                    e,
+                    SELECT_REFUSED,
+                    ErrorKind::ResponseError,
+                ))
+            }
+            _ => fail!((ErrorKind::ResponseError, SELECT_REFUSED)),
         }
     }
 
@@ -218,10 +225,14 @@ where
             .await
         {
             Ok(Value::Okay) => {}
-            _ => fail!((
-                ErrorKind::ResponseError,
-                "Redis server refused to set client name"
-            )),
+            Err(e) => {
+                return Err(setup_command_error(
+                    e,
+                    SETNAME_REFUSED,
+                    ErrorKind::ResponseError,
+                ))
+            }
+            _ => fail!((ErrorKind::ResponseError, SETNAME_REFUSED)),
         }
     }
 

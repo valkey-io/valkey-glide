@@ -3112,6 +3112,185 @@ mod standalone_client_tests {
         });
     }
 
+    /// Creates a standalone client with a 5s `connection_timeout` and returns the creation
+    /// error and how long creation took.
+    async fn failed_creation(
+        addr: &redis::ConnectionAddr,
+        configuration: &TestConfiguration,
+    ) -> (ConnectionError, std::time::Duration) {
+        let mut request = create_connection_request(std::slice::from_ref(addr), configuration);
+        request.connection_timeout = 5_000;
+        let start = std::time::Instant::now();
+        match GlideClient::new(request.into(), None).await {
+            Ok(_) => panic!("client creation should fail"),
+            Err(err) => (err, start.elapsed()),
+        }
+    }
+
+    /// A database index the server rejects fails client creation at once with the
+    /// server's reply, instead of retrying until `connection_timeout` runs out.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_rejected_select_fails_client_creation_at_once(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            // Started, so the time bound below measures only the failed creation.
+            wait_for_server_to_become_ready(&addr).await;
+            let (err, elapsed) = failed_creation(
+                &addr,
+                &TestConfiguration {
+                    // The server has 16 databases by default.
+                    database_id: 99,
+                    protocol,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(message.contains("refused to switch database"), "{message}");
+            assert!(message.contains("DB index is out of range"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        });
+    }
+
+    /// A `CLIENT SETNAME` the server rejects, here for an ACL user without `+client`,
+    /// fails client creation at once with the server's reply.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_rejected_client_setname_fails_client_creation_at_once(
+        // RESP2 sends AUTH before CLIENT SETNAME, RESP3 sends HELLO with AUTH.
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let admin_client = redis::Client::open(redis::ConnectionInfo {
+                addr: addr.clone(),
+                redis: redis::RedisConnectionInfo::default(),
+            })
+            .unwrap();
+            let admin = retry(|| async {
+                admin_client
+                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                    .await
+                    .ok()
+            })
+            .await;
+            // A user that may run everything except CLIENT commands.
+            let mut acl = redis::cmd("ACL");
+            acl.arg("SETUSER")
+                .arg("noclient")
+                .arg("on")
+                .arg(">pw")
+                .arg("~*")
+                .arg("&*")
+                .arg("+@all")
+                .arg("-client");
+            admin.send_packed_command(&acl).await.unwrap();
+
+            let configuration = |client_name: Option<String>| TestConfiguration {
+                connection_info: Some(redis::RedisConnectionInfo {
+                    username: Some("noclient".to_string()),
+                    password: Some("pw".to_string()),
+                    ..Default::default()
+                }),
+                client_name,
+                protocol,
+                ..Default::default()
+            };
+
+            // Control: the same user connects when no client name is set.
+            let request =
+                create_connection_request(std::slice::from_ref(&addr), &configuration(None));
+            assert!(GlideClient::new(request.into(), None).await.is_ok());
+
+            let (err, elapsed) =
+                failed_creation(&addr, &configuration(Some("myname".to_string()))).await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(message.contains("refused to set client name"), "{message}");
+            assert!(message.contains("NOPERM"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        });
+    }
+
+    /// A `NOAUTH` reply to `SELECT`, from a server that requires a password the client
+    /// doesn't send, fails client creation at once with the server's reply. With RESP2
+    /// and no password, `SELECT` is the first command the client sends.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_select_without_required_password_fails_client_creation_at_once() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let admin_client = redis::Client::open(redis::ConnectionInfo {
+                addr: addr.clone(),
+                redis: redis::RedisConnectionInfo::default(),
+            })
+            .unwrap();
+            let admin = retry(|| async {
+                admin_client
+                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                    .await
+                    .ok()
+            })
+            .await;
+            let mut config_set = redis::cmd("CONFIG");
+            config_set.arg("SET").arg("requirepass").arg("pw");
+            admin.send_packed_command(&config_set).await.unwrap();
+
+            let (err, elapsed) = failed_creation(
+                &addr,
+                &TestConfiguration {
+                    database_id: 1,
+                    protocol: ProtocolVersion::RESP2,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(message.contains("refused to switch database"), "{message}");
+            assert!(message.contains("NOAUTH"), "{message}");
+        });
+    }
+
+    /// The synchronous connection setup keeps the server's reply to a rejected `SELECT`.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_sync_connection_rejected_select_keeps_server_reply() {
+        let server = RedisServer::new(ServerType::Tcp { tls: false });
+        let addr = server.get_client_addr();
+        block_on_all(wait_for_server_to_become_ready(&addr));
+        let client = redis::Client::open(redis::ConnectionInfo {
+            addr,
+            redis: redis::RedisConnectionInfo {
+                db: 99,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let err = match client.get_connection(None) {
+            Ok(_) => panic!("the server has 16 databases, SELECT 99 must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig, "{err}");
+        assert_eq!(err.detail(), Some("ERR DB index is out of range"), "{err}");
+    }
+
     /// A failed `GlideClient::new` must not leave an orphaned connect task
     /// redialling in the background (#7809). The accept loop runs inside the same
     /// `block_on_all` future, so the runtime stays alive while an orphaned task
