@@ -18,9 +18,19 @@ Raw `GRAPH.*` commands sent with `custom_command` keep FalkorDB's raw replies.
 
 This version decodes null, string, integer, boolean, double, list and map
 values. A query that returns a node, an edge, a path, a point, a vector or a
-temporal value fails with a `RequestError` naming the column. The query still
-runs on the server, so a write is applied even when its result can't be
-decoded: return properties (`n.name`) rather than the node itself.
+temporal value fails with a `RequestError` that gives the cell's row and column
+by position. The query still runs on the server, so a write is applied even
+when its result can't be decoded: return properties (`n.name`) rather than the
+node itself.
+
+Every call waits for the client's request timeout (250 ms by default). A longer
+query fails with a `TimeoutError` while it keeps running on the server, so a
+write's outcome is then unknown; use a client with a larger request timeout for
+long queries.
+
+A graph name or a query that holds a NUL byte is refused before anything is
+sent, since FalkorDB would cut it there. While a raw `MULTI` is open on the
+client, a graph call fails without being sent.
 
 Graph queries can't be added to a batch yet; use raw `GRAPH.*` commands there.
 """

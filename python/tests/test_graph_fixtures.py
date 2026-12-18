@@ -76,12 +76,10 @@ def test_graph_fixture_decodes_to_its_expected_value(case):
     assert len(result) == len(expected["rows"])
     stats = expected.get("statistics")
     if stats:
-        assert result.statistics.cached_execution is stats["cached_execution"]
-        assert (
-            result.statistics.internal_execution_time
-            == stats["internal_execution_time"]
-        )
-        assert result.statistics.nodes_created == stats["nodes_created"]
+        # Every key the case lists, by its name in the tagged form.
+        for key, value in stats.items():
+            assert getattr(result.statistics, key) == value, key
+            assert type(getattr(result.statistics, key)) is type(value), key
         assert all(isinstance(line, str) for line in result.statistics.lines)
 
 
@@ -117,8 +115,47 @@ def test_graph_iteration_converts_each_row_when_reached():
 
 
 def test_graph_malformed_cells_raise_request_error_naming_the_position():
-    for bad in ([2, 5], [6, 5], [10, [1]], [2, b"\xff"]):
+    for bad in (
+        [2, 5],
+        [6, 5],
+        [10, [1]],
+        [2, b"\xff"],
+        # A payload of the wrong type for its tag.
+        [3, b"x"],
+        [3, True],
+        [4, 1],
+        [5, 1],
+        # A tag that only compares equal to one.
+        [True, None],
+        [3.0, 1],
+        # A list nested deeper than the interpreter recurses.
+        _deep_list(5000),
+    ):
         result = _decode_query_reply([1, [b"c"], [[bad]], {b"lines": []}])
         with pytest.raises(RequestError, match="graph row 1, column 1") as raised:
             list(result)
         assert "`c`" not in str(raised.value)
+
+
+def _deep_list(depth: int):
+    cell = [6, []]
+    for _ in range(depth):
+        cell = [6, [cell]]
+    return cell
+
+
+def test_graph_malformed_rows_raise_request_error():
+    for rows, message in (
+        (5, "malformed graph reply"),
+        ([5], "graph row 1: malformed row"),
+    ):
+        with pytest.raises(RequestError, match=message):
+            result = _decode_query_reply([1, [b"c"], rows, {b"lines": []}])
+            len(result)
+            list(result)
+
+
+def test_graph_format_version_must_be_the_integer_one():
+    for version in (True, 1.0, b"1"):
+        with pytest.raises(RequestError, match="graph reply format"):
+            _decode_query_reply([version, [], [], {b"lines": []}])

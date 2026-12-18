@@ -107,7 +107,8 @@ class TestGraph:
         self, glide_client: TGlideClient
     ):
         await require_graph_module(glide_client)
-        graph = f"py-graph-{get_random_string(8)}-\u00e9".encode()
+        # Not valid UTF-8: a graph name is a key, so any bytes work.
+        graph = f"py-graph-{get_random_string(8)}-".encode() + b"\xff\xfe"
         result = await glide_graph.query(
             glide_client,
             graph,

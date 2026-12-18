@@ -23,6 +23,10 @@ _DOUBLE = 5
 _LIST = 6
 _MAP = 10
 
+# The exact Python type of each scalar tag's payload. Exact, so that `True`
+# isn't taken for an integer.
+_SCALAR_TYPES = {_INTEGER: int, _DOUBLE: float, _BOOLEAN: bool}
+
 _COUNTERS = (
     "labels_added",
     "labels_removed",
@@ -50,7 +54,10 @@ class _GraphRequest:
 
 class GraphStatistics:
     """Query statistics: the counters FalkorDB reports, each 0 when the server
-    didn't send its line, and every line as the server sent it."""
+    didn't send its line, and every line as the server sent it.
+
+    Built by `glide_graph`; the constructor's argument is glide-core's internal
+    reply format and can change."""
 
     __slots__ = _COUNTERS + ("cached_execution", "internal_execution_time", "lines")
 
@@ -95,14 +102,18 @@ class GraphStatistics:
 class GraphResult:
     """A query result: column names, rows and statistics.
 
-    Iterating converts each row when it is reached; `rows` and `as_dicts()`
-    convert every row on first access. Values are `None`, `str`, `int`, `bool`,
-    `float`, `list` and `dict`.
+    Values are `None`, `str`, `int`, `bool`, `float`, `list` and `dict` (a dict
+    keeps the server's key order). Iterating converts each row when it is
+    reached, on every pass; `rows` and `as_dicts()` convert every row once, on
+    first access.
 
     A query that returns a value this client version can't decode, such as a
-    node, fails with a `RequestError` naming the row and column by position
-    (from 1); it never quotes values or column names, which can hold user
-    data.
+    node, fails when it is called, with a `RequestError` naming the row and
+    column by position (from 1). Errors never quote values or column names,
+    which can hold user data.
+
+    Built by `glide_graph`; the constructor's arguments are glide-core's
+    internal reply format and can change.
     """
 
     __slots__ = ("columns", "statistics", "_raw_rows", "_rows")
@@ -119,13 +130,35 @@ class GraphResult:
         self._rows: Optional[List[List[Any]]] = None
 
     def _row(self, raw_row: List[Any], row: int) -> List[Any]:
+        if type(raw_row) is not list:
+            raise RequestError(f"graph row {row}: malformed row")
         if len(raw_row) != len(self.columns):
             raise RequestError(
                 f"graph row {row}: {len(raw_row)} cells for {len(self.columns)} columns"
             )
-        return [
-            _value(cell, row, column) for column, cell in enumerate(raw_row, start=1)
-        ]
+        values: List[Any] = []
+        append = values.append
+        for column, cell in enumerate(raw_row, start=1):
+            # Inline fast path for a well-formed scalar cell, the common case;
+            # anything else takes `_value`, which checks it and names the
+            # position on an error.
+            if type(cell) is list and len(cell) == 2:
+                tag, payload = cell
+                if type(tag) is int:
+                    kind = type(payload)
+                    if _SCALAR_TYPES.get(tag) is kind or (
+                        tag == _NULL and payload is None
+                    ):
+                        append(payload)
+                        continue
+                    if tag == _STRING and kind is bytes:
+                        try:
+                            append(payload.decode())
+                            continue
+                        except UnicodeDecodeError:
+                            pass  # `_value` raises it with the position.
+            append(_value(cell, row, column))
+        return values
 
     @property
     def rows(self) -> List[List[Any]]:
@@ -167,7 +200,7 @@ def _value(cell: Any, row: int, column: int) -> Any:
         return _decode(cell)
     except RequestError as e:
         raise RequestError(f"graph row {row}, column {column}: {e}") from None
-    except (TypeError, ValueError, AttributeError, KeyError) as e:
+    except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as e:
         # A shape core never sends; still a RequestError naming the position.
         raise RequestError(
             f"graph row {row}, column {column}: malformed cell ({type(e).__name__})"
@@ -175,15 +208,24 @@ def _value(cell: Any, row: int, column: int) -> Any:
 
 
 def _decode(cell: Any) -> Any:
-    if not isinstance(cell, list) or len(cell) != 2:
+    # Exact type checks keep `True` from passing as the tag 1 or as an
+    # integer payload.
+    if type(cell) is not list or len(cell) != 2:
         raise RequestError("expected a [tag, payload] graph cell")
     tag, payload = cell
-    if tag == _NULL:
-        return None
+    if type(tag) is not int:
+        raise RequestError("expected an integer graph tag")
+    scalar = _SCALAR_TYPES.get(tag)
+    if scalar is not None:
+        if type(payload) is not scalar:
+            raise RequestError(
+                f"tag {tag}: unexpected payload type {type(payload).__name__}"
+            )
+        return payload
     if tag == _STRING:
         return _text(payload)
-    if tag in (_INTEGER, _BOOLEAN, _DOUBLE):
-        return payload
+    if tag == _NULL:
+        return None
     if tag == _LIST:
         return [_decode(item) for item in payload]
     if tag == _MAP:
@@ -197,11 +239,13 @@ def _decode_query_reply(reply: Any) -> GraphResult:
     if not isinstance(reply, list) or len(reply) != 4:
         raise RequestError("unexpected graph reply from glide-core")
     version, columns, rows, statistics = reply
-    if version != _GRAPH_REPLY_FORMAT_VERSION:
+    if type(version) is not int or version != _GRAPH_REPLY_FORMAT_VERSION:
         raise RequestError(
             f"graph reply format {version}; this client supports "
             f"{_GRAPH_REPLY_FORMAT_VERSION}"
         )
+    if type(rows) is not list:
+        raise RequestError("malformed graph reply (rows)")
     try:
         return GraphResult(
             [_text(c) for c in columns], rows, GraphStatistics(statistics)
