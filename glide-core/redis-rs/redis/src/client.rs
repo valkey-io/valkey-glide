@@ -98,6 +98,8 @@ pub struct GlideConnectionOptions {
     ///
     /// This optional field sets the maximum duration to wait when attempting to establish
     /// a connection. If `None`, the connection will use `DEFAULT_CONNECTION_TIMEOUT`.
+    /// When a host name resolves to several addresses, it also shortens the delay between
+    /// connection attempts to them, so that every address is tried within half of it.
     pub connection_timeout: Option<Duration>,
     /// Retry strategy configuration for reconnect attempts.
     pub connection_retry_strategy: Option<RetryStrategy>,
@@ -157,7 +159,7 @@ impl Client {
                 // Note: tcp_nodelay is hardcoded to true (default) since this deprecated API
                 // doesn't accept GlideConnectionOptions. Modern code should use
                 // get_multiplexed_async_connection which allows configuring tcp_nodelay.
-                self.get_simple_async_connection::<crate::aio::tokio::Tokio>(None, true)
+                self.get_simple_async_connection::<crate::aio::tokio::Tokio>(None, true, None)
                     .await?
             }
         };
@@ -189,6 +191,16 @@ impl Client {
         connection_timeout: std::time::Duration,
         glide_connection_options: GlideConnectionOptions,
     ) -> RedisResult<crate::aio::MultiplexedConnection> {
+        // The connect below is limited by `connection_timeout`; the dial needs it to space out
+        // attempts to several addresses.
+        let mut glide_connection_options = glide_connection_options;
+        glide_connection_options.connection_timeout = Some(
+            glide_connection_options
+                .connection_timeout
+                .map_or(connection_timeout, |timeout| {
+                    timeout.min(connection_timeout)
+                }),
+        );
         let result = match Runtime::locate() {
             #[cfg(feature = "tokio-comp")]
             rt @ Runtime::Tokio => {
@@ -245,6 +257,16 @@ impl Client {
         connection_timeout: std::time::Duration,
         glide_connection_options: GlideConnectionOptions,
     ) -> RedisResult<crate::aio::MultiplexedConnection> {
+        // The connect below is limited by `connection_timeout`; the dial needs it to space out
+        // attempts to several addresses.
+        let mut glide_connection_options = glide_connection_options;
+        glide_connection_options.connection_timeout = Some(
+            glide_connection_options
+                .connection_timeout
+                .map_or(connection_timeout, |timeout| {
+                    timeout.min(connection_timeout)
+                }),
+        );
         let result = Runtime::locate()
             .timeout(
                 connection_timeout,
@@ -470,7 +492,11 @@ impl Client {
         T: crate::aio::RedisRuntime,
     {
         let (con, ip) = self
-            .get_simple_async_connection::<T>(socket_addr, glide_connection_options.tcp_nodelay)
+            .get_simple_async_connection::<T>(
+                socket_addr,
+                glide_connection_options.tcp_nodelay,
+                glide_connection_options.connection_timeout,
+            )
             .await?;
         crate::aio::MultiplexedConnection::new_with_response_timeout(
             &self.connection_info,
@@ -486,6 +512,7 @@ impl Client {
         &self,
         socket_addr: Option<SocketAddr>,
         tcp_nodelay: bool,
+        connection_timeout: Option<std::time::Duration>,
     ) -> RedisResult<(
         Pin<Box<dyn crate::aio::AsyncStream + Send + Sync>>,
         Option<IpAddr>,
@@ -493,9 +520,13 @@ impl Client {
     where
         T: crate::aio::RedisRuntime,
     {
-        let (conn, ip) =
-            crate::aio::connect_simple::<T>(&self.connection_info, socket_addr, tcp_nodelay)
-                .await?;
+        let (conn, ip) = crate::aio::connect_simple::<T>(
+            &self.connection_info,
+            socket_addr,
+            tcp_nodelay,
+            connection_timeout,
+        )
+        .await?;
         Ok((conn.boxed(), ip))
     }
 
