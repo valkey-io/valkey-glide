@@ -62,26 +62,20 @@ pub fn socket_listener_pool_size() -> usize {
     )
 }
 
-/// `override_value` is the value of [`SOCKET_LISTENER_WORKERS_ENV`], if set. As for
-/// `GLIDE_TOKIO_WORKER_THREADS`, an unparsable value falls back to the next source and `0` is
-/// raised to `1`, since `LocalPoolHandle::new` panics on an empty pool.
+/// `override_value` is the value of [`SOCKET_LISTENER_WORKERS_ENV`], if set. It is read by
+/// [`parse_count`] with the cap [`MAX_SOCKET_LISTENER_WORKERS`], so it may exceed the default cap.
 ///
 /// `tokio_workers` is [`tokio_worker_threads_override`], used when `override_value` is unset or
 /// unparsable. Without either, the size is the CPU count capped at
 /// [`DEFAULT_MAX_SOCKET_LISTENER_WORKERS`].
-///
-/// An explicit value may exceed the default cap but is clamped to
-/// [`MAX_SOCKET_LISTENER_WORKERS`].
 fn socket_listener_pool_size_from(
     override_value: Option<&str>,
     tokio_workers: Option<usize>,
     num_cpus: usize,
 ) -> usize {
-    override_value
-        .and_then(|value| value.parse::<usize>().ok())
+    parse_count(override_value, MAX_SOCKET_LISTENER_WORKERS)
         .or(tokio_workers)
         .unwrap_or_else(|| num_cpus.clamp(1, DEFAULT_MAX_SOCKET_LISTENER_WORKERS))
-        .clamp(1, MAX_SOCKET_LISTENER_WORKERS)
 }
 
 /// The worker thread count for a runtime whose default is one worker (the Java runtime, and the
@@ -94,23 +88,23 @@ pub fn tokio_worker_threads() -> usize {
 /// unparsable. A runtime whose default is not one worker keeps that
 /// default on `None`.
 pub fn tokio_worker_threads_override() -> Option<usize> {
-    tokio_worker_threads_override_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
+    parse_count(
+        std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref(),
+        MAX_TOKIO_WORKER_THREADS,
+    )
 }
 
 /// `value` is the value of [`TOKIO_WORKER_THREADS_ENV`], if set. An unset or unparsable
 /// value gives [`DEFAULT_TOKIO_WORKER_THREADS`].
 fn tokio_worker_threads_from(value: Option<&str>) -> usize {
-    tokio_worker_threads_override_from(value).unwrap_or(DEFAULT_TOKIO_WORKER_THREADS)
+    parse_count(value, MAX_TOKIO_WORKER_THREADS).unwrap_or(DEFAULT_TOKIO_WORKER_THREADS)
 }
 
-/// `value` is the value of [`TOKIO_WORKER_THREADS_ENV`], if set. A parsable value is clamped to
-/// `1..=`[`MAX_TOKIO_WORKER_THREADS`], since Tokio's multi-thread builder panics on
-/// `worker_threads(0)`.
-fn tokio_worker_threads_override_from(value: Option<&str>) -> Option<usize> {
-    value?
-        .parse::<usize>()
-        .ok()
-        .map(|count| count.clamp(1, MAX_TOKIO_WORKER_THREADS))
+/// The worker count in `value`, the value of a worker count variable if it is set: `None` when it
+/// is unset or unparsable, else the count clamped to `1..=max`, since Tokio's multi-thread builder
+/// and `LocalPoolHandle::new` both panic on zero workers.
+fn parse_count(value: Option<&str>, max: usize) -> Option<usize> {
+    value?.parse::<usize>().ok().map(|count| count.clamp(1, max))
 }
 
 #[cfg(test)]
@@ -140,14 +134,6 @@ mod tests {
         assert_eq!(tokio_worker_threads_from(Some("64")), 64);
         assert_eq!(tokio_worker_threads_from(Some("65")), 64);
         assert_eq!(tokio_worker_threads_from(Some(&usize::MAX.to_string())), 64);
-    }
-
-    #[test]
-    fn tokio_worker_threads_override_is_none_when_unset_or_invalid() {
-        assert_eq!(tokio_worker_threads_override_from(None), None);
-        assert_eq!(tokio_worker_threads_override_from(Some("")), None);
-        assert_eq!(tokio_worker_threads_override_from(Some("many")), None);
-        assert_eq!(tokio_worker_threads_override_from(Some("-1")), None);
     }
 
     #[test]
