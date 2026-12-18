@@ -673,7 +673,9 @@ impl ClusterClientBuilder {
     }
 
     /// Keeps one connection per node: no separate management connection is opened, and
-    /// topology queries use the node's user connection, bounded by the connection timeout.
+    /// topology queries use the node's user connection, bounded by the connection timeout, or by
+    /// the response timeout if no connection timeout is set. With neither set, a topology query
+    /// on a connection a blocking command holds waits until that command returns.
     pub fn disable_management_connections(mut self, disabled: bool) -> ClusterClientBuilder {
         self.builder_params.disable_management_connections = disabled;
         self
