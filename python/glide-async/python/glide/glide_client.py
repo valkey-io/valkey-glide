@@ -273,7 +273,7 @@ def _close_file_descriptors(*fds: int) -> None:
 
 _async_pipe_registered: bool = False
 _async_pipe_loop: Optional[asyncio.AbstractEventLoop] = (
-    None  # loop that owns the reader
+    None  # last asyncio loop to add a reader; None when trio or Windows reads
 )
 _windows_pipe_thread: Optional[threading.Thread] = None
 # Identity of the trio.run() that owns the reader system task.  A given
@@ -284,6 +284,27 @@ _windows_pipe_thread: Optional[threading.Thread] = None
 # trio raises BusyResourceError if two tasks wait on the same fd at once.
 _trio_pipe_token: Optional[object] = None
 _async_pipe_lock = threading.Lock()
+# asyncio loops with a reader on the shared fd.  Every loop that creates a
+# client adds its own: a reader only delivers while its loop runs, and an idle
+# loop can be neither relied on nor unregistered from another thread.
+_async_pipe_reader_loops: "weakref.WeakSet[asyncio.AbstractEventLoop]" = (
+    weakref.WeakSet()
+)
+# Serializes pipe reads so coexisting readers cannot interleave frames.  Held
+# while frames are taken off the pipe and PubSub frames are queued on their
+# client's loop; no user code runs under it.
+_async_pipe_read_lock = threading.Lock()
+
+
+def _reset_pipe_locks_after_fork() -> None:
+    """Replace the pipe locks, which a fork can inherit held by a thread the child lost."""
+    global _async_pipe_lock, _async_pipe_read_lock
+    _async_pipe_lock = threading.Lock()
+    _async_pipe_read_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_pipe_locks_after_fork)
 # Weak refs: routing frames must not keep an unclosed client (and its connection) alive.
 _client_registry: "weakref.WeakValueDictionary[int, Any]" = (
     weakref.WeakValueDictionary()
@@ -296,6 +317,8 @@ _PUBSUB_SENTINEL = 0xFFFFFFFFFFFFFFFF  # request_id sentinel for pubsub frames
 # Response parsing runs on the event loop thread for correctness. Under free-threading,
 # the _FREE_THREADED flag enables explicit locking on shared data structures.
 _FREE_THREADED: bool = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+# Set once another thread can touch a client's pending futures: a response
+# worker, the Windows reader thread, or a second asyncio reader loop.
 _PENDING_FUTURES_REQUIRE_LOCK = _FREE_THREADED or os.name == "nt"
 
 # Thread pool for parallel response parsing on free-threaded builds.
@@ -363,6 +386,16 @@ def _release_core_client(lib, core_client, create_pid: int) -> None:
             lib.close_client(core_client)
 
 
+def _settle_future(fut, result) -> None:
+    """Complete a future on its own loop unless it was cancelled since being queued."""
+    if fut.done():
+        return
+    if isinstance(result, Exception):
+        fut.set_exception(result)
+    else:
+        fut.set_result(result)
+
+
 def _resolve_future(fut, result, client):
     """Resolve a future with a result or exception, handling cross-loop/thread dispatch."""
     if isinstance(fut, _CompatFuture):
@@ -374,15 +407,9 @@ def _resolve_future(fut, result, client):
     elif _FREE_THREADED and client._loop is not None:
         # Under free-threading, handlers may run on thread pool workers.
         # Must use call_soon_threadsafe to resolve futures on the event loop thread.
-        if isinstance(result, Exception):
-            client._loop.call_soon_threadsafe(fut.set_exception, result)
-        else:
-            client._loop.call_soon_threadsafe(fut.set_result, result)
-    elif client._loop and client._loop != _async_pipe_loop:
-        if isinstance(result, Exception):
-            client._loop.call_soon_threadsafe(fut.set_exception, result)
-        else:
-            client._loop.call_soon_threadsafe(fut.set_result, result)
+        client._loop.call_soon_threadsafe(_settle_future, fut, result)
+    elif client._loop and client._loop is not asyncio._get_running_loop():
+        client._loop.call_soon_threadsafe(_settle_future, fut, result)
     elif isinstance(result, Exception):
         fut.set_exception(result)
     else:
@@ -462,10 +489,17 @@ def _handle_pointer_pubsub(client, ptr_val: int, payload_len: int):
 
 
 def _dispatch_pubsub(client, payload: bytes) -> None:
-    """Deliver copied PubSub payloads on their client's event-loop thread."""
-    if client._loop is not None and client._loop is not _async_pipe_loop:
-        client._loop.call_soon_threadsafe(_handle_inline_pubsub, client, payload)
-    elif client._trio_token is not None and client._trio_token is not _trio_pipe_token:
+    """Queue a copied PubSub payload on its client's own loop, in pipe order.
+
+    Called under _async_pipe_read_lock, so whichever reader took the frame, a
+    client's messages reach its loop's FIFO queue in the order the pipe held them.
+    """
+    if client._loop is not None:
+        if client._loop is asyncio._get_running_loop():
+            client._loop.call_soon(_handle_inline_pubsub, client, payload)
+        else:
+            client._loop.call_soon_threadsafe(_handle_inline_pubsub, client, payload)
+    elif client._trio_token is not None:
         client._trio_token.run_sync_soon(_handle_inline_pubsub, client, payload)
     else:
         _handle_inline_pubsub(client, payload)
@@ -538,6 +572,7 @@ def _detect_fork_and_reset() -> None:
         _async_pipe_write_fd = -1
         _async_pipe_registered = False
         _async_pipe_loop = None
+        _async_pipe_reader_loops.clear()
         _pipe_remainder = b""
         _trio_pipe_token = None
         # Keep creates still running here (snapshot: other threads may write).
@@ -613,44 +648,62 @@ def _on_async_pipe_readable() -> bool:
     # Free-threading optimization: when GIL is disabled, dispatch response parsing
     # to a thread pool for parallel execution across cores. With GIL enabled,
     # parse serially on the event loop thread (thread pool overhead not worth it).
-    global _pipe_remainder
-    try:
-        data = os.read(_async_pipe_read_fd, 32 * 512)
-    except (BlockingIOError, OSError):
+    responses = _collect_pipe_frames()
+    if responses is None:
         return False
-    if not data:
-        return False
-    if _pipe_remainder:
-        data = _pipe_remainder + data
-        _pipe_remainder = b""
-    offset = 0
-    while offset + 32 <= len(data):
-        client_id, request_id, response_ptr, arena_or_err = _FRAME_STRUCT.unpack_from(
-            data, offset
-        )
-        offset += 32
-        client = _client_registry.get(client_id)
-        payload = b""
-        if request_id == _PUBSUB_SENTINEL and not arena_or_err & (1 << 63):
-            payload_len = response_ptr
-            if offset + payload_len > len(data):
-                offset -= 32
-                break
-            payload = data[offset : offset + payload_len]
-            # Advance before dispatch so a failed handler cannot lose later frames.
-            offset += payload_len
-        if (
-            request_id != _PUBSUB_SENTINEL
-            and client is not None
-            and _FREE_THREADED
-            and _response_thread_pool is not None
-        ):
+    for client, request_id, response_ptr, arena_or_err in responses:
+        if client is not None and _FREE_THREADED and _response_thread_pool is not None:
             _submit_pipe_frame(client, request_id, response_ptr, arena_or_err)
         else:
-            _handle_pipe_frame(client, request_id, response_ptr, arena_or_err, payload)
-    if offset < len(data):
-        _pipe_remainder = data[offset:]
+            _handle_pipe_frame(client, request_id, response_ptr, arena_or_err)
     return True
+
+
+def _collect_pipe_frames() -> Optional[List[Tuple[Any, int, int, int]]]:
+    """Take the complete frames off the pipe, serialized against the other readers.
+
+    PubSub frames are queued on their client's loop here, under the read lock,
+    so they keep pipe order; responses are returned for the caller to handle
+    outside it.  Returns None when nothing could be read.
+    """
+    global _pipe_remainder
+    responses: List[Tuple[Any, int, int, int]] = []
+    # Held until after unlock, so a client's finalizer never runs under the lock.
+    pubsub_clients: List[Any] = []
+    with _async_pipe_read_lock:
+        try:
+            data = os.read(_async_pipe_read_fd, 32 * 512)
+        except (BlockingIOError, OSError):
+            return None
+        if not data:
+            return None
+        if _pipe_remainder:
+            data = _pipe_remainder + data
+            _pipe_remainder = b""
+        offset = 0
+        while offset + 32 <= len(data):
+            client_id, request_id, response_ptr, arena_or_err = (
+                _FRAME_STRUCT.unpack_from(data, offset)
+            )
+            offset += 32
+            client = _client_registry.get(client_id)
+            if request_id != _PUBSUB_SENTINEL:
+                responses.append((client, request_id, response_ptr, arena_or_err))
+                continue
+            payload = b""
+            if not arena_or_err & (1 << 63):
+                payload_len = response_ptr
+                if offset + payload_len > len(data):
+                    offset -= 32
+                    break
+                payload = data[offset : offset + payload_len]
+                # Advance before dispatch so a failed handler cannot lose later frames.
+                offset += payload_len
+            pubsub_clients.append(client)
+            _handle_pipe_frame(client, request_id, response_ptr, arena_or_err, payload)
+        if offset < len(data):
+            _pipe_remainder = data[offset:]
+    return responses
 
 
 def _windows_pipe_reader(pipe_fd: int) -> None:
@@ -966,7 +1019,7 @@ class BaseClient(CoreCommands):
         global _async_pipe_read_fd, _async_pipe_write_fd
         global _async_pipe_registered, _async_pipe_loop
         global _pipe_remainder, _trio_pipe_token, _async_pipe_init_pid
-        global _windows_pipe_thread
+        global _windows_pipe_thread, _PENDING_FUTURES_REQUIRE_LOCK
         pipe_setup_error = None
         # Identify the current trio.run() up front (outside the lock).  The
         # token uniquely names this run, so it both makes registration
@@ -1004,19 +1057,23 @@ class BaseClient(CoreCommands):
                     _client_registry.pop(self._pipe_client_id, None)
                     self._pipe_client_id = 0
                     pipe_setup_error = error
-            # Detect stale registration: the loop that originally called
-            # add_reader has been closed/destroyed (e.g. between anyio.run()
-            # calls in benchmarks).  Reset so we re-register below.
+            # Detect stale registration: every loop that called add_reader has
+            # been closed/destroyed (e.g. between anyio.run() calls in
+            # benchmarks), so no reader is left.  Reset so we re-register below;
+            # the buffered frames belong to those loops' clients.
+            for loop in list(_async_pipe_reader_loops):
+                if loop.is_closed():
+                    _async_pipe_reader_loops.discard(loop)
             if (
                 os.name != "nt"
                 and _async_pipe_registered
                 and _async_pipe_loop is not None
+                and not _async_pipe_reader_loops
             ):
-                if _async_pipe_loop.is_closed():
-                    _async_pipe_registered = False
-                    _async_pipe_loop = None
-                    _pipe_remainder = b""
-                    _drain_stale_pipe_frames()
+                _async_pipe_registered = False
+                _async_pipe_loop = None
+                _pipe_remainder = b""
+                _drain_stale_pipe_frames()
             # Trio: registration belongs to exactly one trio.run().  If the
             # recorded token differs from this run's, the previous run's reader
             # is gone (trio.run() cancels its system tasks before returning), so
@@ -1035,9 +1092,17 @@ class BaseClient(CoreCommands):
                 _trio_pipe_token = None
                 _pipe_remainder = b""
                 _drain_stale_pipe_frames()
+            # Each asyncio loop that creates a client reads the pipe itself, so
+            # a reader loop going idle stalls no other loop's clients.
+            needs_reader = not _async_pipe_registered or (
+                os.name != "nt"
+                and self._is_asyncio
+                and _async_pipe_loop is not None
+                and self._loop not in _async_pipe_reader_loops
+            )
             if _async_pipe_read_fd >= 0 and self._pipe_client_id:
                 _client_registry[self._pipe_client_id] = self
-                if not _async_pipe_registered:
+                if needs_reader:
                     if os.name == "nt":
                         _windows_pipe_thread = threading.Thread(
                             target=_windows_pipe_reader,
@@ -1049,9 +1114,14 @@ class BaseClient(CoreCommands):
                         _async_pipe_loop = None
                     elif self._is_asyncio:
                         assert self._loop is not None
+                        if _async_pipe_reader_loops:
+                            # Readers on other threads now complete this
+                            # process's requests too.
+                            _PENDING_FUTURES_REQUIRE_LOCK = True
                         self._loop.add_reader(
                             _async_pipe_read_fd, _on_async_pipe_readable
                         )
+                        _async_pipe_reader_loops.add(self._loop)
                         _async_pipe_loop = self._loop
                     else:
                         # For trio: spawn a background task that polls the pipe.
