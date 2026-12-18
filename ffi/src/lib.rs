@@ -3397,7 +3397,7 @@ fn connection_response(
         Err(err) => ConnectionResponse {
             conn_ptr: std::ptr::null(),
             connection_error_message: CString::into_raw(
-                CString::new(err.message).expect("Couldn't convert error message to CString"),
+                CString::new(err.message.replace('\0', "\\0")).expect("NUL bytes already escaped"),
             ),
             connection_error_type: err.error_type,
         },
@@ -3408,6 +3408,29 @@ fn connection_response(
         },
     };
     Box::into_raw(Box::new(response))
+}
+
+#[cfg(test)]
+mod tests_connection_response {
+    use super::*;
+
+    #[test]
+    fn embedded_nuls_in_connection_errors_are_escaped() {
+        let response_ptr = connection_response(Err(CreateClientError::from(
+            "connection error\0details\0".to_owned(),
+        )));
+        assert!(!response_ptr.is_null());
+        let response = unsafe { &*response_ptr };
+        assert!(response.conn_ptr.is_null());
+        assert_eq!(
+            response.connection_error_type,
+            ConnectionErrorType::Unspecified
+        );
+        assert!(!response.connection_error_message.is_null());
+        let message = unsafe { CStr::from_ptr(response.connection_error_message) };
+        assert_eq!(message.to_bytes(), br"connection error\0details\0");
+        unsafe { free_connection_response(response_ptr.cast_mut()) };
+    }
 }
 
 /// Creates a direct client using the stable legacy six-argument C ABI.
@@ -3468,23 +3491,6 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
             credential_provider,
         )
     }
-}
-
-/// Builds a heap-allocated error [`ConnectionResponse`] for a failure that occurred
-/// before any connection was attempted.
-fn connection_error_response(
-    message: String,
-    error_type: ConnectionErrorType,
-) -> *const ConnectionResponse {
-    // NUL bytes would make CString::new panic (issue #7848); escape them instead.
-    let sanitized = message.replace('\0', "\\0");
-    Box::into_raw(Box::new(ConnectionResponse {
-        conn_ptr: std::ptr::null(),
-        connection_error_message: CString::into_raw(
-            CString::new(sanitized).expect("NUL bytes already escaped"),
-        ),
-        connection_error_type: error_type,
-    }))
 }
 
 /// Validates the client-side caching configuration in a connection request.
@@ -3669,9 +3675,7 @@ pub unsafe extern "C-unwind" fn create_client_from_json(
     let request_bytes =
         match unsafe { make_connection_request(connection_request_ptr, connection_request_len) } {
             Ok(bytes) => bytes,
-            Err(err) => {
-                return connection_error_response(err.message, err.error_type);
-            }
+            Err(err) => return connection_response(Err(err)),
         };
     unsafe {
         create_client_with_credential_provider(
@@ -3975,9 +3979,7 @@ mod tests_create_client_from_json_errors {
 
     #[test]
     fn nul_byte_in_error_detail_is_escaped() {
-        // The parse error echoes the invalid enum value, which contains a real NUL byte;
-        // without the escape in `connection_error_response`, `CString::new` would panic
-        // (issue #7848) instead of returning an error response.
+        // The parser echoes the invalid enum value, including its embedded NUL.
         let json = br#"{"addresses": [], "tlsMode": "Su\u0000per"}"#;
         let (error_type, message) = error_response_for(json.as_ptr(), json.len());
         assert_eq!(error_type, ConnectionErrorType::Configuration);
