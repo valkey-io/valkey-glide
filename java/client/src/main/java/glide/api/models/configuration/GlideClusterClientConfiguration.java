@@ -78,6 +78,10 @@ public class GlideClusterClientConfiguration extends BaseClientConfiguration {
      * behind in-flight commands and are bounded by the connection timeout, so a blocking command on
      * that connection delays one topology check instead of stopping them.
      *
+     * <p>While a blocking command is in flight, a slot refresh can stall the client for up to twice
+     * the connection timeout (three times when the topology is refreshed from the initial nodes),
+     * plus about 3 seconds of refresh retries if every node it queries is blocked.
+     *
      * <p>If not set, each node gets a management connection (equivalent to {@code false}).
      */
     @Builder.Default private final boolean disableManagementConnections = false;
