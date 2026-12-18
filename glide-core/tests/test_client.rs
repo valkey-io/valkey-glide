@@ -216,6 +216,584 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// `EVAL` of a script that runs `INCR KEYS[1]` and then returns a table
+    /// nested `depth` levels deep. The key routes it in a cluster, so the
+    /// other commands on the same key share its connection.
+    fn incr_and_return_nested(key: &str, depth: usize) -> redis::Cmd {
+        let mut command = cmd("EVAL");
+        command
+            .arg(
+                "redis.call('INCR', KEYS[1]) \
+                 local t = 0 for i = 1, tonumber(ARGV[1]) do t = {t} end return t",
+            )
+            .arg(1)
+            .arg(key)
+            .arg(depth);
+        command
+    }
+
+    /// Reads a counter that `incr_and_return_nested` increments.
+    async fn counter(client: &mut glide_core::client::Client, key: &str) -> i64 {
+        let mut get = cmd("GET");
+        get.arg(key);
+        match client.send_command(&mut get, None).await.unwrap() {
+            Value::BulkString(b) => std::str::from_utf8(&b).unwrap().parse().unwrap(),
+            other => panic!("expected a counter, got {other:?}"),
+        }
+    }
+
+    /// A reply nested deeper than the parser's limit (100 levels) fails only
+    /// its own request, with an error that is not retried: the script ran
+    /// once. A request sent on the same connection at the same time gets its
+    /// own reply, and the client keeps working. Before, the parse error closed
+    /// the connection and failed every request in flight on it.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_fails_only_its_own_request(#[values(false, true)] use_cluster: bool) {
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = format!("{{{}}}", generate_random_string(6));
+            let mut client = test_basics.client.clone();
+            // So a GET that reaches the server before the first INCR still
+            // reads a counter.
+            client
+                .send_command(cmd("SET").arg(&key).arg(0), None)
+                .await
+                .unwrap();
+
+            for round in 1..=10 {
+                let mut deep_client = test_basics.client.clone();
+                let mut get_client = test_basics.client.clone();
+                let mut deep = incr_and_return_nested(&key, 101);
+                let mut get = cmd("GET");
+                get.arg(&key);
+                let (deep, get) = futures::join!(
+                    deep_client.send_command(&mut deep, None),
+                    get_client.send_command(&mut get, None)
+                );
+                let err = deep.expect_err("a reply 101 levels deep must fail");
+                assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+                // The counter, as it stood before or after this round's INCR.
+                assert!(matches!(get, Ok(Value::BulkString(_))), "{get:?}");
+                assert_eq!(counter(&mut client, &key).await, round, "sent once");
+            }
+
+            let mut within = incr_and_return_nested(&key, 100);
+            let mut value = client.send_command(&mut within, None).await.unwrap();
+            for _ in 0..100 {
+                let Value::Array(mut items) = value else {
+                    panic!("expected an array, got {value:?}");
+                };
+                value = items.pop().unwrap();
+            }
+            assert_eq!(value, Value::Int(0));
+        });
+    }
+
+    /// In a batch, a too-deep reply fails the whole batch, though the batch's
+    /// other commands ran, even with `raise_on_error` off; in a cluster, every
+    /// command of the batch sent to that node gets the error. A batch with
+    /// `retry_connection_error` isn't sent again, nor with `retry_server_error`:
+    /// the error is not retried. A transaction's `EXEC` reply
+    /// adds one level, so a script reply 100 deep fails inside one, after the
+    /// transaction committed.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_fails_its_whole_batch(
+        #[values(false, true)] use_cluster: bool,
+        #[values(false, true)] retry_server_error: bool,
+    ) {
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = format!("{{{}}}", generate_random_string(6));
+            let mut client = test_basics.client.clone();
+
+            let mut pipeline = redis::Pipeline::new();
+            pipeline.add_command(incr_and_return_nested(&key, 101));
+            pipeline.add_command(incr_and_return_nested(&key, 1));
+            let retry = redis::PipelineRetryStrategy {
+                retry_server_error,
+                retry_connection_error: true,
+            };
+            let result = client
+                .send_pipeline(&pipeline, None, false, None, retry)
+                .await;
+            let errors: Vec<redis::RedisError> = if use_cluster {
+                let Ok(Value::Array(replies)) = result else {
+                    panic!("expected an error per command, got {result:?}");
+                };
+                replies
+                    .into_iter()
+                    .map(|reply| match reply {
+                        Value::ServerError(err) => err.into(),
+                        other => panic!("expected an error, got {other:?}"),
+                    })
+                    .collect()
+            } else {
+                vec![result.expect_err("a batch holding a too-deep reply fails")]
+            };
+            for err in &errors {
+                assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            }
+            assert_eq!(counter(&mut client, &key).await, 2, "both ran, once");
+
+            let mut transaction = redis::Pipeline::new();
+            transaction.atomic();
+            transaction.add_command(incr_and_return_nested(&key, 100));
+            let err = client
+                .send_transaction(&transaction, None, None, false)
+                .await
+                .expect_err("EXEC adds a level");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            assert_eq!(counter(&mut client, &key).await, 3, "the transaction ran");
+
+            let mut ping = cmd("PING");
+            assert_eq!(
+                client.send_command(&mut ping, None).await.unwrap(),
+                Value::SimpleString("PONG".to_string())
+            );
+        });
+    }
+
+    /// Waits until `client` answers a `PING`, so a test reads the connection
+    /// the client uses from now on, even where a too-deep reply used to close
+    /// it and the client had to reconnect.
+    async fn wait_until_ready(client: &Client) {
+        retry(|| async {
+            let mut c = client.clone();
+            c.send_command(&mut cmd("PING"), None).await.ok()
+        })
+        .await;
+    }
+
+    /// The `db=` field of the `CLIENT INFO` line of `client`'s connection.
+    async fn connection_db(client: &mut Client) -> String {
+        let info = reset_test_get_client_info(client).await;
+        info.split_whitespace()
+            .find(|field| field.starts_with("db="))
+            .unwrap_or_else(|| panic!("no db= field in {info}"))
+            .to_string()
+    }
+
+    /// A batch whose database change (`SELECT` or `RESET`) runs before a
+    /// too-deep reply: the batch fails, so GLIDE doesn't record the change,
+    /// but the server applied it and the connection now stays open on that
+    /// database. Commands on this connection use the new database; after a
+    /// reconnect the client is back on the recorded one. Before, the
+    /// connection reset put it back on the recorded database at once.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_leaves_a_batch_db_change_unrecorded(
+        #[values(("SELECT", Some("5"), "db=5"), ("RESET", None, "db=0"))] change: (
+            &str,
+            Option<&str>,
+            &str,
+        ),
+    ) {
+        let (command, arg, applied) = change;
+        block_on_all(async move {
+            let test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    database_id: 3,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = test_basics.client.clone();
+            assert_eq!(connection_db(&mut client).await, "db=3");
+
+            let key = format!("{{{}}}", generate_random_string(6));
+            let mut db_change = cmd(command);
+            if let Some(arg) = arg {
+                db_change.arg(arg);
+            }
+            let mut pipeline = redis::Pipeline::new();
+            pipeline.add_command(db_change);
+            pipeline.add_command(incr_and_return_nested(&key, 101));
+            let err = client
+                .send_pipeline(
+                    &pipeline,
+                    None,
+                    false,
+                    None,
+                    PipelineRetryStrategy::default(),
+                )
+                .await
+                .expect_err("a batch holding a too-deep reply fails");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+
+            wait_until_ready(&client).await;
+            assert_eq!(
+                connection_db(&mut client).await,
+                applied,
+                "{command}: the connection stays on the database the batch chose"
+            );
+            let info = reset_test_get_info_after_reconnect(&mut client).await;
+            assert!(
+                info.contains("db=3"),
+                "{command}: a reconnect restores the recorded database 3, got: {info}"
+            );
+        });
+    }
+
+    /// Too-deep replies don't count against the client-wide circuit breaker,
+    /// and neither do the requests that share their connection: those get
+    /// their own replies. Before, the reset failed those requests with
+    /// `FatalReceiveError` or `FatalSendError`, which the breaker counts.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_does_not_trip_the_circuit_breaker() {
+        block_on_all(async {
+            let mut request = create_connection_request(
+                &[get_shared_server_address(false)],
+                &TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            );
+            // Any counted error trips it.
+            request.client_circuit_breaker = protobuf::MessageField::some(
+                glide_core::connection_request::ClientCircuitBreakerConfig {
+                    window_size_ms: 60_000,
+                    failure_rate_threshold: 0.01,
+                    min_errors: 1,
+                    open_timeout_ms: 60_000,
+                    count_timeouts: false,
+                    consecutive_successes: 1,
+                    ..Default::default()
+                },
+            );
+            let client = Client::new(request.into(), None)
+                .await
+                .expect("client with a circuit breaker");
+            let key = format!("{{{}}}", generate_random_string(6));
+            // So a GET that reaches the server before the first INCR still
+            // reads a counter.
+            client
+                .clone()
+                .send_command(cmd("SET").arg(&key).arg(0), None)
+                .await
+                .unwrap();
+
+            for _ in 0..10 {
+                let mut deep_client = client.clone();
+                let mut deep = incr_and_return_nested(&key, 101);
+                let gets = (0..10).map(|_| {
+                    let mut get_client = client.clone();
+                    let key = key.clone();
+                    async move { get_client.send_command(cmd("GET").arg(&key), None).await }
+                });
+                let (deep, gets) = futures::join!(
+                    deep_client.send_command(&mut deep, None),
+                    futures::future::join_all(gets)
+                );
+                let err = deep.expect_err("a reply 101 levels deep must fail");
+                assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+                for get in gets {
+                    assert!(matches!(get, Ok(Value::BulkString(_))), "{get:?}");
+                }
+                wait_until_ready(&client).await;
+            }
+            assert!(
+                client.is_circuit_breaker_healthy(),
+                "no error was counted, so the breaker stays closed"
+            );
+        });
+    }
+
+    /// Connection state that GLIDE doesn't restore on reconnect survives a
+    /// too-deep reply: a `WATCH` still guards the next transaction, and a
+    /// client name set in the failed batch stays. Before, the reset dropped
+    /// both: the transaction ran unguarded and the name was gone.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_keeps_the_connection_state() {
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = test_basics.client.clone();
+            let mut admin = create_client(
+                &test_basics.server,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let tag = generate_random_string(6);
+            let watched = format!("{{{tag}}}:watched");
+            let deep_key = format!("{{{tag}}}:deep");
+
+            client
+                .send_command(cmd("WATCH").arg(&watched), None)
+                .await
+                .expect("WATCH");
+            let mut deep = incr_and_return_nested(&deep_key, 101);
+            let err = client
+                .send_command(&mut deep, None)
+                .await
+                .expect_err("a reply 101 levels deep must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            wait_until_ready(&client).await;
+            admin
+                .send_command(cmd("SET").arg(&watched).arg("changed"), None)
+                .await
+                .expect("change the watched key from another connection");
+            let mut transaction = redis::Pipeline::new();
+            transaction.atomic();
+            transaction.add_command({
+                let mut set = cmd("SET");
+                set.arg(format!("{{{tag}}}:other")).arg("v");
+                set
+            });
+            let exec = client
+                .send_transaction(&transaction, None, None, false)
+                .await
+                .expect("EXEC");
+            assert_eq!(exec, Value::Nil, "the WATCH still aborts the transaction");
+
+            let mut pipeline = redis::Pipeline::new();
+            pipeline.add_command({
+                let mut set_name = cmd("CLIENT");
+                set_name.arg("SETNAME").arg("r0b-kept");
+                set_name
+            });
+            pipeline.add_command(incr_and_return_nested(&deep_key, 101));
+            let err = client
+                .send_pipeline(
+                    &pipeline,
+                    None,
+                    false,
+                    None,
+                    PipelineRetryStrategy::default(),
+                )
+                .await
+                .expect_err("a batch holding a too-deep reply fails");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            wait_until_ready(&client).await;
+            let mut get_name = cmd("CLIENT");
+            get_name.arg("GETNAME");
+            assert_eq!(
+                client.send_command(&mut get_name, None).await.unwrap(),
+                Value::BulkString(b"r0b-kept".to_vec().into()),
+                "the name set in the failed batch stays"
+            );
+        });
+    }
+
+    /// The ID of `client`'s connection, which changes when it reconnects.
+    async fn connection_id(client: &mut Client) -> Value {
+        client
+            .send_command(cmd("CLIENT").arg("ID"), None)
+            .await
+            .expect("CLIENT ID")
+    }
+
+    /// A RESP3 subscription on the same connection survives a too-deep reply:
+    /// the connection isn't replaced, and a message published right after the
+    /// failed request arrives. Before, the reset dropped the subscription until
+    /// the client reconnected and subscribed again, so a message published in
+    /// between reached no subscriber and was lost.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_keeps_a_resp3_subscription() {
+        use glide_core::connection_request::{PubSubChannelsOrPatterns, PubSubSubscriptions};
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut publisher = test_basics.client.clone();
+            let channel = format!("r0b-channel-{}", generate_random_string(6));
+
+            let mut request = create_connection_request(
+                &[get_shared_server_address(false)],
+                &TestConfiguration {
+                    shared_server: true,
+                    protocol: ProtocolVersion::RESP3,
+                    ..Default::default()
+                },
+            );
+            let mut exact = PubSubChannelsOrPatterns::new();
+            exact
+                .channels_or_patterns
+                .push(channel.as_bytes().to_vec().into());
+            let mut subscriptions = PubSubSubscriptions::new();
+            subscriptions.channels_or_patterns_by_type.insert(0, exact);
+            request.pubsub_subscriptions = protobuf::MessageField::some(subscriptions);
+            let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut client = Client::new(request.into(), Some(push_tx))
+                .await
+                .expect("subscribed client");
+
+            // Wait until the server counts the subscriber.
+            retry(|| async {
+                let mut publisher = publisher.clone();
+                let receivers = publisher
+                    .send_command(cmd("PUBLISH").arg(&channel).arg("ready"), None)
+                    .await
+                    .ok()?;
+                (receivers == Value::Int(1)).then_some(())
+            })
+            .await;
+            let id_before = connection_id(&mut client).await;
+            while push_rx.try_recv().is_ok() {}
+
+            let mut deep = incr_and_return_nested(&generate_random_string(6), 101);
+            let err = client
+                .send_command(&mut deep, None)
+                .await
+                .expect_err("a reply 101 levels deep must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            let receivers = publisher
+                .send_command(cmd("PUBLISH").arg(&channel).arg("after"), None)
+                .await
+                .expect("PUBLISH");
+            assert_eq!(receivers, Value::Int(1), "still subscribed");
+
+            let after = Value::BulkString(b"after".to_vec().into());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let push = push_rx.recv().await.expect("push channel open");
+                    if push.kind == redis::PushKind::Message && push.data.last() == Some(&after) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the message published right after the failed request arrives");
+            assert_eq!(
+                connection_id(&mut client).await,
+                id_before,
+                "same connection"
+            );
+        });
+    }
+
+    /// A server-assisted client-side cache survives a too-deep reply on its
+    /// tracking connection: the entry stays and is served without a `GET` to
+    /// the server, and invalidations still arrive. Before, the connection
+    /// closed and the cache was flushed, since invalidations stop with it.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_too_deep_reply_keeps_the_server_assisted_cache() {
+        use glide_core::connection_request::ClientSideCache;
+        block_on_all(async {
+            // One caching client only: `setup_test_basics` also builds a client
+            // from the same configuration, which would share this cache and
+            // deliver invalidations on its own tracking connection.
+            let server = BackingServer::Standalone(None);
+            let mut client = create_client(
+                &server,
+                TestConfiguration {
+                    shared_server: true,
+                    protocol: ProtocolVersion::RESP3,
+                    client_side_cache: Some(ClientSideCache {
+                        cache_id: format!("r0b-{}", generate_random_string(6)).into(),
+                        max_cache_kb: 1024,
+                        entry_ttl_ms: 0,
+                        eviction_policy: None,
+                        enable_metrics: true,
+                        server_assisted: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut writer = create_client(
+                &server,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = format!("r0b-cached-{}", generate_random_string(6));
+            writer
+                .send_command(cmd("SET").arg(&key).arg("v1"), None)
+                .await
+                .expect("SET");
+            client
+                .send_command(cmd("CONFIG").arg("RESETSTAT"), None)
+                .await
+                .expect("CONFIG RESETSTAT");
+            let v1 = Value::BulkString(b"v1".to_vec().into());
+            assert_eq!(
+                client.send_command(cmd("GET").arg(&key), None).await,
+                Ok(v1.clone())
+            );
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
+
+            let mut deep = incr_and_return_nested(&generate_random_string(6), 101);
+            let err = client
+                .send_command(&mut deep, None)
+                .await
+                .expect_err("a reply 101 levels deep must fail");
+            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+            wait_until_ready(&client).await;
+            assert_eq!(
+                client.cache_entry_count().unwrap(),
+                Value::Int(1),
+                "the cache is not flushed"
+            );
+            assert_eq!(
+                client.send_command(cmd("GET").arg(&key), None).await,
+                Ok(v1)
+            );
+            assert_command_count(&mut client, "GET", 1, false).await;
+
+            writer
+                .send_command(cmd("SET").arg(&key).arg("v2"), None)
+                .await
+                .expect("SET");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client.cache_entry_count().unwrap() != Value::Int(0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the invalidation still arrives on the tracking connection");
+            assert_eq!(
+                client.send_command(cmd("GET").arg(&key), None).await,
+                Ok(Value::BulkString(b"v2".to_vec().into()))
+            );
+        });
+    }
+
     /// `send_command` borrows the caller's `Cmd` instead of cloning it, and the
     /// clone was what reset the watchdog fields the timeout diagnostics read. A
     /// reused `Cmd` must still start every send as Queued with zero retries.
