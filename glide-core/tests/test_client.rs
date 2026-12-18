@@ -4289,6 +4289,37 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// Closing one of two cluster clients counts only its own connections out of
+    /// `total_connections`. The other client stays connected, so a double count-out
+    /// can't hide behind the counter saturating at 0.
+    #[test]
+    #[serial_test::serial]
+    fn test_client_telemetry_cluster_close_one_of_two_clients() {
+        Telemetry::reset();
+        block_on_all(async {
+            let cluster = cluster::setup_default_cluster().await;
+            let _c1 = cluster::setup_default_client(&cluster).await;
+            // Each client opens 12 connections: a user and a management connection per node.
+            assert_eq!(Telemetry::total_connections(), 12);
+            let c2 = cluster::setup_default_client(&cluster).await;
+            assert_eq!(Telemetry::total_connections(), 24);
+            assert_eq!(Telemetry::total_clients(), 2);
+
+            drop(c2);
+            // The client is disposed and its connections dropped in the background.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while (Telemetry::total_clients() != 1 || Telemetry::total_connections() == 24)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // Leave time for any later count-out to land.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(Telemetry::total_clients(), 1);
+            assert_eq!(Telemetry::total_connections(), 12);
+        });
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_multi_key_no_args_in_cluster() {
