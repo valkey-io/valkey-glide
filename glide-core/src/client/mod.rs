@@ -2057,7 +2057,7 @@ impl Client {
                             Ok(()) => {
                                 // Build diagnostic event on the consumer side (rare timeout path)
                                 let actual_elapsed = cmd_start.elapsed();
-                                let diag_cmd: &Cmd = shared_cmd.get().map_or(owned_cmd, |c| &**c);
+                                let diag_cmd: &Cmd = shared_cmd.get().map_or(owned_cmd, |shared| &**shared);
                                 let (phase, node, retry_count, command) = {
                                     let p = diag_cmd.watchdog_phase.load(Ordering::Acquire);
                                     let n: String = routing_for_diag
