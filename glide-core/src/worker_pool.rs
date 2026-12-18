@@ -83,7 +83,7 @@ pub fn tokio_worker_threads() -> usize {
 /// The worker thread count for the FFI and Node pool runtimes, whose default is two workers, read
 /// from `GLIDE_TOKIO_WORKER_THREADS`.
 pub fn pool_worker_threads() -> usize {
-    tokio_worker_threads_override().unwrap_or(DEFAULT_POOL_WORKER_THREADS)
+    pool_worker_threads_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
 }
 
 /// The explicit `GLIDE_TOKIO_WORKER_THREADS`, clamped to `1..=64`, or `None` when it is unset or
@@ -99,6 +99,12 @@ pub fn tokio_worker_threads_override() -> Option<usize> {
 /// value gives [`DEFAULT_TOKIO_WORKER_THREADS`].
 fn tokio_worker_threads_from(value: Option<&str>) -> usize {
     parse_count(value, MAX_TOKIO_WORKER_THREADS).unwrap_or(DEFAULT_TOKIO_WORKER_THREADS)
+}
+
+/// `value` is the value of [`TOKIO_WORKER_THREADS_ENV`], if set. An unset or unparsable
+/// value gives [`DEFAULT_POOL_WORKER_THREADS`].
+fn pool_worker_threads_from(value: Option<&str>) -> usize {
+    parse_count(value, MAX_TOKIO_WORKER_THREADS).unwrap_or(DEFAULT_POOL_WORKER_THREADS)
 }
 
 /// The worker count in `value`, the value of a worker count variable if it is set: `None` when it
@@ -121,6 +127,12 @@ mod tests {
         assert_eq!(tokio_worker_threads_from(Some("")), 1);
         assert_eq!(tokio_worker_threads_from(Some("many")), 1);
         assert_eq!(tokio_worker_threads_from(Some("-1")), 1);
+    }
+
+    #[test]
+    fn pool_worker_threads_defaults_to_two_when_unset_or_invalid() {
+        assert_eq!(pool_worker_threads_from(None), 2);
+        assert_eq!(pool_worker_threads_from(Some("many")), 2);
     }
 
     #[test]
