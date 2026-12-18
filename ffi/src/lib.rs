@@ -3605,6 +3605,10 @@ unsafe fn make_connection_request(
 ///
 /// - Unknown numeric enum values are accepted but treated as the enum's default value. For example,
 ///   `{"tlsMode": 99}` is treated as `NoTls` (`0`).
+/// - Values above `65535` in `addresses[].port` wrap when core converts them to 16 bits.
+///   For example, `120580` becomes `55044`.
+///
+/// Both behaviors are tracked in [#8229](https://github.com/valkey-io/valkey-glide/issues/8229).
 ///
 /// # Parameters
 /// * `connection_request_ptr`: A `*const u8` pointing to the UTF-8 ProtoJSON byte buffer. The
