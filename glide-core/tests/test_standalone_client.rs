@@ -3199,4 +3199,86 @@ mod standalone_client_tests {
             );
         });
     }
+
+    /// A full server answers a new connection with `ERR max number of clients reached`
+    /// before it reads any command. Client creation with a password keeps retrying until a
+    /// slot frees up, instead of failing at once with an authentication error.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_client_creation_with_password_retries_while_server_is_full(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async move {
+            const PASSWORD: &str = "secret";
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            wait_for_server_to_become_ready(&addr).await;
+
+            // Connected before the password is set, so it needs no AUTH. With
+            // `maxclients 1` this connection fills the server.
+            let mut admin = redis::Client::open(redis::ConnectionInfo {
+                addr: addr.clone(),
+                redis: Default::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .unwrap();
+            for (parameter, value) in [("requirepass", PASSWORD), ("maxclients", "1")] {
+                let _: () = redis::cmd("CONFIG")
+                    .arg("SET")
+                    .arg(parameter)
+                    .arg(value)
+                    .query_async(&mut admin)
+                    .await
+                    .unwrap();
+            }
+
+            let mut request = create_connection_request(
+                std::slice::from_ref(&addr),
+                &TestConfiguration {
+                    protocol,
+                    connection_info: Some(redis::RedisConnectionInfo {
+                        password: Some(PASSWORD.to_string()),
+                        ..Default::default()
+                    }),
+                    // Retry every 100ms, so creation can't run out of retries before
+                    // `connection_timeout`.
+                    connection_retry_strategy: Some(
+                        glide_core::connection_request::ConnectionRetryStrategy {
+                            number_of_retries: 100,
+                            factor: 100,
+                            exponent_base: 1,
+                            ..Default::default()
+                        },
+                    ),
+                    ..Default::default()
+                },
+            );
+            request.connection_timeout = 5_000;
+
+            let creation = tokio::spawn(async move {
+                let start = std::time::Instant::now();
+                let result = GlideClient::new(request.into(), None).await;
+                (result, start.elapsed())
+            });
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let _: () = redis::cmd("CONFIG")
+                .arg("SET")
+                .arg("maxclients")
+                .arg("100")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+
+            let (result, elapsed) = creation.await.unwrap();
+            if let Err(err) = result {
+                panic!("client creation failed after {elapsed:?}: {err}");
+            }
+            assert!(
+                elapsed >= std::time::Duration::from_secs(1),
+                "client creation should wait for the free slot, took {elapsed:?}"
+            );
+        });
+    }
 }
