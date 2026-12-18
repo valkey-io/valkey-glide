@@ -2174,7 +2174,6 @@ mod closed_scope_connection_tests {
             "redis://127.0.0.1:1".parse().expect("connection info");
         info.redis.protocol = redis::ProtocolVersion::RESP2;
         let opts = redis::GlideConnectionOptions::default();
-        // Both SETINFO replies are awaited with no timeout.
         let answer_setup = async {
             let mut peer = peer;
             let mut request = [0u8; 256];
@@ -2184,10 +2183,16 @@ mod closed_scope_connection_tests {
                 .expect("answer connection setup");
             peer
         };
-        let (setup, peer) = tokio::join!(
-            redis::aio::MultiplexedConnection::new(&info, ours, opts),
-            answer_setup
-        );
+        // The peer answers two commands, so a handshake that sends a third never
+        // completes.
+        let (setup, peer) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                redis::aio::MultiplexedConnection::new(&info, ours, opts),
+                answer_setup
+            )
+        })
+        .await
+        .expect("connection setup must complete on the two SETINFO replies");
         let (connection, driver) = setup.expect("connection over a duplex stream");
         tokio::spawn(driver);
         let conn = ScopedConnection {
