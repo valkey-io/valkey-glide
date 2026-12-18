@@ -3515,7 +3515,7 @@ fn validate_client_side_caching(
 ///
 /// Parsing is strict: unknown fields are rejected, so a misspelled or not-yet-supported
 /// field fails loudly instead of being silently dropped. Field names may be either the
-/// original proto snake_case names or the canonical lowerCamelCase JSON names.
+/// original proto snake_case names or the camelCase JSON names.
 fn parse_proto_json_request(
     connection_request_bytes: &[u8],
 ) -> Result<connection_request::ConnectionRequest, String> {
@@ -3572,8 +3572,8 @@ unsafe fn make_connection_request(
 ///
 /// This function behaves like [`create_client_with_credential_provider`], but accepts the
 /// connection request as JSON instead of serialized protobuf bytes. Unknown connection options
-/// are rejected by the protobuf parser. Connection option should either be snake_case or CamelCase.
-/// See the usage note section for more details.
+/// are rejected by the protobuf parser. Field names may be snake_case (`tls_mode`) or
+/// camelCase (`tlsMode`).
 ///
 /// Callers must understand the
 /// [`ConnectionRequest`](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/protobuf/connection_request.proto)
