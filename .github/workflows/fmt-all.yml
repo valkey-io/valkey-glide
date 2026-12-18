@@ -85,6 +85,7 @@ jobs:
         if: github.repository_owner == 'valkey-io'
         uses: ./.github/workflows/go.yml
         with:
+            ffi-lint-covered: true
             full-matrix: true
             run-with-macos: ${{ inputs.run-with-macos }}
             use-self-hosted-linux: ${{ inputs.use-self-hosted-linux }}
