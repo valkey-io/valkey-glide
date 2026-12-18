@@ -3547,6 +3547,31 @@ mod standalone_client_tests {
         assert_eq!(err.detail(), Some("ERR DB index is out of range"), "{err}");
     }
 
+    /// When every connection attempt fails until `connection_timeout` runs out, the
+    /// timeout error carries the last attempt's error.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_connection_timeout_reports_the_last_error() {
+        block_on_all(async move {
+            // Nothing listens on this port, so every attempt is refused.
+            let port = get_available_port();
+            let mut request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(IP_ADDRESS_V4.to_string(), port)],
+                &TestConfiguration::default(),
+            );
+            request.connection_timeout = 500;
+            let message = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("client creation should fail with nothing listening"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                message.contains("timed out, last error before the timeout:"),
+                "{message}"
+            );
+            assert!(message.contains("refused"), "{message}");
+        });
+    }
+
     /// A failed `GlideClient::new` must not leave an orphaned connect task
     /// redialling in the background (#7809). The accept loop runs inside the same
     /// `block_on_all` future, so the runtime stays alive while an orphaned task
