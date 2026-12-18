@@ -49,6 +49,13 @@ use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
+/// With the `mimalloc` feature, every Rust allocation of the library uses mimalloc: allocations come from
+/// thread-local free lists, and a block freed on another thread (a response the binding frees) takes no arena lock.
+/// MIRI cannot run mimalloc's C code, so the feature is ignored there.
+#[cfg(all(feature = "mimalloc", not(miri)))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// RAII guard that decrements the `is_blocking` counter when dropped.
 /// Ensures the counter is always decremented on every exit path from a blocking
 /// command dispatch (normal completion, early return, cancellation).
