@@ -163,6 +163,39 @@ mod standalone_client_tests {
         });
     }
 
+    /// A creation that fails keeps the telemetry count: its node's first connect failed, so the
+    /// node was never counted, and killing it on the way out does not count it out.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_failed_creation_keeps_the_connection_count() {
+        block_on_all(async move {
+            // A port nothing listens on, so the first connect fails.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .expect("bind a free port");
+            let connection_request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+                &Default::default(),
+            );
+            // Headroom: a decrement past zero saturates, which would hide a count-out.
+            glide_core::Telemetry::incr_total_connections(10);
+            let before = glide_core::Telemetry::total_connections();
+
+            let created =
+                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+
+            let counted_out = before - glide_core::Telemetry::total_connections();
+            glide_core::Telemetry::decr_total_connections(10);
+            assert!(created.is_err(), "nothing listens on the port");
+            assert_eq!(
+                counted_out, 0,
+                "a connection never counted is not counted out"
+            );
+        });
+    }
+
     /// A send waiting for a reconnect fails once the client is killed. A-B: hangs
     /// without the kill's signal, spins without `get_connection`'s dropped check.
     #[rstest]
