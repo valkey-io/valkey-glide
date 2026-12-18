@@ -3693,13 +3693,18 @@ describe("PubSub", () => {
     );
 
     /**
-     * Unsubscribes a client so no channel leaks into later tests. `clientCleanup` reads the
-     * subscription state with the client's `defaultDecoder`, so it cannot parse the reply of a
-     * client whose default is `Decoder.Bytes`.
+     * Unsubscribes a client so no channel leaks into later tests, then closes it.
+     * `clientCleanup` reads the subscription state with the client's `defaultDecoder`. On a
+     * `Decoder.Bytes` client the keys come back as Buffers, so it sees no subscriptions, skips
+     * the unsubscribe and leaves the channels behind.
      */
     async function unsubscribeAll(client: TGlideClient): Promise<void> {
         if (client) {
-            await client.customCommand(["UNSUBSCRIBE"]).catch(() => void 0);
+            try {
+                await client.customCommand(["UNSUBSCRIBE"]).catch(() => void 0);
+            } finally {
+                client.close();
+            }
         }
     }
 
@@ -3794,12 +3799,9 @@ describe("PubSub", () => {
      * The decoder passed to `tryGetPubSubMessage` overrides both the subscription
      * `decoder` and `defaultDecoder`.
      */
-    it.each([
-        [false, "standalone"],
-        [true, "cluster"],
-    ])(
-        "pubsub tryGetPubSubMessage decoder overrides the subscription decoder (%s %s)",
-        async (clusterMode: boolean) => {
+    it.each([true, false])(
+        "pubsub tryGetPubSubMessage decoder overrides the subscription decoder_%p",
+        async (clusterMode) => {
             let listeningClient: TGlideClient | undefined;
             let publishingClient: TGlideClient | undefined;
 
