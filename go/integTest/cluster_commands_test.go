@@ -4,7 +4,6 @@ package integTest
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -3170,14 +3169,14 @@ func (suite *GlideTestSuite) TestSlotIdRouteRejectsOutOfRangeSlot() {
 	message := "Invalid slot ID: 70000."
 
 	_, err := client.CustomCommandWithRoute(context.Background(), []string{"PING"}, route)
-	assert.IsType(t, errors.New(""), err)
+	assert.IsType(t, &glide.RequestError{}, err)
 	assert.ErrorContains(t, err, message)
 
 	batch := pipeline.NewClusterBatch(false).
 		InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
 	opts := pipeline.NewClusterBatchOptions().WithRoute(route)
 	_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts)
-	assert.IsType(t, errors.New(""), err)
+	assert.IsType(t, &glide.RequestError{}, err)
 	assert.ErrorContains(t, err, message)
 }
 
