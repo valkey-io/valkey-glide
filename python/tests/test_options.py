@@ -2,6 +2,7 @@
 
 import struct
 from datetime import datetime, timedelta, timezone
+from decimal import Inexact, localcontext
 from typing import Mapping
 
 import pytest
@@ -311,6 +312,61 @@ class TestFtAggregateReducerUnitTests:
     def test_random_sample_zero_size(self):
         reducer = FtAggregateReducer.random_sample("@score", 0)
         assert reducer.to_args() == ["REDUCE", "RANDOM_SAMPLE", "2", "@score", "0"]
+
+    def test_count_distinctish(self):
+        reducer = FtAggregateReducer.count_distinctish("@user")
+        assert reducer.to_args() == ["REDUCE", "COUNT_DISTINCTISH", "1", "@user"]
+
+    def test_count_distinctish_with_name(self):
+        reducer = FtAggregateReducer.count_distinctish("@user", name="unique_users")
+        assert reducer.to_args() == [
+            "REDUCE",
+            "COUNT_DISTINCTISH",
+            "1",
+            "@user",
+            "AS",
+            "unique_users",
+        ]
+
+    def test_quantile(self):
+        reducer = FtAggregateReducer.quantile("@latency", 0.95)
+        assert reducer.to_args() == ["REDUCE", "QUANTILE", "2", "@latency", "0.95"]
+
+    def test_quantile_with_name(self):
+        reducer = FtAggregateReducer.quantile("@latency", 0.5, name="median")
+        assert reducer.to_args() == [
+            "REDUCE",
+            "QUANTILE",
+            "2",
+            "@latency",
+            "0.5",
+            "AS",
+            "median",
+        ]
+
+    @pytest.mark.parametrize(
+        "quantile, expected",
+        [
+            (0.0, "0"),
+            (1.0, "1"),
+            (1e-7, "0.0000001"),
+        ],
+    )
+    def test_quantile_is_emitted_as_plain_decimal(self, quantile, expected):
+        reducer = FtAggregateReducer.quantile("@latency", quantile)
+        assert reducer.to_args()[4] == expected
+
+    def test_quantile_ignores_decimal_context(self):
+        with localcontext() as ctx:
+            ctx.prec = 1
+            ctx.traps[Inexact] = True
+            reducer = FtAggregateReducer.quantile("@latency", 0.95)
+        assert reducer.to_args()[4] == "0.95"
+
+    @pytest.mark.parametrize("quantile", [-0.1, 1.1, float("nan")])
+    def test_quantile_out_of_range_raises(self, quantile):
+        with pytest.raises(ValueError, match="quantile must be between 0 and 1"):
+            FtAggregateReducer.quantile("@latency", quantile)
 
     def test_name_empty_string_is_not_omitted(self):
         reducer = FtAggregateReducer("COUNT", [], name="")
