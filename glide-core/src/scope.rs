@@ -2710,7 +2710,7 @@ mod tests {
         let pool = Arc::new(ScopeMutex::new(ScopePool::new(
             ScopePoolConfig::default(),
             good_bytes.clone(),
-            1,
+            crate::pool::allocate_client_id(),
         )));
 
         // A standalone request with no seed address, so creation fails with a
