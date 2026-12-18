@@ -348,12 +348,12 @@ func releaseLateScope(resultChannel chan payload, clientID uint64) {
 }
 
 // getConnectionRequest returns the protobuf ConnectionRequest for this client's config.
-// This is needed by scoped connections to create new TCP connections.
+// Scoped connections need it to open their own connections.
 func (client *Client) getConnectionRequest() (*protobuf.ConnectionRequest, error) {
 	if client.clientConfig == nil {
 		return nil, errors.New("client configuration not available for scoped connections")
 	}
-	return client.clientConfig.ToProtobuf()
+	return connectionRequest(client.clientConfig)
 }
 
 // ScopedConnection acquires an isolated execution scope from the cluster client.
@@ -418,12 +418,12 @@ func (client *ClusterClient) ScopedConnection(
 }
 
 // getConnectionRequest returns the protobuf ConnectionRequest for this cluster client's config.
-// This is needed by scoped connections to create new TCP connections.
+// Scoped connections need it to open their own connections.
 func (client *ClusterClient) getConnectionRequest() (*protobuf.ConnectionRequest, error) {
 	if client.clientConfig == nil {
 		return nil, errors.New("client configuration not available for scoped connections")
 	}
-	return client.clientConfig.ToProtobuf()
+	return connectionRequest(client.clientConfig)
 }
 
 // slotForKey computes the Redis cluster hash slot for a key (CRC16 mod 16384).
