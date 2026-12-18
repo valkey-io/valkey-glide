@@ -3574,6 +3574,7 @@ unsafe fn make_connection_request(
 /// schema and construct JSON that follows it. For details about representing protobuf fields as
 /// JSON, see
 /// [ProtoJSON](https://protobuf.dev/programming-guides/json/).
+/// Encode `bytes` fields such as `clientCert` and `clientKey` as Base64 strings.
 ///
 /// # Example
 /// ```json
@@ -3595,7 +3596,7 @@ unsafe fn make_connection_request(
 ///
 /// The internal JSON parser tries to follow ProtoJSON, but these differences were found:
 ///
-/// - Fields set to `null` are rejected instead of being treated as absent.
+/// - Singular fields reject `null`. Repeated and map fields treat `null` as empty.
 /// - Use Unicode characters directly. UTF-16 surrogate escapes such as `\uD83D\uDE00` are not
 ///   supported.
 /// - Integer fields reject numbers written with a decimal point or exponent, including `1.0`,
