@@ -11,14 +11,14 @@
 //! - the FFI pool runtime, one per process (default 2, see [`pool_worker_threads`]);
 //! - the FFI monitor runtime, one per monitor client (default: Tokio's own default);
 //! - the Node pool runtime, one per process (default 2, see [`pool_worker_threads`]);
-//! - the Node client pool, one per process, and the socket listener's pool, one per listener
-//!   (used only by Python's PyO3 `start_socket_listener_external`), as the fallback after
-//!   `GLIDE_SOCKET_LISTENER_WORKERS` (default: the CPU count capped at 8; see
-//!   [`socket_listener_pool_size`]);
 //! - the Rust crate's sync runtime, one per process (default: Tokio's own default).
 //!
 //! An explicit value is clamped to `1..=64`. When the variable is unset or unparsable, every
 //! runtime keeps its default.
+//!
+//! The Node client pool and the socket listener's pool pin each client to one `current_thread`
+//! runtime, so their size is a count of those pinned threads rather than of a runtime's workers.
+//! They are sized by `GLIDE_SOCKET_LISTENER_WORKERS` alone; see [`socket_listener_pool_size`].
 //!
 //! Kept ungated (not behind the `socket-layer` feature) so every consumer compiles it.
 
@@ -61,24 +61,16 @@ const MAX_SOCKET_LISTENER_WORKERS: usize = 64;
 pub fn socket_listener_pool_size() -> usize {
     socket_listener_pool_size_from(
         std::env::var(SOCKET_LISTENER_WORKERS_ENV).ok().as_deref(),
-        tokio_worker_threads_override(),
         num_cpus::get(),
     )
 }
 
 /// `override_value` is the value of [`SOCKET_LISTENER_WORKERS_ENV`], if set. It is read by
 /// [`parse_count`] with the cap [`MAX_SOCKET_LISTENER_WORKERS`], so it may exceed the default cap.
-///
-/// `tokio_workers` is [`tokio_worker_threads_override`], used when `override_value` is unset or
-/// unparsable. Without either, the size is the CPU count capped at
+/// When it is unset or unparsable, the size is the CPU count capped at
 /// [`DEFAULT_MAX_SOCKET_LISTENER_WORKERS`].
-fn socket_listener_pool_size_from(
-    override_value: Option<&str>,
-    tokio_workers: Option<usize>,
-    num_cpus: usize,
-) -> usize {
+fn socket_listener_pool_size_from(override_value: Option<&str>, num_cpus: usize) -> usize {
     parse_count(override_value, MAX_SOCKET_LISTENER_WORKERS)
-        .or(tokio_workers)
         .unwrap_or_else(|| num_cpus.clamp(1, DEFAULT_MAX_SOCKET_LISTENER_WORKERS))
 }
 
@@ -149,50 +141,40 @@ mod tests {
     }
 
     #[test]
-    fn pool_size_falls_back_to_the_tokio_worker_threads_override() {
-        assert_eq!(socket_listener_pool_size_from(None, Some(3), 288), 3);
-        assert_eq!(socket_listener_pool_size_from(Some("2"), Some(3), 288), 2);
-        assert_eq!(
-            socket_listener_pool_size_from(Some("many"), Some(3), 288),
-            3
-        );
-    }
-
-    #[test]
     fn pool_size_defaults_to_the_cpu_count_capped() {
-        assert_eq!(socket_listener_pool_size_from(None, None, 1), 1);
-        assert_eq!(socket_listener_pool_size_from(None, None, 4), 4);
+        assert_eq!(socket_listener_pool_size_from(None, 1), 1);
+        assert_eq!(socket_listener_pool_size_from(None, 4), 4);
         assert_eq!(
-            socket_listener_pool_size_from(None, None, DEFAULT_MAX_SOCKET_LISTENER_WORKERS),
+            socket_listener_pool_size_from(None, DEFAULT_MAX_SOCKET_LISTENER_WORKERS),
             DEFAULT_MAX_SOCKET_LISTENER_WORKERS
         );
         assert_eq!(
-            socket_listener_pool_size_from(None, None, 288),
+            socket_listener_pool_size_from(None, 288),
             DEFAULT_MAX_SOCKET_LISTENER_WORKERS
         );
     }
 
     #[test]
     fn pool_size_override_under_the_cap_is_honored() {
-        assert_eq!(socket_listener_pool_size_from(Some("2"), None, 288), 2);
-        assert_eq!(socket_listener_pool_size_from(Some("32"), None, 4), 32);
+        assert_eq!(socket_listener_pool_size_from(Some("2"), 288), 2);
+        assert_eq!(socket_listener_pool_size_from(Some("32"), 4), 32);
     }
 
     #[test]
     fn pool_size_override_is_capped_at_64() {
-        assert_eq!(socket_listener_pool_size_from(Some("64"), None, 4), 64);
-        assert_eq!(socket_listener_pool_size_from(Some("65"), None, 4), 64);
+        assert_eq!(socket_listener_pool_size_from(Some("64"), 4), 64);
+        assert_eq!(socket_listener_pool_size_from(Some("65"), 4), 64);
     }
 
     #[test]
     fn pool_size_ignores_an_invalid_override_and_is_never_zero() {
         assert_eq!(
-            socket_listener_pool_size_from(Some("many"), None, 288),
+            socket_listener_pool_size_from(Some("many"), 288),
             DEFAULT_MAX_SOCKET_LISTENER_WORKERS
         );
-        assert_eq!(socket_listener_pool_size_from(Some(""), None, 4), 4);
-        assert_eq!(socket_listener_pool_size_from(Some("-1"), None, 4), 4);
-        assert_eq!(socket_listener_pool_size_from(Some("0"), None, 4), 1);
-        assert_eq!(socket_listener_pool_size_from(None, None, 0), 1);
+        assert_eq!(socket_listener_pool_size_from(Some(""), 4), 4);
+        assert_eq!(socket_listener_pool_size_from(Some("-1"), 4), 4);
+        assert_eq!(socket_listener_pool_size_from(Some("0"), 4), 1);
+        assert_eq!(socket_listener_pool_size_from(None, 0), 1);
     }
 }
