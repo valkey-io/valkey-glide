@@ -8050,7 +8050,8 @@ mod tests {
     }
 
     /// Lets a test hold one command's reply: the server signals `received` when
-    /// a command named `name` arrives, then waits for `release` before replying.
+    /// a command named `name` arrives (`name` can also be a command and its
+    /// subcommand, such as `CLIENT SETNAME`), then waits for `release` before replying.
     /// It signals `closed` if the client closes the connection meanwhile.
     struct HeldReply {
         name: &'static [u8],
@@ -8083,10 +8084,14 @@ mod tests {
                 let mut chunk = [0u8; 4096];
                 while let Ok(read @ 1..) = socket.read(&mut chunk).await {
                     pending.extend_from_slice(&chunk[..read]);
-                    while let Some((name, used)) = first_command_name(&pending) {
+                    while let Some((args, used)) = first_command(&pending) {
                         pending.drain(..used);
-                        let upper = name.to_ascii_uppercase();
-                        if let Some(held) = held.as_ref().filter(|h| h.name == upper) {
+                        let upper = args[0].to_ascii_uppercase();
+                        // A held name is a command, or a command and its subcommand.
+                        let words = args[..args.len().min(2)].join(&b' ').to_ascii_uppercase();
+                        if let Some(held) =
+                            held.as_ref().filter(|h| h.name == upper || h.name == words)
+                        {
                             held.received.notify_one();
                             // Keep reading while the reply is held, so a close is seen.
                             loop {
@@ -8117,9 +8122,9 @@ mod tests {
         }
     }
 
-    /// The name of the first whole RESP command in `bytes`, and how many bytes the
-    /// command takes, or `None` until all of it has arrived.
-    fn first_command_name(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+    /// The arguments of the first whole RESP command in `bytes`, and how many bytes
+    /// the command takes, or `None` until all of it has arrived.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
         fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
             let end = at + bytes.get(at..)?.windows(2).position(|w| w == b"\r\n")?;
             Some((&bytes[at..end], end + 2))
@@ -8128,17 +8133,17 @@ mod tests {
             std::str::from_utf8(text).unwrap().parse().unwrap()
         }
         let (header, mut at) = line(bytes, 0)?;
-        let mut name = None;
+        let mut args = Vec::new();
         for _ in 0..number(&header[1..]) {
             let (length, start) = line(bytes, at)?;
             let end = start + number(&length[1..]);
             if bytes.len() < end + 2 {
                 return None;
             }
-            name.get_or_insert_with(|| bytes[start..end].to_vec());
+            args.push(bytes[start..end].to_vec());
             at = end + 2;
         }
-        Some((name?, at))
+        (!args.is_empty()).then_some((args, at))
     }
 
     /// A standalone command's in-flight slot is owned by the request future and
@@ -8270,12 +8275,13 @@ mod tests {
 
     /// A lazy connect that gives up closes the connection it opened: a server that never
     /// answers the creation's INFO REPLICATION (standalone), or the cluster connection check's
-    /// PING, READONLY (when reading from replicas) or CLUSTER SLOTS, is not left holding a
-    /// socket per attempt.
+    /// PING, READONLY (when reading from replicas), the management connection's CLIENT SETNAME
+    /// or CLUSTER SLOTS, is not left holding a socket per attempt.
     #[rstest::rstest]
     #[case(false, &b"INFO"[..])]
     #[case(true, &b"PING"[..])]
     #[case(true, &b"READONLY"[..])]
+    #[case(true, &b"CLIENT SETNAME"[..])]
     #[case(true, &b"CLUSTER"[..])]
     #[tokio::test]
     async fn timed_out_lazy_connect_closes_its_connection(
@@ -8360,7 +8366,7 @@ mod tests {
                     let (mut pending, mut chunk) = (Vec::new(), [0u8; 4096]);
                     while let Ok(read @ 1..) = socket.read(&mut chunk).await {
                         pending.extend_from_slice(&chunk[..read]);
-                        while let Some((_, used)) = first_command_name(&pending) {
+                        while let Some((_, used)) = first_command(&pending) {
                             pending.drain(..used);
                             let refusal = b"-NOAUTH Authentication required.\r\n";
                             if socket.write_all(refusal).await.is_err() {

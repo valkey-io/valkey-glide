@@ -469,6 +469,19 @@ where
     Ok(connection)
 }
 
+/// Kills a fresh connection unless its setup finishes. Every caller drops a connection whose
+/// setup fails, but a setup command that failed or timed out, or a setup that was cancelled,
+/// leaves a reply owed, and the dropped connection's driver would keep the socket open for it.
+struct KillIfDropped<C: Connect>(Option<C>);
+
+impl<C: Connect> Drop for KillIfDropped<C> {
+    fn drop(&mut self) {
+        if let Some(conn) = &self.0 {
+            conn.kill();
+        }
+    }
+}
+
 async fn setup_user_connection<C>(
     conn_details: &mut ConnectionDetails<C>,
     params: ClusterParams,
@@ -476,17 +489,6 @@ async fn setup_user_connection<C>(
 where
     C: ConnectionLike + Connect + Clone + Send + 'static,
 {
-    // Every caller drops a connection whose setup fails. A check that failed or timed out, or a
-    // setup that was cancelled, leaves a reply owed, and the dropped connection's driver would
-    // keep the socket open for it, so the connection is killed unless the setup finishes.
-    struct KillIfDropped<C: Connect>(Option<C>);
-    impl<C: Connect> Drop for KillIfDropped<C> {
-        fn drop(&mut self) {
-            if let Some(conn) = &self.0 {
-                conn.kill();
-            }
-        }
-    }
     let mut guard = KillIfDropped(Some(conn_details.conn.clone()));
     let read_from_replicas =
         params.read_from_replicas != ReadFromReplicaStrategy::AlwaysFromPrimary;
@@ -508,12 +510,14 @@ pub const MANAGEMENT_CONN_NAME: &str = "glide_management_connection";
 
 async fn setup_management_connection<C>(conn: &mut C) -> RedisResult<()>
 where
-    C: ConnectionLike + Connect + Send + 'static,
+    C: ConnectionLike + Connect + Clone + Send + 'static,
 {
+    let mut guard = KillIfDropped(Some(conn.clone()));
     crate::cmd("CLIENT")
         .arg(&["SETNAME", MANAGEMENT_CONN_NAME])
         .query_async::<_, ()>(conn)
         .await?;
+    guard.0 = None;
     Ok(())
 }
 
