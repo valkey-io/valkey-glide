@@ -140,7 +140,8 @@ EXCLUDED_TESTS = {
     ],
     "sync_only": [
         "test_sync_fork",
-        # The kill in close_client is FFI-only; the async client closes through the socket listener.
+        # Async needs no kill: close_client's release shuts down an async client's runtime,
+        # which already detaches a blocked command.
         "test_sync_close_detaches_a_client_with_a_blocked_command",
         # Only the sync client registers an os.register_at_fork hook.
         "test_sync_fork_after_failed_create_does_not_reconnect",
