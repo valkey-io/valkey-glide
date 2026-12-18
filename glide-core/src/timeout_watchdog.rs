@@ -1123,24 +1123,48 @@ mod tests {
     // ── Diagnosis ────────────────────────────────────────────────────────
 
     /// A command still queued after a failed attempt timed out waiting to retry;
-    /// with no attempt yet it is client backpressure. The log and the circuit
-    /// breaker's count say the same.
+    /// with no attempt yet it is client backpressure, and once its retry is sent
+    /// it is the server's. The log and the circuit breaker's count say the same.
     #[rstest::rstest]
-    #[case::no_attempt_yet(0, "cause=ClientBackpressure {", "TimeoutClientBackpressure")]
-    #[case::after_a_failed_attempt(1, "cause=WaitingToRetry phase=Queued", "TimeoutWaitingToRetry")]
-    fn queued_command_diagnosis(
+    #[case::no_attempt_yet(
+        CommandPhase::Queued,
+        0,
+        "cause=ClientBackpressure {",
+        "TimeoutClientBackpressure"
+    )]
+    #[case::after_a_failed_attempt(
+        CommandPhase::Queued,
+        1,
+        "cause=WaitingToRetry phase=Queued",
+        "TimeoutWaitingToRetry"
+    )]
+    #[case::retry_sent(
+        CommandPhase::Sent,
+        1,
+        "cause=ServerUnresponsive {",
+        "TimeoutServerUnresponsive"
+    )]
+    fn command_diagnosis(
+        #[case] phase: CommandPhase,
         #[case] retry_count: u8,
         #[case] logged: &str,
         #[case] counted: &str,
     ) {
-        let event = TimeoutEvent {
-            cause: TimeoutCause::ClientBackpressure {
+        // The cause the timeout arm gives each phase when few commands are pending.
+        let cause = match phase {
+            CommandPhase::Queued => TimeoutCause::ClientBackpressure {
                 queue_depth: 0,
                 scheduling_delay: Duration::from_millis(500),
             },
+            CommandPhase::Sent => TimeoutCause::ServerUnresponsive {
+                node: "unknown".to_owned(),
+            },
+        };
+        let event = TimeoutEvent {
+            cause,
             command: "MGET",
             node: "unknown".to_owned(),
-            phase: CommandPhase::Queued,
+            phase,
             configured_timeout: Duration::from_millis(500),
             actual_elapsed: Duration::from_millis(500),
             pending_commands: 0,
