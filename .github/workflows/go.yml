@@ -232,10 +232,10 @@ jobs:
                   ulimit -n 65536 2>/dev/null || true
                   if [[ -n "$RC_VERSION" ]]; then
                     make install-tools
-                    make -k integ-test tls-test opentelemetry-test
+                    make -k integ-test
                   else
                     make install-tools build
-                    make -k unit-test integ-test tls-test opentelemetry-test
+                    make -k unit-test integ-test
                   fi
 
             - name: Run Example Tests
@@ -555,17 +555,27 @@ jobs:
               if: ${{ inputs.rc-version }}
               run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
+            - uses: ./.github/actions/setup-dns-tests
+              with:
+                  os: ${{ matrix.host.OS }}
+
             - name: Install & build & test
               working-directory: go
               env:
                   RC_VERSION: ${{ inputs.rc-version }}
+                  VALKEY_GLIDE_DNS_TESTS_ENABLED: "1"
+                  AWS_ACCESS_KEY_ID: test_access_key
+                  AWS_SECRET_ACCESS_KEY: test_secret_key
+                  AWS_SESSION_TOKEN: test_session_token
               run: |
+                  ulimit -n 65536 2>/dev/null || true
                   if [[ -n "$RC_VERSION" ]]; then
                     make install-tools
                   else
                     make install-tools build
                   fi
-                  make -k long-timeout-test pubsub-test test-filter=TestLongTimeout
+                  # Use each target’s default filter so OpenTelemetry runs its own tests.
+                  make -k long-timeout-test pubsub-test tls-test opentelemetry-test
 
             - name: Validate final RC worktree changes
               if: ${{ inputs.rc-version }}
@@ -575,7 +585,7 @@ jobs:
               if: ${{ !inputs.rc-version }}
               uses: ./.github/actions/ensure-clean-tree
               with:
-                  context: Go long-timeout and PubSub tests
+                  context: Go long-timeout, PubSub, TLS and OpenTelemetry tests
 
             - name: Upload logs and reports
               if: always()
