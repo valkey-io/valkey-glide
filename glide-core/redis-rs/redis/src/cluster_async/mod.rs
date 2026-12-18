@@ -159,6 +159,27 @@ fn refresh_deadline(now: tokio::time::Instant, timeout: Duration) -> tokio::time
         .unwrap_or_else(|| now + Duration::from_secs(86400 * 365 * 30))
 }
 
+/// Rejects a route to a slot outside `0..SLOT_SIZE` before anything is sent: no node
+/// owns such a slot, so the request would otherwise go to an arbitrary node or retry
+/// until it times out or runs out of retries.
+fn reject_out_of_range_slot(route: &SingleNodeRoutingInfo) -> RedisResult<()> {
+    match route {
+        SingleNodeRoutingInfo::SpecificNode(route)
+            if route.slot() >= crate::cluster_topology::SLOT_SIZE =>
+        {
+            Err(RedisError::from((
+                ErrorKind::ClientError,
+                "Invalid route",
+                format!(
+                    "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                    route.slot()
+                ),
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Whether a node's `error` means the client could not reach it: an I/O error
 /// other than a timeout, a dropped connection, or no connection to it.
 fn is_node_unreachable(error: &RedisError) -> bool {
@@ -368,12 +389,15 @@ where
             })
     }
 
-    /// Send a command to the given `routing`. If `routing` is [None], it will be computed from `cmd`.
+    /// Send a command to the given `routing`.
     pub async fn route_command(
         &mut self,
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
+        if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
+            reject_out_of_range_slot(route)?;
+        }
         log_trace_lazy!("cluster", "route_command");
         // The fast path sends the caller's command as it is: only the event loop needs an `Arc`
         // of it.
@@ -397,6 +421,9 @@ where
         routing: cluster_routing::RoutingInfo,
         fan_out_deadline: Option<std::time::Instant>,
     ) -> RedisResult<Value> {
+        if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
+            reject_out_of_range_slot(route)?;
+        }
         log_trace_lazy!("cluster", "route_command");
         let first_attempt_error = match self.route_on_fast_path(&cmd, &routing).await {
             Ok(value) => return Ok(value),
@@ -531,6 +558,16 @@ where
         route: Option<SingleNodeRoutingInfo>,
         pipeline_retry_strategy: Option<PipelineRetryStrategy>,
     ) -> RedisResult<Vec<Value>> {
+        if let Some(route) = &route {
+            reject_out_of_range_slot(route)?;
+        } else if pipeline.has_command_routes() {
+            // Without a pipeline-level route, each command added with its own route goes there.
+            for index in 0..pipeline.len() {
+                if let Some(route) = pipeline.command_route(index) {
+                    reject_out_of_range_slot(route)?;
+                }
+            }
+        }
         let (sender, receiver) = oneshot::channel();
         self.sender
             .send(Message {
@@ -642,6 +679,36 @@ where
     /// slot map's lock; `Ok(None)` when the slot is not mapped.
     pub fn try_address_for_slot(&self, slot: u16) -> Result<Option<String>, SlotMapLocked> {
         self.inner_core.try_address_for_slot(slot)
+    }
+
+    /// Closes every node's connections now, without waiting for replies in flight, so the
+    /// server drops a command blocked on any of them. A request already sent fails with
+    /// [`ErrorKind::FatalReceiveError`]; later ones fail with [`ErrorKind::ClientClosed`].
+    /// No reconnect or slot refresh installs a connection.
+    /// The client must not be used afterwards. Never waits for the slot map's lock: while it
+    /// is contended, the kill finishes on another thread.
+    pub fn kill(&self) {
+        if let Some(mut connections) = self.inner_core.conn_lock.try_write() {
+            connections.kill();
+            return;
+        }
+        let core = self.inner_core.clone();
+        let kill = move || core.conn_lock.write().kill();
+        // Bindings may call this from a thread with no runtime.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn_blocking(kill));
+        } else {
+            if let Err(err) = std::thread::Builder::new().spawn(kill) {
+                // The caller cannot act on it: the connections stay open until the client drops.
+                log_warn_rate_limited!(
+                    "cluster",
+                    10,
+                    format!(
+                        "Could not start the thread that closes the cluster connections: {err}"
+                    )
+                );
+            }
+        }
     }
 
     /// Routes an operation request to the appropriate handler.
@@ -821,6 +888,38 @@ impl<C> Connections<C> {
     fn retain_management_dial_backoff(&mut self, keep: impl Fn(&str) -> bool) {
         self.management_dial_backoff
             .retain(|address, _| keep(address));
+    }
+}
+
+impl<C: Connect + Clone + Send + 'static> Connections<C> {
+    fn kill(&mut self) {
+        self.closed = true;
+        if let Some(refresh) = self.background_refresh.take() {
+            refresh.abort();
+        }
+        // A health-check refresh holds its node outside the map; aborting the task
+        // drops it, but a request in flight keeps the socket open.
+        for task in self.refresh_conn_state.refresh_address_in_progress.values() {
+            if let Some(kill) = &task.held_conn_kill {
+                kill();
+            }
+        }
+        self.refresh_conn_state.clear_refresh_state();
+        for node in self.connection_map().iter() {
+            kill_node(&node);
+        }
+    }
+}
+
+fn kill_node<C: Connect + Clone + Send + 'static>(
+    node: &connections_container::ClusterNode<ConnectionFuture<C>>,
+) {
+    for details in std::iter::once(&node.user_connection).chain(node.management_connection.as_ref())
+    {
+        // Not `peek()`: it is `None` for an entry never polled, whose socket is open.
+        if let Some(connection) = details.conn.clone().now_or_never() {
+            connection.kill();
+        }
     }
 }
 
@@ -1131,7 +1230,11 @@ impl<C> Dispose for ClusterConnInner<C> {
         drop(conn_lock);
 
         // Fail any requests buffered in the recovery queue
-        fail_queued_senders(&mut self.recovery_queue, "Connection dropped");
+        fail_queued_senders(
+            &mut self.recovery_queue,
+            ErrorKind::ClientError,
+            "Connection dropped",
+        );
 
         // Reduce the number of clients
         Telemetry::decr_total_clients(1);
@@ -1374,9 +1477,14 @@ pub(crate) enum Response {
 
 #[derive(Debug)]
 pub(crate) enum OperationTarget {
-    Node { address: String },
+    Node {
+        address: String,
+    },
     FanOut,
     NotFound,
+    /// A cluster scan or a multi-slot command, which already retried its own steps or parts, or a
+    /// non-atomic batch whose responses cannot be matched to its commands: `Request::poll` does
+    /// not retry it, and only reconnects when every connection is lost.
     FatalError,
 }
 type OperationResult = Result<Response, (OperationTarget, RedisError)>;
@@ -1932,9 +2040,22 @@ where
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Self::Output> {
         let mut this = self.as_mut().project();
+        let Some(request) = this.request.as_mut() else {
+            return Poll::Ready(Next::Done);
+        };
         // If the sender is closed, the caller is no longer waiting for the reply, and it is ambiguous
-        // whether they expect the side-effect of the request to happen or not.
-        if this.request.is_none() || this.request.as_ref().unwrap().sender.is_closed() {
+        // whether they expect the side-effect of the request to happen or not. A multi-node request
+        // is woken by its sub-requests (or a partial-results deadline), not by the caller, so it
+        // also asks to be woken when the caller gives up. Then it drops their receivers, so that
+        // they stop and a sub-request is not retried after the caller saw the command time out.
+        let caller_gone = match request.info.cmd {
+            CmdArg::Cmd {
+                routing: InternalRoutingInfo::MultiNode(_),
+                ..
+            } => request.sender.poll_closed(cx).is_ready(),
+            _ => request.sender.is_closed(),
+        };
+        if caller_gone {
             return Poll::Ready(Next::Done);
         }
         let future = match this.future.as_mut().project() {
@@ -1975,7 +2096,12 @@ where
             Err((target, err)) => {
                 let request = this.request.as_mut().unwrap();
                 // TODO - would be nice if we didn't need to repeat this code twice, with & without retries.
-                if request.retry >= this.retry_params.number_of_retries {
+                // A fatal error is not retried, but it still reconnects when every connection is
+                // lost.
+                if request.retry >= this.retry_params.number_of_retries
+                    || (matches!(target, OperationTarget::FatalError)
+                        && err.kind() == ErrorKind::AllConnectionsUnavailable)
+                {
                     let retry_method = err.retry_method();
                     let next = if err.kind() == ErrorKind::AllConnectionsUnavailable {
                         Next::ReconnectToInitialNodes { request: None }.into()
@@ -2242,24 +2368,28 @@ enum ConnectionCheck<C> {
     RandomConnection,
 }
 
-/// Drain a recovery queue, failing every buffered request with a
-/// `ClientError` carrying `message`, and return the number failed.
+/// Drain a recovery queue, failing every buffered request with an error of `kind`
+/// carrying `message`, and return the number failed.
 ///
 /// Shared by the recovery-queue teardown paths (`fail_recovery_queue` on
 /// escalation to `ReconnectToInitialNodes`, and the `Drop` impl on client
 /// teardown) so the drain-and-fail behavior is defined once.
 fn fail_queued_senders<C>(
     queue: &mut std::collections::VecDeque<PendingRequest<C>>,
+    kind: ErrorKind,
     message: &'static str,
 ) -> usize {
     let mut failed = 0;
     for request in queue.drain(..) {
-        let _ = request
-            .sender
-            .send(Err(RedisError::from((ErrorKind::ClientError, message))));
+        let _ = request.sender.send(Err(RedisError::from((kind, message))));
         failed += 1;
     }
     failed
+}
+
+/// The error for a request on, or a recovery of, a client [`ClusterConnection::kill`] closed.
+fn client_closed_error() -> RedisError {
+    RedisError::from((ErrorKind::ClientClosed, "The client was closed"))
 }
 
 /// Clears `SlotRefreshState::in_progress` on drop, so a refresh future cancelled
@@ -2556,6 +2686,9 @@ where
     fn reconnect_to_initial_nodes(inner: Arc<InnerCore<C>>) -> impl Future<Output = ()> {
         let inner = inner.clone();
         Box::pin(async move {
+            if inner.conn_lock.read().closed {
+                return;
+            }
             Self::refresh_iam_token_in_cluster_params(&inner).await;
             Self::refresh_cert_params_in_cluster_params(&inner).await;
             let cluster_params = inner.get_cluster_param(|params| params.clone());
@@ -2575,10 +2708,13 @@ where
                     return;
                 }
             };
-            inner
-                .conn_lock
-                .write()
-                .extend_connection_map(connection_map);
+            {
+                let mut connections = inner.conn_lock.write();
+                if connections.closed {
+                    return;
+                }
+                connections.extend_connection_map(connection_map);
+            }
             if let Err(err) = Self::refresh_slots_and_subscriptions_with_retries(
                 inner.clone(),
                 &RefreshPolicy::NotThrottable,
@@ -2869,6 +3005,7 @@ where
                 node_option = None;
             }
             let may_keep_existing_conn = node_option.is_some();
+            let held_node = node_option.clone();
 
             let notifier = RefreshTaskNotifier::new();
             notifiers.push(notifier.get_notifier().notified_owned());
@@ -3012,8 +3149,11 @@ where
             });
 
             // Keep the task handle and notifier into the RefreshState of this address
-            let refresh_task_state =
+            let mut refresh_task_state =
                 RefreshTaskState::new(handle, notifier, task_identity, may_keep_existing_conn);
+            if let Some(node) = held_node {
+                refresh_task_state.held_conn_kill = Some(Box::new(move || kill_node(&node)));
+            }
 
             conn_lock
                 .refresh_conn_state
@@ -3548,6 +3688,7 @@ where
                             ErrorKind::AllConnectionsUnavailable
                                 | ErrorKind::PermissionDenied
                                 | ErrorKind::AuthenticationFailed
+                                | ErrorKind::ClientClosed
                         ) {
                             RetryError::permanent(err)
                         } else {
@@ -3670,6 +3811,9 @@ where
         curr_retry: usize,
         trigger: SlotRefreshTrigger,
     ) -> RedisResult<()> {
+        if inner.conn_lock.read().closed {
+            return Err(client_closed_error());
+        }
         // Update the slot refresh last run timestamp
         let now = SystemTime::now();
         let mut last_run_wlock = inner.slot_refresh_state.last_run.write().await;
@@ -3825,6 +3969,10 @@ where
 
         // Reset the current slot map and connection vector with the new ones
         let mut write_guard = inner.conn_lock.write();
+        // Killed while the new connections were made: they are dropped unused.
+        if write_guard.closed {
+            return Err(client_closed_error());
+        }
         let old_topology_hash = write_guard.get_current_topology_hash();
         let reconnecting =
             std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
@@ -3958,14 +4106,21 @@ where
     ) -> OperationResult {
         log_trace_lazy!("cluster", "execute_on_multiple_nodes");
 
-        // An `Err` item is a target with no connection, keyed by its address when known.
+        fn by_connection<C>(
+            (address, conn): ConnectionAndAddress<ConnectionFuture<C>>,
+        ) -> (String, InternalSingleNodeRouting<C>) {
+            (
+                address.clone(),
+                InternalSingleNodeRouting::Connection { address, conn },
+            )
+        }
+
+        // An `Ok` item is a target and the address its reply is keyed by. An `Err` item is the
+        // address of a target with no connection.
         #[allow(clippy::type_complexity)]
         fn into_channels<C>(
             iterator: impl Iterator<
-                Item = Result<
-                    (Arc<Cmd>, ConnectionAndAddress<ConnectionFuture<C>>),
-                    Option<String>,
-                >,
+                Item = Result<(Arc<Cmd>, (String, InternalSingleNodeRouting<C>)), String>,
             >,
         ) -> (
             Vec<(Option<String>, Receiver<Result<Response, RedisError>>)>,
@@ -3975,19 +4130,15 @@ where
                 .map(|item| {
                     let (sender, receiver) = oneshot::channel();
                     match item {
-                        Ok((cmd, (address, conn))) => (
-                            (Some(address.clone()), receiver),
+                        Ok((cmd, (address, routing))) => (
+                            (Some(address), receiver),
                             Some(PendingRequest {
                                 retry: 0,
                                 sender,
                                 info: RequestInfo {
                                     cmd: CmdArg::Cmd {
                                         cmd,
-                                        routing: InternalSingleNodeRouting::Connection {
-                                            address,
-                                            conn,
-                                        }
-                                        .into(),
+                                        routing: routing.into(),
                                         fan_out_deadline: None,
                                     },
                                 },
@@ -3999,7 +4150,7 @@ where
                                 "Connection not found",
                             )
                                 .into()));
-                            ((address, receiver), None)
+                            ((Some(address), receiver), None)
                         }
                     }
                 })
@@ -4041,25 +4192,25 @@ where
                     into_channels(
                         connections
                             .into_iter()
-                            .map(|tuple| Ok((cmd.clone(), tuple)))
-                            .chain(unconnected.into_iter().map(|address| Err(Some(address)))),
+                            .map(|tuple| Ok((cmd.clone(), by_connection(tuple))))
+                            .chain(unconnected.into_iter().map(Err)),
                     )
                 }
                 MultipleNodeRoutingInfo::AllNodes => into_channels(
                     connections_container
                         .all_node_connections()
-                        .map(|tuple| Ok((cmd.clone(), tuple))),
+                        .map(|tuple| Ok((cmd.clone(), by_connection(tuple)))),
                 ),
                 MultipleNodeRoutingInfo::AllMasters => into_channels(
                     connections_container
                         .all_primary_connections()
-                        .map(|tuple| Ok((cmd.clone(), tuple))),
+                        .map(|tuple| Ok((cmd.clone(), by_connection(tuple)))),
                 ),
                 MultipleNodeRoutingInfo::MultiSlot((slots, _)) => {
                     // multi_shard never emits an empty slots vec, so an empty
-                    // one here is a caller bug rather than the topology race
-                    // aggregate_results retries on. Return a non-retryable
-                    // ClientError to keep those two paths distinct.
+                    // one here is a caller bug, not a connectivity failure.
+                    // Return a ClientError rather than the connection error
+                    // aggregate_results gives when no node was reached.
                     if slots.is_empty() {
                         return OperationResult::Err((
                             OperationTarget::FanOut,
@@ -4070,22 +4221,47 @@ where
                                 .into(),
                         ));
                     }
+                    // Each sub-command is routed by its slot, as a single-key command is. When
+                    // the slot has no connected owner, it waits for a reconnect to the owner
+                    // that is in progress, then goes to a random node, whose MOVED reply updates
+                    // the slot map without waiting for the throttled slot refresh (#7950).
+                    // `aggregate_resolved_results` keys replies by node only with no response
+                    // policy or a special one; such a reply is keyed by the slot's primary, even
+                    // when a replica answers the part, or by an empty address when no node owns
+                    // the slot.
+                    let keyed_by_node = ResponsePolicy::keys_replies_by_node(response_policy);
                     into_channels(slots.iter().map(|(route, indices)| {
-                        connections_container
-                            .connection_for_route(route)
-                            .map(|tuple| {
-                                let new_cmd =
-                                    crate::cluster_routing::command_for_multi_slot_indices(
-                                        cmd.as_ref(),
-                                        indices.iter(),
-                                    );
-                                (Arc::new(new_cmd), tuple)
-                            })
-                            .ok_or(None)
+                        let address = if keyed_by_node {
+                            connections_container
+                                .address_for_route(route)
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let mut new_cmd = crate::cluster_routing::command_for_multi_slot_indices(
+                            cmd.as_ref(),
+                            indices.iter(),
+                        );
+                        // A part holds the command's inflight slot too, so the slot is not
+                        // released while a part is still in flight after the caller gave up.
+                        if let Some(tracker) = cmd.inflight_tracker() {
+                            new_cmd.set_inflight_tracker(tracker.clone());
+                        }
+                        Ok((
+                            Arc::new(new_cmd),
+                            (address, InternalSingleNodeRouting::SpecificNode(*route)),
+                        ))
                     }))
                 }
             };
         }
+        // The sub-commands of a multi-slot command have already retried on their own, so the
+        // command is not retried again, as a scan is not.
+        let target = if matches!(routing, MultipleNodeRoutingInfo::MultiSlot(_)) {
+            OperationTarget::FatalError
+        } else {
+            OperationTarget::FanOut
+        };
         for request in requests.into_iter().flatten() {
             let _ = core.pending_requests_tx.send(request);
         }
@@ -4112,9 +4288,7 @@ where
         } else {
             Self::aggregate_results(receivers, routing, response_policy).await
         };
-        result
-            .map(Response::Single)
-            .map_err(|err| (OperationTarget::FanOut, err))
+        result.map(Response::Single).map_err(|err| (target, err))
     }
 
     pub(crate) async fn try_cmd_request(
@@ -4777,7 +4951,11 @@ where
                     count
                 )
             );
-            fail_queued_senders(&mut self.recovery_queue, "Connection in recovery");
+            fail_queued_senders(
+                &mut self.recovery_queue,
+                ErrorKind::ClientError,
+                "Connection in recovery",
+            );
         }
     }
 
@@ -4817,6 +4995,19 @@ where
 
     fn poll_recover(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), RedisError>> {
         log_trace_lazy!("cluster", "entered poll_recover");
+
+        if let ConnectionState::Recover(recover_future) = &self.state {
+            if self.inner.conn_lock.read().closed {
+                recover_future.abort();
+                fail_queued_senders(
+                    &mut self.recovery_queue,
+                    ErrorKind::ClientClosed,
+                    "The client was closed",
+                );
+                self.state = ConnectionState::PollComplete;
+                return Poll::Ready(Ok(()));
+            }
+        }
 
         let recover_future = match &mut self.state {
             ConnectionState::PollComplete => return Poll::Ready(Ok(())),
@@ -5027,6 +5218,9 @@ where
             };
             match result {
                 Next::Done => {}
+                // A closed client retries nothing and starts no recovery. Checked only off the
+                // success path; no writer holds `conn_lock` across an await, so this can't stall.
+                next if self.inner.conn_lock.read().closed => Self::fail_closed(next),
                 Next::Retry { request } => {
                     let future = Self::try_request(request.info.clone(), self.inner.clone());
                     self.in_flight_requests.push(Request {
@@ -5135,6 +5329,19 @@ where
             }
         } else {
             Poll::Ready(poll_flush_action)
+        }
+    }
+
+    fn fail_closed(next: Next<C>) {
+        let request = match next {
+            Next::Retry { request } | Next::RetryBusyLoadingError { request, .. } => Some(request),
+            Next::Reconnect { request, .. }
+            | Next::RefreshSlots { request, .. }
+            | Next::ReconnectToInitialNodes { request } => request,
+            Next::Done => None,
+        };
+        if let Some(request) = request {
+            let _ = request.sender.send(Err(client_closed_error()));
         }
     }
 
@@ -5342,7 +5549,17 @@ where
             }
         }
 
-        let flush_action = self.poll_complete(cx);
+        let mut flush_action = self.poll_complete(cx);
+        // A `Next` handled just before the client was closed may still ask for a recovery.
+        if matches!(&flush_action, Poll::Ready(action) if !matches!(action, PollFlushAction::None))
+            && self.inner.conn_lock.read().closed
+        {
+            flush_action = if self.in_flight_requests.is_empty() {
+                Poll::Ready(PollFlushAction::None)
+            } else {
+                Poll::Pending
+            };
+        }
         // Any recovery has ended and the poll above has polled the requests drained from the
         // recovery queue: open the caller-task fast path again, unless this flush is about to
         // enter recovery anew. Clearing only now, not when `poll_recover` leaves `Recover`, lets
@@ -5969,11 +6186,19 @@ pub trait Connect: Sized {
     fn sends_asking_with_command() -> bool {
         false
     }
+
+    /// Closes the connection now, without waiting for replies in flight, so the server drops
+    /// a command blocked on it. Used by [`ClusterConnection::kill`].
+    fn kill(&self);
 }
 
 impl Connect for MultiplexedConnection {
     fn sends_asking_with_command() -> bool {
         true
+    }
+
+    fn kill(&self) {
+        MultiplexedConnection::kill(self)
     }
 
     fn connect<'a, T>(
@@ -6680,7 +6905,8 @@ mod recovery_queue_tests {
             receivers.push(rx);
         }
 
-        let failed = fail_queued_senders(&mut queue, "Connection in recovery");
+        let failed =
+            fail_queued_senders(&mut queue, ErrorKind::ClientError, "Connection in recovery");
 
         assert_eq!(failed, 5, "should report every buffered request as failed");
         assert!(queue.is_empty(), "queue must be drained");
@@ -6699,7 +6925,8 @@ mod recovery_queue_tests {
     #[tokio::test]
     async fn fail_queued_senders_on_empty_queue_is_noop() {
         let mut queue: VecDeque<PendingRequest<MultiplexedConnection>> = VecDeque::new();
-        let failed = fail_queued_senders(&mut queue, "Connection in recovery");
+        let failed =
+            fail_queued_senders(&mut queue, ErrorKind::ClientError, "Connection in recovery");
         assert_eq!(failed, 0);
         assert!(queue.is_empty());
     }
@@ -7890,7 +8117,16 @@ pub(super) mod refresh_task_resolution_tests {
         }
     }
 
+    static KILLED_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
     impl Connect for RecordingConnection {
+        fn kill(&self) {
+            KILLED_PORTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.port);
+        }
+
         fn connect<'a, T>(
             info: T,
             _response_timeout: Duration,
@@ -8779,6 +9015,136 @@ pub(super) mod refresh_task_resolution_tests {
             .remove(address);
     }
 
+    /// A core whose slot map is `slots`, read with `strategy`, with no connection installed.
+    fn core_with_slots(
+        slots: Vec<Slot>,
+        strategy: ReadFromReplicaStrategy,
+    ) -> Arc<InnerCore<RecordingConnection>> {
+        let core = core_with_non_idempotent_resolver();
+        core.cluster_params.write().read_from_replicas = strategy.clone();
+        core.conn_lock.write().container = ConnectionsContainer::new(
+            SlotMap::new(slots, HashMap::new(), strategy.clone()),
+            ConnectionsMap(DashMap::new()),
+            strategy,
+            0,
+        );
+        core
+    }
+
+    /// A core whose slots 0 to 8191 are served by 6381 and the rest by 6382, both connected.
+    fn core_with_two_connected_primaries() -> Arc<InnerCore<RecordingConnection>> {
+        let (first, second) = ("resolved-node:6381", "resolved-node:6382");
+        let core = core_with_slots(
+            vec![
+                Slot::new(0, 8191, first.to_owned(), vec![]),
+                Slot::new(8192, 16383, second.to_owned(), vec![]),
+            ],
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        complete_refresh(&core, first, 6381);
+        complete_refresh(&core, second, 6382);
+        core
+    }
+
+    fn multi_node_routing(cmd: &Cmd) -> (MultipleNodeRoutingInfo, Option<ResponsePolicy>) {
+        match cluster_routing::RoutingInfo::for_routable(cmd) {
+            Some(cluster_routing::RoutingInfo::MultiNode(routing)) => routing,
+            routing => panic!("expected a multi-node command, got {routing:?}"),
+        }
+    }
+
+    /// Starts the multi-node command `cmd` on `core` and polls it once, so that it sends its parts
+    /// to the event loop and waits for them.
+    fn start_fan_out(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        cmd: Arc<Cmd>,
+    ) -> Pin<Box<impl Future<Output = OperationResult>>> {
+        use futures::FutureExt;
+
+        let core = core.clone();
+        let mut command = Box::pin(async move {
+            let (routing, response_policy) = multi_node_routing(&cmd);
+            ClusterConnInner::execute_on_multiple_nodes(&cmd, &routing, core, response_policy, None)
+                .await
+        });
+        assert!((&mut command).now_or_never().is_none());
+        command
+    }
+
+    /// The parts a multi-node command sent to the event loop.
+    fn sent_parts(
+        core: &Arc<InnerCore<RecordingConnection>>,
+    ) -> Vec<PendingRequest<RecordingConnection>> {
+        std::iter::from_fn(|| core.pending_requests_rx.lock().unwrap().try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn multi_slot_parts_are_routed_by_slot_even_to_a_connected_owner() {
+        use InternalSingleNodeRouting::SpecificNode;
+
+        // A part routed to its owner's connection would be retried by that address after the
+        // connection breaks, and fail once the node is gone. Routed by its slot, every retry
+        // looks the slot up again.
+        let core = core_with_two_connected_primaries();
+        // Slots 5061 and 12182.
+        let cmd = Arc::new(crate::cmd("MGET").arg("bar").arg("foo").clone());
+        let _command = start_fan_out(&core, cmd);
+
+        let mut slots: Vec<_> = sent_parts(&core)
+            .into_iter()
+            .map(|part| match part.info.cmd {
+                CmdArg::Cmd {
+                    routing: InternalRoutingInfo::SingleNode(SpecificNode(route)),
+                    ..
+                } => route.slot(),
+                _ => panic!("expected every part to be routed by its slot"),
+            })
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, [5061, 12182]);
+    }
+
+    #[tokio::test]
+    async fn all_primaries_cmd_is_retried_after_its_parts() {
+        // Every part fails with no connection for its node. Unlike a multi-slot command's, the
+        // parts of an all-primaries command stay on their node on a retry, so the command is
+        // retried as a whole.
+        let core = core_with_two_connected_primaries();
+        let cmd = Arc::new(crate::cmd("DBSIZE"));
+        let command = start_fan_out(&core, cmd);
+        for part in sent_parts(&core) {
+            let _ = part.sender.send(Err(RedisError::from((
+                ErrorKind::ConnectionNotFoundForRoute,
+                "Requested connection not found",
+            ))));
+        }
+
+        let Err((target, _)) = command.await else {
+            panic!("every part failed");
+        };
+        assert!(matches!(target, OperationTarget::FanOut), "{target:?}");
+    }
+
+    #[tokio::test]
+    async fn multi_slot_parts_hold_the_command_inflight_slot() {
+        // A multi-slot command's parts hold its inflight slot, so the slot is not released while a
+        // part is still in flight after the caller gave up and the command itself was dropped.
+        let core = core_with_two_connected_primaries();
+        let slots = Arc::new(std::sync::atomic::AtomicIsize::new(1));
+        // Slots 5061 and 12182.
+        let mut cmd = crate::cmd("MGET");
+        cmd.arg("bar").arg("foo");
+        cmd.set_inflight_tracker(InflightRequestTracker::try_new(slots.clone()).unwrap());
+        let cmd = Arc::new(cmd);
+        drop(start_fan_out(&core, cmd));
+        assert_eq!(slots.load(Ordering::SeqCst), 0, "the parts hold the slot");
+
+        let parts = sent_parts(&core);
+        assert_eq!(parts.len(), 2);
+        drop(parts);
+        assert_eq!(slots.load(Ordering::SeqCst), 1);
+    }
+
     fn get_connection_by_address(
         core: &Arc<InnerCore<RecordingConnection>>,
         address: &str,
@@ -9067,15 +9433,118 @@ pub(super) mod refresh_task_resolution_tests {
         assert_eq!(connection.port, 6381);
     }
 
+    #[tokio::test]
+    async fn route_command_and_pipeline_reject_out_of_range_slot() {
+        use crate::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
+
+        let core = core_with_non_idempotent_resolver();
+        let (tx, mut rx) = mpsc::channel::<Message<_>>(1);
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg.cmd {
+                    CmdArg::Cmd { .. } => {
+                        let _ = msg
+                            .sender
+                            .send(Ok(Response::Single(Value::SimpleString("PONG".into()))));
+                    }
+                    CmdArg::Pipeline { .. } => {
+                        let _ = msg.sender.send(Ok(Response::Multiple(vec![])));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut conn = ClusterConnection {
+            sender: tx,
+            inner_core: core.clone(),
+        };
+        let cmd = crate::cmd("PING");
+        let pipeline = crate::Pipeline::new();
+        let route = |slot| SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master));
+        let routed_pipeline = |slot| {
+            let mut pipeline = crate::Pipeline::new();
+            pipeline.add_command(cmd.clone());
+            pipeline.add_command_with_route(cmd.clone(), route(slot));
+            pipeline
+        };
+
+        // The last valid slot is accepted and routed.
+        assert!(
+            conn.route_command(&cmd, RoutingInfo::SingleNode(route(16383)))
+                .await
+                .is_ok(),
+            "route_command should accept slot 16383"
+        );
+        assert!(
+            conn.route_command_with_fan_out_deadline(
+                Arc::new(cmd.clone()),
+                RoutingInfo::SingleNode(route(16383)),
+                None
+            )
+            .await
+            .is_ok(),
+            "route_command_with_fan_out_deadline should accept slot 16383"
+        );
+        assert!(
+            conn.route_pipeline(&pipeline, 0, 0, Some(route(16383)), None)
+                .await
+                .is_ok(),
+            "route_pipeline should accept slot 16383"
+        );
+        assert!(
+            conn.route_pipeline(&routed_pipeline(16383), 0, 2, None, None)
+                .await
+                .is_ok(),
+            "route_pipeline should accept a per-command route to slot 16383"
+        );
+
+        // Nothing is sent: on a closed channel, a request that is sent fails with BrokenPipe.
+        let (closed, _) = mpsc::channel(1);
+        let mut conn = ClusterConnection {
+            sender: closed,
+            inner_core: core,
+        };
+
+        #[track_caller]
+        fn assert_rejected<T: std::fmt::Debug>(res: RedisResult<T>, entry: &str) {
+            let err = res.expect_err(&format!("slot 16384 should be rejected by {entry}"));
+            assert_eq!(
+                err.to_string(),
+                "Invalid route - ClientError: Invalid slot ID: 16384. Slot ID must be between 0 and 16383"
+            );
+        }
+        assert_rejected(
+            conn.route_command(&cmd, RoutingInfo::SingleNode(route(16384)))
+                .await,
+            "route_command",
+        );
+        assert_rejected(
+            conn.route_command_with_fan_out_deadline(
+                Arc::new(cmd.clone()),
+                RoutingInfo::SingleNode(route(16384)),
+                None,
+            )
+            .await,
+            "route_command_with_fan_out_deadline",
+        );
+        assert_rejected(
+            conn.route_pipeline(&pipeline, 0, 0, Some(route(16384)), None)
+                .await,
+            "route_pipeline",
+        );
+        assert_rejected(
+            conn.route_pipeline(&routed_pipeline(16384), 0, 2, None, None)
+                .await,
+            "route_pipeline with a per-command route",
+        );
+    }
+
     /// A core whose single slot range is served by `address`, with no connection installed.
     fn core_with_single_node_slot_map(address: &str) -> Arc<InnerCore<RecordingConnection>> {
-        let core = core_with_non_idempotent_resolver();
-        core.conn_lock.write().slot_map = SlotMap::new(
+        core_with_slots(
             vec![Slot::new(0, 16383, address.to_owned(), vec![])],
-            HashMap::new(),
             ReadFromReplicaStrategy::AlwaysFromPrimary,
-        );
-        core
+        )
     }
 
     fn specific_node_routing(slot: u16) -> cluster_routing::RoutingInfo {
@@ -9221,5 +9690,532 @@ pub(super) mod refresh_task_resolution_tests {
         assert!(core
             .fast_path_connection(&routing(SlotAddr::ReplicaRequired))
             .is_none());
+    }
+
+    // ── a client `ClusterConnection::kill` closed ──────────────────────────────
+
+    static TOPOLOGY_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Answers `CLUSTER SLOTS` with every slot on 127.0.0.1:7001, everything else `OK`.
+    #[derive(Clone, Debug)]
+    struct TopologyConnection;
+
+    impl ConnectionLike for TopologyConnection {
+        fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            let is_slots = cmd
+                .get_packed_command()
+                .windows(5)
+                .any(|window| window == b"SLOTS");
+            Box::pin(async move {
+                if !is_slots {
+                    return Ok(Value::Okay);
+                }
+                TOPOLOGY_QUERIES.fetch_add(1, Ordering::SeqCst);
+                Ok(Value::Array(vec![Value::Array(vec![
+                    Value::Int(0),
+                    Value::Int(16383),
+                    Value::Array(vec![
+                        Value::BulkString(b"127.0.0.1".to_vec().into()),
+                        Value::Int(7001),
+                    ]),
+                ])]))
+            })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a crate::Pipeline,
+            _offset: usize,
+            count: usize,
+            _pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            Box::pin(async move { Ok(vec![Value::Okay; count]) })
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    impl Connect for TopologyConnection {
+        fn kill(&self) {}
+
+        fn connect<'a, T>(
+            _info: T,
+            _response_timeout: Duration,
+            _connection_timeout: Duration,
+            _socket_addr: Option<SocketAddr>,
+            _glide_connection_options: GlideConnectionOptions,
+        ) -> RedisFuture<'a, (Self, Option<IpAddr>)>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            Box::pin(async { Ok((Self, None)) })
+        }
+    }
+
+    /// A core holding one node, `address`, which owns every slot.
+    fn core_with_node<C: Clone + Send + 'static>(
+        address: &str,
+        connection: C,
+        initial_nodes: Vec<ConnectionInfo>,
+    ) -> Arc<InnerCore<C>> {
+        let slot_map = SlotMap::new(
+            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let details = ConnectionDetails {
+            conn: async move { connection }.boxed().shared(),
+            ip: None,
+            az: None,
+        };
+        let connections = ConnectionsMap(DashMap::new());
+        connections
+            .0
+            .insert(address.to_owned(), ClusterNode::new(details, None));
+        let (pending_requests_tx, pending_requests_rx) = mpsc::unbounded_channel();
+        Arc::new(InnerCore {
+            in_recovery: AtomicBool::new(false),
+            server_assisted_cache: false,
+            conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
+                slot_map,
+                connections,
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                0,
+            ))),
+            cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),
+            pending_requests_tx,
+            pending_requests_rx: std::sync::Mutex::new(pending_requests_rx),
+            slot_refresh_state: SlotRefreshState::new(
+                crate::cluster_client::SlotsRefreshRateLimit::default(),
+            ),
+            initial_nodes,
+            glide_connection_options: GlideConnectionOptions::default(),
+            topology_refresh_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn connection_inner<C>(core: Arc<InnerCore<C>>, state: ConnectionState) -> ClusterConnInner<C> {
+        ClusterConnInner {
+            inner: core,
+            in_flight_requests: Default::default(),
+            refresh_error: None,
+            state,
+            periodic_checks_handler: None,
+            connections_validation_handler: None,
+            recovery_queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn pending_request<C>(
+        cmd: CmdArg<C>,
+    ) -> (PendingRequest<C>, oneshot::Receiver<RedisResult<Response>>) {
+        let (sender, receiver) = oneshot::channel();
+        let request = PendingRequest {
+            retry: 0,
+            sender,
+            info: RequestInfo { cmd },
+        };
+        (request, receiver)
+    }
+
+    fn get_cmd<C>() -> CmdArg<C> {
+        CmdArg::Cmd {
+            cmd: Arc::new(crate::cmd("GET").arg("key").to_owned()),
+            routing: InternalRoutingInfo::SingleNode(InternalSingleNodeRouting::Random),
+            fan_out_deadline: None,
+        }
+    }
+
+    /// A request in flight whose attempt on `address` returns `result`.
+    fn in_flight<C>(
+        core: &Arc<InnerCore<C>>,
+        request: Option<PendingRequest<C>>,
+        address: &str,
+        result: RedisResult<Response>,
+    ) -> Request<C> {
+        let target = OperationTarget::Node {
+            address: address.to_owned(),
+        };
+        Request {
+            retry_params: RetryParams::default(),
+            request,
+            core: core.clone(),
+            future: RequestState::Future {
+                future: futures::future::ready(result.map_err(|err| (target, err))).boxed(),
+            },
+        }
+    }
+
+    fn assert_client_closed(receiver: &mut oneshot::Receiver<RedisResult<Response>>, case: &str) {
+        match receiver.try_recv() {
+            Ok(Err(err)) => assert_eq!(err.kind(), ErrorKind::ClientClosed, "{case}: {err}"),
+            Ok(Ok(_)) => panic!("{case}: the request succeeded"),
+            Err(err) => panic!("{case}: no answer ({err:?})"),
+        }
+    }
+
+    /// Once closed, every retrying `Next` fails its request with `ClientClosed` and
+    /// none starts a recovery or is re-sent. A-B: without `poll_complete`'s check
+    /// each is retried and a recovery is requested.
+    #[tokio::test]
+    async fn closed_cluster_request_fails_without_retry() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        core.conn_lock.write().kill();
+        let mut connection = connection_inner(core.clone(), ConnectionState::PollComplete);
+
+        let error = |kind, detail: &str| RedisError::from((kind, "test error", detail.to_owned()));
+        let batch = CmdArg::Pipeline {
+            pipeline: Arc::new(crate::pipe().cmd("GET").arg("key").to_owned()),
+            offset: 0,
+            count: 1,
+            route: None,
+            sub_pipeline: true,
+            pipeline_retry_strategy: PipelineRetryStrategy::default(),
+        };
+        let cases = [
+            (
+                "ASK -> Retry",
+                get_cmd(),
+                error(ErrorKind::Ask, "1 127.0.0.1:7001"),
+            ),
+            (
+                "LOADING -> RetryBusyLoadingError",
+                get_cmd(),
+                error(ErrorKind::BusyLoadingError, ""),
+            ),
+            (
+                "MOVED -> RefreshSlots",
+                get_cmd(),
+                error(ErrorKind::Moved, "1 127.0.0.1:7001"),
+            ),
+            (
+                "FatalSendError -> Reconnect",
+                get_cmd(),
+                error(ErrorKind::FatalSendError, ""),
+            ),
+            (
+                "AllConnectionsUnavailable -> ReconnectToInitialNodes",
+                get_cmd(),
+                error(ErrorKind::AllConnectionsUnavailable, ""),
+            ),
+            (
+                "batch sub-request -> Reconnect",
+                batch,
+                error(ErrorKind::FatalSendError, ""),
+            ),
+        ];
+        let mut receivers = Vec::new();
+        for (case, cmd, err) in cases {
+            let (request, receiver) = pending_request(cmd);
+            connection
+                .in_flight_requests
+                .push(in_flight(&core, Some(request), address, Err(err)));
+            receivers.push((case, receiver));
+        }
+        // FatalReceiveError (the killed BLPOP's own failure): answered with that
+        // error, then a `Reconnect` with no request.
+        let (request, mut no_retry) = pending_request(get_cmd());
+        connection.in_flight_requests.push(in_flight(
+            &core,
+            Some(request),
+            address,
+            Err(error(ErrorKind::FatalReceiveError, "")),
+        ));
+
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        assert!(matches!(
+            connection.poll_complete(&mut cx),
+            Poll::Ready(PollFlushAction::None)
+        ));
+        for (case, mut receiver) in receivers {
+            assert_client_closed(&mut receiver, case);
+        }
+        assert_eq!(
+            no_retry.try_recv().expect("answered").unwrap_err().kind(),
+            ErrorKind::FatalReceiveError
+        );
+        assert!(
+            connection.in_flight_requests.is_empty(),
+            "nothing is retried"
+        );
+        assert!(
+            core.pending_requests_rx.lock().unwrap().try_recv().is_err(),
+            "nothing is re-sent"
+        );
+        assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    /// A recovery a `Next` asked for just before the client was closed is not
+    /// started. A-B: without `poll_flush`'s check a slot refresh is spawned.
+    #[tokio::test]
+    async fn closed_cluster_flush_action_starts_no_recovery() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = Box::pin(Disposable::new(connection_inner(
+            core.clone(),
+            ConnectionState::PollComplete,
+        )));
+
+        // Polled first: MOVED asks for a slot refresh while the client is open.
+        let (moved, _moved_receiver) = pending_request(get_cmd());
+        connection.in_flight_requests.push(in_flight(
+            &core,
+            Some(moved),
+            address,
+            Err(RedisError::from((
+                ErrorKind::Moved,
+                "test error",
+                "1 127.0.0.1:7001".to_owned(),
+            ))),
+        ));
+        // Polled second: the client is killed in the same poll.
+        let (closing, _closing_receiver) = pending_request(get_cmd());
+        let killing_core = core.clone();
+        connection.in_flight_requests.push(Request {
+            retry_params: RetryParams::default(),
+            request: Some(closing),
+            core: core.clone(),
+            future: RequestState::Future {
+                future: async move {
+                    killing_core.conn_lock.write().kill();
+                    Ok(Response::Single(Value::Okay))
+                }
+                .boxed(),
+            },
+        });
+
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        let _ = connection.as_mut().poll_flush(&mut cx);
+        assert!(
+            matches!(connection.state, ConnectionState::PollComplete),
+            "no recovery starts on a closed client"
+        );
+    }
+
+    /// A closed client's recovery ends at the next poll: its task is stopped, its
+    /// queue fails with `ClientClosed` and no refresh is retried. A-B: without
+    /// `poll_recover`'s check each stays in `Recover` with its queue held.
+    #[tokio::test]
+    async fn closed_cluster_recovery_ends() {
+        let address = "127.0.0.1:7000";
+        type Recovery = fn() -> RecoverFuture;
+        let recoveries: [(&str, Recovery); 4] = [
+            ("RefreshingSlots, running", || {
+                RecoverFuture::RefreshingSlots(tokio::spawn(std::future::pending()))
+            }),
+            ("RefreshingSlots, failed", || {
+                RecoverFuture::RefreshingSlots(tokio::spawn(async {
+                    Err(RedisError::from((ErrorKind::ResponseError, "transient")))
+                }))
+            }),
+            ("ReconnectToInitialNodes", || {
+                RecoverFuture::ReconnectToInitialNodes(tokio::spawn(std::future::pending()))
+            }),
+            ("Reconnect", || {
+                RecoverFuture::Reconnect(tokio::spawn(std::future::pending()))
+            }),
+        ];
+        for (case, recovery) in recoveries {
+            let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+            let mut connection =
+                connection_inner(core.clone(), ConnectionState::Recover(recovery()));
+            let mut receivers = Vec::new();
+            for _ in 0..3 {
+                let (request, receiver) = pending_request(get_cmd());
+                connection.recovery_queue.push_back(request);
+                receivers.push(receiver);
+            }
+            // Let the failed refresh finish, so its retry branch would run.
+            tokio::task::yield_now().await;
+            core.conn_lock.write().kill();
+
+            let waker = futures::task::noop_waker();
+            let mut cx = task::Context::from_waker(&waker);
+            assert!(
+                matches!(connection.poll_recover(&mut cx), Poll::Ready(Ok(()))),
+                "{case}"
+            );
+            assert!(
+                matches!(connection.state, ConnectionState::PollComplete),
+                "{case}: recovery ends"
+            );
+            assert!(connection.recovery_queue.is_empty(), "{case}");
+            for mut receiver in receivers {
+                assert_client_closed(&mut receiver, case);
+            }
+            assert!(
+                core.slot_refresh_state.last_run.read().await.is_none(),
+                "{case}: no refresh ran"
+            );
+        }
+    }
+
+    /// A closed client's slot refresh stops at once, and one that made its
+    /// connections before the kill installs none of them. A-B: the first part
+    /// retries 3 times without `ClientClosed` in the permanent kinds, and queries
+    /// the topology without `refresh_slots`' entry check; the second installs the
+    /// new topology without the check under the write guard.
+    #[tokio::test]
+    async fn closed_cluster_refresh_installs_nothing() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, TopologyConnection, Vec::new());
+        core.conn_lock.write().kill();
+
+        let queries = TOPOLOGY_QUERIES.load(Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let result = ClusterConnInner::refresh_slots_and_subscriptions_with_retries(
+            core.clone(),
+            &RefreshPolicy::NotThrottable,
+            SlotRefreshTrigger::RuntimeRefresh,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ClientClosed);
+        // The first retry waits at least 400 ms (500 ms base, -20% jitter).
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "a closed refresh is not retried"
+        );
+        assert_eq!(
+            TOPOLOGY_QUERIES.load(Ordering::SeqCst),
+            queries,
+            "no topology query"
+        );
+        assert!(core.slot_refresh_state.last_run.read().await.is_none());
+
+        // Past the entry check: the topology names a new node, which is connected
+        // and then dropped.
+        let result = ClusterConnInner::refresh_slots_inner(
+            core.clone(),
+            0,
+            SlotRefreshTrigger::RuntimeRefresh,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ClientClosed);
+        assert!(
+            TOPOLOGY_QUERIES.load(Ordering::SeqCst) > queries,
+            "the topology was queried"
+        );
+        let connections = core.conn_lock.read();
+        assert!(connections.connection_for_address(address).is_some());
+        assert!(
+            connections
+                .connection_for_address("127.0.0.1:7001")
+                .is_none(),
+            "the container is unchanged"
+        );
+    }
+
+    /// The kill reaches a node a health-check refresh took out of the map. A-B:
+    /// without the kill of each task's held connection, the node isn't killed.
+    #[tokio::test]
+    async fn kill_reaches_node_held_by_health_check_refresh() {
+        let address = "127.0.0.1:7100";
+        let core = core_with_node(address, RecordingConnection { port: 7100 }, Vec::new());
+        // The single-threaded runtime doesn't run the task before the kill.
+        ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.to_owned())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::HealthCheck,
+        )
+        .await;
+        assert!(
+            core.conn_lock
+                .read()
+                .connection_for_address(address)
+                .is_none(),
+            "the refresh task holds the node"
+        );
+
+        core.conn_lock.write().kill();
+        assert!(KILLED_PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&7100));
+    }
+
+    /// Recovery work started before the kill installs nothing: a reconnect to the
+    /// initial nodes whose dial ends after it, and a per-address refresh task; one
+    /// started after it doesn't dial. A-B: without the check under the write guard
+    /// the initial node is added; without the entry check the reconnect dials;
+    /// without the kill clearing in-progress refreshes the refresh task installs its node.
+    #[tokio::test]
+    async fn closed_cluster_recovery_installs_nothing() {
+        let _guard = gated_test_guard().await;
+        // The dial to port 6381 parks until released.
+        let core = core_with_node(
+            "127.0.0.1:7000",
+            RecordingConnection { port: 7000 },
+            vec!["redis://127.0.0.1:6381".into_connection_info().unwrap()],
+        );
+        let reconnect = tokio::spawn(ClusterConnInner::reconnect_to_initial_nodes(core.clone()));
+        tokio::time::timeout(Duration::from_secs(1), POISON_CONNECT_STARTED.notified())
+            .await
+            .expect("the reconnect dials the initial node");
+        core.conn_lock.write().kill();
+        // User and management connections.
+        RELEASE_POISON_CONNECT.add_permits(2);
+        tokio::time::timeout(Duration::from_secs(1), reconnect)
+            .await
+            .expect("the reconnect ends")
+            .expect("join");
+        assert!(
+            core.conn_lock
+                .read()
+                .connection_for_address("127.0.0.1:6381")
+                .is_none(),
+            "a closed reconnect added the initial node"
+        );
+        // Started after the kill, it doesn't dial at all. First drop the permit the
+        // second dial above left.
+        let _ = tokio::time::timeout(Duration::from_millis(10), POISON_CONNECT_STARTED.notified())
+            .await;
+        let reconnect = tokio::spawn(ClusterConnInner::reconnect_to_initial_nodes(core.clone()));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                POISON_CONNECT_STARTED.notified()
+            )
+            .await
+            .is_err(),
+            "a reconnect started on a closed client dials"
+        );
+        reconnect.abort();
+
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381".to_owned();
+        ClusterConnInner::trigger_refresh_connection_tasks(
+            core.clone(),
+            HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
+            RefreshConnectionType::AllConnections,
+            ExistingConnection::Ignore,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), POISON_CONNECT_STARTED.notified())
+            .await
+            .expect("the refresh task dials the node");
+        core.conn_lock.write().kill();
+        RELEASE_POISON_CONNECT.add_permits(2);
+        // Give a task that survived the kill time to install.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            core.conn_lock
+                .read()
+                .connection_for_address(&address)
+                .is_none(),
+            "a refresh task spawned before the kill installed its node"
+        );
     }
 }
