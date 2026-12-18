@@ -2977,15 +2977,17 @@ impl Client {
             }
             // A cluster batch carries a command that kill() cut off as an error value, which
             // `raise_on_error` turns into an extension error, so closed_if_killed sees neither.
-            let cut_off = match &result {
-                Ok(Value::Array(values)) => {
-                    values.iter().any(|v| matches!(v, Value::ServerError(_)))
+            if self.killed.load(Ordering::Acquire) {
+                let cut_off = match &result {
+                    Ok(Value::Array(values)) => {
+                        values.iter().any(|v| matches!(v, Value::ServerError(_)))
+                    }
+                    Ok(_) => false,
+                    Err(_) => true,
+                };
+                if cut_off {
+                    return Err(client_closed());
                 }
-                Ok(_) => false,
-                Err(_) => true,
-            };
-            if cut_off && self.killed.load(Ordering::Acquire) {
-                return Err(client_closed());
             }
             result
         })
