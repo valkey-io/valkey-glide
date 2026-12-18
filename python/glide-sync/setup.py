@@ -231,10 +231,17 @@ class build_ext(build_ext_orig):
             f"[INFO] Building Rust FFI lib with cargo in {ffi_path}"
             f"{' (RDMA enabled)' if rdma else ''}"
         )
+        ffi_env = env
+        if sys.platform == "darwin":
+            # cibuildwheel raises MACOSX_DEPLOYMENT_TARGET per interpreter on x86_64 (10.13
+            # from CPython 3.12, 10.15 from 3.14 and PyPy) and cargo rebuilds the library at
+            # each change. libglide_ffi does not use the Python C API, so one build at 10.12,
+            # rustc's x86_64 minimum, is valid in every wheel. arm64 is clamped to 11.0.
+            ffi_env = {**env, "MACOSX_DEPLOYMENT_TARGET": "10.12"}
         subprocess.run(
             cargo_cmd,
             cwd=ffi_path,
-            env=env,
+            env=ffi_env,
             check=True,
         )
 
