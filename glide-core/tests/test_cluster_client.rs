@@ -1009,6 +1009,17 @@ mod cluster_client_tests {
         route
     }
 
+    /// Pauses writes on every primary for 1 s.
+    async fn pause_writes(mut pauser: Client) {
+        let mut pause = redis::cmd("CLIENT");
+        pause.arg("PAUSE").arg(1000).arg("WRITE");
+        let all_primaries = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+        pauser
+            .send_command(&mut pause, Some(all_primaries))
+            .await
+            .unwrap();
+    }
+
     /// Waits for the `CLIENT PAUSE` on each route to end (`CLIENT UNPAUSE` would
     /// wait for it too).
     async fn wait_for_pauses_to_end(pauser: &mut Client, routes: &[RoutingInfo]) {
@@ -1118,37 +1129,18 @@ mod cluster_client_tests {
             })
             .await;
             let pauser = second_client(test_basics.cluster.as_ref()).await;
-            let cmd = || {
-                let mut cmd = redis::cmd("MSET");
-                for key in keys {
-                    cmd.arg(*key).arg("value");
-                }
-                cmd
-            };
+            let mut mset = redis::cmd("MSET");
+            for key in keys {
+                mset.arg(*key).arg("value");
+            }
             let any_line = |_: &str| true;
             let line = timeout_diagnosis(
                 &mut test_basics.client,
                 &capture,
                 "MSET",
                 any_line,
-                cmd,
-                || {
-                    let mut pauser = pauser.clone();
-                    async move {
-                        let mut pause = redis::cmd("CLIENT");
-                        pause.arg("PAUSE").arg(1000).arg("WRITE");
-                        pauser
-                            .send_command(
-                                &mut pause,
-                                Some(RoutingInfo::MultiNode((
-                                    MultipleNodeRoutingInfo::AllMasters,
-                                    None,
-                                ))),
-                            )
-                            .await
-                            .unwrap();
-                    }
-                },
+                || mset.clone(),
+                || pause_writes(pauser.clone()),
             )
             .await;
             assert!(
