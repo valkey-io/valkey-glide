@@ -81,6 +81,10 @@ type ClientSideCache struct {
 	// When enabled, GLIDE sends CLIENT TRACKING ON BCAST during connection setup
 	// and the server sends invalidation messages when tracked keys are modified.
 	// Requires RESP3 protocol.
+	//
+	// ElastiCache Serverless does not support CLIENT TRACKING, so leave this disabled there.
+	// Without invalidation, a cached value can be stale for up to EntryTtlMs after the key
+	// changes on the server, so choose a TTL no longer than the staleness you can accept.
 	ServerAssisted bool
 }
 
