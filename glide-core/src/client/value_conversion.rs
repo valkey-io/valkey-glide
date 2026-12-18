@@ -1005,8 +1005,9 @@ pub(crate) fn convert_to_expected_type(
                    2# "json:0" => (empty map)
 
             Response may contain only 1 element (COUNT option), no conversion in that case.
+            A malformed empty array has no count to remove, so it is passed through as well.
             */
-            Value::Array(ref array) if array.len() == 1 => Ok(value),
+            Value::Array(ref array) if array.len() <= 1 => Ok(value),
             Value::Array(mut array) => {
                 let count = array.remove(0);
                 if array.is_empty() {
@@ -1081,8 +1082,9 @@ pub(crate) fn convert_to_expected_type(
                       2) (empty map)
 
             Response may contain only 1 element (COUNT option), no conversion in that case.
+            A malformed empty array has no count to remove, so it is passed through as well.
             */
-            Value::Array(ref array) if array.len() == 1 => Ok(value),
+            Value::Array(ref array) if array.len() <= 1 => Ok(value),
             Value::Array(mut array) => {
                 let count = array.remove(0);
                 if array.is_empty() {
@@ -1384,10 +1386,17 @@ pub(crate) fn convert_to_expected_type(
                     ).into());
                 };
                 let fields = fields.into_iter().map(|field| {
-                    let Value::Map(mut field_params) = convert_to_expected_type(field, Some(ExpectedReturnType::Map {
+                    let field_params = convert_to_expected_type(field, Some(ExpectedReturnType::Map {
                         key_type: &None,
                         value_type: &None,
-                    }))? else { unreachable!() };
+                    }))?;
+                    let Value::Map(mut field_params) = field_params else {
+                        return Err((
+                            ErrorKind::TypeError,
+                            "Response couldn't be converted for FT.INFO",
+                            format!("(`fields` entry was {:?})", get_value_type(&field_params)),
+                        ).into());
+                    };
                     let Some(vector_params_pair) = field_params.iter_mut().find(|(key, _)| {
                         *key == Value::SimpleString("vector_params".into())
                     }) else { return Ok(Value::Map(field_params)) };
@@ -5294,14 +5303,25 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn ft_aggregate_empty_array_reply_does_not_panic() {
-        let converted = convert_to_expected_type(
-            Value::Array(vec![]),
-            Some(ExpectedReturnType::FTAggregateReturnType),
-        )
-        .unwrap();
-        assert_eq!(converted, Value::Array(vec![]));
+    #[rstest::rstest]
+    #[case::search(ExpectedReturnType::FTSearchReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
+    #[case::search_with_sort_keys(ExpectedReturnType::FTSearchWithSortKeysReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
+    #[case::search_with_scores(ExpectedReturnType::FTSearchWithScoresReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
+    #[case::search_with_scores_and_sort_keys(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
+    #[case::aggregate(ExpectedReturnType::FTAggregateReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
+    #[case::info_nil_field(
+        ExpectedReturnType::FTInfoReturnType,
+        Value::Array(vec![Value::SimpleString("fields".into()), Value::Array(vec![Value::Nil])]),
+        Err(ErrorKind::TypeError)
+    )]
+    fn ft_reply_converters_do_not_panic_on_empty_or_nil_replies(
+        #[case] expected_type: ExpectedReturnType<'static>,
+        #[case] reply: Value,
+        #[case] expected: Result<Value, ErrorKind>,
+    ) {
+        let converted =
+            convert_to_expected_type(reply, Some(expected_type)).map_err(|err| err.kind());
+        assert_eq!(converted, expected);
     }
 
     #[test]
@@ -5455,27 +5475,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows[0], Value::Map(_)));
         assert_eq!(top[1], Value::Int(99887766));
-    }
-
-    #[test]
-    fn ft_search_with_scores_empty_array_does_not_panic() {
-        let empty = Value::Array(vec![]);
-        assert_eq!(
-            convert_to_expected_type(
-                empty.clone(),
-                Some(ExpectedReturnType::FTSearchWithScoresReturnType)
-            )
-            .unwrap(),
-            empty.clone()
-        );
-        assert_eq!(
-            convert_to_expected_type(
-                empty.clone(),
-                Some(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType)
-            )
-            .unwrap(),
-            empty
-        );
     }
 
     #[test]
