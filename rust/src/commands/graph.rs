@@ -26,7 +26,8 @@
 //! This version decodes null, string, integer, boolean, double, list and map
 //! values. A query that returns a node, an edge, a path, a point, a vector or
 //! a temporal value fails with a [`GlideError::Request`] that gives the
-//! cell's row and column by position. The query still runs on the server, so
+//! cell's row and column by position, counting from 1 (`row 1, column 2`
+//! is `get(1)` of the first row). The query still runs on the server, so
 //! a write is applied even when its result can't be decoded: return
 //! properties (`n.name`) rather than the node itself.
 //!
@@ -35,8 +36,9 @@
 //! the server, so a write's outcome is then unknown; use a client with a
 //! larger request timeout for long queries.
 //!
-//! While a raw `MULTI` is open on the client, a graph call fails without being
-//! sent.
+//! While a raw `MULTI` is open on the client, a graph call fails, normally
+//! before it is sent. If the client missed the `MULTI` and the server queued
+//! the query, the call fails all the same, and `EXEC` runs the query.
 //!
 //! A graph name or a query that holds a NUL byte is refused before anything
 //! is sent, since FalkorDB would cut it there.
@@ -364,13 +366,14 @@ impl<'a> Row<'a> {
     ///
     /// The conversion is strict: an integer doesn't read as a `f64`, and a
     /// null reads only as an `Option`. A missing column or a type mismatch is
-    /// a [`GlideError::Request`]. It gives the column's position (from 0, as
+    /// a [`GlideError::Request`]. It gives the column's index (from 0, as
     /// `get` takes it), never its name: a column name can hold user data, as
     /// in `RETURN 'secret'`.
     pub fn get<T: FromGraphValue>(&self, column: impl ColumnIndex) -> ValkeyResult<T> {
         let index = column.index_in(self.columns)?;
-        T::from_graph_value(&self.values[index])
-            .map_err(|e| GlideError::Request(format!("graph column {index}: {}", e.message())))
+        T::from_graph_value(&self.values[index]).map_err(|e| {
+            GlideError::Request(format!("graph column index {index}: {}", e.message()))
+        })
     }
 
     /// The row's values, in column order.
@@ -602,23 +605,23 @@ mod tests {
         for (err, expected) in [
             (
                 row.get::<f64>("i").unwrap_err(),
-                "graph column 0: expected a double, got integer",
+                "graph column index 0: expected a double, got integer",
             ),
             (
                 row.get::<i64>("z").unwrap_err(),
-                "graph column 2: expected an integer, got null",
+                "graph column index 2: expected an integer, got null",
             ),
             (
                 row.get::<String>(3).unwrap_err(),
-                "graph column 3: expected a string, got list",
+                "graph column index 3: expected a string, got list",
             ),
             (
                 row.get::<Vec<i64>>("l").unwrap_err(),
-                "graph column 3: expected an integer, got double",
+                "graph column index 3: expected an integer, got double",
             ),
             (
                 row.get::<bool>("s").unwrap_err(),
-                "graph column 1: expected a boolean, got string",
+                "graph column index 1: expected a boolean, got string",
             ),
         ] {
             assert!(
@@ -732,8 +735,9 @@ mod tests {
             }
         }
 
-        // An `expected` row value; maps compare in the order `server_reply`
-        // gives, so the client must keep the server's key order.
+        // An `expected` row value. Maps compare as sets here; the key order
+        // check below compares this client's order with core's, and core's
+        // own fixture test pins core's order to `tagged`.
         fn same(got: &GraphValue, want: &Json) -> bool {
             match (got, want) {
                 (GraphValue::Null, Json::Null) => true,

@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from glide_shared.commands.server_modules.graph import _decode_query_reply
+from glide_shared.commands.server_modules.graph import (
+    _decode_query_reply,
+    _value,
+)
 from glide_shared.exceptions import RequestError
 
 FIXTURES = (
@@ -125,6 +128,8 @@ def test_graph_malformed_cells_raise_request_error_naming_the_position():
         [3, True],
         [4, 1],
         [5, 1],
+        # A null with a payload; core always sends nil.
+        [1, 5],
         # A tag that only compares equal to one.
         [True, None],
         [3.0, 1],
@@ -159,3 +164,48 @@ def test_graph_format_version_must_be_the_integer_one():
     for version in (True, 1.0, b"1"):
         with pytest.raises(RequestError, match="graph reply format"):
             _decode_query_reply([version, [], [], {b"lines": []}])
+
+
+def test_graph_row_fast_path_matches_the_cell_decoder():
+    # GraphResult._row decodes well-formed scalar cells inline; every cell
+    # must give the same value, or the same error, as `_value`.
+    class Text(bytes):
+        pass
+
+    cells = [
+        [tag, payload]
+        for tag in (1, 2, 3, 4, 5, 6, 10, 99, True, False, 3.0, b"3")
+        for payload in (
+            None,
+            0,
+            1,
+            -1,
+            2**63,
+            True,
+            False,
+            0.5,
+            -0.0,
+            float("nan"),
+            float("inf"),
+            b"x",
+            b"",
+            b"\xff",
+            Text(b"t"),
+            "s",
+            [],
+            [[3, 1]],
+            {},
+        )
+    ] + [[3], [3, 1, 2], (3, 1), None, 5, b"x", {}]
+
+    def outcome(decode):
+        try:
+            return ("ok", repr(decode()))
+        except RequestError as e:
+            return ("error", str(e))
+
+    for cell in cells:
+        result = _decode_query_reply([1, [b"c"], [[cell]], {b"lines": []}])
+        fast = outcome(lambda: result.rows[0][0])
+        slow = outcome(lambda: _value(cell, 1, 1))
+        assert fast == slow, cell

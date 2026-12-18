@@ -225,7 +225,11 @@ def _decode(cell: Any) -> Any:
     if tag == _STRING:
         return _text(payload)
     if tag == _NULL:
-        return None
+        if payload is None:
+            return None
+        raise RequestError(
+            f"tag {tag}: unexpected payload type {type(payload).__name__}"
+        )
     if tag == _LIST:
         return [_decode(item) for item in payload]
     if tag == _MAP:
