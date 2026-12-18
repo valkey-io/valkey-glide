@@ -18,7 +18,7 @@ The `python/` directory contains three separate components:
 - Async frameworks: asyncio, uvloop, trio (via anyio)
 - Import path: `import glide`
 - PyPI package name: `valkey-glide`
-- Build backend: Maturin (Rust-based)
+- Build backend: Maturin (Rust-based). The wheel's only compiled extension is `glide_shared._fast_response`, which maturin builds from the `glide-shared` crate.
 
 #### 🔹 glide-sync/
 
@@ -41,11 +41,9 @@ The `python/` directory contains three separate components:
 
 ```text
 python/
-├── glide-async/            # Async client (PyO3 + Maturin)
-│   ├── Cargo.toml
-│   ├── pyproject.toml
-│   ├── python/glide/       # Python code for async client
-│   └── src/                # Rust code with PyO3 bindings
+├── glide-async/            # Async client (CFFI + Maturin)
+│   ├── pyproject.toml      # Builds the glide-shared crate into the wheel
+│   └── python/glide/       # Python code for async client
 ├── glide-sync/             # Sync client (CFFI + setuptools)
 │   ├── pyproject.toml
 │   └── glide_sync/         # Python code for sync client
@@ -444,14 +442,14 @@ This section explains how the `valkey-glide` (async client) and `valkey-glide-sy
    Before packaging, we copy the `glide-shared/glide_shared` package directory into the `glide-async/python/` folder. This ensures the shared code is included in the final wheel.
 
 2. **Make it discoverable**
-   In `glide-async/pyproject.toml`, we add the appropriate `include` rule under `[tool.maturin]` to make sure the copied files are bundled with the wheel. For example:
+   `glide-async/pyproject.toml` points maturin at the `glide-shared` crate (`manifest-path`) with `module-name = "glide_shared._fast_response"`, so the copied `glide_shared` folder is where maturin puts the extension it builds. `python-packages` adds the `glide` package, and the `include` rules under `[tool.maturin]` add the `glide_shared` Python files and the FFI library. For example:
 
    ```toml
-   include = ["python/glide_shared/**/*.py"]
+   include = ["glide_shared/**/*.py", "glide_shared/libglide_ffi.so"]
    ```
 
 3. **Build the wheel**
-    We use `maturin build` from the `glide-async` directory to create a Python wheel that includes the compiled Rust extension and all Python code. Copy `python/README.md` into `glide-async/` first: `pyproject.toml` names it as the readme, and maturin fails if it is missing.
+    We use `maturin build` from the `glide-async` directory to create a Python wheel that includes the compiled `_fast_response` extension, the FFI library and all Python code. Copy `python/README.md` into `glide-async/` first: `pyproject.toml` names it as the readme, and maturin fails if it is missing.
 
 4. **Multiplatform packaging for PyPI**
     To build wheels for PyPI, we use the `PyO3/maturin-action` GitHub Action, which builds manylinux and macOS wheels for different Python versions (both CPython and PyPy). This action runs in CI and uses prebuilt Docker containers for compatibility.
