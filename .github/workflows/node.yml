@@ -365,6 +365,10 @@ jobs:
                   cargo-toml-folder: ./node/rust-client
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
+            - name: test node rust
+              working-directory: ./node/rust-client
+              run: cargo test --locked --lib
+
     get-containers:
         runs-on: ubuntu-24.04
         if: ${{ inputs.full-matrix == true || github.event_name == 'schedule' }}
