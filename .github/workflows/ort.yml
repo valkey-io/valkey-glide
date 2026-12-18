@@ -267,6 +267,15 @@ jobs:
                     echo "No unapproved packages found."
                   fi
 
+            - name: Put back the target's ORT action
+              if: ${{ !cancelled() }}
+              run: |
+                  # The restored action is the workflow's copy, not part of the target's tree.
+                  if git cat-file -e HEAD:.github/actions/run-ort-tools 2>/dev/null; then
+                      git restore --worktree -- .github/actions/run-ort-tools
+                  fi
+                  git clean -fdq -- .github/actions/run-ort-tools
+
             - name: Ensure ORT analysis leaves the worktree clean
               id: clean-tree
               if: ${{ !cancelled() }}
