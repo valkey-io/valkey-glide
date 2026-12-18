@@ -8,6 +8,7 @@ pub enum FFIError {
     Jni(JNIError),
     Utf8(FromUtf8Error),
     Logger(String),
+    LoggerConfig(String),
     OpenTelemetry(String),
 }
 
@@ -29,6 +30,7 @@ impl std::fmt::Display for FFIError {
             FFIError::Jni(err) => write!(f, "{err}"),
             FFIError::Utf8(err) => write!(f, "{err}"),
             FFIError::Logger(err) => write!(f, "{err}"),
+            FFIError::LoggerConfig(err) => write!(f, "{err}"),
             FFIError::OpenTelemetry(err) => write!(f, "{err}"),
         }
     }
@@ -38,6 +40,7 @@ impl std::fmt::Display for FFIError {
 pub enum ExceptionType {
     Exception,
     RuntimeException,
+    IllegalArgumentException,
 }
 
 impl std::fmt::Display for ExceptionType {
@@ -45,6 +48,9 @@ impl std::fmt::Display for ExceptionType {
         match self {
             ExceptionType::Exception => write!(f, "java/lang/Exception"),
             ExceptionType::RuntimeException => write!(f, "java/lang/RuntimeException"),
+            ExceptionType::IllegalArgumentException => {
+                write!(f, "java/lang/IllegalArgumentException")
+            }
         }
     }
 }
@@ -60,6 +66,9 @@ pub fn handle_errors<T>(env: &mut JNIEnv, result: Result<T, FFIError>) -> Option
                     ExceptionType::RuntimeException,
                     &utf8_error.to_string(),
                 ),
+                FFIError::LoggerConfig(message) => {
+                    throw_java_exception(env, ExceptionType::IllegalArgumentException, &message)
+                }
                 error => throw_java_exception(env, ExceptionType::Exception, &error.to_string()),
             };
             // Return `None` because we need to still return a value after throwing.
