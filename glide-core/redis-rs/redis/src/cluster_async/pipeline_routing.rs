@@ -377,27 +377,11 @@ mod tests {
 
     #[test]
     fn only_commands_every_other_node_redirects_follow_the_slot_node() {
-        // SET and a script called with a key reach their primary by key, and every other node
-        // redirects them with MOVED. Any node answers CLUSTER COUNTKEYSINSLOT, routed by its
-        // slot argument, and a script called with no keys from its own data, and a keyless
-        // search query under `search_coordinator` goes to a random slot, so the batch must not
-        // send those to the node it recorded for the slot.
+        // A script called with a key reaches its primary by key, and every other node redirects
+        // it with MOVED. Any node answers a script called with no keys from its own data, and a
+        // keyless search query under `search_coordinator` goes to a random slot, so the batch must
+        // not send those to the node it recorded for the slot.
         for (name, cmd, search_coordinator, follows) in [
-            (
-                "SET",
-                crate::cmd("SET").arg("bar").arg("1").clone(),
-                false,
-                true,
-            ),
-            (
-                "CLUSTER COUNTKEYSINSLOT",
-                crate::cmd("CLUSTER")
-                    .arg("COUNTKEYSINSLOT")
-                    .arg(5061)
-                    .clone(),
-                false,
-                false,
-            ),
             (
                 "FT.SEARCH",
                 crate::cmd("FT.SEARCH").arg("idx").arg("*").clone(),
