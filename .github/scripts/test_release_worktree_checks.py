@@ -1,7 +1,6 @@
 """Run the release workflows' actual validation blocks in isolated repositories."""
 
 import os
-from pathlib import Path
 import subprocess
 import unittest
 
@@ -72,7 +71,6 @@ ALLOWED_TRACKED = {
     "pypi-binary": [
         "ffi/.cargo/config.toml",
         "python/.gitignore",
-        "python/glide-async/.cargo/config.toml",
         *PYPROJECTS,
         "python/glide-shared/glide_shared/protobuf/response_pb2.py",
         "python/glide-shared/glide_shared/protobuf/response_pb2.pyi",
@@ -115,7 +113,6 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         )
         for name in (
             "ffi/.cargo/config.toml",
-            "python/glide-async/.cargo/config.toml",
             *PYPROJECTS,
             "utils/release-candidate-testing/node/package.json",
             "go/benchmarks/go.mod",
@@ -178,9 +175,7 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
         self.write("unrelated-source.txt", "original\n")
         for policy in VALIDATORS:
             with self.subTest(policy=policy):
-                self.assertIn(
-                    "unrelated-source.txt", self.validate(policy, expected=1)
-                )
+                self.assertIn("unrelated-source.txt", self.validate(policy, expected=1))
 
     def test_unreadable_repository_fails(self):
         outside = self.new_directory()

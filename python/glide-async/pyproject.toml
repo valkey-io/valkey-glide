@@ -43,11 +43,22 @@ requires = ["maturin==1.14.1"]
 build-backend = "maturin"
 
 [tool.maturin]
+# The client sends every request through the glide_ffi library, so the only
+# extension module the wheel builds is glide_shared._fast_response, from the
+# glide-shared crate.
+manifest-path = "../glide-shared/Cargo.toml"
+module-name = "glide_shared._fast_response"
 python-source = "python"
+python-packages = ["glide"]
 include = [
     "glide_shared/**/*.py",
-    "glide_shared/*.so",
-    "glide_shared/*.dylib",
-    "glide_shared/*.dll",
-    "glide_shared/*.pyd",
+    "glide_shared/libglide_ffi.so",
+    "glide_shared/libglide_ffi.dylib",
+    "glide_shared/glide_ffi.dll",
+]
+# glide_shared is now the wheel's main module, so maturin would add every file
+# in it; keep the wheel to the files it had before.
+exclude = [
+    { path = "python/glide_shared/py.typed", format = "wheel" },
+    { path = "python/glide_shared/**/*.pyi", format = "wheel" },
 ]

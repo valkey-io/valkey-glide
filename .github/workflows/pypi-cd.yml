@@ -179,12 +179,6 @@ jobs:
               with:
                   python-version: "3.15"
 
-            - name: Update package version in config.toml for the async client
-              uses: ./.github/actions/update-glide-version
-              with:
-                  folder_path: "${{ github.workspace }}/python/glide-async/.cargo"
-                  named_os: ${{ matrix.build.NAMED_OS }}
-
             - name: Update package version in config.toml for the sync client
               uses: ./.github/actions/update-glide-version
               with:
@@ -375,29 +369,19 @@ jobs:
                         exit 1
                       fi
 
-                      # Build FFI library and glide-shared native extension for async wheel
+                      # Build the FFI library for the async wheel; maturin builds the
+                      # glide-shared native extension into each wheel.
                       # Note: working directory inside container is python/glide-async
                       # Built with RDMA like the sync wheel's: with both wheels installed,
                       # the sync client loads this copy.
                       cd ../../ffi && cargo build --locked --release --features rdma && cd ..
                       cp ffi/target/release/libglide_ffi.so python/glide-async/python/glide_shared/
-                      cd python/glide-shared
-                      pip install maturin
-                      # Build _fast_response for each Python interpreter available
-                      # maturin-action will later build a separate async wheel per interpreter,
-                      # and each wheel bundles all .so files from the include glob.
-                      # Python will load the one matching its ABI at runtime.
-                      maturin build --locked --release --out /tmp/glide_shared_wheels \
-                        -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
-                      for WHEEL in /tmp/glide_shared_wheels/*.whl; do
-                        unzip -jo "$WHEEL" "glide_shared/_fast_response*.so" -d ../glide-async/python/glide_shared/ 2>/dev/null || true
-                      done
-                      cd ../glide-async
+                      cd python/glide-async
 
             # The macOS maturin-action does not support a before-script hook (unlike
-            # the Linux action's before-script-linux). We must build the FFI library and
-            # glide-shared native extension in a separate step. For Linux these are built
-            # inside the manylinux container via before-script-linux for glibc ABI compat.
+            # the Linux action's before-script-linux). We must build the FFI library in a
+            # separate step. For Linux it is built inside the manylinux container via
+            # before-script-linux for glibc ABI compat.
             - name: Build native dependencies for async client (macOS)
               if: startsWith(matrix.build.NAMED_OS, 'darwin')
               shell: bash
@@ -406,15 +390,6 @@ jobs:
                   # installed, the sync client loads this copy.
                   cd ffi && cargo build --locked --release --features rdma --target ${{ matrix.build.TARGET }}
                   cp target/${{ matrix.build.TARGET }}/release/libglide_ffi.dylib ../python/glide-async/python/glide_shared/
-                  cd ..
-                  # Build glide-shared native extension (_fast_response) for all target interpreters
-                  cd python/glide-shared
-                  pip install maturin
-                  maturin build --locked --release --target ${{ matrix.build.TARGET }} --out /tmp/glide_shared_wheels \
-                    -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
-                  for WHEEL in /tmp/glide_shared_wheels/*.whl; do
-                    unzip -jo "$WHEEL" "glide_shared/_fast_response*.so" -d ../glide-async/python/glide_shared/ 2>/dev/null || true
-                  done
 
             - name: Build Python Async client wheels (macos)
               if: startsWith(matrix.build.NAMED_OS, 'darwin')
@@ -546,7 +521,6 @@ jobs:
                   allowed_paths=(
                     "ffi/.cargo/config.toml"
                     "python/.gitignore"
-                    "python/glide-async/.cargo/config.toml"
                     "python/glide-async/pyproject.toml"
                     "python/glide-shared/pyproject.toml"
                     "python/glide-sync/pyproject.toml"
@@ -641,6 +615,12 @@ jobs:
                   cp README.md glide-async/README.md
 
             ### ASYNC CLIENT ###
+
+            # maturin builds the glide_shared._fast_response module, so it needs the
+            # glide_shared package next to the async client sources.
+            - name: Async client - Vendor the glide-shared code
+              working-directory: ./python
+              run: cp -r glide-shared/glide_shared glide-async/python
 
             - name: Async client - Build source distributions
               uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
