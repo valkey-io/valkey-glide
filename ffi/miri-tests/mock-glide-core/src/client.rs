@@ -25,6 +25,12 @@ use redis::{
 
 pub struct ConnectionError;
 
+impl ConnectionError {
+    pub fn is_configuration(&self) -> bool {
+        false
+    }
+}
+
 /// Mock inflight tracker for Miri tests — no-op Drop.
 pub struct MockInflightTracker;
 
@@ -81,6 +87,15 @@ impl Client {
         todo!()
     }
 
+    pub async fn invoke_script_cmd(
+        &mut self,
+        _hash: &str,
+        _eval: Cmd,
+        _routing: Option<RoutingInfo>,
+    ) -> redis::RedisResult<Value> {
+        todo!()
+    }
+
     pub async fn update_connection_password(
         &mut self,
         _password: Option<String>,
@@ -107,6 +122,10 @@ impl Client {
 
     pub async fn refresh_iam_token(&mut self) -> RedisResult<()> {
         todo!()
+    }
+
+    pub fn is_lazy(&self) -> bool {
+        false
     }
 
     /// Mock compression_manager method for Miri tests
@@ -167,6 +186,14 @@ pub type MonitorLineCallback = std::sync::Arc<dyn Fn(MonitorLine) + Send + Sync>
 pub struct MonitorClient;
 
 impl MonitorClient {
+    pub fn validate(
+        _address: &NodeAddress,
+        _redis_connection_info: &redis::RedisConnectionInfo,
+        _tls_mode: TlsMode,
+    ) -> redis::RedisResult<()> {
+        Ok(())
+    }
+
     pub async fn new(
         _address: &NodeAddress,
         _redis_connection_info: redis::RedisConnectionInfo,
@@ -179,4 +206,8 @@ impl MonitorClient {
     pub async fn stop_async(self) {}
 
     pub fn stop(&mut self) {}
+}
+
+pub fn eval_cmd(_hash: &str, _keys: &Vec<&[u8]>, _args: &Vec<&[u8]>) -> Cmd {
+    todo!()
 }

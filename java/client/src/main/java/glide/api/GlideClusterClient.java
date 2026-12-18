@@ -114,6 +114,7 @@ import glide.api.models.ClusterBatch;
 import glide.api.models.ClusterTransaction;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
+import glide.api.models.NodeResult;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.FlushMode;
@@ -133,6 +134,7 @@ import glide.api.models.configuration.ClusterSubscriptionConfiguration;
 import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.configuration.PubSubState;
 import glide.api.models.configuration.PubSubStateImpl;
+import glide.api.models.configuration.RequestRoutingConfiguration.MultiNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import glide.api.models.configuration.RequestRoutingConfiguration.SimpleSingleNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SingleNodeRoute;
@@ -525,6 +527,37 @@ public class GlideClusterClient extends BaseClient
                         route instanceof SingleNodeRoute
                                 ? ClusterValue.of(handleStringResponse(response))
                                 : ClusterValue.of(handleMapResponse(response)));
+    }
+
+    @Override
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults() {
+        return infoWithPartialResults(new Section[0]);
+    }
+
+    @Override
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
+            @NonNull MultiNodeRoute route) {
+        return infoWithPartialResults(new Section[0], route);
+    }
+
+    @Override
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
+            @NonNull Section[] sections) {
+        return commandManager.submitNewCommandWithPartialResults(
+                Info,
+                Stream.of(sections).map(Enum::toString).toArray(String[]::new),
+                null,
+                response -> NodeResult.ofMultiValue(handleMapResponse(response)));
+    }
+
+    @Override
+    public CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
+            @NonNull Section[] sections, @NonNull MultiNodeRoute route) {
+        return commandManager.submitNewCommandWithPartialResults(
+                Info,
+                Stream.of(sections).map(Enum::toString).toArray(String[]::new),
+                route,
+                response -> NodeResult.ofMultiValue(handleMapResponse(response)));
     }
 
     @Override

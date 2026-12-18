@@ -32,6 +32,7 @@ from glide_shared.commands.core_options import (
     PubSubMsg,
     UpdateOptions,
     ValueComparison,
+    _build_hsetex_args,
     _build_sort_args,
 )
 from glide_shared.commands.sorted_set import (
@@ -82,6 +83,7 @@ class CoreCommands(Protocol):
         request_type: int,
         args: List[TEncodable],
         route: Optional[Route] = ...,
+        allow_partial_results: bool = ...,
     ) -> TResult: ...
 
     async def _execute_batch(
@@ -289,6 +291,10 @@ class CoreCommands(Protocol):
         """
         Set the value of a key with the given options.
 
+        Since:
+            - Valkey 8.1.0 with `OnlyIfEqual`
+            - Valkey 9.2.0 with `OnlyIfNotEqual`
+
         See [valkey.io](https://valkey.io/commands/set/) for more details.
 
         Args:
@@ -477,22 +483,51 @@ class CoreCommands(Protocol):
 
         Args:
             key (TEncodable): The key to delete.
-            value (TEncodable): The comparison value. The key is only deleted if its current value
-                matches `value` exactly.
+            value (TEncodable): The value to compare against the key.
 
         Returns:
-            bool: True if `key` was deleted. False if `key` did not exist or its value did not match
-                `value`.
+            bool: True if `key` was deleted, False otherwise.
 
         Examples:
             >>> await client.set("key", "value")
-            >>> await client.delifeq("key", "wrong_value")
+            >>> await client.delifeq("key", "other_value")
                 False
             >>> await client.delifeq("key", "value")
                 True
         """
         return cast(
             bool, await self._execute_command(RequestType.DelIfEq, [key, value])
+        )
+
+    async def delex(self, key: TEncodable, condition: ValueComparison) -> bool:
+        """
+        Deletes `key` if its value meets the given condition.
+
+        Since: Valkey 9.2.0.
+
+        See [valkey.io](https://valkey.io/commands/delex) for more details.
+
+        Args:
+            key (TEncodable): The key to delete.
+            condition (ValueComparison): The condition for deleting the key.
+
+        Returns:
+            bool: True if `key` was deleted, False otherwise.
+
+        Examples:
+            >>> await client.set("key", "value")
+            >>> await client.delex("key", OnlyIfEqual("other_value"))
+                False
+            >>> await client.delex("key", OnlyIfNotEqual("value"))
+                False
+            >>> await client.delex("key", OnlyIfEqual("value"))
+                True
+        """
+        return cast(
+            bool,
+            await self._execute_command(
+                RequestType.DelEx, [key, *condition._to_args()]
+            ),
         )
 
     async def strlen(self, key: TEncodable) -> int:
@@ -1469,6 +1504,8 @@ class CoreCommands(Protocol):
         field_value_map: Mapping[TEncodable, TEncodable],
         field_conditional_change: Optional[HashFieldConditionalChange] = None,
         expiry: Optional[ExpirySet] = None,
+        # TODO: https://github.com/valkey-io/valkey-glide/issues/7488
+        key_conditional_change: Optional[ConditionalChange] = None,
     ) -> int:
         """
         Sets the specified fields to their respective values in the hash stored at `key` with optional expiration.
@@ -1488,6 +1525,8 @@ class CoreCommands(Protocol):
                 - UNIX_SEC (EXAT): Absolute expiration time in seconds (Unix timestamp).
                 - UNIX_MILLSEC (PXAT): Absolute expiration time in milliseconds (Unix timestamp).
                 - KEEP_TTL (KEEPTTL): Retain existing TTL.
+            key_conditional_change (Optional[ConditionalChange]): Key conditional change option.
+                Requires Valkey 9.1.0 and above.
 
         Returns:
             int: 1 if all fields were set successfully, 0 if none were set due to conditional constraints.
@@ -1499,25 +1538,18 @@ class CoreCommands(Protocol):
                 1  # Field set because field already exists
             >>> await client.hsetex("new_hash", {"field1": "value1"}, field_conditional_change=HashFieldConditionalChange.ONLY_IF_ALL_EXIST)
                 0  # No fields set because hash doesn't exist
+            >>> await client.hsetex("my_hash", {"field1": "value2"}, key_conditional_change=ConditionalChange.ONLY_IF_EXISTS)
+                1  # Field set because the key already exists
 
         Since: Valkey 9.0.0
         """
-        args: List[TEncodable] = [key]
-
-        # Add field conditional change option if specified
-        if field_conditional_change is not None:
-            args.append(field_conditional_change.value)
-
-        # Add expiry options if specified
-        if expiry is not None:
-            args.extend(expiry.get_cmd_args())
-
-        # Add FIELDS keyword and field count
-        args.extend(["FIELDS", str(len(field_value_map))])
-
-        # Add field-value pairs
-        for field, value in field_value_map.items():
-            args.extend([field, value])
+        args = _build_hsetex_args(
+            key,
+            field_value_map,
+            key_conditional_change=key_conditional_change,
+            field_conditional_change=field_conditional_change,
+            expiry=expiry,
+        )
 
         return cast(
             int,
@@ -4972,8 +5004,12 @@ class CoreCommands(Protocol):
                     f"Cannot choose both {update_condition.value} and NX."
                 )
 
-        members_scores_list = [
-            str(item) for pair in members_scores.items() for item in pair[::-1]
+        # Only scores are stringified; members are passed through as TEncodable so
+        # bytes and memoryview members are not turned into their Python repr.
+        members_scores_list: List[TEncodable] = [
+            item
+            for member, score in members_scores.items()
+            for item in (str(score), member)
         ]
         args += members_scores_list
 
@@ -5188,7 +5224,7 @@ class CoreCommands(Protocol):
         return cast(
             Mapping[bytes, float],
             await self._execute_command(
-                RequestType.ZPopMax, [key, str(count)] if count else [key]
+                RequestType.ZPopMax, [key, str(count)] if count is not None else [key]
             ),
         )
 
@@ -5259,7 +5295,7 @@ class CoreCommands(Protocol):
                 {b'member3': 7.5 , b'member2': 8.0}  # Indicates that 'member3' with a score of 7.5 and 'member2' with a score
                                                      # of 8.0 have been removed from the sorted set.
         """
-        args: List[TEncodable] = [key, str(count)] if count else [key]
+        args: List[TEncodable] = [key, str(count)] if count is not None else [key]
         return cast(
             Mapping[bytes, float],
             await self._execute_command(RequestType.ZPopMin, args),

@@ -59,11 +59,42 @@ ffi/
 ├── src/                    # Rust code provides a C-compatible FFI (used in glide-sync)
 ```
 
+### CFFI cleanup during garbage collection
+
+In CFFI's ABI mode, the first lookup of a C function or type can take a non-reentrant lock. If Python runs garbage collection while the thread holds that lock, a finalizer that tries to take the same lock will deadlock.
+
+`_GlideFFI` resolves all declared library symbols when it opens the library, so `weakref.finalize` and `__del__` callbacks can read them from CFFI's cache. Pass pre-resolved C type objects to CFFI calls in cleanup callbacks, including error paths. The logger passes the parsed `char[]` type object to `ffi.new()` because script and cursor cleanup can log errors.
+
+Test new paths by collecting the object while its FFI instance's lock is held. If the path can use CFFI types, also hold CFFI's shared parser and type-cache locks, which apply across FFI instances. [RDMA regression test](tests/sync_tests/test_sync_rdma.py) · [Python cleanup regression tests](tests/test_ffi_finalizers.py)
+
 ### 📦 Packaging and Installation Notes
 
 - During development, `glide_shared` must be installed locally (editable or standard install).
 - Each client is built and released independently, with its own isolated package name and pyproject.toml.
 - Shared logic remains fully decoupled from both clients and reusable between them.
+
+### Windows wheel CI (experimental)
+
+The `Python - Windows wheel builds` workflow builds both `valkey-glide` (async)
+and `valkey-glide-sync` on native Windows runners:
+
+| Architecture | CPython versions | Runner |
+| --- | --- | --- |
+| AMD64 | 3.9–3.14 | `windows-latest` |
+| ARM64 | 3.11–3.14 | `windows-11-arm` |
+
+Pull requests build CPython 3.14 on both architectures; a manual workflow run
+builds the full matrix. PyPy and free-threaded Python wheels are not included.
+The workflow checks wheel imports, connection-error and timeout handling, FFI
+layouts, and response-pipe regressions under asyncio and trio.
+Async PubSub callbacks run on the client's owning asyncio loop or trio run,
+not on the Windows response-pipe reader thread.
+
+These are **build-only CI artifacts**, named `windows-ci-*`, not published
+Windows packages. Successful commands against a real Valkey server on Windows
+are not yet covered. Windows integration CI must land before enabling PyPI
+publishing or claiming supported Windows releases. This workflow does not start
+the PyPI CD matrix or its self-hosted EC2 runner.
 
 ## Prerequisites
 
@@ -198,7 +229,7 @@ After installing prerequisites and cloning the repository, you can build the asy
 # Build the async client in release mode
 python3 dev.py build --client async --mode release
 
-# Build the sync client with RDMA support
+# Build the sync client with RDMA support (debug mode also has the tcp provider)
 python3 dev.py build --client sync --rdma
 ```
 
@@ -307,12 +338,32 @@ To run [async](tests/async_tests/test_dns.py) and [sync](tests/sync_tests/test_s
 
 If the environment variable is not set, DNS tests will be skipped.
 
+### Unix Socket Tests
+
+To run the standalone tests over a Unix domain socket (Linux and macOS), pass `--unix-socket`:
+
+```bash
+python3 dev.py test --args --unix-socket
+```
+
+The standalone server starts with `--port 0`, disabling TCP, so a test that drops the socket
+path fails instead of passing over TCP. Replicas are disabled because replication requires TCP.
+Cluster mode tests and tests marked `requires_tcp` are skipped, and the session does not
+start the TCP cluster, auth cluster or TLS servers. Tests that explicitly start TCP servers
+still use TCP. `--unix-socket` can't be combined with `--tls` or existing endpoints.
+CI runs it in the nightly full matrix.
+
+Mark a test `@pytest.mark.requires_tcp` when it needs TCP: an IP address, a hostname, an
+address resolver, TLS or replication. Otherwise pass the cluster's `NodeAddress` through
+instead of rebuilding it from `host` and `port`, which drops the socket path.
+
 ### RDMA Tests
 
-RDMA is only in the sync client, and only when it is built with `--rdma`. `libfabric` 2.4 or
-newer is loaded when a client first opens a fabric, so it only has to be installed where the
-tests run. Set `GLIDE_LIBFABRIC_PATH` to the library file to use a copy the default search does
-not find.
+RDMA is only in the sync client, and only when it is built with `--rdma`. The tcp tests
+need a debug-mode build; a `--mode release` build has no tcp provider and they skip.
+`libfabric` 2.4 or newer is loaded when a client first opens a fabric, so it only has to be
+installed where the tests run. Set `GLIDE_LIBFABRIC_PATH` to the library file to use a copy
+the default search does not find.
 
 [`tests/sync_tests/test_sync_rdma.py`](tests/sync_tests/test_sync_rdma.py) and
 [`tests/test_rdma_config.py`](tests/test_rdma_config.py) run without fabric hardware, including
@@ -400,7 +451,7 @@ This section explains how the `valkey-glide` (async client) and `valkey-glide-sy
    ```
 
 3. **Build the wheel**
-    We use `maturin build` from the `glide-async` directory to create a Python wheel that includes the compiled Rust extension and all Python code.
+    We use `maturin build` from the `glide-async` directory to create a Python wheel that includes the compiled Rust extension and all Python code. Copy `python/README.md` into `glide-async/` first: `pyproject.toml` names it as the readme, and maturin fails if it is missing.
 
 4. **Multiplatform packaging for PyPI**
     To build wheels for PyPI, we use the `PyO3/maturin-action` GitHub Action, which builds manylinux and macOS wheels for different Python versions (both CPython and PyPy). This action runs in CI and uses prebuilt Docker containers for compatibility.

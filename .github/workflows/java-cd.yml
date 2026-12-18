@@ -3,10 +3,12 @@ name: Java Prepare Deployment
 on:
     pull_request:
         paths:
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/json_matrices/**
             - .github/workflows/java-cd.yml
+            - .github/actions/install-protoc/action.yml
     push:
         tags:
             - "v*.*"
@@ -42,7 +44,7 @@ jobs:
               shell: bash
               run: |
                   # Filter entries with maven in PACKAGE_MANAGERS and replace "ephemeral" with "persistent" in RUNNER
-                  export PLATFORM_MATRIX=$(jq 'map(
+                  PLATFORM_MATRIX=$(jq 'map(
                       select(.PACKAGE_MANAGERS != null and (.PACKAGE_MANAGERS | contains(["maven"])))
                       | .RUNNER = (
                           if (.RUNNER | type == "array")
@@ -51,7 +53,7 @@ jobs:
                           end
                       )
                   )' < .github/json_matrices/build-matrix.json | jq -c .)
-                  echo "PLATFORM_MATRIX=${PLATFORM_MATRIX}" >> $GITHUB_OUTPUT
+                  echo "PLATFORM_MATRIX=${PLATFORM_MATRIX}" >> "$GITHUB_OUTPUT"
 
     set-release-version:
         runs-on: ubuntu-24.04
@@ -69,16 +71,16 @@ jobs:
                   else
                       R_VERSION=${GITHUB_REF:11}
                   fi
-                  echo "RELEASE_VERSION=${R_VERSION}" >> $GITHUB_ENV
+                  echo "RELEASE_VERSION=${R_VERSION}" >> "$GITHUB_ENV"
                   echo "Release version detected: $R_VERSION"
-                  echo "RELEASE_VERSION=$R_VERSION" >> $GITHUB_OUTPUT
+                  echo "RELEASE_VERSION=$R_VERSION" >> "$GITHUB_OUTPUT"
               env:
                   INPUT_VERSION: ${{ github.event.inputs.version }}
 
     create-binaries-to-publish:
         needs: [set-release-version, load-platform-matrix]
         if: github.repository_owner == 'valkey-io'
-        timeout-minutes: 35
+        timeout-minutes: 60
         env:
             JAVA_VERSION: "11"
             RELEASE_VERSION: ${{ needs.set-release-version.outputs.RELEASE_VERSION }}
@@ -96,10 +98,10 @@ jobs:
               shell: bash
               run: |
                   GHA_HOME=/home/ubuntu/actions-runner/_work/valkey-glide
-                  if [ -d $GHA_HOME ]; then
-                    sudo chown -R $USER:$USER $GHA_HOME
-                    sudo rm -rf $GHA_HOME
-                    mkdir -p $GHA_HOME/valkey-glide
+                  if [ -d "$GHA_HOME" ]; then
+                    sudo chown -R "$USER:$USER" "$GHA_HOME"
+                    sudo rm -rf "$GHA_HOME"
+                    mkdir -p "$GHA_HOME"/valkey-glide
                   else
                     echo "No cleaning needed"
                   fi
@@ -124,10 +126,10 @@ jobs:
                   rustup target add ${{ matrix.host.TARGET }}
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Cache Gradle dependencies
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -140,31 +142,18 @@ jobs:
                       ${{ runner.os }}-gradle-cd-
                       ${{ runner.os }}-gradle-
 
-            - name: Create secret key ring file for all Java submodules
-              working-directory: java/client
+            - name: Create secret key ring file
               shell: bash
               run: |
-                  # Decode the provided base64 GPG key into the client module
-                  echo "$SECRING_GPG" | base64 --decode > ./secring.gpg
-
-                  # Copy the key ring file into Jedis compatibility modules that perform signing
-                  if [ -d ../jedis-compatibility ]; then
-                    cp ./secring.gpg ../jedis-compatibility/secring.gpg
-                  else
-                    echo "jedis-compatibility module directory not found" >&2
-                    exit 1
-                  fi
-                  if [ -d ../jedis-4-compatibility ]; then
-                    cp ./secring.gpg ../jedis-4-compatibility/secring.gpg
-                  fi
-                  if [ -d ../jedis-compat-shared ]; then
-                    cp ./secring.gpg ../jedis-compat-shared/secring.gpg
-                  fi
-
-                  echo "Listing key ring files to verify presence:"
-                  ls -l ./secring.gpg ../jedis-compatibility/secring.gpg
-                  if [ -f ../jedis-4-compatibility/secring.gpg ]; then ls -l ../jedis-4-compatibility/secring.gpg; fi
-                  if [ -f ../jedis-compat-shared/secring.gpg ]; then ls -l ../jedis-compat-shared/secring.gpg; fi
+                  # Decode the GPG key outside the repository so signing never leaves an
+                  # untracked secret in the worktree. Gradle resolves
+                  # signing.secretKeyRingFile via project.file(), so one absolute path
+                  # serves every module and no per-module copies are needed.
+                  # Set here, not in job-level env: the runner context is unavailable
+                  # at jobs.<id>.env, so $RUNNER_TEMP is resolved in the step instead.
+                  echo "SECRING_FILE=${RUNNER_TEMP}/secring.gpg" >> "$GITHUB_ENV"
+                  echo "$SECRING_GPG" | base64 --decode > "${RUNNER_TEMP}/secring.gpg"
+                  ls -l "${RUNNER_TEMP}/secring.gpg"
               env:
                   SECRING_GPG: ${{ secrets.SECRING_GPG }}
 
@@ -173,6 +162,7 @@ jobs:
               shell: bash
               env:
                   GLIDE_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+                  TARGET: ${{ matrix.host.TARGET }}
               run: |
                   # Determine gradle command based on OS
                   if [[ "${{ matrix.host.OS }}" == "windows" ]]; then
@@ -181,46 +171,51 @@ jobs:
                     GRADLE_CMD="./gradlew"
                   fi
 
-                  if [[ "${{ matrix.host.TARGET }}" == *"musl"* ]]; then
+                  if [[ "$TARGET" == *"musl"* ]]; then
                     # Build and publish client first
-                    $GRADLE_CMD --build-cache :client:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
+                    $GRADLE_CMD --build-cache :client:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
                     -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }} \
-                    -Ptarget=${{ matrix.host.TARGET }} $EXTRA_ARGS
+                    -Ptarget=${{ matrix.host.TARGET }}
 
                     # Then build jedis-compat-shared (dependency of jedis compatibility artifacts)
-                    $GRADLE_CMD --build-cache :jedis-compat-shared:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
+                    $GRADLE_CMD --build-cache :jedis-compat-shared:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
                     -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }} \
                     -Ptarget=${{ matrix.host.TARGET }}
 
                     # Then build jedis-compatibility
-                    $GRADLE_CMD --build-cache :jedis-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
+                    $GRADLE_CMD --build-cache :jedis-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
                     -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }} \
                     -Ptarget=${{ matrix.host.TARGET }}
 
                     # Then build jedis-4-compatibility (when present)
                     if [ -d jedis-4-compatibility ]; then
-                      $GRADLE_CMD --build-cache :jedis-4-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
+                      $GRADLE_CMD --build-cache :jedis-4-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
                       -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }} \
                       -Ptarget=${{ matrix.host.TARGET }}
                     fi
                   else
                     # Build and publish client first
-                    $GRADLE_CMD --build-cache :client:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
-                    -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }} $EXTRA_ARGS
+                    $GRADLE_CMD --build-cache :client:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
+                    -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
 
                     # Then build jedis-compat-shared (dependency of jedis compatibility artifacts)
-                    $GRADLE_CMD --build-cache :jedis-compat-shared:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
+                    $GRADLE_CMD --build-cache :jedis-compat-shared:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
                     -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
 
                     # Then build jedis-compatibility
-                    $GRADLE_CMD --build-cache :jedis-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
+                    $GRADLE_CMD --build-cache :jedis-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
                     -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
 
                     if [ -d jedis-4-compatibility ]; then
-                      $GRADLE_CMD --build-cache :jedis-4-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile=secring.gpg \
+                      $GRADLE_CMD --build-cache :jedis-4-compatibility:publishToMavenLocal -Psigning.secretKeyRingFile="$SECRING_FILE" \
                       -Psigning.password="${{ secrets.GPG_PASSWORD }}" -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
                     fi
                   fi
+
+            - name: Ensure Java publication builds leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java native and compatibility publication builds
 
             - name: Bundle JAR
               working-directory: java
@@ -228,36 +223,36 @@ jobs:
               run: |
                   # Bundle client JAR
                   src_folder=~/.m2/repository/io/valkey/valkey-glide/${{ env.RELEASE_VERSION }}
-                  cd $src_folder
-                  jar -cvf bundle.jar *
+                  cd "$src_folder"
+                  jar -cvf bundle.jar ./*
                   ls -ltr
                   cd -
-                  cp $src_folder/bundle.jar bundle-${{ matrix.host.TARGET }}.jar
+                  cp "$src_folder/bundle.jar" bundle-${{ matrix.host.TARGET }}.jar
 
                   # Bundle jedis-compat-shared JAR
                   jedis_shared_folder=~/.m2/repository/io/valkey/valkey-glide-jedis-compat-shared/${{ env.RELEASE_VERSION }}
-                  cd $jedis_shared_folder
-                  jar -cvf jedis-shared-bundle.jar *
+                  cd "$jedis_shared_folder"
+                  jar -cvf jedis-shared-bundle.jar ./*
                   ls -ltr
                   cd -
-                  cp $jedis_shared_folder/jedis-shared-bundle.jar jedis-shared-bundle-${{ matrix.host.TARGET }}.jar
+                  cp "$jedis_shared_folder/jedis-shared-bundle.jar" jedis-shared-bundle-${{ matrix.host.TARGET }}.jar
 
                   # Bundle jedis-compatibility JAR
                   jedis_src_folder=~/.m2/repository/io/valkey/valkey-glide-jedis-compatibility/${{ env.RELEASE_VERSION }}
-                  cd $jedis_src_folder
-                  jar -cvf jedis-bundle.jar *
+                  cd "$jedis_src_folder"
+                  jar -cvf jedis-bundle.jar ./*
                   ls -ltr
                   cd -
-                  cp $jedis_src_folder/jedis-bundle.jar jedis-bundle-${{ matrix.host.TARGET }}.jar
+                  cp "$jedis_src_folder/jedis-bundle.jar" jedis-bundle-${{ matrix.host.TARGET }}.jar
 
                   # Bundle jedis-4-compatibility JAR (when published)
                   jedis4_src_folder=~/.m2/repository/io/valkey/valkey-glide-jedis-4-compatibility/${{ env.RELEASE_VERSION }}
                   if [ -d "$jedis4_src_folder" ]; then
-                    cd $jedis4_src_folder
-                    jar -cvf jedis4-bundle.jar *
+                    cd "$jedis4_src_folder"
+                    jar -cvf jedis4-bundle.jar ./*
                     ls -ltr
                     cd -
-                    cp $jedis4_src_folder/jedis4-bundle.jar jedis4-bundle-${{ matrix.host.TARGET }}.jar
+                    cp "$jedis4_src_folder/jedis4-bundle.jar" jedis4-bundle-${{ matrix.host.TARGET }}.jar
                   fi
             - name: Smoke test native library
               shell: bash
@@ -325,7 +320,7 @@ jobs:
                           # Find all native library files and copy them preserving the platform/arch structure
                           find "$artifact_dir" -type f \( -name "*.so" -o -name "*.dylib" -o -name "*.dll" \) | while read -r lib_file; do
                               # Extract the relative path from the artifact directory
-                              rel_path="${lib_file#$artifact_dir/}"
+                              rel_path="${lib_file#"$artifact_dir"/}"
                               target_path="java/client/build/native-libs-staging/natives/$rel_path"
                               # Create target directory if it doesn't exist
                               mkdir -p "$(dirname "$target_path")"
@@ -339,10 +334,10 @@ jobs:
                   find java/client/build/native-libs-staging -type f
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Cache Gradle dependencies
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -355,20 +350,14 @@ jobs:
                       ${{ runner.os }}-gradle-cd-
                       ${{ runner.os }}-gradle-
 
-            - name: Create secret key ring file for all Java submodules
-              working-directory: java/client
+            - name: Create secret key ring file
               shell: bash
               run: |
-                  echo "$SECRING_GPG" | base64 --decode > ./secring.gpg
-                  if [ -d ../jedis-compatibility ]; then
-                    cp ./secring.gpg ../jedis-compatibility/secring.gpg
-                  fi
-                  if [ -d ../jedis-4-compatibility ]; then
-                    cp ./secring.gpg ../jedis-4-compatibility/secring.gpg
-                  fi
-                  if [ -d ../jedis-compat-shared ]; then
-                    cp ./secring.gpg ../jedis-compat-shared/secring.gpg
-                  fi
+                  # See the key ring step in create-binaries-to-publish.
+                  echo "SECRING_FILE=${RUNNER_TEMP}/secring.gpg" >> "$GITHUB_ENV"
+                  echo "BUNDLE_DIR=${RUNNER_TEMP}/bundles" >> "$GITHUB_ENV"
+                  echo "$SECRING_GPG" | base64 --decode > "${RUNNER_TEMP}/secring.gpg"
+                  mkdir -p "${RUNNER_TEMP}/bundles"
               env:
                   SECRING_GPG: ${{ secrets.SECRING_GPG }}
 
@@ -383,7 +372,7 @@ jobs:
                   # UBER_JAR_BUILD env var signals build.gradle to use copyAllNativeLibs
                   ./gradlew --build-cache :client:publishToMavenLocal \
                   -x buildRust -x copyNativeLib \
-                  -Psigning.secretKeyRingFile=secring.gpg \
+                  -Psigning.secretKeyRingFile="$SECRING_FILE" \
                   -Psigning.password="${{ secrets.GPG_PASSWORD }}" \
                   -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
 
@@ -392,11 +381,11 @@ jobs:
               shell: bash
               run: |
                   src_folder=~/.m2/repository/io/valkey/valkey-glide/${{ env.RELEASE_VERSION }}
-                  cd $src_folder
-                  jar -cvf bundle.jar *
+                  cd "$src_folder"
+                  jar -cvf bundle.jar ./*
                   ls -ltr
                   cd -
-                  cp $src_folder/bundle.jar bundle-uber-jar.jar
+                  cp "$src_folder/bundle.jar" "$BUNDLE_DIR/bundle-uber-jar.jar"
 
             - name: Build jedis-compat-shared (no classifier, no natives)
               working-directory: java
@@ -407,9 +396,25 @@ jobs:
               run: |
                   ./gradlew --build-cache :jedis-compat-shared:publishToMavenLocal \
                   -x buildRust \
-                  -Psigning.secretKeyRingFile=secring.gpg \
+                  -Psigning.secretKeyRingFile="$SECRING_FILE" \
                   -Psigning.password="${{ secrets.GPG_PASSWORD }}" \
                   -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
+
+            # Jedis compat POMs depend on the classifier-less compat-shared JAR.
+            - name: Bundle jedis-compat-shared no-classifier JAR
+              working-directory: java
+              shell: bash
+              run: |
+                  jedis_shared_folder=~/.m2/repository/io/valkey/valkey-glide-jedis-compat-shared/$RELEASE_VERSION
+                  if [ ! -d "$jedis_shared_folder" ]; then
+                    echo "Expected Maven local output missing: $jedis_shared_folder" >&2
+                    exit 1
+                  fi
+                  cd "$jedis_shared_folder"
+                  jar -cvf jedis-shared-bundle.jar ./*
+                  ls -ltr
+                  cd -
+                  cp "$jedis_shared_folder/jedis-shared-bundle.jar" "$BUNDLE_DIR/jedis-shared-bundle-no-classifier.jar"
 
             - name: Build jedis-compatibility (no classifier, no natives)
               working-directory: java
@@ -420,7 +425,7 @@ jobs:
               run: |
                   ./gradlew --build-cache :jedis-compatibility:publishToMavenLocal \
                   -x buildRust \
-                  -Psigning.secretKeyRingFile=secring.gpg \
+                  -Psigning.secretKeyRingFile="$SECRING_FILE" \
                   -Psigning.password="${{ secrets.GPG_PASSWORD }}" \
                   -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
 
@@ -429,11 +434,11 @@ jobs:
               shell: bash
               run: |
                   src_folder=~/.m2/repository/io/valkey/valkey-glide-jedis-compatibility/${{ env.RELEASE_VERSION }}
-                  cd $src_folder
-                  jar -cvf jedis-bundle.jar *
+                  cd "$src_folder"
+                  jar -cvf jedis-bundle.jar ./*
                   ls -ltr
                   cd -
-                  cp $src_folder/jedis-bundle.jar jedis-bundle-no-classifier.jar
+                  cp "$src_folder/jedis-bundle.jar" "$BUNDLE_DIR/jedis-bundle-no-classifier.jar"
 
             - name: Build jedis-4-compatibility (no classifier, no natives)
               working-directory: java
@@ -444,9 +449,14 @@ jobs:
               run: |
                   ./gradlew --build-cache :jedis-4-compatibility:publishToMavenLocal \
                   -x buildRust \
-                  -Psigning.secretKeyRingFile=secring.gpg \
+                  -Psigning.secretKeyRingFile="$SECRING_FILE" \
                   -Psigning.password="${{ secrets.GPG_PASSWORD }}" \
                   -Psigning.keyId=${{ secrets.GPG_KEY_ID }}
+
+            - name: Ensure Java uber JAR builds leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java uber JAR and compatibility publication builds
 
             - name: Bundle jedis-4-compatibility no-classifier JAR
               working-directory: java
@@ -457,18 +467,18 @@ jobs:
                     echo "Expected Maven local output missing: $jedis4_src_folder" >&2
                     exit 1
                   fi
-                  cd $jedis4_src_folder
-                  jar -cvf jedis4-bundle.jar *
+                  cd "$jedis4_src_folder"
+                  jar -cvf jedis4-bundle.jar ./*
                   ls -ltr
                   cd -
-                  cp $jedis4_src_folder/jedis4-bundle.jar jedis4-bundle-no-classifier.jar
+                  cp "$jedis4_src_folder/jedis4-bundle.jar" "$BUNDLE_DIR/jedis4-bundle-no-classifier.jar"
 
             - name: Smoke test uber JAR
               working-directory: java
               shell: bash
               run: |
                   # Extract in a temp dir so the working directory is not polluted; clean up on exit.
-                  bundle="$PWD/bundle-uber-jar.jar"
+                  bundle="$BUNDLE_DIR/bundle-uber-jar.jar"
                   tmp_dir=$(mktemp -d)
                   trap 'rm -rf "$tmp_dir"' EXIT
                   cd "$tmp_dir"
@@ -481,19 +491,25 @@ jobs:
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: java-uber-jar
-                  path: java/bundle-uber-jar.jar
+                  path: ${{ runner.temp }}/bundles/bundle-uber-jar.jar
+
+            - name: Upload jedis-compat-shared no-classifier artifact
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: jedis-compat-shared-no-classifier
+                  path: ${{ runner.temp }}/bundles/jedis-shared-bundle-no-classifier.jar
 
             - name: Upload jedis no-classifier artifact
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: jedis-no-classifier
-                  path: java/jedis-bundle-no-classifier.jar
+                  path: ${{ runner.temp }}/bundles/jedis-bundle-no-classifier.jar
 
             - name: Upload jedis-4 no-classifier artifact
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: jedis-4-no-classifier
-                  path: java/jedis4-bundle-no-classifier.jar
+                  path: ${{ runner.temp }}/bundles/jedis4-bundle-no-classifier.jar
 
     publish-to-maven-central-deployment:
         if: ${{ inputs.maven_publish == true || github.event_name == 'push' }}
@@ -513,14 +529,16 @@ jobs:
               run: |
                   mkdir maven-files
                   cd maven-files
-                  for file in $(find ../. -name "*.jar"); do jar xf "$file" ; done
+                  jar_list=$(find ../. -name "*.jar")
+                  mapfile -t jar_files <<< "$jar_list"
+                  for file in "${jar_files[@]}"; do jar xf "$file"; done
 
             - name: Generate sha1 and md5 files for all Maven files
               shell: bash
               run: |
                   cd maven-files
-                  for i in *.jar *.pom *.module; do md5sum $i | cut -d ' ' -f 1 > $i.md5; done
-                  for i in *.jar *.pom *.module; do sha1sum $i | cut -d ' ' -f 1 > $i.sha1; done
+                  for i in *.jar *.pom *.module; do md5sum "$i" | cut -d ' ' -f 1 > "$i.md5"; done
+                  for i in *.jar *.pom *.module; do sha1sum "$i" | cut -d ' ' -f 1 > "$i.sha1"; done
 
             - name: Move files to the correct directory tree
               shell: bash
@@ -564,23 +582,23 @@ jobs:
               id: maven-deployment
               shell: bash
               run: |
-                  export DEPLOYMENT_ID=$(curl --fail --request POST \
+                  DEPLOYMENT_ID=$(curl --fail --request POST \
                   -u "${{ secrets.CENTRAL_TOKEN_USERNAME }}:${{ secrets.CENTRAL_TOKEN_PASSWORD }}" \
                   --form bundle=@build.zip \
                   https://central.sonatype.com/api/v1/publisher/upload | tail -n 1)
-                  echo "DEPLOYMENT_ID=$DEPLOYMENT_ID" >> $GITHUB_ENV
-                  echo "DEPLOYMENT_ID=$DEPLOYMENT_ID" >> $GITHUB_OUTPUT
-                  echo Uploaded to Maven deployment with deployment ID $DEPLOYMENT_ID. Will be released if smoke tests pass and approved for release.
+                  echo "DEPLOYMENT_ID=$DEPLOYMENT_ID" >> "$GITHUB_ENV"
+                  echo "DEPLOYMENT_ID=$DEPLOYMENT_ID" >> "$GITHUB_OUTPUT"
+                  echo "Uploaded to Maven deployment with deployment ID $DEPLOYMENT_ID. Will be released if smoke tests pass and approved for release."
 
             - name: Check status of deployment
               shell: bash
               run: |
                   for ((retries = 0; retries < 20; retries++)); do
                       sleep 5
-                      export DEPLOYMENT_STATUS=$(curl --request POST \
+                      DEPLOYMENT_STATUS=$(curl --request POST \
                       -u "${{ secrets.CENTRAL_TOKEN_USERNAME }}:${{ secrets.CENTRAL_TOKEN_PASSWORD }}" \
                       "https://central.sonatype.com/api/v1/publisher/status?id=${{ env.DEPLOYMENT_ID }}" \
-                      | jq -r '.deploymentState')
+                      | jq -r '.deploymentState') || true
 
                       if [[ $DEPLOYMENT_STATUS == "VALIDATED" ]]; then exit 0; fi
                   done
@@ -615,11 +633,16 @@ jobs:
         runs-on: ${{ matrix.host.test-runner || matrix.host.runner }}
         container:
             image: ${{ matrix.host.IMAGE || ''}}
-            options: ${{ join(' -q ', matrix.host.CONTAINER_OPTIONS) }} # adding `-q` to bypass empty options
         steps:
             - name: Setup self-hosted runner access
               if: ${{matrix.host.TARGET == 'aarch64-unknown-linux-gnu' }}
-              run: sudo chown -R $USER:$USER /home/ubuntu/action-runner-ilia/_work/valkey-glide
+              run: sudo chown -R "$USER:$USER" /home/ubuntu/action-runner-ilia/_work/valkey-glide
+
+            - name: Install git for musl
+              if: ${{ contains(matrix.host.TARGET, 'musl') }}
+              run: |
+                  apk add git
+                  git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
             - name: Checkout
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -630,17 +653,17 @@ jobs:
                   distribution: "temurin"
                   java-version: ${{ env.JAVA_VERSION }}
 
-            - name: Install git and Java for musl
+            - name: Install Java for musl
               if: ${{ contains(matrix.host.TARGET, 'musl') }}
               run: |
                   # Set environment variable to indicate container environment for Gradle
-                  echo "GLIDE_CONTAINER_BUILD=true" >> $GITHUB_ENV
-                  apk add openjdk11 git bash curl
+                  echo "GLIDE_CONTAINER_BUILD=true" >> "$GITHUB_ENV"
+                  apk add openjdk11 bash curl
                   export JAVA_HOME=/usr/lib/jvm/java-11-openjdk
                   # Create gradle user home and disable auto-download
                   mkdir -p ~/.gradle
                   echo "org.gradle.java.installations.auto-download=false" >> ~/.gradle/gradle.properties
-                  echo JAVA_HOME=/usr/lib/jvm/java-11-openjdk >> $GITHUB_ENV
+                  echo JAVA_HOME=/usr/lib/jvm/java-11-openjdk >> "$GITHUB_ENV"
               env:
                   JAVA_HOME: ${{ env.JAVA_HOME }}
 
@@ -653,10 +676,10 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Cache Gradle dependencies
               uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -676,7 +699,7 @@ jobs:
                   AUTH_HEADER="Bearer $(echo -n "${{ secrets.CENTRAL_TOKEN_USERNAME }}:${{ secrets.CENTRAL_TOKEN_PASSWORD }}" | base64)"
                   ARTIFACT_URL="https://central.sonatype.com/api/v1/publisher/deployments/download/io/valkey/valkey-glide/${{ env.RELEASE_VERSION }}/valkey-glide-${{ env.RELEASE_VERSION }}.pom"
                   for ((retries = 0; retries < 6; retries++)); do
-                      HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: $AUTH_HEADER" "$ARTIFACT_URL")
+                      HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: $AUTH_HEADER" "$ARTIFACT_URL" || true)
                       if [ "$HTTP_STATUS" = "200" ]; then
                           echo "Artifact available"
                           exit 0
@@ -696,7 +719,7 @@ jobs:
                       echo "Failed to extract PORT from cluster_manager.py output"
                       exit 1
                   fi
-                  echo "PORT=$PORT" >> $GITHUB_OUTPUT
+                  echo "PORT=$PORT" >> "$GITHUB_OUTPUT"
 
             - name: Test deployment
               working-directory: java
@@ -706,9 +729,18 @@ jobs:
                   GRADLE_OPTS: "-Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000"
               run: |
                   export ORG_GRADLE_PROJECT_centralManualTestingAuthHeaderName="Authorization"
-                  export ORG_GRADLE_PROJECT_centralManualTestingAuthHeaderValue="Bearer $(echo -n "${{ secrets.CENTRAL_TOKEN_USERNAME }}:${{ secrets.CENTRAL_TOKEN_PASSWORD }}" | base64)"
+                  ORG_GRADLE_PROJECT_centralManualTestingAuthHeaderValue="Bearer $(echo -n "${{ secrets.CENTRAL_TOKEN_USERNAME }}:${{ secrets.CENTRAL_TOKEN_PASSWORD }}" | base64)"
+                  export ORG_GRADLE_PROJECT_centralManualTestingAuthHeaderValue
                   export GLIDE_RELEASE_VERSION=${{ env.RELEASE_VERSION }}
                   ./gradlew --build-cache :benchmarks:run --args="--minimal --clients glide --port ${{ env.PORT }} --concurrentTasks \"1 10 100\""
+
+            - name: Ensure Java deployment test leaves the worktree clean
+              # A failure here would make drop-deployment-if-validation-fails drop the staged
+              # deployment the test just passed; a dirty tree is a workflow defect, so it only warns.
+              continue-on-error: true
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java Maven deployment smoke test
 
     publish-release-to-maven:
         if: ${{ inputs.maven_publish == true || github.event_name == 'push' }}

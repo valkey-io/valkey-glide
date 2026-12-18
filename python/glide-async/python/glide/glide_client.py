@@ -12,6 +12,7 @@ import weakref
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     Optional,
@@ -39,9 +40,9 @@ try:
 except ImportError:
     HAS_TRIO = False
 
+from glide._ffi_instance import _ASYNC_FFI
 from glide._ffi_wrappers import ClusterScanCursor
 from glide_shared._fast_response import parse_response as _c_parse_response
-from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.commands.command_args import ObjectType
 from glide_shared.commands.core_options import PubSubMsg
 from glide_shared.config import (
@@ -61,6 +62,7 @@ from glide_shared.exceptions import (
     ConfigurationError,
     ConnectionError,
     RequestError,
+    get_connection_error_class,
     get_request_error_class,
 )
 from glide_shared.ffi_helpers import (
@@ -83,9 +85,6 @@ from .logger import Level as LogLevel
 from .logger import Logger as ClientLogger
 from .opentelemetry import OpenTelemetry
 
-_ASYNC_FFI = _GlideFFI()  # Async client's own FFI instance
-
-
 if sys.version_info >= (3, 11):
     from typing import Self
 else:
@@ -94,8 +93,8 @@ else:
 
 # Pre-allocated null-terminated span name for the EVALSHA (`_execute_script`)
 # path. Kept at module scope so we do not re-allocate a `char[]` per sampled
-# call. `_ASYNC_FFI.ffi` is a process-wide singleton so this buffer is safe to
-# share across clients.
+# call. Every async client uses `_ASYNC_FFI`, so this buffer is safe to share
+# across clients.
 _EVALSHA_SPAN_NAME = _ASYNC_FFI.ffi.new("char[]", b"EVALSHA")
 
 
@@ -112,6 +111,8 @@ class _CompatFuture:
     time so completions arriving on another thread are trampolined back onto
     the trio thread via ``run_sync_soon``.
     """
+
+    __slots__ = ("_is_done", "_result", "_exception", "_token")
 
     def __init__(self) -> None:
         if not HAS_ANYIO:
@@ -184,38 +185,52 @@ def _get_new_future_instance() -> "TFuture":
     return _CompatFuture()
 
 
-class _ReleaseLateScope:
-    """Takes a cancelled acquire's place in ``_pending_futures``.
+class _ScopeAcquireResponse:
+    """Own a grant until the acquire returns, even while delivery is queued.
 
-    Core keeps waiting after the caller gives up. A scope it then grants must
-    go back, or its slot stays in use until the client closes. Covers a grant
-    that has not arrived yet; one already resolved into the caller's future
-    is released by ``scoped_connection`` itself.
+    Cancelling the awaiter's future must not discard a scope already popped
+    from the pending map but still waiting for its event-loop callback.
     """
 
-    def __init__(self, lib, client_id: int) -> None:
+    def __init__(self, future: TFuture, lib, client_id: int) -> None:
+        self._future = future
         self._lib = lib
         self._client_id = client_id
+        self._lock = threading.Lock()
+        self._completed = False
+        self._abandoned = False
+        self._scope_id: Optional[int] = None
 
     def done(self) -> bool:
-        return False
+        with self._lock:
+            return self._completed
 
     def set_result(self, scope_id: int) -> None:
-        self._lib.glide_scope_release(scope_id, self._client_id)
+        with self._lock:
+            self._completed = True
+            if self._abandoned:
+                self._lib.glide_scope_release(scope_id, self._client_id)
+            else:
+                self._scope_id = scope_id
+                if not self._future.done():
+                    self._future.set_result(scope_id)
 
-    def set_exception(self, _exception: BaseException) -> None:
-        # The caller already left; a failed grant holds nothing to release.
-        pass
+    def set_exception(self, exception: Exception) -> None:
+        with self._lock:
+            self._completed = True
+            if not self._abandoned and not self._future.done():
+                self._future.set_exception(exception)
+
+    def _abandon(self) -> None:
+        with self._lock:
+            if self._abandoned:
+                return
+            self._abandoned = True
+            if self._scope_id is not None:
+                self._lib.glide_scope_release(self._scope_id, self._client_id)
 
 
-def _delivered_result(fut: "TFuture") -> Optional[int]:
-    """The value a completed future holds, or ``None`` if it holds none."""
-    if not fut.done():
-        return None
-    try:
-        return fut.result()
-    except BaseException:
-        return None
+_TPendingFuture = Union[TFuture, _ScopeAcquireResponse]
 
 
 def _slot_for_key(key: bytes) -> int:
@@ -260,6 +275,7 @@ _async_pipe_registered: bool = False
 _async_pipe_loop: Optional[asyncio.AbstractEventLoop] = (
     None  # loop that owns the reader
 )
+_windows_pipe_thread: Optional[threading.Thread] = None
 # Identity of the trio.run() that owns the reader system task.  A given
 # reader lives for exactly one trio.run(); the token is set eagerly (under
 # _async_pipe_lock, before the spawned task starts) so registration is
@@ -280,6 +296,7 @@ _PUBSUB_SENTINEL = 0xFFFFFFFFFFFFFFFF  # request_id sentinel for pubsub frames
 # Response parsing runs on the event loop thread for correctness. Under free-threading,
 # the _FREE_THREADED flag enables explicit locking on shared data structures.
 _FREE_THREADED: bool = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+_PENDING_FUTURES_REQUIRE_LOCK = _FREE_THREADED or os.name == "nt"
 
 # Thread pool for parallel response parsing on free-threaded builds.
 # Large responses (MGET, LRANGE) benefit from parsing across cores.
@@ -287,10 +304,22 @@ _response_thread_pool = None
 if _FREE_THREADED:
     from concurrent.futures import ThreadPoolExecutor
 
-    _response_thread_pool = ThreadPoolExecutor(
-        max_workers=min(os.cpu_count() or 4, 8),
-        thread_name_prefix="glide-resp-parser",
-    )
+    def _new_response_thread_pool() -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
+            max_workers=min(os.cpu_count() or 4, 8),
+            thread_name_prefix="glide-resp-parser",
+        )
+
+    _response_thread_pool = _new_response_thread_pool()
+
+    def _reset_response_thread_pool_after_fork() -> None:
+        # The child has none of the pool's worker threads, so work submitted to the
+        # inherited executor would never run. The old executor is left to the GC.
+        global _response_thread_pool
+        _response_thread_pool = _new_response_thread_pool()
+
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_reset_response_thread_pool_after_fork)
 
 
 def _free_orphaned_frame(request_id, response_ptr, arena_or_err):
@@ -360,6 +389,16 @@ def _resolve_future(fut, result, client):
         fut.set_result(result)
 
 
+def _complete_pipe_request(client, request_id, result):
+    if _PENDING_FUTURES_REQUIRE_LOCK:
+        with client._lock:
+            fut = client._pending_futures.pop(request_id, None)
+    else:
+        fut = client._pending_futures.pop(request_id, None)
+    if fut is not None and not fut.done():
+        _resolve_future(fut, result, client)
+
+
 def _handle_pipe_success(client, request_id, response_ptr, arena_or_err):
     """Handle a success frame from the shared pipe (event loop thread)."""
     if client._is_closed:
@@ -379,13 +418,7 @@ def _handle_pipe_success(client, request_id, response_ptr, arena_or_err):
     finally:
         if arena_or_err:
             client._lib.free_response_arena(client._ffi.cast("void*", arena_or_err))
-    if _FREE_THREADED:
-        with client._lock:
-            fut = client._pending_futures.pop(request_id, None)
-    else:
-        fut = client._pending_futures.pop(request_id, None)
-    if fut is not None and not fut.done():
-        _resolve_future(fut, result, client)
+    _complete_pipe_request(client, request_id, result)
 
 
 def _handle_pipe_error(client, request_id, arena_or_err):
@@ -408,13 +441,7 @@ def _handle_pipe_error(client, request_id, arena_or_err):
         finally:
             client._lib.free_pipe_error_string(client._ffi.cast("char*", err_ptr))
     exc = get_request_error_class(error_type)(msg)
-    if _FREE_THREADED:
-        with client._lock:
-            fut = client._pending_futures.pop(request_id, None)
-    else:
-        fut = client._pending_futures.pop(request_id, None)
-    if fut is not None and not fut.done():
-        _resolve_future(fut, exc, client)
+    _complete_pipe_request(client, request_id, exc)
 
 
 def _handle_pointer_pubsub(client, ptr_val: int, payload_len: int):
@@ -423,7 +450,7 @@ def _handle_pointer_pubsub(client, ptr_val: int, payload_len: int):
         ffi = client._ffi
         buf_ptr = ffi.cast("uint8_t*", ptr_val)
         payload = bytes(ffi.buffer(buf_ptr, payload_len))
-        _handle_inline_pubsub(client, payload)
+        _dispatch_pubsub(client, payload)
     except Exception as e:
         ClientLogger.log(
             LogLevel.ERROR, "pubsub_pipe", f"Error handling pointer pubsub: {e}"
@@ -434,8 +461,20 @@ def _handle_pointer_pubsub(client, ptr_val: int, payload_len: int):
         )
 
 
+def _dispatch_pubsub(client, payload: bytes) -> None:
+    """Deliver copied PubSub payloads on their client's event-loop thread."""
+    if client._loop is not None and client._loop is not _async_pipe_loop:
+        client._loop.call_soon_threadsafe(_handle_inline_pubsub, client, payload)
+    elif client._trio_token is not None and client._trio_token is not _trio_pipe_token:
+        client._trio_token.run_sync_soon(_handle_inline_pubsub, client, payload)
+    else:
+        _handle_inline_pubsub(client, payload)
+
+
 def _handle_inline_pubsub(client, payload: bytes):
-    """Handle inline pubsub data from the pipe (no native pointers)."""
+    """Handle pubsub data on the owning event loop (no native pointers)."""
+    if client._is_closed:
+        return
     try:
         from glide_shared.ffi_helpers import parse_inline_pubsub
 
@@ -501,7 +540,11 @@ def _detect_fork_and_reset() -> None:
         _async_pipe_loop = None
         _pipe_remainder = b""
         _trio_pipe_token = None
-        _client_registry.clear()
+        # Keep creates still running here (snapshot: other threads may write).
+        for ref in _client_registry.valuerefs():
+            client = ref()
+            if client is None or client._create_pid != current_pid:
+                _client_registry.pop(ref.key, None)
 
 
 def _drain_stale_pipe_frames():
@@ -515,7 +558,58 @@ def _drain_stale_pipe_frames():
             break
 
 
-def _on_async_pipe_readable() -> None:  # noqa: C901
+def _handle_pipe_frame(client, request_id, response_ptr, arena_or_err, payload=b""):
+    """Isolate frame failures, including when dispatched to a response worker."""
+    try:
+        if client is None:
+            _free_orphaned_frame(request_id, response_ptr, arena_or_err)
+        elif request_id == _PUBSUB_SENTINEL:
+            if arena_or_err & (1 << 63):
+                _handle_pointer_pubsub(
+                    client, response_ptr, arena_or_err & 0x7FFFFFFFFFFFFFFF
+                )
+            else:
+                _dispatch_pubsub(client, payload)
+        elif response_ptr != 0:
+            _handle_pipe_success(client, request_id, response_ptr, arena_or_err)
+        else:
+            _handle_pipe_error(client, request_id, arena_or_err)
+    except Exception as error:
+        ClientLogger.log(
+            LogLevel.ERROR, "async_pipe", f"Error handling frame {request_id}: {error}"
+        )
+        if client is not None and request_id != _PUBSUB_SENTINEL:
+            try:
+                _complete_pipe_request(client, request_id, error)
+            except Exception as completion_error:
+                ClientLogger.log(
+                    LogLevel.ERROR,
+                    "async_pipe",
+                    f"Error completing failed request {request_id}: {completion_error}",
+                )
+
+
+def _submit_pipe_frame(client, request_id, response_ptr, arena_or_err):
+    claimed = threading.Lock()
+
+    def _handle_once():
+        # submit() can enqueue work before failing to start a thread. Keep this
+        # claim locked so the queued worker and fallback cannot free it twice.
+        if claimed.acquire(blocking=False):
+            _handle_pipe_frame(client, request_id, response_ptr, arena_or_err)
+
+    try:
+        _response_thread_pool.submit(_handle_once)
+    except Exception as error:
+        ClientLogger.log(
+            LogLevel.ERROR,
+            "async_pipe",
+            f"Response dispatch failed; handling frame inline: {error}",
+        )
+        _handle_once()
+
+
+def _on_async_pipe_readable() -> bool:
     # Free-threading optimization: when GIL is disabled, dispatch response parsing
     # to a thread pool for parallel execution across cores. With GIL enabled,
     # parse serially on the event loop thread (thread pool overhead not worth it).
@@ -523,9 +617,9 @@ def _on_async_pipe_readable() -> None:  # noqa: C901
     try:
         data = os.read(_async_pipe_read_fd, 32 * 512)
     except (BlockingIOError, OSError):
-        return
+        return False
     if not data:
-        return
+        return False
     if _pipe_remainder:
         data = _pipe_remainder + data
         _pipe_remainder = b""
@@ -536,46 +630,39 @@ def _on_async_pipe_readable() -> None:  # noqa: C901
         )
         offset += 32
         client = _client_registry.get(client_id)
-        if request_id == _PUBSUB_SENTINEL:
-            if arena_or_err & (1 << 63):
-                # Pointer-mode: large message delivered via heap pointer
-                payload_len = arena_or_err & 0x7FFFFFFFFFFFFFFF
-                if client is not None:
-                    _handle_pointer_pubsub(client, response_ptr, payload_len)
-                else:
-                    _ASYNC_FFI.lib.free_pubsub_pointer_payload(
-                        _ASYNC_FFI.ffi.cast("uint8_t*", response_ptr), payload_len
-                    )
-            else:
-                # Inline pubsub: response_ptr = payload_len, data follows header
-                payload_len = response_ptr
-                if offset + payload_len > len(data):
-                    # Incomplete payload — put header + remaining back
-                    offset -= 32
-                    break
-                if client is not None:
-                    _handle_inline_pubsub(client, data[offset : offset + payload_len])
-                offset += payload_len
-            continue
-        if client is None:
-            _free_orphaned_frame(request_id, response_ptr, arena_or_err)
-            continue
-        if response_ptr != 0:
-            if _FREE_THREADED and _response_thread_pool is not None:
-                _response_thread_pool.submit(
-                    _handle_pipe_success, client, request_id, response_ptr, arena_or_err
-                )
-            else:
-                _handle_pipe_success(client, request_id, response_ptr, arena_or_err)
+        payload = b""
+        if request_id == _PUBSUB_SENTINEL and not arena_or_err & (1 << 63):
+            payload_len = response_ptr
+            if offset + payload_len > len(data):
+                offset -= 32
+                break
+            payload = data[offset : offset + payload_len]
+            # Advance before dispatch so a failed handler cannot lose later frames.
+            offset += payload_len
+        if (
+            request_id != _PUBSUB_SENTINEL
+            and client is not None
+            and _FREE_THREADED
+            and _response_thread_pool is not None
+        ):
+            _submit_pipe_frame(client, request_id, response_ptr, arena_or_err)
         else:
-            if _FREE_THREADED and _response_thread_pool is not None:
-                _response_thread_pool.submit(
-                    _handle_pipe_error, client, request_id, arena_or_err
-                )
-            else:
-                _handle_pipe_error(client, request_id, arena_or_err)
+            _handle_pipe_frame(client, request_id, response_ptr, arena_or_err, payload)
     if offset < len(data):
         _pipe_remainder = data[offset:]
+    return True
+
+
+def _windows_pipe_reader(pipe_fd: int) -> None:
+    """Read response frames on a dedicated thread because Windows event loops cannot watch pipes."""
+    while pipe_fd == _async_pipe_read_fd:
+        try:
+            if not _on_async_pipe_readable():
+                break
+        except Exception as error:
+            ClientLogger.log(
+                LogLevel.ERROR, "windows_pipe", f"Pipe read error: {error}"
+            )
 
 
 async def _trio_pipe_reader(pipe_fd: int, token: object) -> None:
@@ -605,22 +692,21 @@ async def _trio_pipe_reader(pipe_fd: int, token: object) -> None:
                 _async_pipe_registered = False
 
 
-class _ProviderNativeCreate:
-    """Own a provider-backed create result until the async caller adopts it."""
+class _NativeCreate:
+    """Own a native create result until the async caller adopts it."""
 
-    def __init__(self, ffi, lib, args) -> None:
+    def __init__(self, ffi, lib) -> None:
         self.ffi = ffi
         self.lib = lib
-        self.args = args
         self.lock = threading.Lock()
         self.abandoned = False
         self.core_client = None
-        self.error: Optional[ClosingError] = None
+        self.error: Optional[Exception] = None
 
-    def _run(self) -> None:
-        response_ptr = self.lib.create_client_with_credential_provider(*self.args)
+    def _run(self, native_create, *args) -> None:
+        response_ptr = native_create(*args)
         core_client = None
-        error: Optional[ClosingError] = None
+        error: Optional[Exception] = None
         if response_ptr == self.ffi.NULL:
             error = ClosingError("Failed to create client, response pointer is NULL.")
         else:
@@ -633,7 +719,9 @@ class _ProviderNativeCreate:
                     if response.connection_error_message != self.ffi.NULL
                     else "Unknown error"
                 )
-                error = ClosingError(message)
+                error = get_connection_error_class(response.connection_error_type)(
+                    message
+                )
             self.lib.free_connection_response(response_ptr)
         with self.lock:
             if self.abandoned:
@@ -651,7 +739,7 @@ class _ProviderNativeCreate:
                 raise self.error
             core_client, self.core_client = self.core_client, None
         if core_client is None:
-            raise ClosingError("Provider-backed client creation produced no client.")
+            raise ClosingError("Client creation produced no client.")
         return core_client
 
     def _abandon(self) -> None:
@@ -665,6 +753,10 @@ class _ProviderNativeCreate:
 class BaseClient(CoreCommands):
     # Class default: ClientPool builds its adapters without __init__ and owns their lifetime.
     _core_client_finalizer: Optional["weakref.finalize"] = None
+    # Set by ClientPool on a borrowed client: close() ends the borrow instead.
+    _pool_release: Optional[Callable[[], None]] = None
+    # Class default for ClientPool adapters built without __init__; 0 means no owner pid.
+    _create_pid: int = 0
 
     def __init__(self, config: BaseClientConfiguration):
         """To create a new client, use the `create` classmethod"""
@@ -682,7 +774,8 @@ class BaseClient(CoreCommands):
         self._conn_req_bytes: bytes = b""
         self._pubsub_callback_ref = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None  # set in create()
-        self._pending_futures: Dict[int, "TFuture"] = {}
+        self._trio_token: Optional["trio.lowlevel.TrioToken"] = None
+        self._pending_futures: Dict[int, _TPendingFuture] = {}
         self._callback_id_gen = itertools.count(1)
         self._lock = threading.Lock()
         self._address_resolver_callback_ref = None
@@ -692,7 +785,7 @@ class BaseClient(CoreCommands):
         self._pubsub_lock = threading.Lock()
         self._pending_push_notifications: List[PubSubMsg] = []
         self._pipe_client_id: int = 0
-        self._create_pid: int = 0
+        self._create_pid = 0
         self._is_asyncio: bool = True
 
     @classmethod
@@ -713,6 +806,11 @@ class BaseClient(CoreCommands):
             self._is_asyncio = True
 
         self._loop = asyncio.get_running_loop() if self._is_asyncio else None
+        if not self._is_asyncio:
+            import trio
+
+            # Before the id is registered, so startup frames reach this trio run.
+            self._trio_token = trio.lowlevel.current_trio_token()
 
         # Build connection request
         conn_req = _create_async_connection_request(config)
@@ -745,7 +843,7 @@ class BaseClient(CoreCommands):
         if self.config.address_resolver is not None:
             self._address_resolver_callback_ref = address_resolver_callback
 
-        # Record the creation process before entering provider-backed native creation.
+        # Record the creation process before entering native creation.
         self._create_pid = os.getpid()
 
         iam_config = (
@@ -758,7 +856,8 @@ class BaseClient(CoreCommands):
         )
         if credential_provider is None:
             self._pipe_client_id = self._lib.glide_allocate_client_id()
-            client_response_ptr = self._lib.create_client(
+            self._core_client = await self._create_native(
+                self._lib.create_client,
                 conn_req_bytes,
                 len(conn_req_bytes),
                 client_type,
@@ -766,42 +865,12 @@ class BaseClient(CoreCommands):
                 address_resolver_callback,
                 self._pipe_client_id,
             )
-
-            ClientLogger.log(
-                LogLevel.INFO, "connection info", "new connection established"
-            )
-
-            if client_response_ptr == self._ffi.NULL:
-                raise ClosingError("Failed to create client, response pointer is NULL.")
-
-            client_response = self._ffi.cast("ConnectionResponse*", client_response_ptr)
-            if client_response.conn_ptr != self._ffi.NULL:
-                self._core_client = client_response.conn_ptr
-            else:
-                error_msg = (
-                    self._ffi.string(client_response.connection_error_message).decode(
-                        ENCODING
-                    )
-                    if client_response.connection_error_message != self._ffi.NULL
-                    else "Unknown error"
-                )
-                self._lib.free_connection_response(client_response_ptr)
-                raise ClosingError(error_msg)
-
-            self._lib.free_connection_response(client_response_ptr)
         else:
-            import anyio
-
-            trio_token = None
-            if not self._is_asyncio:
-                import trio
-
-                trio_token = trio.lowlevel.current_trio_token()
             credential_callback, credential_owner = create_credential_provider_callback(
                 self._ffi,
                 credential_provider,
                 event_loop=self._loop,
-                trio_token=trio_token,
+                trio_token=self._trio_token,
                 allow_async=True,
                 provider_owner=self,
             )
@@ -809,10 +878,9 @@ class BaseClient(CoreCommands):
             # pipe routing, so provider-backed async clients use their reserved
             # high-half provider ID for both roles.
             self._pipe_client_id = credential_owner.callback_id
-            state = _ProviderNativeCreate(
-                self._ffi,
-                self._lib,
-                (
+            try:
+                core_client = await self._create_native(
+                    self._lib.create_client_with_credential_provider,
                     conn_req_bytes,
                     len(conn_req_bytes),
                     client_type,
@@ -820,11 +888,7 @@ class BaseClient(CoreCommands):
                     address_resolver_callback,
                     self._pipe_client_id,
                     credential_callback,
-                ),
-            )
-            try:
-                await anyio.to_thread.run_sync(state._run, abandon_on_cancel=True)
-                core_client = state._adopt()
+                )
                 with self._lock:
                     if self._is_closed:
                         adopt_client = False
@@ -837,13 +901,10 @@ class BaseClient(CoreCommands):
                     self._lib.close_client(core_client)
                     raise ClosingError("Client was closed during native creation.")
             except BaseException:
-                state._abandon()
                 credential_owner.close()
                 raise
 
-            ClientLogger.log(
-                LogLevel.INFO, "connection info", "new connection established"
-            )
+        ClientLogger.log(LogLevel.INFO, "connection info", "new connection established")
 
         # Close the connection if the client is dropped without close(); holds no ref to self.
         self._core_client_finalizer = weakref.finalize(
@@ -855,6 +916,23 @@ class BaseClient(CoreCommands):
         self._setup_pipe_after_creation(credential_provider is not None)
 
         return self
+
+    async def _create_native(self, native_create: Any, *args: Any) -> Any:
+        """Create off the event loop; the early id lets startup frames route here."""
+        import anyio
+
+        state = _NativeCreate(self._ffi, self._lib)
+        _client_registry[self._pipe_client_id] = self
+        try:
+            await anyio.to_thread.run_sync(
+                state._run, native_create, *args, abandon_on_cancel=True
+            )
+            return state._adopt()
+        except BaseException:
+            state._abandon()
+            _client_registry.pop(self._pipe_client_id, None)
+            self._pipe_client_id = 0
+            raise
 
     def _setup_pipe_after_creation(self, provider_backed: bool) -> None:
         """Set up delivery and roll back only provider-backed direct failures."""
@@ -883,11 +961,12 @@ class BaseClient(CoreCommands):
         if owner is not None:
             owner.close()
 
-    def _setup_pipe(self) -> Optional[OSError]:
+    def _setup_pipe(self) -> Optional[OSError]:  # noqa: C901
         """Initialize and register the shared response pipe."""
         global _async_pipe_read_fd, _async_pipe_write_fd
         global _async_pipe_registered, _async_pipe_loop
         global _pipe_remainder, _trio_pipe_token, _async_pipe_init_pid
+        global _windows_pipe_thread
         pipe_setup_error = None
         # Identify the current trio.run() up front (outside the lock).  The
         # token uniquely names this run, so it both makes registration
@@ -898,6 +977,7 @@ class BaseClient(CoreCommands):
             import trio
 
             trio_token = trio.lowlevel.current_trio_token()
+        self._trio_token = trio_token
         with _async_pipe_lock:
             _detect_fork_and_reset()
             current_pid = os.getpid()
@@ -907,7 +987,8 @@ class BaseClient(CoreCommands):
                 created_write_fd = -1
                 try:
                     created_read_fd, created_write_fd = os.pipe()
-                    os.set_blocking(created_read_fd, False)
+                    if os.name != "nt":
+                        os.set_blocking(created_read_fd, False)
                     if _async_pipe_init_pid > 0 and current_pid != _async_pipe_init_pid:
                         self._lib.reinit_async_pipe(created_write_fd)
                     else:
@@ -920,12 +1001,17 @@ class BaseClient(CoreCommands):
                     _async_pipe_read_fd = -1
                     _async_pipe_write_fd = -1
                     _async_pipe_init_pid = 0
+                    _client_registry.pop(self._pipe_client_id, None)
                     self._pipe_client_id = 0
                     pipe_setup_error = error
             # Detect stale registration: the loop that originally called
             # add_reader has been closed/destroyed (e.g. between anyio.run()
             # calls in benchmarks).  Reset so we re-register below.
-            if _async_pipe_registered and _async_pipe_loop is not None:
+            if (
+                os.name != "nt"
+                and _async_pipe_registered
+                and _async_pipe_loop is not None
+            ):
                 if _async_pipe_loop.is_closed():
                     _async_pipe_registered = False
                     _async_pipe_loop = None
@@ -939,7 +1025,8 @@ class BaseClient(CoreCommands):
             # from spawning a duplicate reader on the shared fd, which is what
             # triggered BusyResourceError.
             if (
-                not self._is_asyncio
+                os.name != "nt"
+                and not self._is_asyncio
                 and _async_pipe_registered
                 and _async_pipe_loop is None
                 and _trio_pipe_token is not trio_token
@@ -951,7 +1038,16 @@ class BaseClient(CoreCommands):
             if _async_pipe_read_fd >= 0 and self._pipe_client_id:
                 _client_registry[self._pipe_client_id] = self
                 if not _async_pipe_registered:
-                    if self._is_asyncio:
+                    if os.name == "nt":
+                        _windows_pipe_thread = threading.Thread(
+                            target=_windows_pipe_reader,
+                            args=(_async_pipe_read_fd,),
+                            name="glide-response-pipe",
+                            daemon=True,
+                        )
+                        _windows_pipe_thread.start()
+                        _async_pipe_loop = None
+                    elif self._is_asyncio:
                         assert self._loop is not None
                         self._loop.add_reader(
                             _async_pipe_read_fd, _on_async_pipe_readable
@@ -978,21 +1074,21 @@ class BaseClient(CoreCommands):
     def _get_callback_id(self) -> int:
         return next(self._callback_id_gen)
 
-    def _register_future(self, callback_id: int, fut: "TFuture") -> None:
-        """Register a pending future (thread-safe for free-threading)."""
-        if _FREE_THREADED:
+    def _register_future(self, callback_id: int, fut: _TPendingFuture) -> None:
+        """Register a pending future when responses may complete off-loop."""
+        if _PENDING_FUTURES_REQUIRE_LOCK:
             with self._lock:
                 self._pending_futures[callback_id] = fut
         else:
             self._pending_futures[callback_id] = fut
 
     def _replace_pending_future(
-        self, callback_id: int, expected: "TFuture", replacement: Any
+        self, callback_id: int, expected: _TPendingFuture, replacement: Any
     ) -> None:
         """The pipe reader may already have popped and resolved this entry;
         swapping only while it is still ``expected`` leaves that result where
         its awaiter will find it. ``None`` removes the entry."""
-        lock = self._lock if _FREE_THREADED else contextlib.nullcontext()
+        lock = self._lock if _PENDING_FUTURES_REQUIRE_LOCK else contextlib.nullcontext()
         with lock:
             if self._pending_futures.get(callback_id) is not expected:
                 return
@@ -1084,6 +1180,7 @@ class BaseClient(CoreCommands):
         request_type: int,
         args: List[TEncodable],
         route: Optional[Route] = None,
+        allow_partial_results: bool = False,
     ) -> TResult:
         if self._is_closed:
             raise ClosingError(
@@ -1110,9 +1207,14 @@ class BaseClient(CoreCommands):
                 self._ffi, self._lib, span_name_cstr, parent_ctx
             )
 
+        command = (
+            self._lib.command_with_partial_results
+            if allow_partial_results
+            else self._lib.command
+        )
         try:
             if route is None:
-                self._lib.command(
+                command(
                     self._core_client,
                     callback_id,
                     request_type,
@@ -1125,7 +1227,7 @@ class BaseClient(CoreCommands):
                 )
             else:
                 route_ptr, route_len, route_bytes = self._to_c_route_ptr_and_len(route)
-                self._lib.command(
+                command(
                     self._core_client,
                     callback_id,
                     request_type,
@@ -1397,6 +1499,9 @@ class BaseClient(CoreCommands):
             raise RuntimeError(
                 "Cannot close a client from its own credential provider callback"
             )
+        if self._pool_release is not None:
+            self._pool_release()
+            return
         with self._lock:
             if self._is_closed:
                 return
@@ -1483,6 +1588,7 @@ class BaseClient(CoreCommands):
         """
         from .isolated_scope import AsyncIsolatedScope
 
+        self._check_same_process()
         if self._is_closed:
             raise ClosingError("Client is closed.")
 
@@ -1499,7 +1605,8 @@ class BaseClient(CoreCommands):
 
         callback_id = self._get_callback_id()
         fut = _get_new_future_instance()
-        self._register_future(callback_id, fut)
+        response = _ScopeAcquireResponse(fut, self._lib, client_id)
+        self._register_future(callback_id, response)
 
         buf = self._ffi.from_buffer(conn_req_bytes)
         rc = self._lib.glide_scope_acquire_pipe(
@@ -1516,7 +1623,7 @@ class BaseClient(CoreCommands):
             self._pipe_client_id,
         )
         if rc != 0:
-            self._replace_pending_future(callback_id, fut, None)
+            self._replace_pending_future(callback_id, response, None)
             raise RuntimeError(f"Failed to queue scope acquire: error code {rc}")
 
         try:
@@ -1526,15 +1633,7 @@ class BaseClient(CoreCommands):
             # frame can arrive; keep the documented class.
             raise ConnectionError(str(e) or "Client closed while waiting") from e
         except BaseException:
-            # Cancellation (asyncio.CancelledError, trio.Cancelled) leaves the
-            # core wait running, or lands after the grant resolved the future
-            # but before this task saw it.
-            self._replace_pending_future(
-                callback_id, fut, _ReleaseLateScope(self._lib, client_id)
-            )
-            delivered = _delivered_result(fut)
-            if delivered is not None:
-                self._lib.glide_scope_release(delivered, client_id)
+            response._abandon()
             raise
 
         return AsyncIsolatedScope(

@@ -29,10 +29,10 @@ Visit our official documentation at [glide.valkey.io](https://glide.valkey.io).
 
 Valkey GLIDE is API-compatible with the following engine versions:
 
-| Engine Type           |  6.2  |  7.0  |   7.1  |  7.2  |  8.0  |  8.1  |  9.0  |  9.1  |
-|-----------------------|-------|-------|--------|-------|-------|-------|-------|-------|
-| Valkey                |   -   |   -   |   -    |   ✅   |   ✅   |   ✅   |   ✅   |   ✅   |
-| Redis                 |   ✅   |   ✅   |   ✅   |   ✅   |   -   |   -   |   -   |   -   |
+| Engine Type           |  6.2  |  7.0  |   7.1  |  7.2  |  8.0  |  8.1  |  9.0  |  9.1  |  9.2  |
+|-----------------------|-------|-------|--------|-------|-------|-------|-------|-------|-------|
+| Valkey                |   -   |   -   |   -    |   ✅   |   ✅   |   ✅   |   ✅   |   ✅   |   ✅   |
+| Redis                 |   ✅   |   ✅   |   ✅   |   ✅   |   -   |   -   |   -   |   -   |   -   |
 
 ## Current Status and Upcoming Releases
 
@@ -80,7 +80,7 @@ Visit our official Valkey GLIDE's documentation [site](https://glide.valkey.io/o
 - [Modules API](https://glide.valkey.io/concepts/client-features/modules/)
 - [Batching (Pipeline and Transaction)](https://glide.valkey.io/concepts/client-features/batch-commands/)
 - [OpenTelemetry](https://glide.valkey.io/concepts/client-features/open-telemetry/)
-- [Compression (EXPERIMENTAL)](https://glide.valkey.io/concepts/client-features/compression/)
+- [Compression](https://glide.valkey.io/concepts/client-features/compression/)
 - [Client-Side Caching](https://glide.valkey.io/concepts/client-features/client-side-caching/)
 
 **Migration Guides**
@@ -107,22 +107,18 @@ Valkey GLIDE has a growing ecosystem of integrations and extensions that enhance
 - **[aws-lambda-powertools-python](https://github.com/aws-powertools/powertools-lambda-python)** - AWS Lambda Powertools for Python with Valkey GLIDE support in the idempotency feature (more integrations planned)
 - **[redlock-universal](https://www.npmjs.com/package/redlock-universal)** - Distributed lock library for Node.js with native GLIDE adapter, featuring auto-extension and atomic batch acquisition
 
-## Experimental Features
-
-### Compression (EXPERIMENTAL)
-
-**⚠️ WARNING: This feature is experimental**
+## Compression
 
 Valkey GLIDE supports automatic compression and decompression of string values to reduce memory usage and network bandwidth. Currently supports SET, GET, MGET, MSET, MSETNX, GETEX, GETDEL, GETSET, SETEX, PSETEX, and SETNX commands.
 
 **Incompatible Commands**: Compression is NOT compatible with commands that manipulate or compare string data on the server side:
 
-- APPEND, GETRANGE, SETRANGE, STRLEN, LCS, SUBSTR
-- DELIFEQ and SET with IFEQ or IFNE
-- INCR, INCRBY, INCRBYFLOAT, DECR, DECRBY
-- GETBIT, SETBIT, BITCOUNT, BITPOS, BITFIELD, BITFIELD_RO, BITOP
+- String manipulation: APPEND, GETRANGE, LCS, SETRANGE, STRLEN, SUBSTR
+- Value comparison: DELEX, DELIFEQ, and SET with IFEQ or IFNE
+- Numeric operations: DECR, DECRBY, INCR, INCRBY, INCRBYFLOAT
+- Bit operations: BITCOUNT, BITFIELD, BITFIELD_RO, BITOP, BITPOS, GETBIT, SETBIT
 
-Using these commands with compressed values will result in incorrect behavior or errors.
+When compression is enabled, the client rejects these commands with an error before sending them. This only covers requests from that client: other clients, GLIDE clients without compression, and Lua scripts or functions can still run them on compressed keys. See [Data Compression](https://glide.valkey.io/concepts/client-features/compression/).
 
 ## Getting Help
 

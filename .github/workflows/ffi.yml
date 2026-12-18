@@ -18,16 +18,18 @@ on:
             - glide-telemetry/**
             - glide-logger/**
             - deny.toml
+            - .cargo/config.toml
 
             # GitHub workflows
             - .github/workflows/ffi.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/install-libfabric/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-zig/action.yml
-            - .github/workflows/lint-rust/action.yml
+            - .github/actions/lint-rust/action.yml
             - "!**/*.md"
             - "!**/THIRD_PARTY_LICENSES*"
     pull_request:
@@ -40,16 +42,18 @@ on:
             - glide-telemetry/**
             - glide-logger/**
             - deny.toml
+            - .cargo/config.toml
 
             # GitHub workflows
             - .github/workflows/ffi.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/install-libfabric/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-zig/action.yml
-            - .github/workflows/lint-rust/action.yml
+            - .github/actions/lint-rust/action.yml
             - "!**/*.md"
             - "!**/THIRD_PARTY_LICENSES*"
     workflow_dispatch:
@@ -91,18 +95,39 @@ jobs:
 
             - name: Run glide-ffi tests
               working-directory: ./ffi
-              run: cargo test
+              run: cargo test --locked
 
             - name: Install libfabric
               uses: ./.github/actions/install-libfabric
 
             - name: Run glide-ffi RDMA tests
               working-directory: ./ffi
-              run: cargo test --features rdma
+              run: |
+                  cargo test --locked --features rdma-tcp-dev
+                  # The release shape: `rdma` alone carries no tcp provider.
+                  cargo test --locked --features rdma
+
+    miri:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install protoc
+              uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Run glide-ffi MIRI tests
               working-directory: ./ffi/miri-tests
-              run: cargo miri test
+              run: cargo miri test --locked
+
+            - name: Ensure FFI tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: FFI, RDMA, and Miri tests
 
     lint:
         runs-on: ubuntu-24.04
@@ -112,7 +137,7 @@ jobs:
               with:
                   persist-credentials: false
 
-            - uses: ./.github/workflows/lint-rust
+            - uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: ffi
                   github-token: ${{ secrets.GITHUB_TOKEN }}
