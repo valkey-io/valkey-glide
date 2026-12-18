@@ -4,6 +4,7 @@ package integTest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -3161,6 +3162,25 @@ func (suite *GlideTestSuite) TestBatchWithSingleNodeRoute() {
 	}
 }
 
+func (suite *GlideTestSuite) TestSlotIdRouteRejectsOutOfRangeSlot() {
+	client := suite.defaultClusterClient()
+	t := suite.T()
+	// The FFI unit tests cover each out-of-range value; this checks the error Go returns.
+	route := config.NewSlotIdRoute(config.SlotTypePrimary, 70000)
+	message := "Invalid slot ID: 70000."
+
+	_, err := client.CustomCommandWithRoute(context.Background(), []string{"PING"}, route)
+	assert.IsType(t, errors.New(""), err)
+	assert.ErrorContains(t, err, message)
+
+	batch := pipeline.NewClusterBatch(false).
+		InfoWithOptions(options.InfoOptions{Sections: []constants.Section{"replication"}})
+	opts := pipeline.NewClusterBatchOptions().WithRoute(route)
+	_, err = client.ExecWithOptions(context.Background(), *batch, true, *opts)
+	assert.IsType(t, errors.New(""), err)
+	assert.ErrorContains(t, err, message)
+}
+
 func (suite *GlideTestSuite) TestClusterScanEarlyTermination() {
 	client := suite.defaultClusterClient()
 	t := suite.T()
@@ -3250,43 +3270,53 @@ func (suite *GlideTestSuite) TestClusterScanInvalidCursorError() {
 }
 
 func (suite *GlideTestSuite) TestClusterScanWithAllowNonCoveredSlots() {
-	client := suite.defaultClusterClient()
-	t := suite.T()
+	// Deleting slots changes the topology, so the test uses a cluster of its own.
+	output, err := startDedicatedValkeyServer(suite, true)
+	suite.Require().NoError(err)
+	defer stopDedicatedValkeyServer(suite, extractClusterFolder(suite, output))
+	client, err := glide.NewClusterClient(plaintextClusterClientConfigFor(extractAddresses(suite, output)...))
+	suite.Require().NoError(err)
+	defer client.Close()
+	ctx := context.Background()
 
-	// Ensure clean start
-	_, err := client.FlushAllWithOptions(
-		context.Background(),
-		options.FlushClusterOptions{RouteOption: &options.RouteOption{Route: config.AllPrimaries}},
-	)
-	assert.NoError(t, err)
-
-	// Create keys
-	keysToSet := make(map[string]string)
+	keys := make(map[string]string)
+	expected := []string{}
 	for i := 0; i < 50; i++ {
-		key := "key-" + string(rune(i))
-		keysToSet[key] = "value"
+		key := fmt.Sprintf("key-%d", i)
+		keys[key] = "value"
+		expected = append(expected, key)
 	}
-	_, err = client.MSet(context.Background(), keysToSet)
-	assert.NoError(t, err)
+	_, err = client.MSet(ctx, keys)
+	suite.Require().NoError(err)
+	// DELSLOTSRANGE needs Redis 7.0, so delete slots 1 to 100 with DELSLOTS.
+	delSlots := []string{"CLUSTER", "DELSLOTS"}
+	for slot := 1; slot <= 100; slot++ {
+		delSlots = append(delSlots, fmt.Sprint(slot))
+	}
+	_, err = client.CustomCommandWithRoute(ctx, delSlots, config.AllNodes)
+	suite.Require().NoError(err)
 
-	// Scan with AllowNonCoveredSlots=true
-	cursor := models.NewClusterScanCursor()
-	opts := options.NewClusterScanOptions().
-		SetCount(10).
-		SetAllowNonCoveredSlots(true)
-
-	allKeys := []string{}
-	for !cursor.IsFinished() {
-		result, err := client.ScanWithOptions(context.Background(), cursor, *opts)
-		if !assert.NoError(t, err) {
-			break
+	scanAll := func(allowNonCoveredSlots bool) ([]string, error) {
+		cursor := models.NewClusterScanCursor()
+		opts := options.NewClusterScanOptions().SetCount(10).SetAllowNonCoveredSlots(allowNonCoveredSlots)
+		scanned := []string{}
+		for !cursor.IsFinished() {
+			result, err := client.ScanWithOptions(ctx, cursor, *opts)
+			if err != nil {
+				return scanned, err
+			}
+			scanned = append(scanned, result.Keys...)
+			cursor = result.Cursor
 		}
-		allKeys = append(allKeys, result.Keys...)
-		cursor = result.Cursor
+		return scanned, nil
 	}
 
-	// Should have scanned all keys
-	assert.GreaterOrEqual(t, len(allKeys), 50, "Should have scanned at least 50 keys")
+	_, err = scanAll(false)
+	suite.ErrorContains(err, "Could not find an address covering a slot")
+
+	scanned, err := scanAll(true)
+	suite.Require().NoError(err)
+	suite.ElementsMatch(expected, scanned)
 }
 
 func (suite *GlideTestSuite) TestClusterScanEarlyTerminationMemoryLeak() {

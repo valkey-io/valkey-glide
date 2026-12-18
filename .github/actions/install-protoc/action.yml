@@ -6,12 +6,46 @@ inputs:
     github-token:
         description: "GitHub token for downloading protoc release"
         required: true
+    version:
+        description: "protoc release to install"
+        required: false
+        default: "25.1"
 
 runs:
     using: "composite"
     steps:
+        # setup-protoc queries the GitHub releases API, which occasionally returns a transient
+        # "Server Error". Retry a couple of times before failing the job.
         - name: Install protoc (protobuf)
+          id: protoc-attempt-1
+          continue-on-error: true
           uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
           with:
-              version: "25.1"
+              version: ${{ inputs.version }}
+              repo-token: ${{ inputs.github-token }}
+
+        - name: Wait before retrying protoc install
+          if: steps.protoc-attempt-1.outcome == 'failure'
+          shell: bash
+          run: sleep 10
+
+        - name: Install protoc (protobuf) - retry 1
+          id: protoc-attempt-2
+          if: steps.protoc-attempt-1.outcome == 'failure'
+          continue-on-error: true
+          uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+          with:
+              version: ${{ inputs.version }}
+              repo-token: ${{ inputs.github-token }}
+
+        - name: Wait before retrying protoc install
+          if: steps.protoc-attempt-2.outcome == 'failure'
+          shell: bash
+          run: sleep 30
+
+        - name: Install protoc (protobuf) - retry 2
+          if: steps.protoc-attempt-2.outcome == 'failure'
+          uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+          with:
+              version: ${{ inputs.version }}
               repo-token: ${{ inputs.github-token }}
