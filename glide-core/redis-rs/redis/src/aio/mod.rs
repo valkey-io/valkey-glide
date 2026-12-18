@@ -168,21 +168,17 @@ where
         match command.arg(password).query_async(con).await {
             Ok(Value::Okay) => (),
             Err(e) => {
-                let err_msg = e.detail().ok_or((
-                    ErrorKind::AuthenticationFailed,
-                    "Password authentication failed",
-                ))?;
-
-                if !err_msg.contains("wrong number of arguments for 'auth' command") {
-                    fail!((
-                        ErrorKind::AuthenticationFailed,
-                        "Password authentication failed",
-                    ));
+                if !e
+                    .detail()
+                    .is_some_and(|msg| msg.contains("wrong number of arguments for 'auth' command"))
+                {
+                    return Err(crate::connection::auth_setup_error(e));
                 }
 
                 let mut command = cmd("AUTH");
                 match command.arg(password).query_async(con).await {
                     Ok(Value::Okay) => (),
+                    Err(e) => return Err(crate::connection::auth_setup_error(e)),
                     _ => {
                         fail!((
                             ErrorKind::AuthenticationFailed,
