@@ -113,7 +113,10 @@ fn tokio_worker_threads_from(value: Option<&str>) -> usize {
 /// is unset or unparsable, else the count clamped to `1..=max`, since Tokio's multi-thread builder
 /// and `LocalPoolHandle::new` both panic on zero workers.
 fn parse_count(value: Option<&str>, max: usize) -> Option<usize> {
-    value?.parse::<usize>().ok().map(|count| count.clamp(1, max))
+    value?
+        .parse::<usize>()
+        .ok()
+        .map(|count| count.clamp(1, max))
 }
 
 #[cfg(test)]

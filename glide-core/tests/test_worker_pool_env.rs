@@ -18,7 +18,10 @@ fn pool_size_falls_back_to_glide_tokio_worker_threads() {
         return;
     }
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["pool_size_falls_back_to_glide_tokio_worker_threads", "--exact"])
+        .args([
+            "pool_size_falls_back_to_glide_tokio_worker_threads",
+            "--exact",
+        ])
         .env(IN_CHILD, "1")
         .env("GLIDE_TOKIO_WORKER_THREADS", "9")
         .env_remove("GLIDE_SOCKET_LISTENER_WORKERS")
