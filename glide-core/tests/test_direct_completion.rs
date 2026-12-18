@@ -1006,4 +1006,122 @@ mod direct_completion_tests {
             assert_eq!(v, (0..896).collect::<Vec<_>>());
         });
     }
+
+    /// A listener that accepts connections and never answers.
+    async fn silent_listener() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        (port, handle)
+    }
+
+    /// While a client connects in the background (`connect_in_background`) it is a
+    /// placeholder: `try_send_direct` declines the command, and the usual path fails it at once
+    /// with the same error as with direct completion off.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_declines_while_connecting_in_background(
+        #[values(false, true)] cluster: bool,
+    ) {
+        block_on_all(async {
+            // The server never answers, so the first attempt lasts the whole 5 s connection
+            // timeout and the client stays a placeholder while the commands run.
+            let (port, _listener) = silent_listener().await;
+            let configuration = TestConfiguration {
+                cluster_mode: if cluster {
+                    ClusterMode::Enabled
+                } else {
+                    ClusterMode::Disabled
+                },
+                request_timeout: Some(5000),
+                ..Default::default()
+            };
+            let mut errors = Vec::new();
+            for direct_on in [false, true] {
+                let mut request = create_connection_request(
+                    &[ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+                    &configuration,
+                );
+                request.connect_in_background = true;
+                request.connection_timeout = 5_000;
+                request.direct_completion = direct_on;
+                let mut client = Client::new(request.into(), None)
+                    .await
+                    .expect("creation does not wait for the server");
+                assert!(
+                    direct(&client, cmd(&["GET", "dc:bg"])).await.is_none(),
+                    "direct_completion={direct_on}: a placeholder went direct"
+                );
+                let started = Instant::now();
+                let err = usual(&mut client, &["GET", "dc:bg"]).await.unwrap_err();
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "direct_completion={direct_on}: the command waited {:?}",
+                    started.elapsed()
+                );
+                errors.push((
+                    glide_core::errors::error_type(&err),
+                    err.kind(),
+                    err.to_string(),
+                ));
+            }
+            assert_eq!(
+                errors[0], errors[1],
+                "the error depends on direct_completion"
+            );
+            assert!(errors[1].2.contains("Not connected yet"), "{:?}", errors[1]);
+        });
+    }
+
+    /// Once the background connect succeeds, commands go direct again.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(TEST_TIMEOUT)]
+    fn test_direct_completion_goes_direct_after_a_background_connect(
+        #[values(false, true)] cluster: bool,
+    ) {
+        block_on_all(async {
+            let (_cluster, _server, addresses) = if cluster {
+                let c = RedisCluster::new(false, &None, None, None);
+                let addresses = c.get_server_addresses();
+                (Some(c), None, addresses)
+            } else {
+                let server = RedisServer::new(standalone_server_type(false));
+                let addr = server.get_client_addr();
+                wait_for_server_to_become_ready(&addr).await;
+                (None, Some(server), vec![addr])
+            };
+            let configuration = TestConfiguration {
+                cluster_mode: if cluster {
+                    ClusterMode::Enabled
+                } else {
+                    ClusterMode::Disabled
+                },
+                request_timeout: Some(5000),
+                ..Default::default()
+            };
+            let mut request = create_connection_request(&addresses, &configuration);
+            request.connect_in_background = true;
+            request.direct_completion = true;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while let Err(e) = usual(&mut client, &["SET", "dc:bg", "v"]).await {
+                assert!(Instant::now() < deadline, "never connected: {e}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if cluster {
+                warm(&mut client).await;
+            }
+            let r = direct(&client, cmd(&["GET", "dc:bg"]))
+                .await
+                .expect("goes direct once connected");
+            assert_eq!(text(&r.unwrap()).as_deref(), Some("v"));
+        });
+    }
 }

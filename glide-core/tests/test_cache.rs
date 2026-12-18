@@ -1918,7 +1918,10 @@ pub(crate) mod test_cache {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_server_assisted_tracking_rejected_fails_fast() {
+    fn test_server_assisted_tracking_rejected_fails_fast(
+        // Direct completion changes only how commands are sent, not client creation.
+        #[values(false, true)] direct_completion: bool,
+    ) {
         block_on_all(async move {
             let server = RedisServer::new(standalone_server_type(false));
             let addr = server.get_client_addr();
@@ -1955,7 +1958,8 @@ pub(crate) mod test_cache {
                     ..Default::default()
                 }),
                 client_side_cache: Some(ClientSideCache {
-                    cache_id: format!("tracking_rejected_{server_assisted}").into(),
+                    cache_id: format!("tracking_rejected_{server_assisted}_{direct_completion}")
+                        .into(),
                     max_cache_kb: 64,
                     entry_ttl_ms: 1000,
                     server_assisted,
@@ -1969,6 +1973,7 @@ pub(crate) mod test_cache {
                     &configuration(server_assisted),
                 );
                 request.connection_timeout = 5_000;
+                request.direct_completion = direct_completion;
                 glide_core::client::Client::new(request.into(), None)
             };
 
