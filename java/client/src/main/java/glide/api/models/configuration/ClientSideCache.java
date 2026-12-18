@@ -72,8 +72,10 @@ public class ClientSideCache {
      * Whether {@code GET} answers a cache hit on the calling thread. Defaults to false.
      *
      * <p>A hit then returns an already completed future, so non-async stages run on the calling
-     * thread. A hit is served even at the in-flight requests limit, with the circuit breaker open, or
-     * while reconnecting.
+     * thread. Use the {@code ...Async} stage variants for heavy work, or for a {@code thenCompose}
+     * loop that calls itself, which can otherwise overflow the calling thread's stack. A hit is
+     * served even at the in-flight requests limit, with the circuit breaker open, or while
+     * reconnecting.
      *
      * <p>Has no effect with {@code serverAssisted} caching (an invalidation push could race the
      * read), with compression, for {@code ClientPool} clients, or while OpenTelemetry is initialized:
