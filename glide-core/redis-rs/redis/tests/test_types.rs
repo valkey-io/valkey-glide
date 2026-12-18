@@ -575,30 +575,56 @@ mod types {
     #[test]
     fn extract_error_returns_a_reply_without_an_error_as_is() {
         use redis::{PushKind, Value};
-        let entries = vec![(
-            Value::BulkString(b"k".to_vec().into()),
-            Value::Array(vec![
-                Value::Int(1),
-                Value::Set(vec![Value::Okay]),
-                Value::Push {
-                    kind: PushKind::Message,
-                    data: vec![Value::Nil],
-                },
-                Value::Attribute {
-                    data: Box::new(Value::Int(2)),
-                    attributes: vec![(Value::SimpleString("ttl".to_string()), Value::Double(1.5))],
-                },
-            ]),
-        )];
-        let expected = Value::Map(entries.clone());
-        let buffer = entries.as_ptr();
-
-        let Ok(Value::Map(entries)) = Value::Map(entries).extract_error() else {
-            panic!("expected the map back");
+        let buffer = |value: &Value| -> *const () {
+            match value {
+                Value::Array(v) | Value::Set(v) | Value::Push { data: v, .. } => v.as_ptr().cast(),
+                Value::Map(pairs)
+                | Value::Attribute {
+                    attributes: pairs, ..
+                } => pairs.as_ptr().cast(),
+                _ => unreachable!("{value:?} has no buffer"),
+            }
         };
-        // Rebuilding a map allocates a new buffer, so the same buffer means it was not rebuilt.
-        assert_eq!(entries.as_ptr(), buffer);
-        assert_eq!(Value::Map(entries), expected);
+
+        for value in [
+            Value::Map(vec![(
+                Value::BulkString(b"k".to_vec().into()),
+                Value::Array(vec![
+                    Value::Int(1),
+                    Value::Set(vec![Value::Okay]),
+                    Value::Push {
+                        kind: PushKind::Message,
+                        data: vec![Value::Nil],
+                    },
+                    Value::Attribute {
+                        data: Box::new(Value::Int(2)),
+                        attributes: vec![(
+                            Value::SimpleString("ttl".to_string()),
+                            Value::Double(1.5),
+                        )],
+                    },
+                ]),
+            )]),
+            Value::Array(vec![Value::Int(1)]),
+            Value::Set(vec![Value::Okay]),
+            Value::Push {
+                kind: PushKind::Message,
+                data: vec![Value::Nil],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(2)),
+                attributes: vec![(Value::SimpleString("ttl".to_string()), Value::Double(1.5))],
+            },
+        ] {
+            let expected = value.clone();
+            let before = buffer(&value);
+
+            let value = value.extract_error().unwrap();
+            // Rebuilding a container allocates a new buffer, so the same buffer means it was
+            // not rebuilt.
+            assert_eq!(buffer(&value), before, "{value:?}");
+            assert_eq!(value, expected);
+        }
     }
 
     #[test]
@@ -666,6 +692,28 @@ mod types {
         ] {
             assert_eq!(value.clone().extract_error(), Err(first()), "{value:?}");
         }
+    }
+
+    #[test]
+    fn extract_error_vec_returns_the_first_error() {
+        use redis::{RedisError, ServerError, Value};
+        let err = |code: &str| ServerError::ExtensionError {
+            code: code.to_string(),
+            detail: None,
+        };
+
+        assert_eq!(
+            Value::extract_error_vec(vec![
+                Value::Okay,
+                Value::Array(vec![Value::ServerError(err("E1"))]),
+                Value::ServerError(err("E2")),
+            ]),
+            Err(RedisError::from(err("E1")))
+        );
+        assert_eq!(
+            Value::extract_error_vec(vec![Value::Okay, Value::Int(1)]),
+            Ok(vec![Value::Okay, Value::Int(1)])
+        );
     }
 
     #[test]
