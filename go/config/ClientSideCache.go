@@ -42,10 +42,9 @@ func (e EvictionPolicy) String() string {
 // removed after a specified duration.
 //
 // Important:
-//   - Glide currently supports TTL-based caching only. Invalidation-based
-//     client-side caching (where the server notifies clients of key changes) is not
-//     currently supported. This means cached values may become stale if updated on
-//     the server before the TTL expires.
+//   - By default, entries expire by TTL only, so cached values may become stale if
+//     updated on the server before the TTL expires. To have the server invalidate
+//     entries when keys change, enable ServerAssisted (see WithServerAssisted).
 //   - Currently, Glide's client-side cache supports lazy eviction only. Expired entries
 //     are removed only when accessed after their TTL has expired. There is no proactive
 //     background cleanup of expired entries.
@@ -96,10 +95,9 @@ type ClientSideCache struct {
 // removed after a specified duration.
 //
 // Important:
-//   - Glide currently supports TTL-based caching only. Invalidation-based
-//     client-side caching (where the server notifies clients of key changes) is not
-//     currently supported. This means cached values may become stale if updated on
-//     the server before the TTL expires.
+//   - By default, entries expire by TTL only, so cached values may become stale if
+//     updated on the server before the TTL expires. To have the server invalidate
+//     entries when keys change, enable ServerAssisted (see WithServerAssisted).
 //   - Currently, Glide's client-side cache supports lazy eviction only. Expired entries
 //     are removed only when accessed after their TTL has expired. There is no proactive
 //     background cleanup of expired entries.
