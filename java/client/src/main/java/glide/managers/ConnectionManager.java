@@ -30,6 +30,7 @@ import glide.api.models.exceptions.GlideException;
 import glide.internal.AsyncRegistry;
 import glide.internal.ClientLibraryNameResolver;
 import glide.internal.GlideNativeBridge;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -423,8 +424,7 @@ public class ConnectionManager {
         ConnectionRequest.Builder requestBuilder = ConnectionRequest.newBuilder();
 
         for (glide.api.models.configuration.NodeAddress addr : configuration.getAddresses()) {
-            requestBuilder.addAddresses(
-                    NodeAddress.newBuilder().setHost(addr.getHost()).setPort(addr.getPort()).build());
+            requestBuilder.addAddresses(toProtobufAddress(addr));
         }
 
         if (configuration.isUseTLS()) {
@@ -739,6 +739,66 @@ public class ConnectionManager {
                     String.format(
                             "invalid reconnect strategy: %s must be between 0 and %d, got %d",
                             name, maxValue, value));
+        }
+    }
+
+    /**
+     * Converts a configured address to its protobuf form. A Unix domain socket address carries only
+     * its path, so the core never receives a host and port alongside it.
+     */
+    public static NodeAddress toProtobufAddress(glide.api.models.configuration.NodeAddress address) {
+        if (address.getUnixSocketPath() != null) {
+            return NodeAddress.newBuilder().setUnixSocketPath(address.getUnixSocketPath()).build();
+        }
+        return NodeAddress.newBuilder().setHost(address.getHost()).setPort(address.getPort()).build();
+    }
+
+    /**
+     * Rejects Unix domain socket misconfigurations before connecting, with the core's rules and, for
+     * ordinary paths, its messages. {@code MonitorClient} connects only to the first address, so this
+     * is its only mixed-address check. The core also rejects paths that are too long or contain a NUL
+     * byte.
+     *
+     * <p>Called synchronously from {@code BaseClient.createClient}, {@code ClientPool.create} and
+     * {@code MonitorClient.create}, so callers get a {@link ConfigurationError} directly instead of
+     * the core's rejection surfacing later as a connection failure.
+     *
+     * @throws ConfigurationError if a Unix domain socket address is used in cluster mode, mixed with
+     *     TCP addresses, with {@link NodeDiscoveryMode#DISCOVER_ALL}, on Windows, with a relative
+     *     path, or with TLS.
+     */
+    public static void validateUnixSocketAddresses(BaseClientConfiguration configuration) {
+        List<glide.api.models.configuration.NodeAddress> addresses = configuration.getAddresses();
+        if (addresses.contains(null)
+                || addresses.stream().noneMatch(address -> address.getUnixSocketPath() != null)) {
+            return;
+        }
+        if (configuration instanceof GlideClusterClientConfiguration) {
+            throw new ConfigurationError(
+                    "Unix domain socket addresses are not supported in cluster mode");
+        }
+        if (!addresses.stream().allMatch(address -> address.getUnixSocketPath() != null)) {
+            throw new ConfigurationError(
+                    "Unix domain socket addresses cannot be combined with TCP addresses");
+        }
+        if (configuration instanceof GlideClientConfiguration
+                && ((GlideClientConfiguration) configuration).getNodeDiscoveryMode()
+                        == NodeDiscoveryMode.DISCOVER_ALL) {
+            throw new ConfigurationError(
+                    "DiscoverAll node discovery is not supported with Unix domain socket addresses");
+        }
+        if (System.getProperty("os.name", "").startsWith("Windows")) {
+            throw new ConfigurationError("Unix domain sockets are not supported on this platform");
+        }
+        for (glide.api.models.configuration.NodeAddress address : addresses) {
+            // A relative path would resolve against the working directory at each reconnect.
+            if (!address.getUnixSocketPath().startsWith("/")) {
+                throw new ConfigurationError(
+                        "Unix domain socket path \"" + address.getUnixSocketPath() + "\" must be absolute");
+            }
+            if (configuration.isUseTLS()) {
+                throw new ConfigurationError("TLS is not supported over Unix domain sockets");
+            }
         }
     }
 
