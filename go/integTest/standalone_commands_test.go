@@ -5,6 +5,7 @@ package integTest
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"strconv"
 	"strings"
@@ -134,6 +135,19 @@ func (suite *GlideTestSuite) TestCustomCommandIncrByFloat_FloatResponse() {
 
 	suite.NoError(err)
 	assert.Equal(suite.T(), float64(0.1), result.(float64))
+}
+
+func (suite *GlideTestSuite) TestCustomCommandEval_BigNumberResponse() {
+	client := suite.defaultClient()
+	expected, _ := new(big.Int).SetString("18446744073709551617", 10)
+
+	result, err := client.CustomCommand(
+		context.Background(),
+		[]string{"EVAL", "return {big_number='18446744073709551617'}", "0"},
+	)
+
+	suite.NoError(err)
+	assert.Equal(suite.T(), expected, result)
 }
 
 func (suite *GlideTestSuite) TestCustomCommandMGet_ArrayResponse() {

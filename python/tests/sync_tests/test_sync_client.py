@@ -1129,6 +1129,15 @@ class TestCommands:
         assert b"cmd=client" in res
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_custom_command_big_number_reply(
+        self, glide_sync_client: TGlideClient
+    ):
+        big = 2**64 + 1
+        script = f"return {{big_number='{big}'}}"
+        assert glide_sync_client.custom_command(["EVAL", script, "0"]) == big
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_request_error_raises_exception(self, glide_sync_client: TGlideClient):
         key = get_random_string(10)
