@@ -1297,18 +1297,25 @@ mod basic {
         assert!(con.object_idletime::<_, i32>("object_key_str").unwrap() <= 1);
         assert_eq!(con.object_refcount::<_, i32>("object_key_str").unwrap(), 1);
 
-        // Needed for OBJECT FREQ and can't be set before object_idletime
-        // since that will break getting the idletime before idletime adjuts
+        // OBJECT FREQ needs an LFU policy, which OBJECT IDLETIME above can't run under.
+        // A key written before the switch keeps its LRU clock bits, which OBJECT FREQ
+        // then reads as an LFU counter, so use a key written after it. Decay is off so
+        // a minute boundary can't lower the counter.
         redis::cmd("CONFIG")
             .arg("SET")
             .arg(b"maxmemory-policy")
             .arg("allkeys-lfu")
             .execute(&mut con);
+        redis::cmd("CONFIG")
+            .arg("SET")
+            .arg(b"lfu-decay-time")
+            .arg(0)
+            .execute(&mut con);
 
-        let _: () = con.get("object_key_str").unwrap();
-        // since maxmemory-policy changed, freq should reset to 1 since we only called
-        // get after that
-        assert_eq!(con.object_freq::<_, i32>("object_key_str").unwrap(), 1);
+        let _: () = con.set("object_key_freq", "object_value_freq").unwrap();
+        let _: () = con.get("object_key_freq").unwrap();
+        // A new key starts at the server's initial LFU counter (5); the GET adds one.
+        assert_eq!(con.object_freq::<_, i32>("object_key_freq").unwrap(), 6);
     }
 
     #[test]
