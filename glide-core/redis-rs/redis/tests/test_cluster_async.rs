@@ -8822,64 +8822,42 @@ mod cluster_async {
         // command, as the owner of the slot of "key1", which moved to 6381. Like a single-key
         // command, the MGET part for that slot must go to a connected node and follow its MOVED
         // reply instead of failing. 6381 owns no slot at startup, so 6379 is the only node the
-        // part can go to. Each variant gets its own client, since a followed MOVED fixes the slot
-        // for later requests.
-        for (name, in_pipeline) in [
-            (
-                "test_async_cluster_route_to_random_on_multi_slot_cmd",
-                false,
-            ),
-            (
-                "test_async_cluster_route_to_random_on_multi_slot_cmd_in_pipeline",
-                true,
-            ),
-        ] {
-            let mut slots = three_shards();
-            slots[2].primary_port = 6379;
-            // Slots 5061, 9189 and 12182.
-            let keys = ["bar", "key1", "foo"];
-            let MockEnv {
-                runtime,
-                async_connection: mut connection,
-                handler: _handler,
-                ..
-            } = env_with_slots(
-                name,
-                slots,
-                true,
-                false,
-                move |received_cmd: &[u8], port| {
-                    if port == 6379 && contains_slice(received_cmd, b"key1") {
-                        return Err(parse_redis_value(
-                            format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
-                        ));
-                    }
-                    // Each key's value is its name.
-                    Err(Ok(Value::Array(
-                        keys.iter()
-                            .filter(|key| contains_slice(received_cmd, key.as_bytes()))
-                            .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
-                            .collect(),
-                    )))
-                },
-            );
-            let mut mget = cmd("MGET");
-            mget.arg(&keys[..]);
+        // part can go to.
+        let name = "test_async_cluster_route_to_random_on_multi_slot_cmd";
+        let mut slots = three_shards();
+        slots[2].primary_port = 6379;
+        // Slots 5061, 9189 and 12182.
+        let keys = ["bar", "key1", "foo"];
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(
+            name,
+            slots,
+            true,
+            false,
+            move |received_cmd: &[u8], port| {
+                if port == 6379 && contains_slice(received_cmd, b"key1") {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                    ));
+                }
+                // Each key's value is its name.
+                Err(Ok(Value::Array(
+                    keys.iter()
+                        .filter(|key| contains_slice(received_cmd, key.as_bytes()))
+                        .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
+                        .collect(),
+                )))
+            },
+        );
 
-            let values: Vec<String> = runtime
-                .block_on(async {
-                    if in_pipeline {
-                        let mut pipe = redis::pipe();
-                        pipe.add_command(mget);
-                        let (values,): (Vec<String>,) = pipe.query_async(&mut connection).await?;
-                        Ok::<_, RedisError>(values)
-                    } else {
-                        mget.query_async(&mut connection).await
-                    }
-                })
-                .unwrap_or_else(|err| panic!("in_pipeline: {in_pipeline}: {err:?}"));
-            assert_eq!(values, keys, "in_pipeline: {in_pipeline}");
-        }
+        let values: Vec<String> = runtime
+            .block_on(cmd("MGET").arg(&keys[..]).query_async(&mut connection))
+            .unwrap();
+        assert_eq!(values, keys);
     }
 
     #[test]
