@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 LOG_LEVELS = {
     "critical": logging.CRITICAL,
@@ -424,6 +424,11 @@ def is_port_free(port: int) -> bool:
     return True
 
 
+# The ports `next_free_port` has handed out in this process. They are never
+# given back, which is fine for a process that starts one cluster.
+_handed_out_ports: Set[int] = set()
+
+
 def next_free_port(
     min_port: int = 6379,
     max_port: int = 55535,
@@ -432,17 +437,28 @@ def next_free_port(
     cluster_mode: bool,
 ) -> int:
     """A random client port in [min_port, max_port] whose `listening_ports`
-    are all free, or raise once `timeout` seconds pass without one."""
+    are all free and not handed out before by this process, or raise once
+    `timeout` seconds pass without one."""
     tic = time.perf_counter()
 
     timeout_start = time.time()
     while time.time() < timeout_start + timeout:
         port = random.randint(min_port, max_port)
+        candidates = listening_ports(port, cluster_mode)
+        # A node that has not bound its ports yet still looks free to the
+        # probe. Two nodes of one cluster on one port share a node folder and
+        # log: the second exits on the first's locked nodes.conf, both pass the
+        # startup check on the first's "Ready" line, and `--cluster create`
+        # gets the same node twice, leaving the cluster one node short.
+        #
         # A collision on a port the probe skipped surfaces only as the node
         # exiting with "Address already in use". Without SO_REUSEADDR the probe
         # also rejects server-side TIME_WAIT the server could bind over; that
         # costs one retry.
-        if all(is_port_free(p) for p in listening_ports(port, cluster_mode)):
+        if _handed_out_ports.isdisjoint(candidates) and all(
+            is_port_free(p) for p in candidates
+        ):
+            _handed_out_ports.update(candidates)
             toc = time.perf_counter()
             logging.debug(f"next_free_port() is {port} Elapsed time: {toc - tic:0.4f}")
             return port
@@ -908,16 +924,16 @@ def wait_for_all_topology_views(
 
         # Server is ready when CLUSTER SLOTS returns
         # node IDs for the expected number of nodes.
-        cluster_slots_cmd_args = [
+        cli_args = [
             get_cli_command(),
             "-h",
             server.host,
             "-p",
             str(server.port),
             *get_cli_option_args(cluster_folder, use_tls, None, tls_cert_file, tls_key_file, tls_ca_cert_file),
-            "cluster",
-            "slots",
         ]
+        cluster_slots_cmd_args = [*cli_args, "cluster", "slots"]
+        cluster_nodes_cmd_args = [*cli_args, "cluster", "nodes"]
 
         logging.debug(f"Executing: {cluster_slots_cmd_args}")
 
@@ -929,9 +945,15 @@ def wait_for_all_topology_views(
                 break
             time.sleep(1)
         else:
+            try:
+                cluster_nodes_output = redis_cli_run_command(cluster_nodes_cmd_args)
+            except Exception as e:
+                cluster_nodes_output = str(e)
             raise Exception(
                 f"Timeout exceeded trying to wait for server {server} to know all hosts.\n"
-                f"Current CLUSTER SLOTS output:\n{cluster_slots_output}"
+                f"Expected {len(servers)} nodes: {', '.join(str(s) for s in servers)}\n"
+                f"Current CLUSTER SLOTS output:\n{cluster_slots_output}\n"
+                f"Current CLUSTER NODES output:\n{cluster_nodes_output}"
             )
 
         # [2] Determine if server is primary
@@ -939,17 +961,6 @@ def wait_for_all_topology_views(
 
         # Server is a primary when CLUSTER NODES returns
         # a line with both "myself" and "master" flags.
-        cluster_nodes_cmd_args = [
-            get_cli_command(),
-            "-h",
-            server.host,
-            "-p",
-            str(server.port),
-            *get_cli_option_args(cluster_folder, use_tls, None, tls_cert_file, tls_key_file, tls_ca_cert_file),
-            "cluster",
-            "nodes",
-        ]
-
         cluster_nodes_output = redis_cli_run_command(cluster_nodes_cmd_args)
         if cluster_nodes_output is None:
             raise Exception(f"Timed out getting CLUSTER NODES from server {server}")
