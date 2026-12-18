@@ -329,11 +329,11 @@ where
 /// straddle socket reads), we first *scan* the buffered bytes for one complete
 /// top-level frame without consuming anything. Once a full frame is buffered,
 /// we take it out of the read buffer as a refcounted [`bytes::Bytes`] (small
-/// frames other than RESP3 pushes are split off zero-copy unless the read
-/// buffer has grown large, other frames are copied into a pooled buffer; see
-/// `ValueCodec::decode_stream`) and build the [`Value`] tree by
-/// slicing bulk-string payloads directly out of that frame — no per-value
-/// allocation or memcpy.
+/// frames other than RESP3 pushes and attribute frames are split off zero-copy
+/// unless the read buffer has grown large, other frames are copied into a
+/// pooled buffer; see `ValueCodec::decode_stream`) and build the [`Value`]
+/// tree by slicing bulk-string payloads directly out of that frame — no
+/// per-value allocation or memcpy.
 ///
 /// The scan only walks type bytes and length headers (payloads are skipped by
 /// length), so its cost is proportional to the number of RESP elements, not
