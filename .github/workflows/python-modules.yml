@@ -22,7 +22,9 @@ on:
             - python/tests/async_tests/tests_server_modules/**
             - python/tests/sync_tests/tests_server_modules/**
             - .github/workflows/python-modules.yml
-            - .github/workflows/build-python-wrapper/action.yml
+            - .github/actions/build-python-wrapper/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -38,7 +40,9 @@ on:
             - python/tests/async_tests/tests_server_modules/**
             - python/tests/sync_tests/tests_server_modules/**
             - .github/workflows/python-modules.yml
-            - .github/workflows/build-python-wrapper/action.yml
+            - .github/actions/build-python-wrapper/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -82,7 +86,7 @@ jobs:
                       x86_64-unknown-linux-gnu
 
             - name: Build Python wrapper
-              uses: ./.github/workflows/build-python-wrapper
+              uses: ./.github/actions/build-python-wrapper
               with:
                   os: ubuntu
                   target: x86_64-unknown-linux-gnu
@@ -105,6 +109,11 @@ jobs:
                     --html=pytest_report.html \
                     --self-contained-html
 
+            - name: Ensure Python module build and tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Python module wrapper build and tests
+
             - name: Upload test reports
               if: always()
               continue-on-error: true
@@ -112,7 +121,7 @@ jobs:
               with:
                   name: test-reports-modules-python-docker
                   path: |
-                      python/tests/pytest_report.html
+                      python/pytest_report.html
 
     test-modules:
         if: github.repository_owner == 'valkey-io' && github.event_name == 'workflow_dispatch'
@@ -123,7 +132,7 @@ jobs:
 
         steps:
             - name: Setup self-hosted runner access
-              run: sudo chown -R $USER:$USER /home/ubuntu/actions-runner/_work/valkey-glide
+              run: sudo chown -R "$USER:$USER" /home/ubuntu/actions-runner/_work/valkey-glide
 
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -139,7 +148,7 @@ jobs:
                       aarch64-unknown-linux-gnu
 
             - name: Build Python wrapper
-              uses: ./.github/workflows/build-python-wrapper
+              uses: ./.github/actions/build-python-wrapper
               with:
                   os: ubuntu
                   target: aarch64-unknown-linux-gnu
@@ -150,6 +159,11 @@ jobs:
               run: |
                   python3 dev.py test --args --tls --cluster-endpoints=${{ secrets.MEMDB_MODULES_ENDPOINT }} -k server_modules --html=pytest_report.html --self-contained-html
 
+            - name: Ensure Python module build and tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Python module wrapper build and tests
+
             - name: Upload test reports
               if: always()
               continue-on-error: true
@@ -157,4 +171,4 @@ jobs:
               with:
                   name: test-reports-modules-python
                   path: |
-                      python/tests/pytest_report.html
+                      python/pytest_report.html

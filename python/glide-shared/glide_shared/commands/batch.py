@@ -26,6 +26,7 @@ from glide_shared.commands.core_options import (
     MigrateOptions,
     UpdateOptions,
     ValueComparison,
+    _build_hsetex_args,
     _build_sort_args,
 )
 from glide_shared.commands.sorted_set import (
@@ -181,6 +182,10 @@ class BaseBatch:
         """
         Set the value of a key with the given options.
 
+        Since:
+            - Valkey 8.1.0 with `OnlyIfEqual`
+            - Valkey 9.2.0 with `OnlyIfNotEqual`
+
         See [valkey.io](https://valkey.io/commands/set/) for details.
 
         Args:
@@ -320,15 +325,29 @@ class BaseBatch:
 
         Args:
             key (TEncodable): The key to delete.
-            value (TEncodable): The comparison value. The key is only deleted if its current value
-                matches `value` exactly.
+            value (TEncodable): The value to compare against the key.
 
         Commands response:
-            bool: True if `key` was deleted.
-
-            False if `key` did not exist or its value did not match `value`.
+            bool: True if `key` was deleted, False otherwise.
         """
         return self.append_command(RequestType.DelIfEq, [key, value])
+
+    def delex(self: TBatch, key: TEncodable, condition: ValueComparison) -> TBatch:
+        """
+        Deletes `key` if its value meets the given condition.
+
+        Since: Valkey 9.2.0.
+
+        See [valkey.io](https://valkey.io/commands/delex) for more details.
+
+        Args:
+            key (TEncodable): The key to delete.
+            condition (ValueComparison): The condition for deleting the key.
+
+        Commands response:
+            bool: True if `key` was deleted, False otherwise.
+        """
+        return self.append_command(RequestType.DelEx, [key, *condition._to_args()])
 
     def info(
         self: TBatch,
@@ -1116,6 +1135,8 @@ class BaseBatch:
         field_value_map: Mapping[TEncodable, TEncodable],
         field_conditional_change: Optional[HashFieldConditionalChange] = None,
         expiry: Optional[ExpirySet] = None,
+        # TODO: https://github.com/valkey-io/valkey-glide/issues/7488
+        key_conditional_change: Optional[ConditionalChange] = None,
     ) -> TBatch:
         """
         Sets the specified fields to their respective values in the hash stored at `key` with optional expiration.
@@ -1135,28 +1156,21 @@ class BaseBatch:
                 - EXAT: Absolute expiration time in seconds (Unix timestamp).
                 - PXAT: Absolute expiration time in milliseconds (Unix timestamp).
                 - KEEPTTL: Retain existing TTL.
+            key_conditional_change (Optional[ConditionalChange]): Key conditional change option.
+                Requires Valkey 9.1.0 and above.
 
         Commands response:
             int: 1 if all fields were set successfully, 0 if none were set due to conditional constraints.
 
         Since: Valkey 9.0.0
         """
-        args: List[TEncodable] = [key]
-
-        # Add field conditional change option if specified
-        if field_conditional_change is not None:
-            args.append(field_conditional_change.value)
-
-        # Add expiry options if specified
-        if expiry is not None:
-            args.extend(expiry.get_cmd_args())
-
-        # Add FIELDS keyword and field count
-        args.extend(["FIELDS", str(len(field_value_map))])
-
-        # Add field-value pairs
-        for field, value in field_value_map.items():
-            args.extend([field, value])
+        args = _build_hsetex_args(
+            key,
+            field_value_map,
+            key_conditional_change=key_conditional_change,
+            field_conditional_change=field_conditional_change,
+            expiry=expiry,
+        )
 
         return self.append_command(RequestType.HSetEx, args)
 
@@ -3739,8 +3753,12 @@ class BaseBatch:
                     f"Cannot choose both {update_condition.value} and NX."
                 )
 
-        members_scores_list = [
-            str(item) for pair in members_scores.items() for item in pair[::-1]
+        # Only scores are stringified; members are passed through as TEncodable so
+        # bytes and memoryview members are not turned into their Python repr.
+        members_scores_list: List[TEncodable] = [
+            item
+            for member, score in members_scores.items()
+            for item in (str(score), member)
         ]
         args += members_scores_list
 
@@ -3899,7 +3917,7 @@ class BaseBatch:
             If `key` doesn't exist, it will be treated as an emtpy sorted set and the command returns an empty map.
         """
         return self.append_command(
-            RequestType.ZPopMax, [key, str(count)] if count else [key]
+            RequestType.ZPopMax, [key, str(count)] if count is not None else [key]
         )
 
     def bzpopmax(self: TBatch, keys: List[TEncodable], timeout: float) -> TBatch:
@@ -3950,7 +3968,7 @@ class BaseBatch:
             If `key` doesn't exist, it will be treated as an empty sorted set and the command returns an empty map.
         """
         return self.append_command(
-            RequestType.ZPopMin, [key, str(count)] if count else [key]
+            RequestType.ZPopMin, [key, str(count)] if count is not None else [key]
         )
 
     def bzpopmin(self: TBatch, keys: List[TEncodable], timeout: float) -> TBatch:
@@ -5837,7 +5855,12 @@ class Batch(BaseBatch):
     See [Valkey Transactions (Atomic Batches)](https://valkey.io/topics/transactions/) and [Valkey Pipelines (Non-Atomic Batches)](https://valkey.io/topics/pipelining/) for details.
 
     Note for Standalone Mode (Cluster Mode Disabled):
-        Standalone Batches are executed on the primary node.
+        Atomic batches, batches sent while a raw `MULTI` is open, and non-atomic batches containing
+        a command that writes, changes connection or server state, uses a cursor, or is sent to every
+        node when run on its own (e.g. `SELECT`, `CLIENT SETNAME`, `CONFIG SET`, `SLOWLOG GET`,
+        `SCAN`) run on the primary node. Other non-atomic batches, including ones with read-only
+        admin commands such as `CONFIG GET` or `INFO`, follow the client's `ReadFrom` setting, so
+        with a replica setting they may observe replication lag.
 
     Examples:
         ### Atomic Batch - Transaction:

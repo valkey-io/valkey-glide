@@ -17,7 +17,7 @@ use crate::client::{GlideClient, GlideClusterClient};
 use crate::config::{GlideClientConfiguration, GlideClusterClientConfiguration};
 use crate::executor::CustomCommand;
 use crate::pipeline_options::PipelineOptions;
-use crate::routes::Route;
+use crate::routes::{MultiNodeRoute, Route};
 use crate::write::ToValkeyArgs;
 use crate::{ValkeyResult, ValkeyValue};
 use std::future::Future;
@@ -100,6 +100,8 @@ impl SyncGlideClient {
         runtime().block_on(self.inner.custom_command(args))
     }
 
+    // TODO #7672: Return `ValkeyResult<Option<Vec<ValkeyValue>>>`
+    // with `None` for a transaction aborted by `WATCH`.
     /// Execute a [`crate::Pipeline`] with GLIDE execution options
     /// (blocking). See [`crate::GlideClient::exec`]; for plain
     /// typed execution prefer [`PipelineExt::query`].
@@ -172,6 +174,8 @@ impl SyncGlideClusterClient {
         )
     }
 
+    // TODO #7672: Return `ValkeyResult<Option<Vec<ValkeyValue>>>`
+    // with `None` for a transaction aborted by `WATCH`.
     /// Execute a [`crate::pipeline::Pipeline`] with GLIDE execution options,
     /// optionally routed (blocking). See
     /// [`crate::GlideClusterClient::exec`].
@@ -179,6 +183,7 @@ impl SyncGlideClusterClient {
         &self,
         pipeline: &crate::pipeline::Pipeline,
         raise_on_error: bool,
+        // TODO #7673: Accept only single-node routes.
         route: Option<crate::Route>,
         options: &PipelineOptions,
     ) -> ValkeyResult<Vec<ValkeyValue>> {
@@ -188,6 +193,16 @@ impl SyncGlideClusterClient {
     /// Blocking `PING`.
     pub fn ping(&self) -> ValkeyResult<String> {
         runtime().block_on(AsyncTypedCommands::ping(&self.inner))
+    }
+
+    /// `INFO` with partial results (blocking). See
+    /// [`GlideClusterClient::info_with_partial_results`].
+    pub fn info_with_partial_results(
+        &self,
+        sections: &[crate::commands::options::InfoSection],
+        route: Option<MultiNodeRoute>,
+    ) -> ValkeyResult<std::collections::HashMap<String, ValkeyResult<String>>> {
+        runtime().block_on(self.inner.info_with_partial_results(sections, route))
     }
 }
 

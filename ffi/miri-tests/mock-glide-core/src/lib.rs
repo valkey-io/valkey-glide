@@ -10,7 +10,6 @@ pub mod otel_db_semantics;
 pub mod pool;
 pub mod request_type;
 pub mod scripts_container;
-pub mod timeout_watchdog;
 
 pub use client::*;
 pub use cluster_scan_container::*;
@@ -67,6 +66,11 @@ pub mod credential_provider_registry {
 /// Re-exports the real rdma types that ffi/src/rdma_ffi.rs uses without the `rdma` feature.
 pub mod rdma {
     pub use glide_core::rdma::RdmaUnavailable;
+}
+
+/// Re-exports the real worker_pool helper, which only reads an environment variable.
+pub mod worker_pool {
+    pub use glide_core::worker_pool::tokio_worker_threads;
 }
 
 /// Mock iam module — minimal stubs needed by ffi/src/lib.rs for miri tests.
