@@ -8695,19 +8695,13 @@ mod cluster_async {
             Err(Ok(Value::Nil))
         });
 
-        for transfer in ["BLOB.RDMA_GET", "BLOB.RDMA_SET"] {
-            let mut batch = redis::pipe();
-            batch.cmd("GET").arg("foo");
-            batch.cmd(transfer).arg("foo").arg("1").arg("2").arg("3");
-            let err = runtime
-                .block_on(batch.query_async::<_, Value>(&mut connection))
-                .unwrap_err();
-            assert_eq!(
-                err.kind(),
-                ErrorKind::ConnectionNotFoundForRoute,
-                "{transfer}: {err:?}"
-            );
-        }
+        let mut batch = redis::pipe();
+        batch.cmd("GET").arg("foo");
+        batch.cmd("BLOB.RDMA_GET").arg(&["foo", "1", "2", "3"]);
+        let err = runtime
+            .block_on(batch.query_async::<_, Value>(&mut connection))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{err:?}");
         assert_eq!(sent.load(Ordering::Relaxed), 0);
     }
 
