@@ -26,6 +26,7 @@ import glide.api.models.exceptions.RequestException;
 import glide.ffi.resolvers.ClusterScanCursorResolver;
 import glide.ffi.resolvers.OpenTelemetryResolver;
 import glide.internal.GlideCoreClient;
+import glide.internal.InlineGuard;
 import glide.utils.Java8Utils;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -382,10 +383,11 @@ public class CommandManager {
                             null,
                             expectUtf8Response);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return InlineGuard.wrap(
+                    jniFuture
+                            .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
+                            .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
+                            .exceptionally(this::exceptionHandler));
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -425,10 +427,11 @@ public class CommandManager {
                             routeArgs.routeParam,
                             expectUtf8Response);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return InlineGuard.wrap(
+                    jniFuture
+                            .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
+                            .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
+                            .exceptionally(this::exceptionHandler));
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -564,46 +567,52 @@ public class CommandManager {
             }
 
             // Execute via enhanced cluster scan bridge
-            return coreClient
-                    .executeClusterScanAsync(
-                            cursorId, matchPattern, count != null ? count : 0L, objectType, expectUtf8Response)
-                    .thenApply(
-                            result -> {
-                                // Create a minimal Response for compatibility with the handler
-                                Response.Builder builder = Response.newBuilder();
-                                Object normalized;
-                                if (result == null) {
-                                    normalized =
-                                            new Object[] {
-                                                ClusterScanCursorResolver.getFinishedCursorHandleConstant(), new Object[0]
-                                            };
-                                } else {
-                                    // Normalize cluster scan result: ensure cursor is String and
-                                    // items decode as String (UTF-8) or GlideString (binary)
-                                    normalized = normalizeScanResult(result, expectUtf8Response);
-                                }
-                                long objectId = JniResponseRegistry.storeObject(normalized);
-                                builder.setRespPointer(objectId);
-                                try {
-                                    T out = responseHandler.apply(builder.build());
-                                    if (out == null) {
-                                        @SuppressWarnings("unchecked")
-                                        T fallback =
-                                                (T)
-                                                        new Object[] {
-                                                            ClusterScanCursorResolver.getFinishedCursorHandleConstant(),
-                                                            new Object[0]
-                                                        };
-                                        return fallback;
-                                    }
-                                    return out;
-                                } catch (RuntimeException e) {
-                                    // Clean up stored object on handler exception to prevent memory leak
-                                    JniResponseRegistry.remove(objectId);
-                                    throw e;
-                                }
-                            })
-                    .exceptionally(this::exceptionHandler);
+            return InlineGuard.wrap(
+                    coreClient
+                            .executeClusterScanAsync(
+                                    cursorId,
+                                    matchPattern,
+                                    count != null ? count : 0L,
+                                    objectType,
+                                    expectUtf8Response)
+                            .thenApply(
+                                    result -> {
+                                        // Create a minimal Response for compatibility with the handler
+                                        Response.Builder builder = Response.newBuilder();
+                                        Object normalized;
+                                        if (result == null) {
+                                            normalized =
+                                                    new Object[] {
+                                                        ClusterScanCursorResolver.getFinishedCursorHandleConstant(),
+                                                        new Object[0]
+                                                    };
+                                        } else {
+                                            // Normalize cluster scan result: ensure cursor is String and
+                                            // items decode as String (UTF-8) or GlideString (binary)
+                                            normalized = normalizeScanResult(result, expectUtf8Response);
+                                        }
+                                        long objectId = JniResponseRegistry.storeObject(normalized);
+                                        builder.setRespPointer(objectId);
+                                        try {
+                                            T out = responseHandler.apply(builder.build());
+                                            if (out == null) {
+                                                @SuppressWarnings("unchecked")
+                                                T fallback =
+                                                        (T)
+                                                                new Object[] {
+                                                                    ClusterScanCursorResolver.getFinishedCursorHandleConstant(),
+                                                                    new Object[0]
+                                                                };
+                                                return fallback;
+                                            }
+                                            return out;
+                                        } catch (RuntimeException e) {
+                                            // Clean up stored object on handler exception to prevent memory leak
+                                            JniResponseRegistry.remove(objectId);
+                                            throw e;
+                                        }
+                                    })
+                            .exceptionally(this::exceptionHandler));
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -661,54 +670,57 @@ public class CommandManager {
             boolean immediateAuth,
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
 
-        return coreClient
-                .updateConnectionPassword(password.orElse(null), immediateAuth)
-                .thenApply(
-                        result -> {
-                            // Convert JNI result to protobuf Response format
-                            Response.Builder responseBuilder = Response.newBuilder();
-                            if ("OK".equals(result)) {
-                                responseBuilder.setConstantResponse(ConstantResponse.OK);
-                            }
-                            return responseHandler.apply(responseBuilder.build());
-                        });
+        return InlineGuard.wrap(
+                coreClient
+                        .updateConnectionPassword(password.orElse(null), immediateAuth)
+                        .thenApply(
+                                result -> {
+                                    // Convert JNI result to protobuf Response format
+                                    Response.Builder responseBuilder = Response.newBuilder();
+                                    if ("OK".equals(result)) {
+                                        responseBuilder.setConstantResponse(ConstantResponse.OK);
+                                    }
+                                    return responseHandler.apply(responseBuilder.build());
+                                }));
     }
 
     /** Submit an IAM token refresh request to GLIDE core. */
     public <T> CompletableFuture<T> submitRefreshIamToken(
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
 
-        return coreClient
-                .refreshIamToken()
-                .thenApply(
-                        result -> {
-                            // Convert JNI result to protobuf Response format
-                            Response.Builder responseBuilder = Response.newBuilder();
-                            if ("OK".equals(result)) {
-                                responseBuilder.setConstantResponse(ConstantResponse.OK);
-                            }
-                            return responseHandler.apply(responseBuilder.build());
-                        });
+        return InlineGuard.wrap(
+                coreClient
+                        .refreshIamToken()
+                        .thenApply(
+                                result -> {
+                                    // Convert JNI result to protobuf Response format
+                                    Response.Builder responseBuilder = Response.newBuilder();
+                                    if ("OK".equals(result)) {
+                                        responseBuilder.setConstantResponse(ConstantResponse.OK);
+                                    }
+                                    return responseHandler.apply(responseBuilder.build());
+                                }));
     }
 
     /** Submit a cache metrics request to GLIDE core. */
     public <T> CompletableFuture<T> submitGetCacheMetrics(
             CacheMetricsType metricsType, GlideExceptionCheckedFunction<Response, T> responseHandler) {
 
-        return coreClient
-                .getCacheMetrics(metricsType)
-                .thenApply(
-                        result -> {
-                            // Convert JNI result to protobuf Response format
-                            Response.Builder responseBuilder = Response.newBuilder();
-                            if (result != null) {
-                                long objectId = JniResponseRegistry.storeObject(result);
-                                responseBuilder.setRespPointer(objectId);
-                            } else {
-                                responseBuilder.setRespPointer(0L);
-                            }
-                            return applyHandlerWithCleanup(responseBuilder.build(), responseHandler);
-                        });
+        return InlineGuard.wrap(
+                coreClient
+                        .getCacheMetrics(metricsType)
+                        .thenApply(
+                                result -> {
+                                    // Convert JNI result to protobuf Response format
+                                    Response.Builder responseBuilder = Response.newBuilder();
+                                    if (result != null) {
+                                        long objectId = JniResponseRegistry.storeObject(result);
+                                        responseBuilder.setRespPointer(objectId);
+                                    } else {
+                                        responseBuilder.setRespPointer(0L);
+                                    }
+                                    return applyHandlerWithCleanup(responseBuilder.build(), responseHandler);
+                                }));
     }
 
     /** Submit a command asynchronously via JNI. */
@@ -757,10 +769,11 @@ public class CommandManager {
                             allowPartialResults ? 0 : coreClient.getRequestTimeoutMillis(),
                             spanPtr);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return InlineGuard.wrap(
+                    jniFuture
+                            .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
+                            .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
+                            .exceptionally(this::exceptionHandler));
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -800,10 +813,11 @@ public class CommandManager {
                             0,
                             spanPtr);
 
-            return jniFuture
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return InlineGuard.wrap(
+                    jniFuture
+                            .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
+                            .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
+                            .exceptionally(this::exceptionHandler));
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
@@ -874,24 +888,25 @@ public class CommandManager {
 
             long spanPtr = createSpan("Batch");
 
-            return coreClient
-                    .executeBatchAsync(
-                            requestTypes,
-                            allArgs,
-                            isAtomic,
-                            raiseOnError,
-                            timeout,
-                            retryServerError,
-                            retryConnectionError,
-                            routeArgs.hasRoute,
-                            routeArgs.routeType,
-                            routeArgs.routeParam,
-                            expectUtf8Response,
-                            timeoutMs,
-                            spanPtr)
-                    .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
-                    .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
-                    .exceptionally(this::exceptionHandler);
+            return InlineGuard.wrap(
+                    coreClient
+                            .executeBatchAsync(
+                                    requestTypes,
+                                    allArgs,
+                                    isAtomic,
+                                    raiseOnError,
+                                    timeout,
+                                    retryServerError,
+                                    retryConnectionError,
+                                    routeArgs.hasRoute,
+                                    routeArgs.routeType,
+                                    routeArgs.routeParam,
+                                    expectUtf8Response,
+                                    timeoutMs,
+                                    spanPtr)
+                            .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
+                            .thenApply(response -> applyHandlerWithCleanup(response, responseHandler))
+                            .exceptionally(this::exceptionHandler));
         } catch (Exception e) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(e);
