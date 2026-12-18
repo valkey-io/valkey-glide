@@ -5687,9 +5687,17 @@ where
             Poll::Ready(_) => Err(())?,
             Poll::Pending => (),
         };
-        // If we no longer have any requests in flight we are done (skips any reconnection
-        // attempts)
-        if self.in_flight_requests.is_empty() {
+        // Done once no caller awaits a request in flight (skips any reconnection attempts), as one
+        // nobody awaits would keep every node's connection open until the server answers it.
+        let awaited = Pin::new(&self.in_flight_requests)
+            .iter_pin_ref()
+            .any(|request| {
+                request
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| !request.sender.is_closed())
+            });
+        if !awaited {
             // Fail any requests buffered during recovery — we are closing, they won't be retried.
             for request in self.recovery_queue.drain(..) {
                 let _ = request.sender.send(Err(RedisError::from((
@@ -9951,6 +9959,37 @@ pub(super) mod refresh_task_resolution_tests {
             "nothing is re-sent"
         );
         assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    /// Closing waits for no request whose caller has gone, so a reply the server never sends
+    /// can't keep the client's connections open.
+    #[tokio::test]
+    async fn close_does_not_wait_for_an_abandoned_request() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = Box::pin(Disposable::new(connection_inner(
+            core.clone(),
+            ConnectionState::PollComplete,
+        )));
+        let (request, receiver) = pending_request(get_cmd());
+        connection.in_flight_requests.push(Request {
+            retry_params: RetryParams::default(),
+            request: Some(request),
+            core: core.clone(),
+            future: RequestState::Future {
+                future: futures::future::pending().boxed(),
+            },
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        assert!(connection.as_mut().poll_flush(&mut cx).is_pending());
+
+        // The caller gives up while the request waits for its reply.
+        drop(receiver);
+        assert!(matches!(
+            connection.as_mut().poll_close(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
     }
 
     /// A recovery a `Next` asked for just before the client was closed is not
