@@ -8533,65 +8533,81 @@ mod cluster_async {
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_dont_route_to_a_random_on_non_key_based_cmd() {
-        // This test verifies that non-key-based commands do not get routed to a random node
-        // when no connection is found for the given route. Instead, the appropriate error
-        // should be raised.
-        let name = "test_async_cluster_dont_route_to_a_random_on_non_key_based_cmd";
-        let request_counter = Arc::new(AtomicU32::new(0));
-        let cloned_req_counter = request_counter.clone();
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            handler: _handler,
-            ..
-        } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
-            name,
-            move |received_cmd: &[u8], _| {
-                let slots_config_vec = vec![
-                    MockSlotRange {
-                        primary_port: 6379,
-                        replica_ports: vec![],
-                        slot_range: (0_u16..8000_u16),
-                    },
-                    MockSlotRange {
-                        primary_port: 6380,
-                        replica_ports: vec![],
-                        // Don't cover all slots
-                        slot_range: (8001_u16..12000_u16),
-                    },
-                ];
-                respond_startup_with_config(name, received_cmd, Some(slots_config_vec), false)?;
-                // If requests are sent to random nodes, they will be caught and counted here.
-                request_counter.fetch_add(1, Ordering::Relaxed);
-                Err(Ok(Value::Nil))
-            },
-        );
+        // A command that a node not owning the route's slot answers from its own data, instead of
+        // redirecting it with MOVED, must not get routed to a random node when no connection is
+        // found for the route: a command not routed by key, a command routed by a slot argument,
+        // and a script called with no keys. Instead, the appropriate error should be raised.
+        for (name, cmd) in [
+            (
+                "test_async_cluster_dont_route_to_a_random_on_non_key_based_cmd",
+                redis::cmd("FLUSHALL"),
+            ),
+            (
+                "test_async_cluster_dont_route_to_a_random_on_slot_argument_cmd",
+                redis::cmd("CLUSTER")
+                    .arg("COUNTKEYSINSLOT")
+                    .arg(16000)
+                    .clone(),
+            ),
+            (
+                "test_async_cluster_dont_route_to_a_random_on_script_with_no_keys",
+                redis::cmd("EVALSHA").arg("sha").arg(0).clone(),
+            ),
+        ] {
+            let request_counter = Arc::new(AtomicU32::new(0));
+            let cloned_req_counter = request_counter.clone();
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = MockEnv::with_client_builder(
+                ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+                name,
+                move |received_cmd: &[u8], _| {
+                    let slots_config_vec = vec![
+                        MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![],
+                            slot_range: (0_u16..8000_u16),
+                        },
+                        MockSlotRange {
+                            primary_port: 6380,
+                            replica_ports: vec![],
+                            // Don't cover all slots
+                            slot_range: (8001_u16..12000_u16),
+                        },
+                    ];
+                    respond_startup_with_config(name, received_cmd, Some(slots_config_vec), false)?;
+                    // If requests are sent to random nodes, they will be caught and counted here.
+                    request_counter.fetch_add(1, Ordering::Relaxed);
+                    Err(Ok(Value::Nil))
+                },
+            );
 
-        runtime
-            .block_on(async move {
-                let uncovered_slot = 16000;
-                let route = redis::cluster_routing::Route::new(
-                    uncovered_slot,
-                    redis::cluster_routing::SlotAddr::Master,
-                );
-                let single_node_route =
-                    redis::cluster_routing::SingleNodeRoutingInfo::SpecificNode(route);
-                let routing = RoutingInfo::SingleNode(single_node_route);
-                let res = connection
-                    .route_command(&redis::cmd("FLUSHALL"), routing)
-                    .await;
-                assert!(res.is_err());
-                let res_err = res.unwrap_err();
-                assert_eq!(
-                    res_err.kind(),
-                    ErrorKind::ConnectionNotFoundForRoute,
-                    "{res_err:?}"
-                );
-                assert_eq!(cloned_req_counter.load(Ordering::Relaxed), 0);
-                Ok::<_, RedisError>(())
-            })
-            .unwrap();
+            runtime
+                .block_on(async move {
+                    let uncovered_slot = 16000;
+                    let route = redis::cluster_routing::Route::new(
+                        uncovered_slot,
+                        redis::cluster_routing::SlotAddr::Master,
+                    );
+                    let single_node_route =
+                        redis::cluster_routing::SingleNodeRoutingInfo::SpecificNode(route);
+                    let routing = RoutingInfo::SingleNode(single_node_route);
+                    let res = connection.route_command(&cmd, routing).await;
+                    assert!(res.is_err(), "{name}");
+                    let res_err = res.unwrap_err();
+                    assert_eq!(
+                        res_err.kind(),
+                        ErrorKind::ConnectionNotFoundForRoute,
+                        "{name}: {res_err:?}"
+                    );
+                    assert_eq!(cloned_req_counter.load(Ordering::Relaxed), 0, "{name}");
+                    Ok::<_, RedisError>(())
+                })
+                .unwrap();
+        }
     }
 
     #[test]

@@ -942,13 +942,6 @@ impl RoutingInfo {
         matches!(base_routing(cmd), RouteBy::AllNodes)
     }
 
-    /// Returns true if `cmd` is routed by a slot it takes as an argument, such as
-    /// CLUSTER COUNTKEYSINSLOT. Any node runs such a command on its own data or config, so a
-    /// node that does not own the slot gives a wrong answer instead of a MOVED error.
-    pub(crate) fn is_slot_argument_command(cmd: &[u8]) -> bool {
-        matches!(base_routing(cmd), RouteBy::SecondArgSlot)
-    }
-
     /// Returns true if the `cmd` is a key-based command that triggers MOVED errors.
     /// A key-based command is one that will be accepted only by the slot owner,
     /// while other nodes will respond with a MOVED error redirecting to the relevant primary owner.
@@ -959,7 +952,6 @@ impl RoutingInfo {
             | RouteBy::ThirdArg
             | RouteBy::SecondArgAfterKeyCount
             | RouteBy::ThirdArgAfterKeyCount
-            | RouteBy::SecondArgSlot
             | RouteBy::StreamsIndex
             | RouteBy::MultiShard(_) => {
                 if matches!(cmd, b"SPUBLISH") {
@@ -980,12 +972,31 @@ impl RoutingInfo {
                     true
                 }
             }
-            RouteBy::AllNodes
+            // Any node runs a command routed by a slot argument, such as CLUSTER
+            // COUNTKEYSINSLOT, on its own data or config instead of replying MOVED.
+            RouteBy::SecondArgSlot
+            | RouteBy::AllNodes
             | RouteBy::AllPrimaries
             | RouteBy::Random
             | RouteBy::RandomPrimary
             | RouteBy::Undefined => false,
         }
+    }
+
+    /// Returns true if a node that does not own the slot `r` is routed to answers it with a MOVED
+    /// error: a key-based command called with a key, or a command with no name to route by. A
+    /// script called with no keys runs on any node.
+    pub(crate) fn is_redirected_by_other_nodes<R>(r: &R) -> bool
+    where
+        R: Routable + ?Sized,
+    {
+        Routable::command(r).map_or(true, |name| {
+            Self::is_key_routing_command(&name)
+                && !matches!(
+                    Self::for_routable(r),
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
+                )
+        })
     }
 
     /// Returns true when `r` is a search query that any shard can coordinate and that

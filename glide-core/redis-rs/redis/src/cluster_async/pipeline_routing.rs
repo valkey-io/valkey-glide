@@ -2,7 +2,6 @@ use crate::aio::ConnectionLike;
 use crate::cluster::ReadyToDialAddress;
 use crate::cluster_async::ClusterConnInner;
 use crate::cluster_async::Connect;
-use crate::cluster_routing::Routable;
 use crate::cluster_routing::RoutingInfo;
 use crate::cluster_routing::SlotAddr;
 use crate::cluster_routing::{
@@ -881,22 +880,12 @@ where
 }
 
 /// Whether `cmd`, sent to its slot's primary, is redirected with MOVED by every other node, so the
-/// batch records and reuses its slot's node. `get_connection` keeps a command that is not routed
-/// by key, such as SPUBLISH, on its slot's owner. A command routed by a slot argument, such as
-/// CLUSTER COUNTKEYSINSLOT, looks the slot's current owner up too, as another node would answer it
-/// from its own data instead of with MOVED, and so does a command with no keys to route by, such
-/// as a script called with no keys and added with its own route. A keyless search query under
-/// `search_coordinator` goes to a random slot.
+/// batch records and reuses its slot's node. `get_connection` keeps any other command, such as
+/// SPUBLISH, CLUSTER COUNTKEYSINSLOT or a script called with no keys and added with its own route,
+/// on its slot's owner. A keyless search query under `search_coordinator` goes to a random slot.
 fn follows_slot_node(cmd: &Cmd, search_coordinator: bool) -> bool {
-    Routable::command(cmd).map_or(true, |name| {
-        RoutingInfo::is_key_routing_command(&name)
-            && !RoutingInfo::is_slot_argument_command(&name)
-            && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
-            && !matches!(
-                RoutingInfo::for_routable(cmd),
-                Some(SingleNode(SingleNodeRoutingInfo::Random))
-            )
-    })
+    RoutingInfo::is_redirected_by_other_nodes(cmd)
+        && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
 }
 
 /// Collects and sends pending requests for the given pipeline map, and waits for their responses.

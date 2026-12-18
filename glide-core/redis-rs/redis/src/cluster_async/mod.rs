@@ -35,7 +35,7 @@ use crate::{
     client::GlideConnectionOptions,
     cluster,
     cluster::ReadyToDialAddress,
-    cluster_routing::{Routable, RoutingInfo, ShardUpdateResult},
+    cluster_routing::{RoutingInfo, ShardUpdateResult},
     cluster_slotmap::SlotMap,
     cluster_topology::{
         calculate_topology, SlotRefreshState, TopologyHash,
@@ -4656,12 +4656,14 @@ where
                     // Step 2: Handle cases where no connection is found for the route.
                     // - For key-based commands, attempt redirection to a random node,
                     //   hopefully to be redirected afterwards by a MOVED error.
-                    // - For non-key-based commands, avoid attempting redirection to a random node
-                    //   as it wouldn't result in MOVED hints and can lead to unwanted results
-                    //   (e.g., sending management command to a different node than the user asked for); instead, raise the error.
-                    let routable_cmd = cmd.and_then(|cmd| Routable::command(&*cmd));
-                    if routable_cmd.is_some()
-                        && !RoutingInfo::is_key_routing_command(&routable_cmd.unwrap())
+                    // - For any other command, such as a management command or a script called
+                    //   with no keys, avoid attempting redirection to a random node as it wouldn't
+                    //   result in MOVED hints and can lead to unwanted results (e.g., sending
+                    //   management command to a different node than the user asked for); instead,
+                    //   raise the error.
+                    if cmd
+                        .as_deref()
+                        .is_some_and(|cmd| !RoutingInfo::is_redirected_by_other_nodes(cmd))
                     {
                         return Err((
                             ErrorKind::ConnectionNotFoundForRoute,
