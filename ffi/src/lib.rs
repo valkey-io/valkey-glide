@@ -3576,6 +3576,11 @@ unsafe fn make_connection_request(
 /// [ProtoJSON](https://protobuf.dev/programming-guides/json/).
 /// Encode `bytes` fields such as `clientCert` and `clientKey` as Base64 strings.
 ///
+/// When you enable `clientSideCache`, supply a nonempty `cacheId` and a positive `maxCacheKb`.
+/// Clients in the same process with the same `cacheId` share one live cache. The cache keeps the
+/// size, TTL, eviction policy, and metrics settings it was created with. Use a unique `cacheId`
+/// per client unless you intend to share a cache.
+///
 /// # Example
 /// ```json
 /// {
