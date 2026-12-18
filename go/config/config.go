@@ -1015,6 +1015,9 @@ func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinato
 // default each node also gets a management connection that carries only topology queries. When disabled, the topology
 // queries share the node's connection with commands: they wait behind in-flight commands and are bounded by the
 // connection timeout, so a blocking command on that connection delays one topology check instead of stopping them.
+// While a blocking command is in flight, a slot refresh can stall the client for up to twice the connection timeout
+// (three times when the topology is refreshed from the initial nodes), plus about 3 seconds of refresh retries if every
+// node it queries is blocked.
 // Defaults to false.
 func (config *ClusterClientConfiguration) WithDisableManagementConnections(
 	disable bool,
