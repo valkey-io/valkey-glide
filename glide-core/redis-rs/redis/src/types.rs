@@ -1335,6 +1335,19 @@ impl RedisError {
         }
     }
 
+    /// Returns true if the server's TLS certificate failed verification, for example
+    /// because it was issued by an untrusted CA, has expired, or is not valid for the
+    /// host name. Retrying won't change the result.
+    pub fn is_tls_certificate_error(&self) -> bool {
+        match self.repr {
+            ErrorRepr::IoError(ref err) => err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .is_some_and(|inner| matches!(inner, rustls::Error::InvalidCertificate(_))),
+            _ => false,
+        }
+    }
+
     /// Returns true if error was caused by a dropped connection.
     pub fn is_connection_dropped(&self) -> bool {
         if matches!(
@@ -2742,4 +2755,40 @@ pub enum ProtocolVersion {
 pub trait AddressResolver: Send + Sync + std::fmt::Debug {
     /// Resolve the given host and port to the actual connection address.
     fn resolve(&self, host: &str, port: u16) -> (String, u16);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_tls_certificate_error_detects_certificate_verification_failures() {
+        for cert_err in [
+            rustls::CertificateError::UnknownIssuer,
+            rustls::CertificateError::BadSignature,
+            rustls::CertificateError::Expired,
+            rustls::CertificateError::NotValidForName,
+        ] {
+            let io_err = io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(cert_err),
+            );
+            assert!(RedisError::from(io_err).is_tls_certificate_error());
+        }
+    }
+
+    #[test]
+    fn is_tls_certificate_error_ignores_other_errors() {
+        let other_tls = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::General("handshake failed".into()),
+        );
+        assert!(!RedisError::from(other_tls).is_tls_certificate_error());
+
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert!(!RedisError::from(refused).is_tls_certificate_error());
+
+        let response = RedisError::from((ErrorKind::ResponseError, "invalid peer certificate"));
+        assert!(!response.is_tls_certificate_error());
+    }
 }
