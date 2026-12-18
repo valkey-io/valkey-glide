@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -479,6 +480,10 @@ func (client *baseClient) executeCommandWithOptions(
 			C.uint64_t(spanPtr),
 		)
 	}
+	// toCStrings passes raw uintptr addresses of the strings in args, which the GC does not track. Keep args alive
+	// until the C call, which copies the arguments synchronously, has returned. Otherwise the GC may free strings only
+	// referenced from args (e.g. formatted scores) while the core reads them.
+	runtime.KeepAlive(args)
 	client.mu.Unlock()
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
