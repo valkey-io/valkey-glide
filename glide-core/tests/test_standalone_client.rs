@@ -171,12 +171,11 @@ mod standalone_client_tests {
     fn test_failed_creation_keeps_the_connection_count() {
         block_on_all(async move {
             // A port nothing listens on, so the first connect fails.
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|listener| listener.local_addr())
-                .map(|addr| addr.port())
-                .expect("bind a free port");
             let connection_request = create_connection_request(
-                &[redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+                &[redis::ConnectionAddr::Tcp(
+                    IP_ADDRESS_V4.to_string(),
+                    get_available_port(),
+                )],
                 &Default::default(),
             );
             // Headroom: a decrement past zero saturates, which would hide a count-out.
