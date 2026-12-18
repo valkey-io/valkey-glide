@@ -10013,6 +10013,58 @@ pub(super) mod refresh_task_resolution_tests {
         assert!(matches!(connection.state, ConnectionState::PollComplete));
     }
 
+    /// A request kept for a reconnect or a busy-loading retry reads queued for the
+    /// timeout watchdog until its next attempt is sent, as one kept for a retry
+    /// sleep or a slot refresh does.
+    #[tokio::test]
+    async fn kept_request_reads_queued_until_resent() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = connection_inner(core.clone(), ConnectionState::PollComplete);
+
+        let mut kept = Vec::new();
+        for (case, kind) in [
+            (
+                "LOADING -> RetryBusyLoadingError",
+                ErrorKind::BusyLoadingError,
+            ),
+            ("FatalSendError -> Reconnect", ErrorKind::FatalSendError),
+            (
+                "AllConnectionsUnavailable -> ReconnectToInitialNodes",
+                ErrorKind::AllConnectionsUnavailable,
+            ),
+        ] {
+            let cmd = get_cmd();
+            let CmdArg::Cmd { cmd: sent, .. } = &cmd else {
+                unreachable!()
+            };
+            // The attempt that failed was sent.
+            sent.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, Ordering::Release);
+            let sent = sent.clone();
+            // The receiver is kept, so the caller is still waiting.
+            let (request, receiver) = pending_request(cmd);
+            connection.in_flight_requests.push(in_flight(
+                &core,
+                Some(request),
+                address,
+                Err(RedisError::from((kind, "test error"))),
+            ));
+            kept.push((case, sent, receiver));
+        }
+
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        let _ = connection.poll_complete(&mut cx);
+        for (case, cmd, _receiver) in &kept {
+            assert_eq!(
+                cmd.watchdog_phase.load(Ordering::Acquire),
+                crate::cmd::PHASE_QUEUED,
+                "{case}"
+            );
+        }
+    }
+
     /// A recovery a `Next` asked for just before the client was closed is not
     /// started. A-B: without `poll_flush`'s check a slot refresh is spawned.
     #[tokio::test]
