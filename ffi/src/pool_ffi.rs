@@ -306,6 +306,7 @@ pub unsafe extern "C" fn glide_pool_create(
             let bytes = connection_request.clone();
             let ct_clone = ct.clone();
             std::thread::spawn(move || {
+                block_sigpipe_on_current_thread();
                 let pre_cid = glide_core::pool::allocate_client_id() as usize;
                 match create_pool_client(&bytes, ct_clone, pre_cid) {
                     Ok((adapter_ptr, client)) => {
@@ -413,6 +414,7 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
         let bytes = pool.config.connection_request.clone();
         drop(pool);
         std::thread::spawn(move || {
+            block_sigpipe_on_current_thread();
             let pre_cid = glide_core::pool::allocate_client_id() as usize;
             let bg_ct = get_pool_client_types()
                 .get(&pool_id)
@@ -498,6 +500,7 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
                 let bytes = pool.config.connection_request.clone();
                 drop(pool);
                 std::thread::spawn(move || {
+                    block_sigpipe_on_current_thread();
                     let pre_cid = glide_core::pool::allocate_client_id() as usize;
                     let bg_ct = get_pool_client_types()
                         .get(&pool_id)
