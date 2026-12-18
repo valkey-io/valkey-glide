@@ -2917,7 +2917,9 @@ impl Client {
         let Err(err) = result else {
             return result;
         };
-        if err.kind() == ErrorKind::NoScriptError {
+        // Only the server's own cache-miss reply says the script did not run. A script
+        // can return a NOSCRIPT error itself after it ran, and a retry would run it again.
+        if err.kind() == ErrorKind::NoScriptError && is_script_cache_miss(&err) {
             let Some(code) = get_script(hash) else {
                 return Err(err);
             };
@@ -3240,6 +3242,13 @@ impl PubSubCommandApplier for ClientWrapper {
             }
         })
     }
+}
+
+/// Whether `err` is the server's reply to an EVALSHA of a script it does not have:
+/// `NOSCRIPT No matching script.`, or `... Please use EVAL.` before Valkey 8.0.
+fn is_script_cache_miss(err: &RedisError) -> bool {
+    err.detail()
+        .is_some_and(|detail| detail.starts_with("No matching script"))
 }
 
 fn load_cmd(code: &[u8]) -> Cmd {
@@ -5079,6 +5088,22 @@ mod tests {
     use std::time::Duration;
 
     use redis::Cmd;
+
+    /// Both texts the servers send for a script they do not have count as a cache miss,
+    /// so the older one is covered without a server that sends it.
+    #[test]
+    fn script_cache_miss_is_the_server_text() {
+        for (wire, miss) in [
+            (&b"-NOSCRIPT No matching script.\r\n"[..], true),
+            (b"-NOSCRIPT No matching script. Please use EVAL.\r\n", true),
+            (b"-NOSCRIPT from the script\r\n", false),
+        ] {
+            let err = redis::parse_redis_value(wire)
+                .and_then(|reply| reply.extract_error())
+                .expect_err("an error reply is an error");
+            assert_eq!(super::is_script_cache_miss(&err), miss, "{err}");
+        }
+    }
 
     /// A command's reply can land after the pool discarded its client and
     /// swapped in the placeholder; its bookkeeping must not panic.
