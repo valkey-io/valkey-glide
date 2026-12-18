@@ -1,9 +1,9 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 // Each runtime that `GLIDE_TOKIO_WORKER_THREADS` sizes has exactly that many workers. The
-// variable is read from the process environment, and test_tokio_worker_threads.rs sets a
-// different value, so these tests have a binary of their own and all set the same value.
-// They count threads by name through /proc, so they run on Linux only.
+// runtimes read the variable from the process environment, so each test runs its check in a
+// child copy of this binary started with the variable set, and no test writes the environment of
+// a running process. The tests count threads by name through /proc, so they run on Linux only.
 #![cfg(target_os = "linux")]
 
 use glide_core::connection_request::{ConnectionRequest, NodeAddress};
@@ -12,18 +12,35 @@ use protobuf::Message;
 use std::ffi::{CStr, c_void};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::sync::Once;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 const WORKER_THREADS: usize = 3;
+/// Set only in the child process that runs a test's check.
+const IN_CHILD: &str = "GLIDE_TEST_IN_CHILD";
 
-fn set_worker_threads() {
-    static SET: Once = Once::new();
-    // SAFETY: every test in this binary sets the variable through this `Once` before it builds
-    // a runtime, so no thread reads the environment while it is written.
-    SET.call_once(|| unsafe {
-        std::env::set_var("GLIDE_TOKIO_WORKER_THREADS", WORKER_THREADS.to_string())
-    });
+/// Returns `true` in the child copy of this binary that runs `test` with
+/// `GLIDE_TOKIO_WORKER_THREADS` set. Otherwise starts that child, asserts that `test` passed in
+/// it, and returns `false`.
+fn in_child(test: &str) -> bool {
+    if std::env::var_os(IN_CHILD).is_some() {
+        return true;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env(IN_CHILD, "1")
+        .env("GLIDE_TOKIO_WORKER_THREADS", WORKER_THREADS.to_string())
+        .output()
+        .unwrap();
+    // A renamed test would make the child run nothing and still exit 0.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test}: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
 }
 
 /// Waits until `WORKER_THREADS` threads carry `name` (each worker names itself once it starts,
@@ -68,7 +85,9 @@ unsafe fn assert_connected(response: *const ConnectionResponse) -> *const c_void
 
 #[test]
 fn sync_client_background_runtime_honors_the_worker_thread_count() {
-    set_worker_threads();
+    if !in_child("sync_client_background_runtime_honors_the_worker_thread_count") {
+        return;
+    }
     // Lazy, so the client resolves no address and starts no blocking-pool thread, which would
     // carry the same name.
     let bytes = request_to(1);
@@ -91,7 +110,9 @@ fn sync_client_background_runtime_honors_the_worker_thread_count() {
 #[cfg(feature = "pool-support")]
 #[test]
 fn pool_runtime_honors_the_worker_thread_count() {
-    set_worker_threads();
+    if !in_child("pool_runtime_honors_the_worker_thread_count") {
+        return;
+    }
     let bytes = request_to(1);
     // No idle clients and no abandon monitor, so creating the pool builds its runtime and
     // connects to nothing.
@@ -127,7 +148,9 @@ unsafe extern "C-unwind" fn ignore_monitor_line(
 
 #[test]
 fn monitor_runtime_honors_the_worker_thread_count() {
-    set_worker_threads();
+    if !in_child("monitor_runtime_honors_the_worker_thread_count") {
+        return;
+    }
     // A monitor client connects at once, so a stand-in server answers every RESP2 command it
     // sends during the handshake and MONITOR with +OK, then stays open until the client closes.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
