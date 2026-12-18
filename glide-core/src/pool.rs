@@ -3931,10 +3931,10 @@ pub(crate) mod scope_pool_tests {
     /// and must NOT move it when the server rejects it — the pool-release drift
     /// check reads `current_database`, and scope connections handshake into it, so a
     /// poisoned value breaks later acquires. Pins both the store-on-applied wiring in
-    /// `send_pipeline` and the reply-validation (`batch_reply_applied`) that rejects
-    /// an out-of-range SELECT returned inside an Ok array. Uses a real standalone
-    /// server (db 4 valid, db 99 out of range); the companion unit test covers the
-    /// dispatch-failure direction.
+    /// `send_pipeline` and the reply check (`apply_batch_connection_state_changes`)
+    /// that rejects an out-of-range SELECT returned inside an Ok array. Uses a real
+    /// standalone server (db 4 valid, db 99 out of range); the companion unit test
+    /// covers the dispatch-failure direction.
     #[tokio::test]
     async fn batch_select_moves_current_database_after_successful_dispatch() {
         let server = TestServer::start().await;
@@ -4007,11 +4007,11 @@ pub(crate) mod scope_pool_tests {
     }
 
     /// `reset_connection_state` must restore the configured db when a SELECT may
-    /// have landed untracked — not only when `current_database` shows drift. With
-    /// `raise_on_error=true`, a batch SELECT that the server applied, followed by a
-    /// rejected one, fails the batch and leaves the connection on the new db while
-    /// `current_database` still reads the configured value; the `db_maybe_dirty`
-    /// flag is what makes release fail safe here. A-B: without the flag (drift-only check) this leaks the wrong db.
+    /// have landed untracked. With a raw MULTI/EXEC batch, the SELECT reply is
+    /// QUEUED and its success is inside the EXEC reply. The connection moves to
+    /// the new db while `current_database` still reads the configured value; the
+    /// `db_maybe_dirty` flag is what makes release fail safe here. A-B: without the
+    /// flag (drift-only check) this leaks the wrong db.
     #[tokio::test]
     async fn release_restores_db_when_current_database_underreports() {
         use redis::FromRedisValue as _;
@@ -4029,14 +4029,14 @@ pub(crate) mod scope_pool_tests {
                 .expect("client connects to the test server")
         };
 
-        // SELECT 3 applies; SELECT 99 is rejected, so with raise_on_error the batch
-        // fails and no change is recorded: current_database stays 0 while the
-        // connection is really on db 3.
+        // A raw MULTI queues the SELECT. EXEC applies it, but the QUEUED reply
+        // alone cannot update current_database.
         let mut pipe = redis::pipe();
-        pipe.cmd("SELECT").arg(3).cmd("SELECT").arg(99);
-        let _ = client
+        pipe.cmd("MULTI").cmd("SELECT").arg(3).cmd("EXEC");
+        client
             .send_pipeline(&pipe, None, true, None, Default::default())
-            .await;
+            .await
+            .expect("raw MULTI/SELECT/EXEC succeeds");
         assert_eq!(
             client.current_database(),
             0,

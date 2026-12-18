@@ -1275,6 +1275,19 @@ export interface BaseClientConfiguration {
      * ```
      */
     lazyConnect?: boolean;
+    /**
+     * Connects in the background instead of during client creation or the first command.
+     *
+     * - **Default**: `false`.
+     *
+     * @remarks
+     * `createClient` returns at once and the client retries, as set by `connectionBackoff`,
+     * until the first connection is up. Until then every command fails at once with a
+     * {@link ConnectionError} that includes the last attempt's error, such as `WRONGPASS`, and
+     * `updateConnectionPassword` with `immediateAuth` `false` stores the password for the next
+     * attempt. When set, `lazyConnect` has no effect.
+     */
+    connectInBackground?: boolean;
 
     /**
      * Configuration for automatic compression of values.
@@ -1560,9 +1573,21 @@ function getRequestErrorClass(
     return RequestError;
 }
 
+/**
+ * An incoming pub/sub message.
+ *
+ * Each field is decoded with the decoder in effect for the message: the one passed to
+ * {@link BaseClient.tryGetPubSubMessage}, then the `decoder` of `pubsubSubscriptions`, then the
+ * client's `defaultDecoder`. With `Decoder.String`, a field that is not valid UTF-8 is delivered
+ * as a `Buffer` instead of being dropped, so any field can be a `Buffer` even on a client that
+ * uses strings.
+ */
 export interface PubSubMsg {
+    /** The message payload. */
     message: GlideString;
+    /** The channel the message was published to. */
     channel: GlideString;
+    /** The pattern that matched `channel`, for pattern subscriptions; otherwise `null`. */
     pattern?: GlideString | null;
 }
 
@@ -1810,8 +1835,11 @@ export class BaseClient {
         );
 
         if (callback) {
-            const pubsubMessage =
-                this.notificationToPubSubMessageSafe(response);
+            const pubsubDecoder = this.getPubsubDecoder();
+            const pubsubMessage = this.notificationToPubSubMessageSafe(
+                response,
+                pubsubDecoder,
+            );
 
             if (pubsubMessage) {
                 callback(pubsubMessage, context);
@@ -2420,6 +2448,13 @@ export class BaseClient {
         return [null, null];
     }
 
+    private getPubsubDecoder(): Decoder | undefined {
+        return (
+            this.config as
+                GlideClientConfiguration | GlideClusterClientConfiguration
+        ).pubsubSubscriptions?.decoder;
+    }
+
     public async getPubSubMessage(): Promise<PubSubMsg> {
         if (this.isClosed) {
             throw new ClosingError(
@@ -2443,6 +2478,13 @@ export class BaseClient {
         });
     }
 
+    /**
+     * Returns the next queued pub/sub message without waiting, or `null` if none.
+     *
+     * @param decoder - Overrides the subscription `decoder` and the client's `defaultDecoder`
+     *   for this message. With `Decoder.String`, a field that is not valid UTF-8 is returned
+     *   as a `Buffer` instead of being dropped.
+     */
     public tryGetPubSubMessage(decoder?: Decoder): PubSubMsg | null {
         if (this.isClosed) {
             throw new ClosingError(
@@ -2460,6 +2502,9 @@ export class BaseClient {
             );
         }
 
+        // Per-call decoder overrides the subscription decoder, which overrides defaultDecoder.
+        const effectiveDecoder = decoder ?? this.getPubsubDecoder();
+
         let msg: PubSubMsg | null = null;
         this.completePubSubFuturesSafe();
 
@@ -2467,7 +2512,7 @@ export class BaseClient {
             const pushNotification = this.pendingPushNotification.shift()!;
             msg = this.notificationToPubSubMessageSafe(
                 pushNotification,
-                decoder,
+                effectiveDecoder,
             );
         }
 
@@ -2479,12 +2524,16 @@ export class BaseClient {
     ): PubSubMsg | null {
         let msg: PubSubMsg | null = null;
         const responsePointer = pushNotification.respPointer;
-        let nextPushNotificationValue: Record<string, unknown>;
+        // `decoder` is already resolved by the caller: per-call decoder, then the
+        // subscription decoder. The client's `defaultDecoder` is the last fallback.
         const isStringDecoder =
             (decoder ?? this.defaultDecoder) === Decoder.String;
 
         if (responsePointer) {
-            nextPushNotificationValue =
+            // The native layer decodes the fields. With a string decoder, a field that is
+            // not valid UTF-8 comes back as a Buffer instead of throwing, so the message
+            // is delivered. The pointer is consumed by this single call.
+            const nextPushNotificationValue =
                 typeof responsePointer === "number"
                     ? (valueFromPointer(
                           responsePointer,
@@ -2526,13 +2575,17 @@ export class BaseClient {
         return msg;
     }
     completePubSubFuturesSafe() {
+        const pubsubDecoder = this.getPubsubDecoder();
+
         while (
             this.pendingPushNotification.length > 0 &&
             this.pubsubFutures.length > 0
         ) {
             const nextPushNotification = this.pendingPushNotification.shift()!;
-            const pubsubMessage =
-                this.notificationToPubSubMessageSafe(nextPushNotification);
+            const pubsubMessage = this.notificationToPubSubMessageSafe(
+                nextPushNotification,
+                pubsubDecoder,
+            );
 
             if (pubsubMessage) {
                 const [resolve] = this.pubsubFutures.shift()!;
@@ -10210,6 +10263,7 @@ export class BaseClient {
             clientAz: clientAz ?? null,
             connectionRetryStrategy: options.connectionBackoff,
             lazyConnect: options.lazyConnect ?? false,
+            connectInBackground: options.connectInBackground ?? false,
             clientSideCache,
         };
 
