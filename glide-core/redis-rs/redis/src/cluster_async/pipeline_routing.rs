@@ -762,10 +762,14 @@ impl BatchRouting<'_> {
                     )
             })
             .collect();
+        // A mapped read that may have gone to a replica counts only when the node it reached is a
+        // primary: the slot map may have changed since the read was mapped.
         let container = core.conn_lock.read();
         routed
             .into_iter()
-            .filter(|(route, _)| container.route_reaches_primary(route))
+            .filter(|(route, address)| {
+                !container.route_uses_node_rotation(route) || container.is_primary(address)
+            })
             .map(|(route, address)| (route.slot(), address.clone()))
             .collect()
     }
