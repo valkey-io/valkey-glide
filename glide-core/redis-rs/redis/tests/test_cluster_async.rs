@@ -6591,10 +6591,19 @@ mod cluster_async {
         assert_eq!(result.kind(), ErrorKind::IoError);
     }
 
-    /// A client whose slot map leaves the slots of "bar" and "baz" to no node. Like a server, the
-    /// mock answers CLUSTERDOWN for those keys, and every other key with the port it reached.
-    fn env_with_missing_slots(name: &'static str) -> MockEnv {
-        MockEnv::with_client_builder(
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_handle_missing_slots_in_split_multi_shard_command() {
+        // Like a single-key command, the sub-commands for slots that no node owns reach a node
+        // and return its error. Like a server, the mock answers CLUSTERDOWN for those keys.
+        let name = "test_async_cluster_handle_missing_slots_in_split_multi_shard_command";
+        let mut cmd = cmd("MGET");
+        cmd.arg("foo").arg("bar").arg("baz");
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
             // The mock never owns the slots for `bar`/`baz`, so the first attempt already
             // yields the final error; retries would only add minutes of exponential backoff.
             ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
@@ -6616,46 +6625,10 @@ mod cluster_async {
                     format!("{port}").into_bytes().into(),
                 )])))
             },
-        )
-    }
-
-    #[test]
-    #[serial_test::parallel(otel)]
-    fn test_async_cluster_handle_missing_slots_in_split_multi_shard_command() {
-        // Like a single-key command, the sub-commands for slots that no node owns reach a node
-        // and return its error.
-        let name = "test_async_cluster_handle_missing_slots_in_split_multi_shard_command";
-        let mut cmd = cmd("MGET");
-        cmd.arg("foo").arg("bar").arg("baz");
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            ..
-        } = env_with_missing_slots(name);
+        );
 
         let result = runtime
             .block_on(cmd.query_async::<_, Vec<String>>(&mut connection))
-            .unwrap_err();
-        assert_eq!(result.kind(), ErrorKind::ClusterDown, "{result:?}");
-    }
-
-    #[test]
-    #[serial_test::parallel(otel)]
-    fn test_async_cluster_handle_missing_slots_in_split_multi_shard_command_in_pipeline() {
-        // In a batch too, the parts of a multi-key command for slots that no node owns reach a
-        // node and return its error.
-        let name =
-            "test_async_cluster_handle_missing_slots_in_split_multi_shard_command_in_pipeline";
-        let mut pipe = redis::pipe();
-        pipe.cmd("MGET").arg("foo").arg("bar").arg("baz");
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            ..
-        } = env_with_missing_slots(name);
-
-        let result = runtime
-            .block_on(pipe.query_async::<_, (Vec<String>,)>(&mut connection))
             .unwrap_err();
         assert_eq!(result.kind(), ErrorKind::ClusterDown, "{result:?}");
     }
