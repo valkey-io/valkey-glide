@@ -423,12 +423,9 @@ where
         };
         let copy = Arc::new(cmd.clone());
         if first_attempt_error.is_some() {
-            // The fast path sent the first attempt, and the event loop takes the request over on
-            // this copy, which starts Queued: mark the copy Sent, as `try_cmd_request` marks an
-            // attempt the event loop sends, so a failure that is not retried reads as sent. The
-            // event loop sets it back to Queued if it keeps the request for a retry. The caller's
-            // command reads Queued again, as it does for any request the event loop routes on a
-            // copy.
+            // The copy starts Queued but carries the fast path's attempt, so mark it Sent, as
+            // `try_cmd_request` marks an attempt it sends. The caller's command goes back to
+            // Queued, as for any request the event loop routes on a copy.
             copy.watchdog_phase
                 .store(crate::cmd::PHASE_SENT, Ordering::Release);
             cmd.watchdog_phase

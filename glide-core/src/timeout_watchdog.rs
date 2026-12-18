@@ -519,8 +519,7 @@ fn get_rss_inner() -> Option<u64> {
 impl TimeoutEvent {
     /// The command failed an attempt and had not been sent again: it timed out
     /// waiting to retry (the wait before the retry, or the retry's routing), not
-    /// queued behind client backpressure. The log and the circuit breaker's
-    /// error counts report it as `WaitingToRetry` in place of `cause`.
+    /// queued behind client backpressure.
     fn is_waiting_to_retry(&self) -> bool {
         self.phase == CommandPhase::Queued && self.retry_count > 0
     }

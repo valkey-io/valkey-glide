@@ -2008,11 +2008,7 @@ impl Client {
                     fan_out_deadline = Some(cmd_start + duration - margin);
                     watchdog_duration += margin;
                 }
-                // A cluster command the event loop routes (or a partial-results
-                // fan-out) runs as a shared copy whose watchdog fields redis-rs
-                // updates; it is stored here, so the timeout arm reads that copy.
-                // A command sent on the cluster fast path, or by standalone, runs as
-                // `owned_cmd` itself: no `Arc::new(Cmd)` per command.
+                // Read by the timeout arm in place of `owned_cmd` once it holds a copy.
                 let shared_cmd = OnceLock::new();
 
                 let timeout_rx = crate::timeout_watchdog::TimeoutWatchdog::global()
