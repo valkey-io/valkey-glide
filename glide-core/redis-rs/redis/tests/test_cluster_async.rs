@@ -8597,7 +8597,7 @@ mod cluster_async {
                 async_connection: mut connection,
                 handler: _handler,
                 ..
-            } = env_with_slots(name, three_shards(), true, false, move |_, _| {
+            } = env_with_slots(name, three_shards(), true, move |_, _| {
                 counter.fetch_add(1, Ordering::Relaxed);
                 Err(Ok(Value::Int(0)))
             });
@@ -8690,7 +8690,7 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = env_with_slots(name, slots, false, false, move |_, _| {
+        } = env_with_slots(name, slots, false, move |_, _| {
             sent_clone.fetch_add(1, Ordering::Relaxed);
             Err(Ok(Value::Nil))
         });
@@ -8805,24 +8805,19 @@ mod cluster_async {
         }))
     }
 
-    /// A client that retries once with a 1 ms wait between tries, and reads from replicas when
-    /// `read_from_replicas` is set. When `refuse_6380` is set, 6380 refuses every command, so the
-    /// client never gets a connection to it. The startup commands get `slots`, and every other
-    /// command goes to `handler`.
+    /// A client that retries once with a 1 ms wait between tries. When `refuse_6380` is set, 6380
+    /// refuses every command, so the client never gets a connection to it. The startup commands
+    /// get `slots`, and every other command goes to `handler`.
     fn env_with_slots(
         name: &'static str,
         slots: Vec<MockSlotRange>,
         refuse_6380: bool,
-        read_from_replicas: bool,
         handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
     ) -> MockEnv {
-        let mut builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
+        let builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
             .retries(1)
             .min_retry_wait(1)
             .max_retry_wait(2);
-        if read_from_replicas {
-            builder = builder.read_from_replicas();
-        }
         MockEnv::with_client_builder(builder, name, move |received_cmd: &[u8], port| {
             if refuse_6380 && port == 6380 {
                 return Err(Err(std::io::Error::from(
@@ -8853,26 +8848,20 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = env_with_slots(
-            name,
-            slots,
-            true,
-            false,
-            move |received_cmd: &[u8], port| {
-                if port == 6379 && contains_slice(received_cmd, b"key1") {
-                    return Err(parse_redis_value(
-                        format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
-                    ));
-                }
-                // Each key's value is its name.
-                Err(Ok(Value::Array(
-                    keys.iter()
-                        .filter(|key| contains_slice(received_cmd, key.as_bytes()))
-                        .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
-                        .collect(),
-                )))
-            },
-        );
+        } = env_with_slots(name, slots, true, move |received_cmd: &[u8], port| {
+            if port == 6379 && contains_slice(received_cmd, b"key1") {
+                return Err(parse_redis_value(
+                    format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                ));
+            }
+            // Each key's value is its name.
+            Err(Ok(Value::Array(
+                keys.iter()
+                    .filter(|key| contains_slice(received_cmd, key.as_bytes()))
+                    .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
+                    .collect(),
+            )))
+        });
 
         let values: Vec<String> = runtime
             .block_on(cmd("MGET").arg(&keys[..]).query_async(&mut connection))
@@ -8909,7 +8898,6 @@ mod cluster_async {
                 name,
                 three_shards(),
                 true,
-                false,
                 move |received_cmd: &[u8], port| {
                     if port == 6379 && contains_slice(received_cmd, b"key1") {
                         return Err(parse_redis_value(
@@ -8985,7 +8973,6 @@ mod cluster_async {
                 name,
                 three_shards(),
                 owner_down,
-                false,
                 move |received_cmd: &[u8], _| {
                     if contains_slice(received_cmd, b"key1") {
                         let attempt = attempts_clone.fetch_add(1, Ordering::Relaxed);
@@ -9053,42 +9040,6 @@ mod cluster_async {
             [(6379, 6380), (6381, 6382)]
                 .map(|(primary, replier)| (format!("{name}:{primary}"), Value::Int(replier)))
         );
-    }
-
-    #[test]
-    #[serial_test::parallel(otel)]
-    fn test_async_cluster_batch_stays_on_its_fallback_node_when_no_primary_is_connected() {
-        // Under a replica read strategy, a one-shard cluster whose primary just failed has no
-        // primary connected. The batch's write falls back to the shard's replica, and the batch is
-        // sent there instead of failing, so it completes once the replica has taken over, even
-        // before the client's slot map says so.
-        let name =
-            "test_async_cluster_batch_stays_on_its_fallback_node_when_no_primary_is_connected";
-        let values = std::sync::Mutex::new(HashMap::<Vec<u8>, Vec<u8>>::new());
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            handler: _handler,
-            ..
-        } = env_with_slots(
-            name,
-            // 6380 is the primary.
-            vec![MockSlotRange {
-                primary_port: 6380,
-                replica_ports: vec![6379],
-                slot_range: (0..16383),
-            }],
-            true,
-            true,
-            move |received_cmd: &[u8], _| answer_from_store(&values, received_cmd),
-        );
-
-        let mut pipe = redis::pipe();
-        pipe.cmd("SET").arg("foo").arg("1").ignore();
-        pipe.cmd("GET").arg("foo");
-        let (value,): (Option<String>,) =
-            runtime.block_on(pipe.query_async(&mut connection)).unwrap();
-        assert_eq!(value.as_deref(), Some("1"));
     }
 
     #[test]

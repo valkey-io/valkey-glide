@@ -257,12 +257,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_falls_back_to_a_primary_rather_than_its_slot_replica_under_replica_reads() {
+    async fn batch_falls_back_to_a_connected_primary_under_replica_reads() {
         // Slot A's primary has no connection, and its replica does. The batch's write of "bar"
         // goes to a random node, and its later read of "bar", routed to the primary, follows the
         // write. Under a read-from-replica strategy the replica was sent READONLY, so it would
         // answer the read itself while it redirects the write, and the read would miss the
-        // write. Both go to another primary, which redirects them in order. Without READONLY the
+        // write. Both go to another primary, which redirects them in order, or stay on the
+        // replica when no primary is connected, rather than fail the batch. Without READONLY the
         // replica redirects both, so they go to whichever node the batch fell back to. The random
         // node is drawn anew for each mapping, so the batch is mapped many times.
         let (primary_a, replica_a, other) = (
@@ -270,14 +271,16 @@ mod tests {
             "resolved-node:6383",
             "resolved-node:6382",
         );
-        for (strategy, expected) in [
-            (ReadFromReplicaStrategy::RoundRobin, vec![other]),
+        for (strategy, other_connected, expected) in [
+            (ReadFromReplicaStrategy::RoundRobin, true, vec![other]),
+            (ReadFromReplicaStrategy::RoundRobin, false, vec![replica_a]),
             (
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                true,
                 vec![other, replica_a],
             ),
         ] {
-            let case = format!("{strategy:?}");
+            let case = format!("{strategy:?}, other connected: {other_connected}");
             let core = core_with_slots(
                 vec![
                     Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
@@ -285,8 +288,9 @@ mod tests {
                 ],
                 strategy,
             );
-            for (address, port) in [(replica_a, 6383), (other, 6382)] {
-                complete_refresh(&core, address, port);
+            complete_refresh(&core, replica_a, 6383);
+            if other_connected {
+                complete_refresh(&core, other, 6382);
             }
 
             // Slot: "bar" 5061.
