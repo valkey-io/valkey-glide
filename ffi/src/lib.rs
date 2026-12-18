@@ -9173,6 +9173,27 @@ mod tests_push_notification_safety {
         assert_eq!(&frame[8..16], &u64::MAX.to_ne_bytes());
     }
 
+    /// Regression test for #8362: a binding that passes a nonzero `client_id` only for
+    /// callback state, with no `pubsub_callback` and no pipe setup pending, must not make
+    /// the push handler retry forever.
+    #[test]
+    fn async_push_without_pipe_setup_is_dropped() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_callback_count();
+        let callback_store = std::sync::RwLock::new(None);
+        let client_id = 777;
+        let delivery = async_push_delivery_mode(None, client_id);
+
+        let delivered_or_dropped =
+            dispatch_async_push_notification(&message_push(), &callback_store, delivery, 778, None);
+
+        assert!(
+            delivered_or_dropped,
+            "dispatch requested a retry for a client with no pipe setup pending (delivery mode {delivery:?})"
+        );
+        assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn async_pipe_client_honors_late_direct_callback_then_resumes_pipe_delivery() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
