@@ -20,10 +20,7 @@ inputs:
     image:
         description: >
             Override the Docker image tag. Leave unset in CI: the default
-            below is pinned deliberately (see the comment on it) and must
-            only change via a reviewed PR. Intended for local reproduction
-            of this job against a different module version
-            (utils/run-modules-ci-locally.sh), not for CI itself.
+            image is pinned and changes only through a reviewed pull request.
         required: false
         default: ""
 
@@ -45,11 +42,170 @@ runs:
               echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
               echo "Using Docker image: $IMAGE"
 
-        - name: Start module servers via Docker
+        - name: Pull Docker image
+          shell: bash
+          env:
+              IMAGE: ${{ steps.docker-image.outputs.image }}
+          run: |
+              echo "Pulling $IMAGE..."
+              docker pull "$IMAGE"
+
+        - name: Start standalone Valkey server with modules (Docker)
+          shell: bash
+          env:
+              IMAGE: ${{ steps.docker-image.outputs.image }}
+          run: |
+              echo "=== Starting standalone Valkey server with modules on port 6389 ==="
+
+              CONF_DIR="${RUNNER_TEMP:-/tmp}/valkey-modules-conf"
+              mkdir -p "$CONF_DIR"
+              STANDALONE_CONF="${CONF_DIR}/standalone.conf"
+              {
+                echo "port 6389"
+                echo "bind 127.0.0.1 -::1"
+                echo "protected-mode no"
+                echo "save \"\""
+                echo "enable-debug-command yes"
+                echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
+              } > "$STANDALONE_CONF"
+
+              docker rm -f valkey-modules-standalone >/dev/null 2>&1 || true
+              docker run -d --name valkey-modules-standalone --network host \
+                -v "${STANDALONE_CONF}:/tmp/valkey.conf" \
+                "$IMAGE" valkey-server /tmp/valkey.conf
+
+              # Wait for ready
+              READY=false
+              for i in $(seq 1 30); do
+                if valkey-cli -p 6389 PING 2>/dev/null | grep -q PONG; then
+                  echo "Standalone server with modules ready on port 6389"
+                  READY=true
+                  break
+                fi
+                sleep 0.5
+              done
+
+              if [ "$READY" != "true" ]; then
+                echo "ERROR: Standalone module server on port 6389 failed to start"
+                docker logs valkey-modules-standalone 2>&1 || true
+                exit 1
+              fi
+
+              echo "MODULES_STANDALONE_ENDPOINT=127.0.0.1:6389" >> $GITHUB_ENV
+
+        - name: Start Valkey cluster with modules (Docker)
           shell: bash
           env:
               IMAGE: ${{ steps.docker-image.outputs.image }}
               ENGINE_VERSION: ${{ inputs.engine-version }}
               CLUSTER_PORT_START: ${{ inputs.cluster-port-start }}
           run: |
-              "${GITHUB_ACTION_PATH}/../../../utils/start-valkey-docker-modules.sh"
+              PORT_START=${CLUSTER_PORT_START:-8001}
+              PORT_END=$((PORT_START + 5))
+              echo "=== Starting Valkey cluster with modules on ports ${PORT_START}-${PORT_END} ==="
+
+              MAJOR=$(echo "$ENGINE_VERSION" | cut -d. -f1)
+              CONF_DIR="${RUNNER_TEMP:-/tmp}/valkey-modules-conf"
+              mkdir -p "$CONF_DIR"
+
+              for port in $(seq $PORT_START $PORT_END); do
+                NODE_CONF="${CONF_DIR}/cluster-${port}.conf"
+                {
+                  echo "port ${port}"
+                  echo "bind 127.0.0.1 -::1"
+                  echo "protected-mode no"
+                  echo "save \"\""
+                  echo "enable-debug-command yes"
+                  echo "cluster-enabled yes"
+                  echo "cluster-config-file nodes-${port}.conf"
+                  echo "cluster-node-timeout 5000"
+                  echo "appendonly no"
+                  if [ "$MAJOR" -ge 9 ]; then
+                    echo "cluster-databases 16"
+                  fi
+                  echo "loadmodule /usr/lib/valkey/libsearch.so ${SEARCH_MODULE_ARGS:-}"
+                } > "$NODE_CONF"
+
+                docker rm -f "valkey-modules-cluster-${port}" >/dev/null 2>&1 || true
+                docker run -d --name "valkey-modules-cluster-${port}" --network host \
+                  -v "${NODE_CONF}:/tmp/valkey.conf" \
+                  "$IMAGE" valkey-server /tmp/valkey.conf
+              done
+
+              # Wait for all nodes
+              for port in $(seq $PORT_START $PORT_END); do
+                READY=false
+                for i in $(seq 1 30); do
+                  if valkey-cli -p $port PING 2>/dev/null | grep -q PONG; then
+                    echo "  Cluster node $port: ready"
+                    READY=true
+                    break
+                  fi
+                  sleep 0.5
+                done
+                if [ "$READY" != "true" ]; then
+                  echo "ERROR: Cluster module node on port $port failed to start"
+                  docker logs "valkey-modules-cluster-${port}" 2>&1 || true
+                  exit 1
+                fi
+              done
+
+              # Build endpoint list dynamically
+              ENDPOINTS=""
+              for port in $(seq $PORT_START $PORT_END); do
+                if [ -n "$ENDPOINTS" ]; then
+                  ENDPOINTS="${ENDPOINTS},"
+                fi
+                ENDPOINTS="${ENDPOINTS}127.0.0.1:${port}"
+              done
+
+              # Form the cluster (3 primaries, 3 replicas)
+              P1=$PORT_START
+              P2=$((PORT_START + 1))
+              P3=$((PORT_START + 2))
+              P4=$((PORT_START + 3))
+              P5=$((PORT_START + 4))
+              P6=$((PORT_START + 5))
+              valkey-cli --cluster create \
+                127.0.0.1:$P1 127.0.0.1:$P2 127.0.0.1:$P3 \
+                127.0.0.1:$P4 127.0.0.1:$P5 127.0.0.1:$P6 \
+                --cluster-replicas 1 \
+                --cluster-yes
+
+              echo "MODULES_CLUSTER_ENDPOINTS=${ENDPOINTS}" >> $GITHUB_ENV
+              echo "Cluster with modules ready on ports ${PORT_START}-${PORT_END}"
+
+        - name: Verify module servers
+          shell: bash
+          env:
+              CLUSTER_PORT_START: ${{ inputs.cluster-port-start }}
+          run: |
+              PORT_START=${CLUSTER_PORT_START:-8001}
+              PORT_END=$((PORT_START + 5))
+              echo "=== Module server verification ==="
+
+              check_modules() {
+                local label="$1"
+                local port="$2"
+                local versions
+                versions=$(valkey-cli -p "$port" MODULE LIST | awk '
+                  $0=="name" { getline name }
+                  $0=="ver"  { getline ver; print name, ver }
+                ')
+                echo "${label} (port ${port}) loaded modules (name version):"
+                echo "${versions}"
+
+                for mod in search json bf ldap; do
+                  if ! echo "${versions}" | grep -q "^${mod} "; then
+                    echo "ERROR: ${label} (port ${port}) is missing the '${mod}' module"
+                    exit 1
+                  fi
+                done
+              }
+
+              echo "Standalone with modules (6389): $(valkey-cli -p 6389 PING)"
+              check_modules "Standalone" 6389
+              for port in $(seq "$PORT_START" "$PORT_END"); do
+                echo "Cluster with modules node $port: $(valkey-cli -p "$port" PING)"
+                check_modules "Cluster node" "$port"
+              done

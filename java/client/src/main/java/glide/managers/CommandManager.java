@@ -31,6 +31,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -58,10 +59,23 @@ public class CommandManager {
                             "XREAD",
                             "XREADGROUP",
                             "WAIT",
-                            "WAITAOF"));
+                            "WAITAOF",
+                            // FalkorDB flags these `blocking`; glide-core's request
+                            // timeout still bounds them.
+                            "GRAPH.QUERY",
+                            "GRAPH.RO_QUERY",
+                            "GRAPH.EXPLAIN",
+                            "GRAPH.PROFILE",
+                            "GRAPH.MEMORY",
+                            "GRAPH.RECORD"));
 
     /** Core client connection. */
     private final GlideCoreClient coreClient;
+
+    /** See {@link GlideCoreClient#detachFromPool()}. */
+    public void detachFromPool() {
+        coreClient.detachFromPool();
+    }
 
     public CommandManager(GlideCoreClient coreClient) {
         this.coreClient = coreClient;
@@ -179,6 +193,19 @@ public class CommandManager {
         return submitCommandAsync(requestType, stringsToBytes(arguments), route, true, responseHandler);
     }
 
+    /**
+     * Submit a command with route that returns each node's reply or error, instead of failing on the
+     * first node error, when it is sent to several nodes. String args expect UTF-8 response.
+     */
+    public <T> CompletableFuture<T> submitNewCommandWithPartialResults(
+            RequestType requestType,
+            String[] arguments,
+            Route route,
+            GlideExceptionCheckedFunction<Response, T> responseHandler) {
+        return submitCommandAsync(
+                requestType, stringsToBytes(arguments), route, true, true, responseHandler);
+    }
+
     /** Submit a command with route. GlideString args expect binary response. */
     public <T> CompletableFuture<T> submitNewCommand(
             RequestType requestType,
@@ -286,7 +313,7 @@ public class CommandManager {
         return arguments != null
                 && arguments.length > 0
                 && arguments[0] != null
-                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toUpperCase());
+                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toUpperCase(Locale.ROOT));
     }
 
     /** Check if a custom command is a blocking command by inspecting the first argument. */
@@ -294,7 +321,7 @@ public class CommandManager {
         return arguments != null
                 && arguments.length > 0
                 && arguments[0] != null
-                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toString().toUpperCase());
+                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toString().toUpperCase(Locale.ROOT));
     }
 
     /** Specialized path for ObjectEncoding with GlideString args but textual response. */
@@ -691,6 +718,16 @@ public class CommandManager {
             Route route,
             boolean expectUtf8Response,
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
+        return submitCommandAsync(requestType, args, route, expectUtf8Response, false, responseHandler);
+    }
+
+    private <T> CompletableFuture<T> submitCommandAsync(
+            RequestType requestType,
+            byte[][] args,
+            Route route,
+            boolean expectUtf8Response,
+            boolean allowPartialResults,
+            GlideExceptionCheckedFunction<Response, T> responseHandler) {
 
         if (!coreClient.isConnected()) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
@@ -702,10 +739,7 @@ public class CommandManager {
         try {
             DirectRouteArgs routeArgs = computeRouteArgs(route);
 
-            long spanPtr = 0;
-            if (OpenTelemetry.isInitialized() && OpenTelemetry.shouldSample()) {
-                spanPtr = OpenTelemetryResolver.createLeakedOtelSpan(requestType.name());
-            }
+            long spanPtr = createSpan(requestType.name());
 
             CompletableFuture<Object> jniFuture =
                     coreClient.executeCommandAsync(
@@ -715,7 +749,12 @@ public class CommandManager {
                             routeArgs.routeType,
                             routeArgs.routeParam,
                             expectUtf8Response,
-                            coreClient.getRequestTimeoutMillis(),
+                            allowPartialResults,
+                            // A partial-results call gets each node's outcome at the request timeout
+                            // minus a margin, and the core watchdog ends it at the timeout plus that
+                            // margin. A Java timer at the timeout would race the map, so defer to the
+                            // core (0 = no Java-side timer).
+                            allowPartialResults ? 0 : coreClient.getRequestTimeoutMillis(),
                             spanPtr);
 
             return jniFuture
@@ -747,10 +786,7 @@ public class CommandManager {
         try {
             DirectRouteArgs routeArgs = computeRouteArgs(route);
 
-            long spanPtr = 0;
-            if (OpenTelemetry.isInitialized() && OpenTelemetry.shouldSample()) {
-                spanPtr = OpenTelemetryResolver.createLeakedOtelSpan(requestType.name());
-            }
+            long spanPtr = createSpan(requestType.name());
 
             CompletableFuture<Object> jniFuture =
                     coreClient.executeCommandAsync(
@@ -760,6 +796,7 @@ public class CommandManager {
                             routeArgs.routeType,
                             routeArgs.routeParam,
                             expectUtf8Response,
+                            false,
                             0,
                             spanPtr);
 
@@ -835,10 +872,7 @@ public class CommandManager {
             DirectRouteArgs routeArgs = computeRouteArgs(route);
             long timeoutMs = timeout > 0 ? timeout : coreClient.getRequestTimeoutMillis();
 
-            long spanPtr = 0;
-            if (OpenTelemetry.isInitialized() && OpenTelemetry.shouldSample()) {
-                spanPtr = OpenTelemetryResolver.createLeakedOtelSpan("Batch");
-            }
+            long spanPtr = createSpan("Batch");
 
             return coreClient
                     .executeBatchAsync(
@@ -863,6 +897,23 @@ public class CommandManager {
             errorFuture.completeExceptionally(e);
             return errorFuture;
         }
+    }
+
+    /** Call on the submitting thread so the provider sees the caller's current context. */
+    private static long createSpan(String name) {
+        if (!OpenTelemetry.shouldSample()) {
+            return 0;
+        }
+        OpenTelemetry.GlideSpanContext parent = OpenTelemetry.getParentSpanContext();
+        if (parent == null) {
+            return OpenTelemetryResolver.createLeakedOtelSpan(name);
+        }
+        return OpenTelemetryResolver.createLeakedOtelSpanWithTraceContext(
+                name,
+                parent.getTraceId(),
+                parent.getSpanId(),
+                parent.getTraceFlags(),
+                parent.getTraceState());
     }
 
     /** Extract cursor ID from ClusterScanCursor. */

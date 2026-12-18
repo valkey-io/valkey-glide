@@ -252,10 +252,12 @@ class TestSyncBatch:
             else ClusterBatch(is_atomic=True)
         )
         transaction.custom_command(["WATCH", key])
+
+        # TODO #7654: Expect ExecAbortError instead of RequestError.
         with pytest.raises(RequestError) as e:
             exec_batch(glide_sync_client, transaction)
 
-        assert "not allowed" in str(e)  # TODO : add an assert on EXEC ABORT
+        assert "not allowed" in str(e)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -272,7 +274,7 @@ class TestSyncBatch:
         transaction.custom_command(["DISCARD"])
         with pytest.raises(RequestError) as e:
             exec_batch(glide_sync_client, transaction)
-        assert "EXEC without MULTI" in str(e)  # TODO : add an assert on EXEC ABORT
+        assert "EXEC without MULTI" in str(e)
         value = glide_sync_client.get(key)
         assert value == b"1"
 
@@ -286,7 +288,7 @@ class TestSyncBatch:
             exec_batch(glide_sync_client, transaction)
         assert "wrong number of arguments" in str(
             e
-        )  # TODO : add an assert on EXEC ABORT
+        )  # TODO #7654: Expect ExecAbortError instead of RequestError.
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("is_atomic", [True, False])
@@ -950,7 +952,7 @@ class TestSyncBatch:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_pipeline_migrate(
-        self, glide_sync_client: TGlideClient, cluster_mode, protocol
+        self, glide_sync_client: TGlideClient, cluster_mode, protocol, refused_port: int
     ):
         cluster_mode = isinstance(glide_sync_client, GlideClusterClient)
         batch = (
@@ -958,18 +960,24 @@ class TestSyncBatch:
         )
         key = get_random_string(10)
         glide_sync_client.set(key, "value")
-        batch.migrate("invalid-host", 6379, key, 0, 5000)
-        batch.migrate("invalid-host", 6379, key, 0, 5000, MigrateOptions(copy=True))
+        # Nothing listens on refused_port, so MIGRATE fails at once. A hostname would
+        # make the server block on DNS and stall every test sharing it (#6738).
+        batch.migrate("127.0.0.1", refused_port, key, 0, 1000)
+        batch.migrate(
+            "127.0.0.1", refused_port, key, 0, 1000, MigrateOptions(copy=True)
+        )
         result = exec_batch(glide_sync_client, batch, raise_on_error=False)
         assert result is not None
-        assert isinstance(result[0], RequestError)
-        assert isinstance(result[1], RequestError)
+        assert len(result) == 2
+        for error in result:
+            assert isinstance(error, RequestError)
+            assert "IOERR" in str(error)
 
         # Multi-key: empty keys list raises ValueError (standalone Batch only)
         if not cluster_mode:
             batch2 = Batch(is_atomic=False)
             with pytest.raises(ValueError):
-                batch2.migrate("invalid-host", 6379, [], 0, 5000)
+                batch2.migrate("127.0.0.1", refused_port, [], 0, 1000)
 
     @pytest.fixture(scope="class")
     def second_server(self, request):

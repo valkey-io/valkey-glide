@@ -15,9 +15,11 @@ on:
             # Rust dependencies
             - glide-logger/**
             - deny.toml
+            - .cargo/config.toml
 
             # GitHub workflows
             - .github/workflows/glide-telemetry.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/lint-rust/action.yml
@@ -31,9 +33,11 @@ on:
             # Rust dependencies
             - glide-logger/**
             - deny.toml
+            - .cargo/config.toml
 
             # GitHub workflows
             - .github/workflows/glide-telemetry.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/lint-rust/action.yml
@@ -71,6 +75,11 @@ jobs:
               working-directory: ./glide-telemetry
               run: cargo test --locked --all-features -- --test-threads=1
               # TODO: Remove `--test-threads=1` once https://github.com/valkey-io/valkey-glide/issues/4057 is resolved
+
+            - name: Ensure glide-telemetry tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: glide-telemetry tests
 
     lint:
         runs-on: ubuntu-24.04
