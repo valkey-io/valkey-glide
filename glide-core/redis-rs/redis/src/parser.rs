@@ -868,8 +868,11 @@ mod aio_support {
                     // RESP3 push frames (`>`) are always copied: pushes wait
                     // in the push channel until the application consumes
                     // them, and each split one would pin a read buffer for
-                    // that whole time.
-                    let frame = if end <= ZERO_COPY_MAX_FRAME && !large_read_buf && bytes[0] != b'>'
+                    // that whole time. Attribute frames (`|`) are copied too,
+                    // as the value inside one may be a push.
+                    let frame = if end <= ZERO_COPY_MAX_FRAME
+                        && !large_read_buf
+                        && !matches!(bytes[0], b'>' | b'|')
                     {
                         bytes.split_to(end).freeze()
                     } else {
@@ -1483,37 +1486,46 @@ mod tests {
 
     /// RESP3 push frames are copied, not split, even when small: pushes
     /// queue in the push channel until the application consumes them, and a
-    /// split one would pin its read buffer for that whole time. A reply
-    /// after a push is still split.
+    /// split one would pin its read buffer for that whole time. This holds
+    /// for a push inside an attribute too, as it is delivered as a push. A
+    /// reply after a push is still split.
     #[cfg(feature = "aio")]
     #[test]
     fn small_push_frames_are_copied_out_of_the_read_buffer() {
         use tokio_util::codec::Decoder;
-        let mut codec = ValueCodec::default();
-        let mut buf = bytes::BytesMut::with_capacity(8192);
-        buf.extend_from_slice(b">3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$4\r\nbody\r\n");
-        buf.extend_from_slice(&bulk_frame(b"reply"));
-        let range = alloc_range(&buf);
-        let Some(Ok(Value::Push { kind, data })) = codec.decode(&mut buf).unwrap() else {
-            panic!("expected a push")
-        };
-        assert_eq!(kind, PushKind::Message);
-        assert_eq!(data.len(), 2, "channel and payload");
-        for v in &data {
-            let Value::BulkString(b) = v else {
-                panic!("expected a bulk string, got {v:?}")
+        for attribute in [&b""[..], b"|1\r\n+k\r\n+v\r\n"] {
+            let mut codec = ValueCodec::default();
+            let mut buf = bytes::BytesMut::with_capacity(8192);
+            buf.extend_from_slice(attribute);
+            buf.extend_from_slice(b">3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$4\r\nbody\r\n");
+            buf.extend_from_slice(&bulk_frame(b"reply"));
+            let range = alloc_range(&buf);
+            let mut value = codec.decode(&mut buf).unwrap().unwrap().unwrap();
+            if let Value::Attribute { data, .. } = value {
+                value = *data;
+            }
+            let Value::Push { kind, data } = value else {
+                panic!("expected a push, got {value:?}")
             };
+            assert_eq!(kind, PushKind::Message);
+            assert_eq!(data.len(), 2, "channel and payload");
+            for v in &data {
+                let Value::BulkString(b) = v else {
+                    panic!("expected a bulk string, got {v:?}")
+                };
+                assert!(
+                    !range.contains(&(b.as_ptr() as usize)),
+                    "push payload split off the read buffer (attribute {:?})",
+                    String::from_utf8_lossy(attribute)
+                );
+            }
+            let reply = decode_bulk(&mut codec, &mut buf);
+            assert_eq!(&reply[..], b"reply");
             assert!(
-                !range.contains(&(b.as_ptr() as usize)),
-                "push payload split off the read buffer"
+                range.contains(&(reply.as_ptr() as usize)),
+                "reply not split"
             );
         }
-        let reply = decode_bulk(&mut codec, &mut buf);
-        assert_eq!(&reply[..], b"reply");
-        assert!(
-            range.contains(&(reply.as_ptr() as usize)),
-            "reply not split"
-        );
     }
 
     /// Memory retention: a small frame split off a large read buffer would
