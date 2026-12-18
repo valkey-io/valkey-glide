@@ -766,12 +766,12 @@ impl Value {
     /// retaining even one small slice pins the *entire* frame (e.g. keeping
     /// one 16-byte element of a 6 MB MGET response holds all 6 MB — plus its
     /// recycled `buf_pool` allocation — alive). Responses of up to 4 KiB
-    /// (other than RESP3 pushes) are split off the connection's read buffer
-    /// instead, so retaining one of their slices pins that read buffer
-    /// allocation (typically 8 KiB, at most about 85 KiB) for as long as it
-    /// is held, including while a language binding holds the response until
-    /// its caller frees it. If you extract and keep a subset of a response,
-    /// detach it first.
+    /// (other than RESP3 pushes and attribute frames) are split off the
+    /// connection's read buffer instead, so retaining one of their slices
+    /// pins that read buffer allocation (typically 8 KiB, at most about
+    /// 85 KiB) for as long as it is held, including while a language binding
+    /// holds the response until its caller frees it. If you extract and keep
+    /// a subset of a response, detach it first.
     ///
     /// To turn such a slice into a `Vec<u8>`, use [`bytes_into_vec`] rather
     /// than `Vec::from`: on the last slice of a read buffer, `Vec::from`

@@ -432,6 +432,12 @@ where
         }
 
         if let Ok(res) = &result {
+            // An attribute only annotates the value it precedes (RESP3), so a push inside
+            // one is still a push: it must not be taken as the next request's reply.
+            let mut res = res;
+            while let Value::Attribute { data, .. } = res {
+                res = data;
+            }
             if let Value::Push { kind, data: _data } = res {
                 self_.push_manager.load().try_send_raw(res);
                 if kind == &PushKind::Invalidate {
@@ -1765,6 +1771,53 @@ mod tests {
             .await
             .unwrap();
         (connection, command_rx, response_tx, driver)
+    }
+
+    /// A push inside one or more RESP3 attributes is still a push: it reaches the
+    /// `PushManager` and the waiting request gets the next reply.
+    #[tokio::test]
+    async fn test_push_inside_attribute_is_not_taken_as_a_reply() {
+        for layers in 1..=2 {
+            let (mut connection, mut command_rx, mut response_tx, driver) =
+                connection_over_response_sink(Duration::from_secs(5)).await;
+            let (push_tx, mut push_rx) = mpsc::unbounded_channel();
+            connection
+                .set_push_manager(PushManager::new(Some(push_tx), None, None))
+                .await;
+
+            let request = tokio::spawn(async move {
+                connection
+                    .send_packed_command(crate::cmd("GET").arg("a"))
+                    .await
+            });
+            command_rx.recv().await.expect("GET must be sent");
+
+            let push_data = vec![Value::BulkString(b"x".to_vec().into())];
+            let mut push = Value::Push {
+                kind: PushKind::Message,
+                data: push_data.clone(),
+            };
+            for _ in 0..layers {
+                push = Value::Attribute {
+                    data: Box::new(push),
+                    attributes: vec![(Value::SimpleString("k".into()), Value::Int(1))],
+                };
+            }
+            response_tx.try_send(Ok(push)).unwrap();
+            response_tx
+                .try_send(Ok(Value::SimpleString("A".into())))
+                .unwrap();
+
+            assert_eq!(
+                request.await.unwrap(),
+                Ok(Value::SimpleString("A".into())),
+                "layers={layers}"
+            );
+            let received = push_rx.try_recv().expect("push must reach the PushManager");
+            assert_eq!(received.kind, PushKind::Message, "layers={layers}");
+            assert_eq!(received.data, push_data, "layers={layers}");
+            driver.abort();
+        }
     }
 
     fn asking_get(key: &str, fenced: bool) -> Cmd {
