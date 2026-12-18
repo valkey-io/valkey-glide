@@ -359,9 +359,8 @@ jobs:
                   CIBW_ARCHS_LINUX: auto
                   CIBW_ARCHS_MACOS: ${{ env.MACOS_ARCH }}
                   CIBW_ENABLE: ${{ steps.cibw_config.outputs.enable_flags }}
-                  # Replaces pyproject.toml's macOS before-build: keeps its Rust install, drops its
-                  # `brew install protobuf`. The protoc this job installs is already first on PATH, and
-                  # on macos-15-intel Homebrew builds that formula from source (27 to 41 minutes).
+                  # Replaces pyproject.toml's macOS before-build: keeps its Rust install, drops its unused
+                  # `brew install protobuf` (the protoc this job installs is already first on PATH).
                   CIBW_BEFORE_BUILD_MACOS: "curl https://sh.rustup.rs -sSf | sh -s -- -y"
                   MACOSX_DEPLOYMENT_TARGET: "10.12"
                   # Replaces [tool.cibuildwheel.environment] in pyproject.toml, so RELEASE_MODE is repeated.
