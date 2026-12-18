@@ -2173,19 +2173,7 @@ mod closed_scope_connection_tests {
         let mut info: redis::ConnectionInfo =
             "redis://127.0.0.1:1".parse().expect("connection info");
         info.redis.protocol = redis::ProtocolVersion::RESP2;
-        let opts = redis::GlideConnectionOptions {
-            #[cfg(feature = "rdma")]
-            rdma_fabric: None,
-            push_sender: None,
-            disconnect_notifier: None,
-            discover_az: false,
-            connection_timeout: None,
-            connection_retry_strategy: None,
-            tcp_nodelay: false,
-            pubsub_synchronizer: None,
-            iam_token_provider: None,
-            cert_params_provider: None,
-        };
+        let opts = redis::GlideConnectionOptions::default();
         // Both SETINFO replies are awaited with no timeout.
         let answer_setup = async {
             let mut peer = peer;
