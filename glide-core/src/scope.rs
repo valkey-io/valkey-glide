@@ -378,9 +378,10 @@ pub async fn execute_scope_command(
     // Execute via Client (gets timeout, decompression, IAM refresh) or raw fallback
     let result = if let Some(transition) = multi_transition {
         // Record `MULTI`/`WATCH` entry/exit only after a confirmed server outcome.
-        // A confirmed server error reply that leaves transaction mode unchanged
-        // (e.g. malformed `MULTI extra`, `DISCARD extra`, `EXEC extra`, `RESET extra`)
-        // keeps the connection reusable; cancellation, transport failure, or any
+        // A confirmed server error reply to `MULTI`, `DISCARD` or `RESET` leaves
+        // transaction mode unchanged (e.g. malformed `MULTI extra`, `DISCARD extra`,
+        // `RESET extra`), while any server reply to `EXEC` ends the transaction;
+        // either way the connection stays reusable; cancellation, transport failure, or any
         // unexpected reply could leave client and server out of sync on
         // whether a transaction is open, so kill and discard the connection.
         let mut guard = KillUnlessConfirmed {
@@ -400,7 +401,14 @@ pub async fn execute_scope_command(
                 guard.confirmed = true;
                 update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
             }
-            (MultiTransition::Exec, Err(err)) if err.kind() == redis::ErrorKind::ExecAbortError => {
+            // Any server reply to `EXEC` ends the transaction: a per-command error
+            // in the reply (e.g. `WRONGTYPE`) comes after the queue ran, and the
+            // server answers a rejected `EXEC` (even `EXEC extra`) with
+            // `EXECABORT` after discarding the queue. An `EXEC` this client never
+            // sent (`FatalSendError`) leaves the server in `MULTI`.
+            (MultiTransition::Exec, Err(err))
+                if err.is_server_reply() && err.kind() != redis::ErrorKind::FatalSendError =>
+            {
                 guard.confirmed = true;
                 update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
             }
@@ -4648,6 +4656,64 @@ mod tests {
         assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
         shutdown_sender.send(()).unwrap();
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn exec_with_per_command_error_reply_ends_transaction() {
+        let parent = compression_test_parent().await;
+        let registry = get_scope_registry();
+
+        // 1. EXEC whose reply carries a per-command error ran the queue and left
+        // MULTI on the server, so the scope must clear its transaction state and
+        // keep the connection reusable.
+        // 2. A server error reply to a malformed EXEC also ends the transaction.
+        for (exec_args, exec_reply) in [
+            (
+                Vec::new(),
+                &b"*1\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"[..],
+            ),
+            (
+                vec![b"extra".to_vec()],
+                &b"-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command\r\n"[..],
+            ),
+        ] {
+            let (pool, scope_id, _received, shutdown_sender, server) =
+                borrowed_scripted_scope(vec![
+                    b"+OK\r\n",     // MULTI
+                    b"+QUEUED\r\n", // LPUSH
+                    exec_reply,     // EXEC
+                ])
+                .await;
+            let connection = registry.get(&scope_id).unwrap().connection.clone();
+
+            assert_eq!(
+                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+                Ok(Value::Okay)
+            );
+            let mut lpush = [b"string-key".to_vec(), b"value".to_vec()];
+            assert_eq!(
+                super::send_scope_command(scope_id, "LPUSH", &mut lpush, &parent).await,
+                Ok(Value::SimpleString("QUEUED".into()))
+            );
+            let mut exec_args = exec_args;
+            let err = super::send_scope_command(scope_id, "EXEC", &mut exec_args, &parent)
+                .await
+                .expect_err("EXEC must surface the server error");
+            assert!(err.is_server_reply(), "{err}");
+            {
+                let conn = connection.lock().await;
+                assert!(!conn.state.multi_active);
+                assert!(!conn.state.watch_active);
+                assert!(!conn.state.must_discard);
+            }
+
+            drop(connection);
+            assert!(pool.lock().release(scope_id, registry));
+            assert_eq!(pool.lock().idle.len(), 1);
+            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+            shutdown_sender.send(()).unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test]
