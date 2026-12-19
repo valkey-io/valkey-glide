@@ -189,6 +189,9 @@ message ConnectionRequest {
     bool search_coordinator = 37;
     // Connect in the background; commands fail at once until connected.
     bool connect_in_background = 38;
+    // Cluster only: keep one connection per node. Topology queries then share the node's
+    // connection with user commands instead of using a separate management connection.
+    bool disable_management_connections = 40;
 }
 
 // Configuration for automatic reloading of the mTLS client certificate and key

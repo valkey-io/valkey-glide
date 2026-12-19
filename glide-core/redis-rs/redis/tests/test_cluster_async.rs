@@ -2045,6 +2045,440 @@ mod cluster_async {
         .unwrap()
     }
 
+    /// Runs `fut`, one whole phase of a test, or fails naming the phase if it takes longer than
+    /// `limit`, so that a node that stops answering does not look like a failed assertion.
+    async fn phase<T>(name: &str, limit: Duration, fut: impl Future<Output = T>) -> T {
+        tokio::time::timeout(limit, fut)
+            .await
+            .unwrap_or_else(|_| panic!("test phase '{name}' did not finish in {limit:?}"))
+    }
+
+    /// The normal client connections on each node of `env`, in `iter_servers` order, other than
+    /// the ones this helper opens, as (all of them, those named `MANAGEMENT_CONN_NAME`). Samples
+    /// until every node reports `expected`, since connections open and close asynchronously, and
+    /// returns the last complete sample after five seconds in all, setup included.
+    async fn wait_for_connections(
+        env: &TestClusterContext,
+        expected: (usize, usize),
+    ) -> Vec<(usize, usize)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let observers = tokio::time::timeout_at(deadline, async {
+            let mut observers = Vec::new();
+            for server in env.cluster.iter_servers() {
+                let client =
+                    build_single_client(server.connection_info(), &server.tls_paths, false)
+                        .unwrap();
+                let mut conn = client
+                    .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                    .await
+                    .unwrap();
+                // The observer's own connection is recognised by its id: the `cmd=` field of
+                // `CLIENT LIST` differs between engines (`client|list`, or `client` on Redis 6).
+                let id: i64 = cmd("CLIENT")
+                    .arg("ID")
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap();
+                observers.push((conn, format!("id={id}")));
+            }
+            observers
+        })
+        .await
+        .expect("test phase 'connection observers' did not finish in 5 s");
+        let management = format!("name={MANAGEMENT_CONN_NAME}");
+        let management = management.as_str();
+        let sample = |mut observers: Vec<(MultiplexedConnection, String)>| async move {
+            let mut counts = Vec::new();
+            for (conn, own_id) in observers.iter_mut() {
+                let list: String = cmd("CLIENT").arg("LIST").query_async(conn).await.unwrap();
+                // `flags=N`: a normal client, not a replication link.
+                let lines: Vec<&str> = list
+                    .lines()
+                    .filter(|line| {
+                        line.contains(" flags=N ")
+                            && !line.split(' ').any(|field| field == own_id.as_str())
+                    })
+                    .collect();
+                let named = lines
+                    .iter()
+                    .filter(|line| line.split(' ').any(|field| field == management))
+                    .count();
+                counts.push((lines.len(), named));
+            }
+            (observers, counts)
+        };
+        let mut observers = observers;
+        let mut last = None;
+        loop {
+            match tokio::time::timeout_at(deadline, sample(observers)).await {
+                Ok((back, counts)) => {
+                    observers = back;
+                    if counts.iter().all(|&count| count == expected) {
+                        return counts;
+                    }
+                    last = Some(counts);
+                }
+                Err(_) => break,
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            sleep(Duration::from_millis(100).into()).await;
+        }
+        last.expect("test phase 'CLIENT LIST' completed no sample in 5 s")
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_keeps_one_connection_per_node() {
+        let cluster = TestClusterContext::new_with_cluster_client_builder(
+            6,
+            1,
+            |builder| builder.disable_management_connections(true),
+            false,
+        );
+        block_on_all(async move {
+            let mut connection = phase(
+                "client creation",
+                Duration::from_secs(10),
+                cluster.async_connection(None),
+            )
+            .await;
+            let _: () = phase(
+                "SET",
+                Duration::from_secs(5),
+                connection.set("disable-management", "1"),
+            )
+            .await?;
+            // One user connection and no management connection on every node, in one sample.
+            assert_eq!(
+                wait_for_connections(&cluster, (1, 0)).await,
+                vec![(1, 0); 6]
+            );
+            Ok::<_, RedisError>(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_checks_topology_during_blocking_command() {
+        check_topology_during_blocking_command(Duration::from_secs(30));
+    }
+
+    /// The connection's response timeout is shorter than the BLPOP, which has its own: a
+    /// topology query that waits behind the BLPOP must not time out with it and let the next
+    /// check send another.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_short_response_timeout_during_blocking_command(
+    ) {
+        check_topology_during_blocking_command(Duration::from_millis(300));
+    }
+
+    fn check_topology_during_blocking_command(response_timeout: Duration) {
+        let cluster = TestClusterContext::new_with_cluster_client_builder(
+            3,
+            0,
+            |builder| {
+                builder
+                    .disable_management_connections(true)
+                    .periodic_topology_checks(Duration::from_millis(100))
+                    .connection_timeout(Duration::from_millis(200))
+                    .response_timeout(response_timeout)
+            },
+            false,
+        );
+        block_on_all(async move {
+            let connection = phase(
+                "client creation",
+                Duration::from_secs(10),
+                cluster.async_connection(None),
+            )
+            .await;
+            /// The number `field` reads from `INFO section` on each node, in `iter_servers` order.
+            async fn info_per_node(
+                env: &TestClusterContext,
+                section: &str,
+                field: fn(&str) -> Option<u64>,
+            ) -> Vec<u64> {
+                let mut values = Vec::new();
+                for server in env.cluster.iter_servers() {
+                    let client =
+                        build_single_client(server.connection_info(), &server.tls_paths, false)
+                            .unwrap();
+                    let mut conn = client
+                        .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                        .await
+                        .unwrap();
+                    let info: String = cmd("INFO")
+                        .arg(section)
+                        .query_async(&mut conn)
+                        .await
+                        .unwrap();
+                    values.push(field(&info).unwrap_or(0));
+                }
+                values
+            }
+            fn info_field(info: &str, prefix: &str) -> Option<u64> {
+                info.lines()
+                    .find_map(|line| line.strip_prefix(prefix)?.split(',').next()?.parse().ok())
+            }
+            async fn blocked_clients(env: &TestClusterContext) -> Vec<u64> {
+                info_per_node(env, "clients", |info| info_field(info, "blocked_clients:")).await
+            }
+            async fn topology_queries(env: &TestClusterContext) -> Vec<u64> {
+                // Valkey and Redis 7+ count CLUSTER SLOTS as a subcommand; Redis 6 has only the
+                // CLUSTER total. Never add both: the total includes other CLUSTER subcommands.
+                info_per_node(env, "commandstats", |info| {
+                    info_field(info, "cmdstat_cluster|slots:calls=")
+                        .or_else(|| info_field(info, "cmdstat_cluster:calls="))
+                })
+                .await
+            }
+            /// `CLUSTER SLOTS` as the client sends it.
+            const SLOTS_QUERY_BYTES: u64 = b"*2\r\n$7\r\nCLUSTER\r\n$5\r\nSLOTS\r\n".len() as u64;
+            /// The query buffer of the client that BLPOP blocks on this node: the server keeps
+            /// reading a blocked client's socket, so the commands sent behind the BLPOP wait
+            /// there, unrun, until it returns.
+            async fn queued_behind_blpop(conn: &mut MultiplexedConnection) -> Option<u64> {
+                let list: String = cmd("CLIENT").arg("LIST").query_async(conn).await.unwrap();
+                list.lines()
+                    .find(|line| {
+                        let fields: Vec<&str> = line.split(' ').collect();
+                        fields.contains(&"cmd=blpop")
+                            && fields
+                                .iter()
+                                .any(|field| field.strip_prefix("flags=").is_some_and(|f| f.contains('b')))
+                    })
+                    .and_then(|line| {
+                        line.split(' ')
+                            .find_map(|field| field.strip_prefix("qbuf=")?.parse().ok())
+                    })
+            }
+            // A query to the blocked node must time out instead of stalling the periodic checks
+            // behind the BLPOP, and the checks that pick that node while the first query waits
+            // must not send it more: each would stay in the connection's pipeline until the BLPOP
+            // returns.
+            let mut blocked = connection.clone();
+            // The BLPOP's own timeout outlasts the test, whatever the connection's.
+            let mut blpop_cmd = cmd("BLPOP");
+            blpop_cmd.arg("blocking-key").arg(0);
+            blpop_cmd.set_response_timeout(Some(Duration::from_secs(30)));
+            let blpop = async move { blpop_cmd.query_async::<_, Vec<String>>(&mut blocked).await };
+            let checks = async {
+                let blocked_node = phase("the BLPOP blocking", Duration::from_secs(5), async {
+                    loop {
+                        if let Some(node) =
+                            blocked_clients(&cluster).await.iter().position(|&n| n > 0)
+                        {
+                            break node;
+                        }
+                        sleep(Duration::from_millis(50).into()).await;
+                    }
+                })
+                .await;
+                // A plain connection to that node, to watch its query buffer and to unblock it:
+                // a cluster client would add topology queries of its own.
+                let server = cluster.cluster.iter_servers().nth(blocked_node).unwrap();
+                let mut observer = phase("observer connection", Duration::from_secs(5), async {
+                    build_single_client(server.connection_info(), &server.tls_paths, false)
+                        .unwrap()
+                        .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                        .await
+                        .unwrap()
+                })
+                .await;
+                let before =
+                    phase("topology sample", Duration::from_secs(5), topology_queries(&cluster))
+                        .await;
+                // A check must pick the blocked node while the BLPOP holds it.
+                phase(
+                    "a check sending a query to the blocked node",
+                    Duration::from_secs(15),
+                    async {
+                        while queued_behind_blpop(&mut observer)
+                            .await
+                            .expect("the BLPOP returned early")
+                            < SLOTS_QUERY_BYTES
+                        {
+                            sleep(Duration::from_millis(50).into()).await;
+                        }
+                    },
+                )
+                .await;
+                let first_query = std::time::Instant::now();
+                // Then the other nodes keep answering, past the connection's response timeout
+                // (when it is shorter than this phase) so that a later check that picks the
+                // blocked node would send it another query if the first one's mark had ended.
+                // About one check in three picks the blocked node, so 20 answered queries mean
+                // about 10 such checks.
+                let outlast = if response_timeout < Duration::from_secs(5) {
+                    response_timeout + Duration::from_millis(500)
+                } else {
+                    Duration::ZERO
+                };
+                let answered = phase(
+                    "the other nodes answering 20 queries",
+                    Duration::from_secs(15),
+                    async {
+                        loop {
+                            sleep(Duration::from_millis(200).into()).await;
+                            let answered = topology_queries(&cluster).await.iter().sum::<u64>()
+                                - before.iter().sum::<u64>();
+                            if answered >= 20 && first_query.elapsed() >= outlast {
+                                break answered;
+                            }
+                        }
+                    },
+                )
+                .await;
+                // Counted before the BLPOP returns, so no later check adds to it.
+                let queued = phase(
+                    "CLIENT LIST",
+                    Duration::from_secs(5),
+                    queued_behind_blpop(&mut observer),
+                )
+                .await
+                .expect("the BLPOP returned early");
+                let _: () = phase(
+                    "LPUSH",
+                    Duration::from_secs(5),
+                    observer.lpush("blocking-key", "unblocked"),
+                )
+                .await
+                .unwrap();
+                (answered, queued)
+            };
+            let (popped, (answered_queries, queued)) =
+                phase("BLPOP and the checks", Duration::from_secs(45), async {
+                    futures::join!(blpop, checks)
+                })
+                .await;
+            println!(
+                "topology queries: {answered_queries} answered by the other nodes, {queued} bytes queued behind the BLPOP"
+            );
+            assert_eq!(
+                popped?,
+                vec!["blocking-key".to_string(), "unblocked".to_string()]
+            );
+            assert!(answered_queries >= 20);
+            // Exactly one query waited behind the BLPOP.
+            assert_eq!(
+                queued / SLOTS_QUERY_BYTES,
+                1,
+                "{queued} bytes queued behind the BLPOP: topology queries piled up"
+            );
+            Ok::<_, RedisError>(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_disable_management_connections_failover() {
+        block_on_all(async move {
+            let env = TestClusterContext::new_with_cluster_client_builder(
+                6,
+                1,
+                |builder| builder.disable_management_connections(true),
+                false,
+            );
+            async fn node_connections(env: &TestClusterContext) -> Vec<MultiplexedConnection> {
+                let mut conns = Vec::new();
+                for server in env.cluster.iter_servers() {
+                    let client =
+                        build_single_client(server.connection_info(), &server.tls_paths, false)
+                            .unwrap();
+                    conns.push(
+                        client
+                            .get_multiplexed_async_connection(GlideConnectionOptions::default())
+                            .await
+                            .unwrap(),
+                    );
+                }
+                conns
+            }
+            async fn is_primary(conn: &mut MultiplexedConnection) -> bool {
+                let info: InfoDict = cmd("INFO")
+                    .arg("replication")
+                    .query_async(conn)
+                    .await
+                    .unwrap();
+                info.get::<String>("role").expect("role") == "master"
+            }
+            let mut nodes = phase(
+                "node connections",
+                Duration::from_secs(10),
+                node_connections(&env),
+            )
+            .await;
+            let mut replicas = Vec::new();
+            for (i, conn) in nodes.iter_mut().enumerate() {
+                if !phase("INFO", Duration::from_secs(5), is_primary(conn)).await {
+                    replicas.push(i);
+                }
+            }
+            let mut connection = phase(
+                "failover with requests",
+                Duration::from_secs(60),
+                test_failover(&env, 10, 123, false),
+            )
+            .await;
+            // The requests above may all finish before the promotion: wait for it, then use the
+            // same client on a key the promoted node serves.
+            let promoted = phase(
+                "a replica becoming primary",
+                Duration::from_secs(20),
+                async {
+                    loop {
+                        for &i in &replicas {
+                            if is_primary(&mut nodes[i]).await {
+                                return i;
+                            }
+                        }
+                        sleep(Duration::from_millis(100).into()).await;
+                    }
+                },
+            )
+            .await;
+            // A node answers a keyed command only for the slots it serves; others get MOVED.
+            let key = phase(
+                "a key of the promoted node",
+                Duration::from_secs(10),
+                async {
+                    for i in 0.. {
+                        let key = format!("promoted-{i}");
+                        let owned = cmd("EXISTS")
+                            .arg(&key)
+                            .query_async::<_, i64>(&mut nodes[promoted])
+                            .await;
+                        if owned.is_ok() {
+                            return key;
+                        }
+                    }
+                    unreachable!()
+                },
+            )
+            .await;
+            let _: () = phase(
+                "SET after the promotion",
+                Duration::from_secs(10),
+                connection.set(&key, "after-failover"),
+            )
+            .await?;
+            let value: String = phase(
+                "GET after the promotion",
+                Duration::from_secs(10),
+                connection.get(&key),
+            )
+            .await?;
+            assert_eq!(value, "after-failover");
+            Ok::<_, RedisError>(())
+        })
+        .unwrap()
+    }
+
     async fn do_failover(
         redis: &mut redis::aio::MultiplexedConnection,
     ) -> Result<(), anyhow::Error> {
@@ -2062,7 +2496,7 @@ mod cluster_async {
         requests: i32,
         value: i32,
         _mtls_enabled: bool,
-    ) {
+    ) -> redis::cluster_async::ClusterConnection {
         let completed = Arc::new(AtomicI32::new(0));
 
         let connection = env.async_connection(None).await;
@@ -2166,6 +2600,7 @@ mod cluster_async {
             requests,
             "Some requests never completed!"
         );
+        connection
     }
 
     static ERROR: Lazy<AtomicBool> = Lazy::new(Default::default);
