@@ -10,6 +10,7 @@ import static glide.TestUtilities.INFO_DEFAULT_FIELDS;
 import static glide.TestUtilities.assertDeepEquals;
 import static glide.TestUtilities.assertMemoryStatsDbEntry;
 import static glide.TestUtilities.assertMemoryStatsFields;
+import static glide.TestUtilities.assertMigrateIoError;
 import static glide.TestUtilities.checkFunctionListResponse;
 import static glide.TestUtilities.checkFunctionListResponseBinary;
 import static glide.TestUtilities.checkFunctionStatsBinaryResponse;
@@ -20,6 +21,7 @@ import static glide.TestUtilities.createLongRunningLuaScript;
 import static glide.TestUtilities.createLuaLibWithLongRunningFunction;
 import static glide.TestUtilities.generateLuaLibCode;
 import static glide.TestUtilities.generateLuaLibCodeBinary;
+import static glide.TestUtilities.getFreePort;
 import static glide.TestUtilities.getInfo;
 import static glide.TestUtilities.getUnixSeconds;
 import static glide.TestUtilities.getValueFromInfo;
@@ -1564,9 +1566,13 @@ public class CommandTests {
         List<String> setKeys = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
             String key = "{key}-set-" + i + "-" + matchPattern;
-            regularClient.sadd(
-                    gs(key),
-                    new GlideString[] {gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())});
+            regularClient
+                    .sadd(
+                            gs(key),
+                            new GlideString[] {
+                                gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())
+                            })
+                    .get();
             setKeys.add(key);
         }
 
@@ -1651,9 +1657,13 @@ public class CommandTests {
         List<GlideString> setKeys = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
             GlideString key = gs("{key}-set-" + i + "-" + matchPattern);
-            regularClient.sadd(
-                    key,
-                    new GlideString[] {gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())});
+            regularClient
+                    .sadd(
+                            key,
+                            new GlideString[] {
+                                gs(UUID.randomUUID().toString()), gs(UUID.randomUUID().toString())
+                            })
+                    .get();
             setKeys.add(key);
         }
 
@@ -2270,18 +2280,9 @@ public class CommandTests {
                             ExecutionException.class,
                             () ->
                                     regularClient
-                                            .migrate("nonexistent.host", 6379, new String[] {key1, key2}, 0, 5000)
+                                            .migrate("127.0.0.1", getFreePort(), new String[] {key1, key2}, 0, 1000)
                                             .get());
-            assertInstanceOf(RequestException.class, executionException.getCause());
-            assertTrue(
-                    executionException.getCause().getMessage().contains("Connection refused")
-                            || executionException.getCause().getMessage().contains("Name or service not known")
-                            || executionException
-                                    .getCause()
-                                    .getMessage()
-                                    .contains("nodename nor servname provided")
-                            || executionException.getCause().getMessage().contains("Temporary failure")
-                            || executionException.getCause().getMessage().contains("IOERR"));
+            assertMigrateIoError(executionException);
         } finally {
             regularClient.del(new String[] {key1, key2}).get();
         }

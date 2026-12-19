@@ -438,7 +438,7 @@ impl ScanState {
         // meaning that we could safely update the scanned slots map with the slots owned by the node.
         // Epoch change means that some slots are new, and we can't determine which slots been there from the beginning and which are new.
         let mut scanned_slots_map = new_scanned_slots_map.unwrap_or(self.scanned_slots_map);
-        let next_slot = next_slot(&scanned_slots_map).unwrap_or(0);
+        let next_slot = next_slot(&scanned_slots_map, 0);
         match next_address_to_scan(
             &core,
             next_slot,
@@ -521,7 +521,7 @@ enum NextNodeResult {
 
 /// Determines the next node address to scan within the cluster.
 ///
-/// This asynchronous function iterates through cluster slots to find the next available
+/// This function iterates through cluster slots to find the next available
 /// node responsible for scanning. If a slot is not covered and `allow_non_covered_slots`
 /// is enabled, it marks the slot as scanned and proceeds to the next one. The process
 /// continues until a valid address is found or all slots have been scanned.
@@ -529,7 +529,7 @@ enum NextNodeResult {
 /// # Arguments
 ///
 /// * `core` - Reference to the cluster's inner core connection.
-/// * `slot` - The current slot number to scan.
+/// * `slot` - The first slot not yet scanned. Every slot before it must already be marked in `scanned_slots_map`.
 /// * `scanned_slots_map` - Mutable reference to the bitmap tracking scanned slots.
 /// * `allow_non_covered_slots` - Flag indicating whether to allow scanning of uncovered slots.
 ///
@@ -566,36 +566,36 @@ where
         } else if allow_non_covered_slots {
             // Mark the current slot as scanned
             mark_slot_as_scanned(scanned_slots_map, slot);
-            slot = next_slot(scanned_slots_map).unwrap();
+            // Every slot before this one is already scanned, so search from here. Starting
+            // from slot 0 for each skipped slot would make skipping n slots cost O(n²).
+            slot = next_slot(scanned_slots_map, slot);
         } else {
             // Error if slots are not covered and scanning is not allowed
             return Err(RedisError::from((
-                    ErrorKind::NotAllSlotsCovered,
-                    "Could not find an address covering a slot, SCAN operation cannot continue \n 
-                    If you want to continue scanning even if some slots are not covered, set allow_non_covered_slots to true \n 
-                    Note that this may lead to incomplete scanning, and the SCAN operation lose its all guarantees ",
-                )));
+                ErrorKind::NotAllSlotsCovered,
+                "Could not find an address covering a slot, SCAN operation cannot continue. \
+                 To keep scanning when some slots are not covered, set allow_non_covered_slots \
+                 to true. This may lead to incomplete scanning, and the SCAN operation loses all \
+                 its guarantees.",
+            )));
         }
     }
 }
 
-/// Get the next slot to be scanned based on the scanned slots map.
-/// If all slots have been scanned, the method returns [`END_OF_SCAN`].
-fn next_slot(scanned_slots_map: &SlotsBitsArray) -> Option<u16> {
-    let all_slots_scanned = scanned_slots_map.iter().all(|&word| word == u64::MAX);
-    if all_slots_scanned {
-        return Some(END_OF_SCAN);
-    }
-    for (i, slot) in scanned_slots_map.iter().enumerate() {
-        let mut mask = 1;
-        for j in 0..BITS_PER_U64 {
-            if (slot & mask) == 0 {
-                return Some(i as u16 * BITS_PER_U64 + j);
-            }
-            mask <<= 1;
+/// Get the first slot at or after `from` that has not been scanned yet.
+/// If all of them have been scanned, the method returns [`END_OF_SCAN`].
+fn next_slot(scanned_slots_map: &SlotsBitsArray, from: u16) -> u16 {
+    let first_word = usize::from(from / BITS_PER_U64);
+    for (i, &word) in scanned_slots_map.iter().enumerate().skip(first_word) {
+        let mut unscanned = !word;
+        if i == first_word {
+            unscanned &= u64::MAX << (from % BITS_PER_U64);
+        }
+        if unscanned != 0 {
+            return i as u16 * BITS_PER_U64 + unscanned.trailing_zeros() as u16;
         }
     }
-    None
+    END_OF_SCAN
 }
 
 /// Performs a cluster-wide `SCAN` operation.
@@ -637,6 +637,10 @@ where
     let scan_state = match scan_state_cursor.state_from_wrapper() {
         Some(state) => state,
         None => match ScanState::initiate_scan(&core, allow_non_covered_slots).await {
+            // No slot is covered, so there is no node to send SCAN to.
+            Ok(state) if state.scan_status == ScanStateStage::Finished => {
+                return Ok((ScanStateRC::create_finished(), Vec::new()));
+            }
             Ok(state) => state,
             Err(err) => {
                 // Early return if initiating the scan fails
@@ -744,7 +748,7 @@ async fn next_scan_state<C>(
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
-    let next_slot = next_slot(&scan_state.scanned_slots_map).unwrap_or(0);
+    let next_slot = next_slot(&scan_state.scanned_slots_map, 0);
     let mut scanned_slots_map = scan_state.scanned_slots_map;
     match next_address_to_scan(
         core,
@@ -911,6 +915,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_with_no_covered_slot_skips_topology_checks() {
+        use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
+        use futures::FutureExt;
+
+        // The core's slot map is empty, so no slot is covered and there is no node to
+        // scan. A topology refresh is in progress, so a topology check would wait for it.
+        let core = core_with_non_idempotent_resolver();
+        let _refresh = core.topology_refresh_lock.lock().await;
+        let args = ClusterScanArgs::builder()
+            .allow_non_covered_slots(true)
+            .build();
+
+        let (cursor, keys) = cluster_scan(core.clone(), args)
+            .now_or_never()
+            .expect("the scan should finish without checking the topology")
+            .unwrap();
+
+        assert!(cursor.is_finished());
+        assert!(keys.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_next_slot() {
         let scan_state = ScanState::new(
             0,
@@ -919,8 +945,52 @@ mod tests {
             1,
             ScanStateStage::InProgress,
         );
-        let next_slot = next_slot(&scan_state.scanned_slots_map);
+        let next_slot = next_slot(&scan_state.scanned_slots_map, 0);
 
-        assert_eq!(next_slot, Some(0));
+        assert_eq!(next_slot, 0);
+    }
+
+    #[test]
+    fn next_slot_steps_over_fully_scanned_words() {
+        // After the first of three primaries finishes, slots 0 to 5460 are scanned.
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in 0..=5460 {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+
+        assert_eq!(next_slot(&scanned_slots_map, 0), 5461);
+        // The skip loop searches from each slot it marks.
+        for from in 5440..=5460 {
+            assert_eq!(next_slot(&scanned_slots_map, from), 5461, "from {from}");
+        }
+
+        // Slot 5440 is the only unscanned slot in its word, and it is the word's bit 0.
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in (0..=5503).filter(|&slot| slot != 5440) {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+        assert_eq!(next_slot(&scanned_slots_map, 0), 5440);
+    }
+
+    #[test]
+    fn skipping_non_covered_slots_only_searches_forward() {
+        use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
+
+        // The core's slot map is empty, so every slot is non-covered. Slot 3 is left
+        // unscanned: a skip that searches from slot 0 again would mark it. Slot 63 is
+        // already scanned, so the unscanned slots in word 0 do not run up to its last bit;
+        // if they did, `count_zeros()` would pick the same slot as `trailing_zeros()`.
+        let core = core_with_non_idempotent_resolver();
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in [0, 1, 2, 63] {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+
+        let result = next_address_to_scan(&core, 4, &mut scanned_slots_map, true).unwrap();
+
+        assert_eq!(result, NextNodeResult::AllSlotsCompleted);
+        let mut expected = [u64::MAX; BITS_ARRAY_SIZE as usize];
+        expected[0] &= !(1 << 3);
+        assert_eq!(scanned_slots_map, expected);
     }
 }

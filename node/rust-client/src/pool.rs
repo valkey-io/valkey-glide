@@ -34,7 +34,7 @@ fn get_pool_runtime() -> &'static tokio::runtime::Runtime {
     POOL_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(glide_core::worker_pool::pool_worker_threads())
             .thread_name("glide-node-pool")
             .build()
             .expect("Failed to create pool runtime")
@@ -824,5 +824,43 @@ fn value_to_string(value: redis::Value) -> Option<String> {
             Some(format!("[{}]", parts.join(",")))
         }
         other => Some(format!("{:?}", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_pool_runtime;
+    use std::process::Command;
+
+    /// Set only in the child process that runs the check.
+    const IN_CHILD: &str = "GLIDE_TEST_IN_CHILD";
+
+    /// The pool runtime reads `GLIDE_TOKIO_WORKER_THREADS` once per process, so the test runs its
+    /// check in a child copy of this binary started with the variable set, and never writes the
+    /// environment of a running process.
+    #[test]
+    fn pool_runtime_honors_the_worker_thread_count() {
+        if std::env::var_os(IN_CHILD).is_some() {
+            // 3 differs from the default of 2.
+            assert_eq!(get_pool_runtime().metrics().num_workers(), 3);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "pool::tests::pool_runtime_honors_the_worker_thread_count",
+                "--exact",
+            ])
+            .env(IN_CHILD, "1")
+            .env("GLIDE_TOKIO_WORKER_THREADS", "3")
+            .output()
+            .unwrap();
+        // A renamed test would make the child run nothing and still exit 0.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
