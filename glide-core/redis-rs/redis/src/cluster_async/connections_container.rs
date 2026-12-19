@@ -242,6 +242,10 @@ pub(crate) struct RefreshTaskState {
     pub may_keep_existing_conn: bool,
     // Kills the connection the task holds, which is out of the map until the task ends.
     pub held_conn_kill: Option<Box<dyn Fn() + Send + Sync>>,
+    // Ends the task's backoff sleep, so that it dials at once. A slot refresh that leaves the
+    // node to the task notifies it. A notification while the task is dialing is kept, so the
+    // next sleep ends at once.
+    pub wake: Arc<Notify>,
 }
 
 impl RefreshTaskState {
@@ -259,6 +263,7 @@ impl RefreshTaskState {
             status: RefreshTaskStatus::with_notifier(notifier),
             may_keep_existing_conn,
             held_conn_kill: None,
+            wake: Arc::new(Notify::new()),
         }
     }
 
