@@ -173,6 +173,18 @@ public abstract class BaseClientConfiguration {
     @Builder.Default private final boolean lazyConnect = false;
 
     /**
+     * Connects in the background instead of during client creation or the first command.
+     *
+     * <p>Creating the client returns at once, and the client retries, as set by {@code
+     * reconnectStrategy}, until the first connection is up. Until then every command fails at once
+     * with the exception a dropped connection raises, with the last attempt's error in its message.
+     * When set, {@code lazyConnect} has no effect.
+     *
+     * <p>If not set, defaults to {@code false}.
+     */
+    @Builder.Default private final boolean connectInBackground = false;
+
+    /**
      * Optional callback for resolving server addresses before connection.
      *
      * <p>If provided, this callback will be invoked for each configured address during connection

@@ -324,6 +324,7 @@ type baseClientConfiguration struct {
 	clientInfoTag         string
 	reconnectStrategy     *BackoffStrategy
 	lazyConnect           bool
+	connectInBackground   bool
 	DatabaseId            *int `json:"database_id,omitempty"`
 	compressionConfig     *CompressionConfiguration
 	clientSideCache       *ClientSideCache
@@ -391,6 +392,10 @@ func (config *baseClientConfiguration) toProtobuf() (*protobuf.ConnectionRequest
 
 	if config.lazyConnect {
 		request.LazyConnect = config.lazyConnect
+	}
+
+	if config.connectInBackground {
+		request.ConnectInBackground = true
 	}
 
 	if config.DatabaseId != nil {
@@ -694,6 +699,15 @@ func (config *ClientConfiguration) WithLazyConnect(lazyConnect bool) *ClientConf
 	return config
 }
 
+// WithConnectInBackground configures whether the client connects in the background instead of during client
+// creation or the first command. When set to true, creating the client returns at once and the client retries, as
+// set by the reconnect strategy, until the first connection is up. Until then every command fails at once with a
+// DisconnectError that includes the last attempt's error. When set, WithLazyConnect has no effect. Defaults to false.
+func (config *ClientConfiguration) WithConnectInBackground(connectInBackground bool) *ClientConfiguration {
+	config.connectInBackground = connectInBackground
+	return config
+}
+
 // WithCredentials sets the credentials for the authentication process. If none are set, the client will not authenticate
 // itself with the server.
 func (config *ClientConfiguration) WithCredentials(credentials *ServerCredentials) *ClientConfiguration {
@@ -993,6 +1007,15 @@ func (config *ClusterClientConfiguration) WithUseTLS(useTLS bool) *ClusterClient
 // immediately upon client creation.
 func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *ClusterClientConfiguration {
 	config.lazyConnect = lazyConnect
+	return config
+}
+
+// WithConnectInBackground configures whether the client connects in the background instead of during client
+// creation or the first command. When set to true, creating the client returns at once and the client retries, as
+// set by the reconnect strategy, until the first connection is up. Until then every command fails at once with a
+// DisconnectError that includes the last attempt's error. When set, WithLazyConnect has no effect. Defaults to false.
+func (config *ClusterClientConfiguration) WithConnectInBackground(connectInBackground bool) *ClusterClientConfiguration {
+	config.connectInBackground = connectInBackground
 	return config
 }
 

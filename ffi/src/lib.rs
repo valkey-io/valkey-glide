@@ -3507,6 +3507,7 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 ///   - `lib_name`: Library name identifier (string)
 ///   - `tcp_nodelay`: Enable TCP_NODELAY option (bool)
 ///   - `lazy_connect`: Delay connection until first command (bool)
+///   - `connect_in_background`: Connect in the background; commands fail at once until connected (bool)
 ///   - `search_coordinator`: Route cluster `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot, with `read_from` still picking the node in that shard; queries with `WITHCURSOR` or `LOCALONLY` keep the index-slot route; requires the search module loaded with `--use-coordinator` on every shard, without which queries fail or return one shard's results (bool)
 ///   - `read_only`: Standalone read-only client mode (bool)
 ///   - `pubsub_reconciliation_interval_ms`: Interval for pub/sub reconnection checks in milliseconds (u32)
@@ -4104,6 +4105,13 @@ mod tests_create_client_from_uri_internal {
     }
 
     #[test]
+    fn connect_in_background_option_is_applied() {
+        let mut request = connection_request::ConnectionRequest::new();
+        apply_json_options(&mut request, r#"{"connect_in_background": true}"#).unwrap();
+        assert!(request.connect_in_background);
+    }
+
+    #[test]
     fn search_coordinator_option_rejects_non_boolean() {
         let mut request = connection_request::ConnectionRequest::new();
         let err = apply_json_options(&mut request, r#"{"search_coordinator": "yes"}"#)
@@ -4347,6 +4355,7 @@ fn is_known_connection_options_json_key(key: &str) -> bool {
             | "lib_name"
             | "tcp_nodelay"
             | "lazy_connect"
+            | "connect_in_background"
             | "search_coordinator"
             | "read_only"
             | "node_discovery_mode"
@@ -4606,6 +4615,13 @@ fn apply_json_options(
             .as_bool()
             .ok_or_else(|| "lazy_connect must be a boolean".to_string())?;
         request.lazy_connect = enabled;
+    }
+
+    // Handle connect_in_background
+    if let Some(background) = obj.get("connect_in_background") {
+        request.connect_in_background = background
+            .as_bool()
+            .ok_or_else(|| "connect_in_background must be a boolean".to_string())?;
     }
 
     // Handle search_coordinator
