@@ -852,6 +852,33 @@ impl StandaloneClient {
         &self.inner.cert_material
     }
 
+    /// For direct completion (`Client::try_send_direct`): the primary's live connection when
+    /// `send_command_with_name` would send `cmd_name` to the primary alone: not refused by
+    /// read-only mode, not an all-nodes command, not a read the read-from strategy may send to a
+    /// replica. `None` while the primary is (re)connecting, or for any other command.
+    pub(super) fn direct_primary_connection(
+        &self,
+        cmd_name: &[u8],
+    ) -> Option<(
+        Arc<super::rdma_connection::GlideConnection>,
+        ReconnectingConnection,
+    )> {
+        if self.inner.read_only
+            || RoutingInfo::is_all_nodes(cmd_name)
+            || (is_readonly_cmd(cmd_name) && self.reads_from_replicas())
+        {
+            return None;
+        }
+        let primary = self.get_primary_connection();
+        let live = primary.try_get_live()?;
+        // A connection that refuses every direct send (client-side cache, RDMA) keeps the
+        // usual path.
+        if !redis::aio::ConnectionLike::accepts_direct(&*live) {
+            return None;
+        }
+        Some((live, primary.clone()))
+    }
+
     fn get_primary_connection(&self) -> &ReconnectingConnection {
         self.inner.nodes.get(self.inner.primary_index).unwrap()
     }

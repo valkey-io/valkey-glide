@@ -623,6 +623,36 @@ func TestConfig_SearchCoordinator(t *testing.T) {
 	assert.False(t, disabledClusterResult.SearchCoordinator)
 }
 
+func TestConfig_DirectCompletion(t *testing.T) {
+	standaloneResult, err := NewClientConfiguration().WithDirectCompletion(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, standaloneResult.DirectCompletion)
+
+	clusterResult, err := NewClusterClientConfiguration().WithDirectCompletion(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, clusterResult.DirectCompletion)
+
+	defaultStandalone, err := NewClientConfiguration().ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, defaultStandalone.DirectCompletion)
+
+	defaultCluster, err := NewClusterClientConfiguration().ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, defaultCluster.DirectCompletion)
+
+	disabledStandalone, err := NewClientConfiguration().WithDirectCompletion(true).
+		WithDirectCompletion(false).
+		ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, disabledStandalone.DirectCompletion)
+
+	disabledCluster, err := NewClusterClientConfiguration().WithDirectCompletion(true).
+		WithDirectCompletion(false).
+		ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, disabledCluster.DirectCompletion)
+}
+
 func TestConfig_DatabaseId(t *testing.T) {
 	// Test standalone client with database ID
 	standaloneConfig := NewClientConfiguration().WithDatabaseId(5)

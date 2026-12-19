@@ -5373,7 +5373,16 @@ impl ResponseArena {
                 self.nodes[idx].array_value_len = 2; // 2 map entries
                 self.nodes[idx].array_value = wrapper_start as *mut CommandResponse;
             }
-            _ => todo!(),
+            // A reply this arena has no node type for (a RESP3 big number, ...) is this
+            // request's error. It must not panic: with direct completion this runs on the
+            // connection's own task, which other requests share.
+            other => {
+                return Err(RedisError::from((
+                    redis::ErrorKind::TypeError,
+                    "Unsupported response type",
+                    format!("{other:?}"),
+                )));
+            }
         }
         Ok(())
     }
@@ -5442,6 +5451,21 @@ mod tests_response_arena {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn an_unsupported_reply_is_an_error_not_a_panic() {
+        // A RESP3 big number, e.g. the reply to `EVAL "return {big_number='1234...'}" 0`.
+        let big = redis::parse_redis_value(b"(123456789012345678901234567890\r\n").unwrap();
+        assert!(matches!(big, Value::BigNumber(_)), "{big:?}");
+        let value = Value::Array(vec![Value::Int(1), big]);
+        let err = valkey_value_to_arena_response(value, &[])
+            .expect_err("an unsupported reply is an error");
+        assert_eq!(err.kind(), ErrorKind::TypeError);
+        assert!(
+            err.to_string().contains("Unsupported response type"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn error_nodes_carry_their_request_error_type() {
@@ -6021,6 +6045,41 @@ unsafe fn execute_command(
     let unmark_guard = blocking_flag
         .as_ref()
         .map(|(_, _, arc)| UnmarkOnDrop(Some(arc.clone())));
+
+    // Direct completion (ConnectionRequest `direct_completion`): send a qualifying command from
+    // this thread and complete it on its connection's task, with no task per command.
+    let mut routing_info = routing_info;
+    if blocking_flag.is_none()
+        && response_buffer.is_none()
+        && client_adapter.core.client.direct_completion()
+        && client_adapter
+            .pipe_client_id
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        && let ClientType::AsyncClient {
+            success_callback,
+            failure_callback,
+            allow_stack_response,
+        } = client_adapter.core.client_type
+    {
+        let on_done: Box<dyn FnOnce(RedisResult<Value>) + Send> = Box::new(move |result| {
+            let _ = ClientAdapter::handle_result(
+                result,
+                Some(success_callback),
+                Some(failure_callback),
+                request_id,
+                None,
+                allow_stack_response,
+            );
+        });
+        match client.try_send_direct(cmd, routing_info, client_adapter.runtime.handle(), on_done) {
+            Ok(()) => return std::ptr::null_mut(),
+            Err((c, r, _)) => {
+                cmd = c;
+                routing_info = r;
+            }
+        }
+    }
 
     client_adapter.execute_request_with_buffer(
         request_id,

@@ -136,6 +136,15 @@ impl ClientCircuitBreaker {
         self.try_allow_probe()
     }
 
+    /// Whether traffic flows now (closed or half-open), without side effects: no Open →
+    /// HalfOpen transition and no rejection counted. For a check that, on `false`, hands the
+    /// request to an admission that calls [`Self::is_healthy`] itself, so each rejection is
+    /// counted once.
+    #[inline]
+    pub fn is_closed_or_probing(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
     /// Check if Open → HalfOpen transition should occur. Returns true if traffic should resume.
     fn try_allow_probe(&self) -> bool {
         let mut state = match self.state.try_write() {
