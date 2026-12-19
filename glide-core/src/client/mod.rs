@@ -4430,7 +4430,8 @@ impl Client {
     /// the stored password on `token_changed` without an immediate AUTH.
     async fn reconcile_iam_before_dispatch(&mut self) -> RedisResult<()> {
         if self.is_pool_managed.load(Ordering::Acquire) {
-            return self.prepare_for_borrow().await;
+            let result = self.prepare_for_borrow().await;
+            return self.closed_if_discarded(result);
         }
         if let Some(iam_manager) = &self.iam_token_manager
             && iam_manager.token_changed()
@@ -7971,6 +7972,52 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A borrow-time re-AUTH the pool cuts off by discarding its client fails as
+    /// closed, like the send it runs before. A-B: it failed with
+    /// `AuthenticationFailed` without the discard check after the re-AUTH.
+    #[tokio::test]
+    async fn discard_during_borrow_reauth_fails_as_closed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"AUTH",
+                received: received.clone(),
+                release: std::sync::Arc::new(tokio::sync::Notify::new()),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            // Above the discard below, so the AUTH can't time out first.
+            request_timeout: Some(5_000),
+            ..Default::default()
+        };
+        let manager = test_iam_manager().await;
+        let client = Client::new(request, None).await.expect("connects");
+        let client = attach_iam(client, manager.clone(), manager.token_generation());
+        manager.refresh_token().await.unwrap();
+        client.mark_pool_managed();
+        let mut sender = client.clone();
+        let ping =
+            tokio::spawn(async move { sender.send_command(&mut redis::cmd("PING"), None).await });
+        received.notified().await;
+
+        client.mark_pool_discarded();
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), ping)
+            .await
+            .expect("the send returns once its socket closes")
+            .expect("join")
+            .expect_err("the re-AUTH was cut off");
+        assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
     }
 
     /// The name of the first whole RESP command in `bytes`, and how many bytes the
