@@ -1192,7 +1192,7 @@ pub(crate) struct ClusterConnInner<C> {
     recovery_queue: std::collections::VecDeque<PendingRequest<C>>,
 }
 
-impl<C> Dispose for ClusterConnInner<C> {
+impl<C: Connect + Clone + Send + 'static> Dispose for ClusterConnInner<C> {
     fn dispose(mut self) {
         if let Some(conn_lock) = self.inner.conn_lock.try_read() {
             // Each node may contain user and *maybe* a management connection
@@ -1235,7 +1235,7 @@ impl<C> Dispose for ClusterConnInner<C> {
         conn_lock.refresh_conn_state.clear_refresh_state();
         drop(conn_lock);
         // Each holds a clone of a node's connection until the server answers it.
-        abort_outstanding_topology_queries(&self.inner.outstanding_topology_queries);
+        kill_outstanding_topology_queries(&self.inner.outstanding_topology_queries);
 
         // Fail any requests buffered in the recovery queue
         fail_queued_senders(
@@ -2495,7 +2495,7 @@ where
             recovery_queue: std::collections::VecDeque::new(),
         };
         // The initial refresh can leave topology queries running (see `bounded_topology_query`)
-        // before `Disposable` owns their cleanup: abort them if it fails or is cancelled.
+        // before `Disposable` owns their cleanup: end them if it fails or is cancelled.
         let startup_queries =
             AbortTopologyQueriesOnDrop(Some(connection.inner.outstanding_topology_queries.clone()));
         // Initial slots and subscriptions refresh
@@ -5989,59 +5989,72 @@ impl<C> Default for TopologyQueryRegistry<C> {
     }
 }
 
+/// Admits no more topology queries and takes the marks of those in flight. Both happen in one
+/// critical section, so a query is either taken here or refused by
+/// `OutstandingTopologyQuery::mark`.
+fn close_topology_query_registry<C>(
+    outstanding: &OutstandingTopologyQueries<C>,
+) -> Vec<TopologyQueryMark<C>> {
+    let mut registry = outstanding.lock();
+    registry.closed = true;
+    registry
+        .queries
+        .drain()
+        .flat_map(|(_, marks)| marks)
+        .collect()
+}
+
 /// Aborts the tasks of the topology queries still in flight, which `bounded_topology_query`
 /// leaves running after the caller stops waiting, and admits no more. Each holds a clone of a
 /// node's connection until the server answers, which a blocking command can put off forever.
-/// Aborting a task drops its clone; a query the server has already received is not cancelled.
+/// Aborting a task drops its clone; a query the server has already received is not cancelled,
+/// and the connection stays open until its reply arrives (see
+/// `kill_outstanding_topology_queries`, which the client uses). Tests use it to end the queries
+/// they leave running.
+#[cfg(test)]
 fn abort_outstanding_topology_queries<C>(outstanding: &OutstandingTopologyQueries<C>) {
-    let queries: Vec<_> = {
-        let mut registry = outstanding.lock();
-        // Closed in the same critical section as the drain, so a query is either drained here
-        // or refused by `OutstandingTopologyQuery::mark`.
-        registry.closed = true;
-        registry.queries.drain().collect()
-    };
-    for (_, marks) in queries {
-        for (_, _, abort) in marks {
-            abort.abort();
-        }
+    for (_, _, abort) in close_topology_query_registry(outstanding) {
+        abort.abort();
     }
 }
 
-/// Closes the connections that the topology queries in flight hold, for
-/// [`ClusterConnection::kill`], then aborts the queries and admits no more.
+/// Closes the connections that the topology queries in flight hold, then aborts the queries,
+/// and admits no more. Dropping the last handle to a connection does not close its socket
+/// while a request on it waits for a reply (`Pipeline::kill`), so a query behind a blocking
+/// command, or on a node that never answers, would keep the socket and the server session open
+/// after its task is aborted. Used by [`ClusterConnection::kill`], where a query can hold a
+/// connection that a refresh has since replaced in the map, by disposal, when no caller is left
+/// to wait on the client's connections, and by a client creation that fails or is cancelled,
+/// whose connections nothing else uses.
 fn kill_outstanding_topology_queries<C: Connect + Clone + Send + 'static>(
     outstanding: &OutstandingTopologyQueries<C>,
 ) {
-    let held: Vec<_> = outstanding
-        .lock()
-        .queries
-        .values()
-        .flatten()
-        .filter_map(|(_, conn, _)| conn.upgrade())
-        .collect();
-    for conn in held {
-        if let Some(conn) = conn.now_or_never() {
+    // The connections are closed outside the lock, from the same marks: a query admitted
+    // before the registry closed is among them, and one after it is refused.
+    for (_, conn, abort) in close_topology_query_registry(outstanding) {
+        if let Some(conn) = conn.upgrade().and_then(|conn| conn.now_or_never()) {
             conn.kill();
         }
+        abort.abort();
     }
-    abort_outstanding_topology_queries(outstanding);
 }
 
-/// Aborts the topology queries of a client that is being created when dropped, unless
-/// [`Self::disarm`]ed once the client owns them.
-struct AbortTopologyQueriesOnDrop<C>(Option<OutstandingTopologyQueries<C>>);
+/// Ends the topology queries of a client that is being created when dropped (see
+/// `kill_outstanding_topology_queries`), unless [`Self::disarm`]ed once the client owns them.
+struct AbortTopologyQueriesOnDrop<C: Connect + Clone + Send + 'static>(
+    Option<OutstandingTopologyQueries<C>>,
+);
 
-impl<C> AbortTopologyQueriesOnDrop<C> {
+impl<C: Connect + Clone + Send + 'static> AbortTopologyQueriesOnDrop<C> {
     fn disarm(mut self) {
         self.0 = None;
     }
 }
 
-impl<C> Drop for AbortTopologyQueriesOnDrop<C> {
+impl<C: Connect + Clone + Send + 'static> Drop for AbortTopologyQueriesOnDrop<C> {
     fn drop(&mut self) {
         if let Some(outstanding) = self.0.take() {
-            abort_outstanding_topology_queries(&outstanding);
+            kill_outstanding_topology_queries(&outstanding);
         }
     }
 }
@@ -6133,7 +6146,8 @@ fn topology_query_not_answered(detail: &'static str) -> RedisError {
 /// Either way a node that does not answer counts as not
 /// answering: the error is `TimedOut`, which is not an unrecoverable error, so it does not count
 /// as a failed connection. Disposing the client, or a client creation that fails or is
-/// cancelled, aborts the task and admits no more (see `abort_outstanding_topology_queries`).
+/// cancelled, closes the connection the query holds, aborts the task and admits no more (see
+/// `kill_outstanding_topology_queries`).
 async fn bounded_topology_query<C>(
     outstanding: &OutstandingTopologyQueries<C>,
     addr: &str,
@@ -6289,11 +6303,26 @@ where
                 .iter()
                 .all(|(_, res)| res.as_ref().is_err_and(|err| err.is_timeout()))
     };
+    // No node answered: each timed out or failed at the transport layer (the errors counted as
+    // failed connections below). A reply from the server, such as NOPERM, is an answer.
+    let none_answered = |results: &[(String, RedisResult<Value>)]| {
+        !results.is_empty()
+            && results.iter().all(|(_, res)| {
+                res.as_ref()
+                    .is_err_and(|err| err.is_timeout() || err.is_unrecoverable_error())
+            })
+    };
     let mut topology_join_results = query_nodes(requested_nodes).await;
+    // The number of nodes the views are weighed against: those asked for, as on main, or, once
+    // the fallback below has asked other nodes too, every node asked.
+    let mut queried_nodes = num_of_nodes_to_query;
 
     // The seed lookup returns a seed's connection even while a blocking command holds it, so
     // the fallback above does not run. If no seed answered, ask other connected nodes too.
-    if use_initial_nodes_lookup && query_timeout.is_some() && all_timed_out(&topology_join_results)
+    // The seeds then contribute no view, so the views come from the other nodes alone, and
+    // `calculate_topology` below weighs them against every node asked, seeds included, as a
+    // check that asked them all at once would.
+    if use_initial_nodes_lookup && query_timeout.is_some() && none_answered(&topology_join_results)
     {
         let others: Vec<_> = inner
             .conn_lock
@@ -6313,18 +6342,19 @@ where
             .collect();
         if !others.is_empty() {
             topology_join_results.extend(query_nodes(others).await);
+            queried_nodes = topology_join_results.len();
         }
     }
 
     // Without management connections, every queried node may be busy with a blocking command.
     // That is not a failed connection and not a topology change, so say so: this check learns
     // nothing about the topology until one of them answers.
-    if query_timeout.is_some() && all_timed_out(&topology_join_results) {
+    if let Some(timeout) = query_timeout.filter(|_| all_timed_out(&topology_join_results)) {
         log_warn_rate_limited!(
             "slot_refresh",
             10,
             format!(
-                "No topology: none of the {} queried nodes answered within the connection timeout; with management connections disabled, their connections may be held by blocking commands",
+                "No topology: none of the {} queried nodes answered within the topology query timeout ({timeout:?}); with management connections disabled, their connections may be held by blocking commands",
                 topology_join_results.len()
             )
         );
@@ -6389,7 +6419,7 @@ where
             topology_values,
             curr_retry,
             tls_mode,
-            num_of_nodes_to_query,
+            queried_nodes,
             read_from_replicas,
             address_resolver.as_ref().map(Arc::as_ref),
         ),
@@ -7171,11 +7201,17 @@ mod disable_management_connections_tests {
     use super::connections_logic::{
         check_node_connections, AsyncClusterNode, RefreshConnectionType,
     };
+    use super::kill_outstanding_topology_queries;
+    use super::Connect;
+    use super::GlideConnectionOptions;
     use super::OutstandingTopologyQueries;
+    use super::OutstandingTopologyQuery;
     use crate::aio::ConnectionLike;
     use crate::cluster_client::ClusterParams;
-    use crate::{Cmd, Pipeline, PipelineRetryStrategy, RedisFuture, Value};
+    use crate::{Cmd, IntoConnectionInfo, Pipeline, PipelineRetryStrategy, RedisFuture, Value};
+    use futures::future::AbortHandle;
     use futures::{future, FutureExt};
+    use std::net::{IpAddr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -7443,6 +7479,110 @@ mod disable_management_connections_tests {
         }
         // The server never answered.
         assert_eq!(conn.sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// A connection that never answers, records its name in `killed` when it is closed, and then
+    /// runs `on_kill`.
+    #[derive(Clone)]
+    struct KillHookConnection {
+        name: &'static str,
+        killed: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        on_kill: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl ConnectionLike for KillHookConnection {
+        fn req_packed_command<'a>(&'a mut self, _cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+            Box::pin(future::pending())
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            _pipeline: &'a Pipeline,
+            _offset: usize,
+            _count: usize,
+            _pipeline_retry_strategy: Option<PipelineRetryStrategy>,
+        ) -> RedisFuture<'a, Vec<Value>> {
+            unreachable!("topology queries are single commands")
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    impl Connect for KillHookConnection {
+        fn kill(&self) {
+            self.killed.lock().unwrap().push(self.name);
+            (self.on_kill)();
+        }
+
+        fn connect<'a, T>(
+            _info: T,
+            _response_timeout: Duration,
+            _connection_timeout: Duration,
+            _socket_addr: Option<SocketAddr>,
+            _glide_connection_options: GlideConnectionOptions,
+        ) -> RedisFuture<'a, (Self, Option<IpAddr>)>
+        where
+            T: IntoConnectionInfo + Send + 'a,
+        {
+            unreachable!("the test makes its connections itself")
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_closes_every_connection_whose_topology_query_it_lets_in() {
+        // A check registers a query on another connection while the kill closes the first one:
+        // the kill must either close that connection too or refuse the query.
+        let outstanding = OutstandingTopologyQueries::<KillHookConnection>::default();
+        let killed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let late = KillHookConnection {
+            name: "late",
+            killed: killed.clone(),
+            on_kill: Arc::new(|| {}),
+        };
+        let late_future = future::ready(late).boxed().shared();
+        let late_mark = Arc::new(std::sync::Mutex::new(None));
+        let first = KillHookConnection {
+            name: "first",
+            killed: killed.clone(),
+            on_kill: Arc::new({
+                let outstanding = outstanding.clone();
+                let late_future = late_future.clone();
+                let late_mark = late_mark.clone();
+                move || {
+                    let (abort, _) = AbortHandle::new_pair();
+                    *late_mark.lock().unwrap() = Some(OutstandingTopologyQuery::mark(
+                        &outstanding,
+                        "late:6379",
+                        &late_future,
+                        abort,
+                    ));
+                }
+            }),
+        };
+        bounded_topology_query(
+            &outstanding,
+            "first:6379",
+            future::ready(first).boxed().shared(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        kill_outstanding_topology_queries(&outstanding);
+        let late_admitted = matches!(*late_mark.lock().unwrap(), Some(Ok(Some(_))));
+        let killed = killed.lock().unwrap().clone();
+        assert!(killed.contains(&"first"), "{killed:?}");
+        assert!(
+            !late_admitted || killed.contains(&"late"),
+            "a query admitted during the kill left its connection open: {killed:?}"
+        );
+        // A query admitted after the drain would keep its mark.
+        assert!(outstanding.lock().queries.is_empty());
     }
 
     #[tokio::test]
@@ -7991,6 +8131,22 @@ pub(super) mod refresh_task_resolution_tests {
     /// `COUNTED_SLOTS_QUERIES`.
     const COUNTED_SLOTS_PORT: u16 = 7992;
     static COUNTED_SLOTS_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    /// A `RecordingConnection` to this port never answers a command, like
+    /// `HANGING_COMMANDS_PORT`, for a test that checks `KILLED_PORTS` for it.
+    const HELD_AT_DISPOSE_PORT: u16 = 7991;
+    /// A `RecordingConnection` to this port counts its CLUSTER SLOTS requests in
+    /// `FALLBACK_SLOTS_QUERIES`.
+    const FALLBACK_SLOTS_PORT: u16 = 7990;
+    static FALLBACK_SLOTS_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    /// A `RecordingConnection` to this port fails every command with `FatalSendError`, like a
+    /// connection whose pipeline has closed.
+    const CLOSED_PIPELINE_PORT: u16 = 7989;
+    /// `RecordingConnection`s to these ports answer CLUSTER SLOTS, each with a view that puts
+    /// every slot on its own port, so the two views disagree.
+    const VIEW_A_PORT: u16 = 7988;
+    const VIEW_B_PORT: u16 = 7987;
+    /// A second port whose `RecordingConnection` never answers, like `HANGING_COMMANDS_PORT`.
+    const SECOND_HANGING_PORT: u16 = 7986;
     static ONE_ANSWER_COMMANDS: AtomicUsize = AtomicUsize::new(0);
     static ONE_ANSWER_DIALS: AtomicUsize = AtomicUsize::new(0);
     static POISON_CONNECT_STARTED: Notify = Notify::const_new();
@@ -8790,6 +8946,21 @@ pub(super) mod refresh_task_resolution_tests {
             if port == COUNTED_SLOTS_PORT && is_slots {
                 COUNTED_SLOTS_QUERIES.fetch_add(1, Ordering::SeqCst);
             }
+            if port == FALLBACK_SLOTS_PORT && is_slots {
+                FALLBACK_SLOTS_QUERIES.fetch_add(1, Ordering::SeqCst);
+            }
+            if (port == VIEW_A_PORT || port == VIEW_B_PORT) && is_slots {
+                return Box::pin(async move {
+                    Ok(Value::Array(vec![Value::Array(vec![
+                        Value::Int(0),
+                        Value::Int(16383),
+                        Value::Array(vec![
+                            Value::BulkString(b"127.0.0.1".to_vec().into()),
+                            Value::Int(port.into()),
+                        ]),
+                    ])]))
+                });
+            }
             if port == ONE_ANSWER_PORT && ONE_ANSWER_COMMANDS.fetch_add(1, Ordering::SeqCst) > 0 {
                 return Box::pin(async {
                     Err(RedisError::from((
@@ -8804,7 +8975,13 @@ pub(super) mod refresh_task_resolution_tests {
                         ErrorKind::IoError,
                         "test connection is broken",
                     ))),
-                    HANGING_COMMANDS_PORT => std::future::pending().await,
+                    CLOSED_PIPELINE_PORT => Err(RedisError::from((
+                        ErrorKind::FatalSendError,
+                        "the pipeline writer task has terminated",
+                    ))),
+                    HANGING_COMMANDS_PORT | HELD_AT_DISPOSE_PORT | SECOND_HANGING_PORT => {
+                        std::future::pending().await
+                    }
                     // Not ready at once, as on a socket, so that a check started beside it runs.
                     ONE_ANSWER_PORT => {
                         tokio::task::yield_now().await;
@@ -9440,6 +9617,43 @@ pub(super) mod refresh_task_resolution_tests {
         .expect("disposing the connection must stop the outstanding topology queries");
     }
 
+    fn killed(port: u16) -> bool {
+        KILLED_PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&port)
+    }
+
+    #[tokio::test]
+    async fn dispose_closes_the_connections_the_topology_queries_hold() {
+        // A topology query waits on this node's connection behind a command that never returns;
+        // aborting its task would leave the connection waiting for the reply.
+        let core = core_with_single_node(7102, user_only_node(7102));
+        bounded_topology_query(
+            &core.outstanding_topology_queries,
+            &format!("127.0.0.1:{HELD_AT_DISPOSE_PORT}"),
+            user_only_node(HELD_AT_DISPOSE_PORT).user_connection.conn,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        drop(Disposable::new(ClusterConnInner {
+            inner: core,
+            in_flight_requests: Default::default(),
+            refresh_error: None,
+            state: ConnectionState::PollComplete,
+            periodic_checks_handler: None,
+            connections_validation_handler: None,
+            recovery_queue: std::collections::VecDeque::new(),
+        }));
+        assert!(
+            killed(HELD_AT_DISPOSE_PORT),
+            "disposing the client left a topology query's connection open"
+        );
+        // The rest of the map is dropped, as before.
+        assert!(!killed(7102));
+    }
+
     /// Waits up to a second for the silent node's CLUSTER SLOTS requests to be dropped.
     async fn silent_slots_requests_end() -> usize {
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -9481,6 +9695,16 @@ pub(super) mod refresh_task_resolution_tests {
             0,
             "a failed creation left its topology query running"
         );
+        // And closed the seed's connection, which the query left waiting for its reply.
+        assert!(
+            killed(SILENT_SLOTS_PORT),
+            "a failed creation left its topology query's connection open"
+        );
+        // No other test uses the port.
+        KILLED_PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|port| *port != SILENT_SLOTS_PORT);
 
         // Cancelled while the query waits.
         let mut creation = Box::pin(ClusterConnInner::<RecordingConnection>::new(
@@ -9509,6 +9733,10 @@ pub(super) mod refresh_task_resolution_tests {
             silent_slots_requests_end().await,
             0,
             "a cancelled creation left its topology query running"
+        );
+        assert!(
+            killed(SILENT_SLOTS_PORT),
+            "a cancelled creation left its topology query's connection open"
         );
     }
 
@@ -9595,6 +9823,93 @@ pub(super) mod refresh_task_resolution_tests {
             .failed_connections
             .unwrap_or_default()
             .contains(&ClusterAddress::ReadyToDial(seed)));
+        abort_outstanding_topology_queries(&core.outstanding_topology_queries);
+    }
+
+    #[tokio::test]
+    async fn topology_check_from_seeds_asks_other_nodes_when_the_seeds_time_out_or_fail() {
+        // One seed's connection is held by a blocking command, the other's pipeline has closed;
+        // a third node is connected.
+        let held_seed = format!("127.0.0.1:{HANGING_COMMANDS_PORT}");
+        let closed_seed = format!("127.0.0.1:{CLOSED_PIPELINE_PORT}");
+        let other = format!("127.0.0.1:{FALLBACK_SLOTS_PORT}");
+        let core =
+            core_with_single_node(HANGING_COMMANDS_PORT, user_only_node(HANGING_COMMANDS_PORT));
+        core.conn_lock
+            .read()
+            .connection_map()
+            .insert(closed_seed.clone(), user_only_node(CLOSED_PIPELINE_PORT));
+        core.conn_lock
+            .read()
+            .connection_map()
+            .insert(other.clone(), user_only_node(FALLBACK_SLOTS_PORT));
+        let mut core = Arc::into_inner(core).unwrap();
+        core.initial_nodes = [&held_seed, &closed_seed]
+            .into_iter()
+            .map(|seed| format!("redis://{seed}").into_connection_info().unwrap())
+            .collect();
+        let core = Arc::new(core);
+        {
+            let mut params = core.cluster_params.write();
+            params.disable_management_connections = true;
+            params.refresh_topology_from_initial_nodes = true;
+            params.connection_timeout = Duration::from_millis(50);
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            calculate_topology_from_random_nodes(&core, 2, 0, SlotRefreshTrigger::RuntimeRefresh),
+        )
+        .await
+        .expect("the topology check must not wait for the held seed");
+        assert_eq!(
+            FALLBACK_SLOTS_QUERIES.load(Ordering::SeqCst),
+            1,
+            "the other node was not asked"
+        );
+        // The closed pipeline is still a failed connection; the held seed's timeout is not.
+        let failed = result.failed_connections.unwrap_or_default();
+        assert!(failed.contains(&ClusterAddress::ReadyToDial(closed_seed)));
+        assert!(!failed.contains(&ClusterAddress::ReadyToDial(held_seed)));
+        abort_outstanding_topology_queries(&core.outstanding_topology_queries);
+    }
+
+    #[tokio::test]
+    async fn topology_check_from_seeds_weighs_the_fallback_views_against_every_node_asked() {
+        // Both seeds are held by blocking commands; the two other nodes disagree. Four nodes were
+        // asked, so a split view is no majority before the last retry, as when four nodes are
+        // asked at once.
+        let seeds =
+            [HANGING_COMMANDS_PORT, SECOND_HANGING_PORT].map(|port| format!("127.0.0.1:{port}"));
+        let core =
+            core_with_single_node(HANGING_COMMANDS_PORT, user_only_node(HANGING_COMMANDS_PORT));
+        for port in [SECOND_HANGING_PORT, VIEW_A_PORT, VIEW_B_PORT] {
+            core.conn_lock
+                .read()
+                .connection_map()
+                .insert(format!("127.0.0.1:{port}"), user_only_node(port));
+        }
+        let mut core = Arc::into_inner(core).unwrap();
+        core.initial_nodes = seeds
+            .iter()
+            .map(|seed| format!("redis://{seed}").into_connection_info().unwrap())
+            .collect();
+        let core = Arc::new(core);
+        {
+            let mut params = core.cluster_params.write();
+            params.disable_management_connections = true;
+            params.refresh_topology_from_initial_nodes = true;
+            params.connection_timeout = Duration::from_millis(50);
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            calculate_topology_from_random_nodes(&core, 2, 0, SlotRefreshTrigger::RuntimeRefresh),
+        )
+        .await
+        .expect("the topology check must not wait for the held seeds");
+        let err = result
+            .topology_result
+            .expect_err("two disagreeing views of four nodes asked are no majority");
+        assert!(err.to_string().contains("majority"), "{err}");
         abort_outstanding_topology_queries(&core.outstanding_topology_queries);
     }
 

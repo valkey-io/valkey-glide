@@ -676,6 +676,17 @@ impl ClusterClientBuilder {
     /// topology queries use the node's user connection, bounded by the connection timeout, or by
     /// the response timeout if no connection timeout is set. With neither set, a topology query
     /// on a connection a blocking command holds waits until that command returns.
+    ///
+    /// A topology query sent while a `MULTI` is open on the node's connection, across separate
+    /// requests, is queued in that transaction, and `EXEC` returns one more result than the
+    /// caller queued. Send transactions as atomic pipelines, which carry `MULTI` through `EXEC`
+    /// as one request; GLIDE refuses a raw `MULTI` on such a client.
+    ///
+    /// Applies to async cluster connections only. A synchronous connection
+    /// ([`ClusterClient::get_connection`]) has one connection per node without this option, and
+    /// its topology queries wait for the socket read timeout
+    /// ([`ClusterConnection::set_read_timeout`](crate::cluster::ClusterConnection::set_read_timeout)),
+    /// not the connection timeout, which bounds only its dials.
     pub fn disable_management_connections(mut self, disabled: bool) -> ClusterClientBuilder {
         self.builder_params.disable_management_connections = disabled;
         self

@@ -1611,6 +1611,29 @@ mod cluster_client_tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             assert_eq!(counts, vec![(1, 0); addresses.len()]);
+
+            // A raw MULTI is refused, and an atomic batch runs.
+            let err = client
+                .send_command(&mut redis::cmd("MULTI"), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            let mut transaction = redis::pipe();
+            transaction
+                .atomic()
+                .cmd("SET")
+                .arg("dmc-key")
+                .arg("v")
+                .cmd("GET")
+                .arg("dmc-key");
+            let reply = client
+                .send_transaction(&transaction, None, None, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                reply,
+                Value::Array(vec![Value::Okay, Value::BulkString(b"v".to_vec().into())])
+            );
         });
     }
 
