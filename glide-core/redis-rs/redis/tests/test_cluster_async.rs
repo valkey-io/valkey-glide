@@ -2247,9 +2247,11 @@ mod cluster_async {
                     .find(|line| {
                         let fields: Vec<&str> = line.split(' ').collect();
                         fields.contains(&"cmd=blpop")
-                            && fields
-                                .iter()
-                                .any(|field| field.strip_prefix("flags=").is_some_and(|f| f.contains('b')))
+                            && fields.iter().any(|field| {
+                                field
+                                    .strip_prefix("flags=")
+                                    .is_some_and(|f| f.contains('b'))
+                            })
                     })
                     .and_then(|line| {
                         line.split(' ')
@@ -2261,10 +2263,11 @@ mod cluster_async {
             // must not send it more: each would stay in the connection's pipeline until the BLPOP
             // returns.
             let mut blocked = connection.clone();
-            // The BLPOP's own timeout outlasts the test, whatever the connection's.
+            // The BLPOP's own timeout outlasts the phase that runs it and releases it (45 s
+            // below), so a slow run reports that phase instead of a BLPOP timeout.
             let mut blpop_cmd = cmd("BLPOP");
             blpop_cmd.arg("blocking-key").arg(0);
-            blpop_cmd.set_response_timeout(Some(Duration::from_secs(30)));
+            blpop_cmd.set_response_timeout(Some(Duration::from_secs(90)));
             let blpop = async move { blpop_cmd.query_async::<_, Vec<String>>(&mut blocked).await };
             let checks = async {
                 let blocked_node = phase("the BLPOP blocking", Duration::from_secs(5), async {
@@ -2289,9 +2292,6 @@ mod cluster_async {
                         .unwrap()
                 })
                 .await;
-                let before =
-                    phase("topology sample", Duration::from_secs(5), topology_queries(&cluster))
-                        .await;
                 // A check must pick the blocked node while the BLPOP holds it.
                 phase(
                     "a check sending a query to the blocked node",
@@ -2308,6 +2308,11 @@ mod cluster_async {
                 )
                 .await;
                 let first_query = std::time::Instant::now();
+                // Taken once the blocked node holds a query, so only checks made while it waits
+                // count below.
+                let before =
+                    phase("topology sample", Duration::from_secs(5), topology_queries(&cluster))
+                        .await;
                 // Then the other nodes keep answering, past the connection's response timeout
                 // (when it is shorter than this phase) so that a later check that picks the
                 // blocked node would send it another query if the first one's mark had ended.
@@ -2363,10 +2368,10 @@ mod cluster_async {
                 vec!["blocking-key".to_string(), "unblocked".to_string()]
             );
             assert!(answered_queries >= 20);
-            // Exactly one query waited behind the BLPOP.
+            // Exactly one query waited behind the BLPOP: its bytes, no more and no less.
             assert_eq!(
-                queued / SLOTS_QUERY_BYTES,
-                1,
+                queued,
+                SLOTS_QUERY_BYTES,
                 "{queued} bytes queued behind the BLPOP: topology queries piled up"
             );
             Ok::<_, RedisError>(())
@@ -2442,25 +2447,38 @@ mod cluster_async {
                 },
             )
             .await;
-            // A node answers a keyed command only for the slots it serves; others get MOVED.
+            // A node answers a keyed command only for the slots it serves; others get MOVED. Any
+            // other error ends the search: a closed connection fails at once without yielding,
+            // so the phase's deadline could not interrupt a loop that retried it.
             let key = phase(
                 "a key of the promoted node",
                 Duration::from_secs(10),
                 async {
-                    for i in 0.. {
+                    for i in 0..1000 {
                         let key = format!("promoted-{i}");
-                        let owned = cmd("EXISTS")
+                        match cmd("EXISTS")
                             .arg(&key)
                             .query_async::<_, i64>(&mut nodes[promoted])
-                            .await;
-                        if owned.is_ok() {
-                            return key;
+                            .await
+                        {
+                            Ok(_) => return Ok(key),
+                            Err(err) if err.kind() == ErrorKind::Moved => {}
+                            Err(err) => {
+                                return Err(RedisError::from((
+                                    err.kind(),
+                                    "EXISTS on the promoted node failed",
+                                    err.to_string(),
+                                )))
+                            }
                         }
                     }
-                    unreachable!()
+                    Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "the promoted node owns none of 1000 keys",
+                    )))
                 },
             )
-            .await;
+            .await?;
             let _: () = phase(
                 "SET after the promotion",
                 Duration::from_secs(10),

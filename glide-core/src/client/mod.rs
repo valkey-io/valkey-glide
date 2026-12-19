@@ -574,6 +574,10 @@ pub struct ClientShared {
     multi_active: Arc<AtomicBool>,
     // Whether this client is in cluster mode (immutable).
     is_cluster: bool,
+    // A cluster client with `disable_management_connections`: its topology probes share each
+    // node's user connection, so a raw MULTI open across calls could queue one in the
+    // caller's transaction. Such a client refuses raw MULTI (see `refuse_raw_multi`).
+    refuses_raw_multi: bool,
     // Whether this client is in read-only mode (immutable).
     read_only: bool,
     search_coordinator: bool,
@@ -1979,6 +1983,8 @@ impl Client {
     ) -> RedisResult<Value> {
         // Track only once admitted: a command refused here never reached the
         // server, so it must not mark the client for reset or discard.
+        // Refused before admission, which may connect a lazy client.
+        self.refuse_raw_multi(name_bytes(&cmd_name))?;
         let admission = Admission::check(self).await?;
 
         // Answered locally, so it never takes an in-flight slot; an intercepted
@@ -2579,6 +2585,23 @@ impl Client {
         Ok(())
     }
 
+    /// Refuses a raw `MULTI` on a cluster client with `disable_management_connections`. Its
+    /// topology probes go over each node's user connection, so one sent while a raw `MULTI` is
+    /// open there would be queued in the transaction, and `EXEC` would return one more result
+    /// than the caller queued. An atomic batch sends `MULTI` through `EXEC` as one request,
+    /// which no probe can enter, so it is the way to run a transaction on such a client.
+    /// Refused before it is sent, so nothing reaches the server.
+    fn refuse_raw_multi(&self, cmd_name: &[u8]) -> RedisResult<()> {
+        if self.shared.refuses_raw_multi && cmd_name == b"MULTI" {
+            return Err(RedisError::from((
+                ErrorKind::ClientError,
+                "MULTI is not supported on a cluster client with disable_management_connections",
+                "use an atomic batch (transaction) instead".to_string(),
+            )));
+        }
+        Ok(())
+    }
+
     /// True until a lazy client connects, and also whenever its lock cannot be read right away.
     /// The sync FFI runs a command on a worker while this is true.
     pub fn is_lazy(&self) -> bool {
@@ -2921,6 +2944,7 @@ impl Client {
                 reject_empty_command(cmd)?;
                 crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::Batch)?;
                 self.reject_write_in_read_only(cmd)?;
+                self.refuse_raw_multi(name_bytes(&CmdName::of(cmd)))?;
             }
             self.reconcile_iam_before_dispatch().await?;
             // A raw MULTI stays open after a non-atomic pipeline returns, so track
@@ -4221,6 +4245,8 @@ impl Client {
                     iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                     multi_active: Arc::new(AtomicBool::new(false)),
                     is_cluster: request.cluster_mode_enabled,
+                    refuses_raw_multi: request.cluster_mode_enabled
+                        && request.disable_management_connections,
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
                     cert_material: cert_material_cell.clone(),
@@ -5171,6 +5197,7 @@ impl Client {
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
+                refuses_raw_multi: false,
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
@@ -5260,6 +5287,7 @@ pub fn create_test_glide_client() -> Client {
             iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             multi_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_cluster: false,
+            refuses_raw_multi: false,
             read_only: false,
             search_coordinator: false,
             cert_material: Arc::default(),
@@ -6569,6 +6597,7 @@ mod tests {
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
+                refuses_raw_multi: false,
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
@@ -7329,6 +7358,50 @@ mod tests {
         assert!(res.is_err(), "the lazy client can't connect");
         assert!(!client.shared.multi_active.load(Ordering::Acquire));
         assert!(!client.shared.multi_seen.load(Ordering::Acquire));
+    }
+
+    /// A cluster client with `disable_management_connections` refuses a raw MULTI, alone or in
+    /// a non-atomic batch, before anything is sent or tracked; an atomic batch is not refused.
+    #[test]
+    fn raw_multi_is_refused_without_management_connections() {
+        use std::sync::atomic::Ordering;
+        let mut client = create_test_client(); // non-IAM, lazy (no network)
+        std::sync::Arc::get_mut(&mut client.shared)
+            .expect("the only handle")
+            .refuses_raw_multi = true;
+        let rt = borrow_test_runtime();
+        let refused = |res: redis::RedisResult<redis::Value>| {
+            let err = res.expect_err("MULTI must be refused");
+            err.kind() == redis::ErrorKind::ClientError && err.to_string().contains("atomic batch")
+        };
+        assert!(refused(
+            rt.block_on(client.send_command(&mut redis::cmd("multi"), None))
+        ));
+        let mut batch = redis::pipe();
+        batch.cmd("SET").arg("k").arg("v").cmd("MULTI");
+        assert!(refused(rt.block_on(client.send_pipeline(
+            &batch,
+            None,
+            false,
+            None,
+            redis::PipelineRetryStrategy::default(),
+        ))));
+        assert!(!client.shared.multi_active.load(Ordering::Acquire));
+        assert!(!client.shared.multi_seen.load(Ordering::Acquire));
+        // The atomic batch fails only because the lazy client cannot connect.
+        let mut transaction = redis::pipe();
+        transaction.atomic().cmd("SET").arg("k").arg("v");
+        assert!(!refused(rt.block_on(client.send_transaction(
+            &transaction,
+            None,
+            None,
+            true
+        ))));
+        // Without the option, a raw MULTI is sent: it fails to connect, not as refused.
+        let mut client = create_test_client();
+        assert!(!refused(
+            rt.block_on(client.send_command(&mut redis::cmd("MULTI"), None))
+        ));
     }
 
     #[test]
