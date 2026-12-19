@@ -487,9 +487,19 @@ func ConvertFunctionStatsResponse(data any) (any, error) {
 }
 
 func ConvertScanResult(data any) (any, error) {
-	arr := data.([]any)
+	arr, ok := data.([]any)
+	if !ok || len(arr) != 2 {
+		return models.ScanResult{}, fmt.Errorf("unexpected scan reply: %v, expected: [cursor, elements]", data)
+	}
+	cursor, ok := arr[0].(string)
+	if !ok {
+		return models.ScanResult{}, fmt.Errorf("unexpected type of scan cursor: %T, expected: string", arr[0])
+	}
 	scanData, err := ConvertArrayOf[string](arr[1])
-	return models.ScanResult{Cursor: models.NewCursorFromString(arr[0].(string)), Data: scanData.([]string)}, err
+	if err != nil {
+		return models.ScanResult{}, err
+	}
+	return models.ScanResult{Cursor: models.NewCursorFromString(cursor), Data: scanData.([]string)}, nil
 }
 
 func ConvertLCSResult(data any) (any, error) {

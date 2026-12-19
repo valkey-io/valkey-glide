@@ -213,6 +213,7 @@ func (client *ClusterClient) ExecWithOptions(
 // Return value:
 //
 //	The returned value for the custom command.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [Valkey GLIDE Documentation]: https://glide.valkey.io/concepts/client-features/custom-commands/
 func (client *ClusterClient) CustomCommand(ctx context.Context, args []string) (models.ClusterValue[any], error) {
@@ -376,6 +377,7 @@ func (client *ClusterClient) InfoWithPartialResults(
 // Return value:
 //
 //	The returning value depends on the executed command and route.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [Valkey GLIDE Documentation]: https://glide.valkey.io/concepts/client-features/custom-commands/
 func (client *ClusterClient) CustomCommandWithRoute(ctx context.Context,
@@ -3303,6 +3305,7 @@ func (client *ClusterClient) FunctionRestoreWithPolicyWithRoute(
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/
@@ -3350,6 +3353,7 @@ func (client *ClusterClient) InvokeScriptWithRoute(
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/
