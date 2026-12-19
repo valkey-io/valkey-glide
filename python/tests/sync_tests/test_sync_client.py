@@ -9583,7 +9583,11 @@ class TestCommands:
             cluster_mode=cluster_mode,
             protocol=protocol,
             request_timeout=15000,
-            addresses=None if cluster_mode else [get_standalone_address()],
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
         )
 
         def wait_and_function_kill():
@@ -12096,7 +12100,11 @@ class TestSyncScripts:
             cluster_mode=cluster_mode,
             protocol=protocol,
             request_timeout=15000,
-            addresses=None if cluster_mode else [get_standalone_address()],
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
         )
         key = get_random_string(5)
 
