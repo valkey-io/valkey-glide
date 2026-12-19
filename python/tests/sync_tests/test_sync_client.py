@@ -9573,10 +9573,26 @@ class TestCommands:
             # use fcall(key) so that it makes a write operation
             test_client.fcall(func_name, keys=[lib_name])
 
+        # An unrouted FUNCTION KILL goes to every node and reports the last node's
+        # error, so it reports UNKILLABLE only when the function's node replies
+        # last. Send it to that node alone.
+        kill_client = create_sync_client(
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=None if cluster_mode else [get_standalone_address()],
+        )
+
         def wait_and_function_kill():
             def kill_reports_unkillable() -> bool:
                 try:
-                    glide_sync_client.function_kill()
+                    if isinstance(kill_client, GlideClusterClient):
+                        kill_client.function_kill(
+                            SlotKeyRoute(SlotType.PRIMARY, lib_name)
+                        )
+                    else:
+                        kill_client.function_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False
@@ -9593,6 +9609,7 @@ class TestCommands:
                 kill.result()
 
         test_client.close()
+        kill_client.close()
 
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
