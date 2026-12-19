@@ -289,9 +289,9 @@ public class AsyncRegistryTest {
         CompletableFuture<Object> future = new CompletableFuture<>();
         long correlationId = AsyncRegistry.register(future, 0, 1L, 0L);
 
-        // Error code 3 is RequestErrorType::Disconnect: the connection dropped while the command
-        // was in flight. The client stays open and reconnects, so this must surface as
-        // ConnectionException (retryable), not ClosingException (client closed and unusable).
+        // Error code 3 is RequestErrorType::Disconnect: the client has no usable connection for the
+        // request. It stays open and reconnects, so this must surface as ConnectionException
+        // (retryable), not ClosingException (client closed and unusable).
         String message =
                 "Received connection error `Failed to receive a response due to a fatal error -"
                         + " FatalReceiveError: channel closed`. Will attempt to reconnect";
