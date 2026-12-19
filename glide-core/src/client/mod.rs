@@ -1671,7 +1671,12 @@ impl Client {
             // by every name-based check below instead of one `Routable::command()`
             // allocation per check.
             let cmd_name = CmdName::of(cmd);
-            self.send_command_ungated(cmd, cmd_name, routing).await
+            let result = self.send_command_ungated(cmd, cmd_name, routing).await;
+            if result.is_err() {
+                // The pool took the client back and closed its connection under this send.
+                self.reject_if_pool_discarded()?;
+            }
+            result
         }
     }
 

@@ -4545,7 +4545,8 @@ pub(crate) mod scope_pool_tests {
             .await
             .expect("the blocked BLPOP returns once its socket closes")
             .expect("join");
-        assert!(result.is_err(), "BLPOP on a killed socket: {result:?}");
+        let error = result.expect_err("BLPOP on a killed socket");
+        assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
     }
 
     /// Destroy is a force close: a slow non-blocking command in flight fails. A-B:
