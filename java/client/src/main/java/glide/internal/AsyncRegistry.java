@@ -4,6 +4,7 @@ package glide.internal;
 import glide.api.logging.Logger;
 import glide.api.models.exceptions.CircuitBreakerException;
 import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.ExecAbortException;
 import glide.api.models.exceptions.RequestException;
 import glide.api.models.exceptions.TimeoutException;
@@ -329,7 +330,8 @@ public final class AsyncRegistry {
 
     /**
      * Complete with error using a structured error code from native layer. Codes map to glide-core
-     * RequestErrorType: 0=Unspecified, 1=ExecAbort, 2=Timeout, 3=Disconnect.
+     * RequestErrorType: 0=Unspecified, 1=ExecAbort, 2=Timeout, 3=Disconnect, 4=CircuitBreakerOpen,
+     * 5=Closing.
      *
      * @param correlationId the correlation ID from register()
      * @param errorTypeCode error type code from native layer
@@ -379,7 +381,7 @@ public final class AsyncRegistry {
                 ex = new TimeoutException(msg);
                 break;
             case 3:
-                ex = new ClosingException(msg);
+                ex = new ConnectionException(msg);
                 break;
             case 1:
                 ex = new ExecAbortException(msg);
