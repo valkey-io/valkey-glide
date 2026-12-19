@@ -4511,9 +4511,10 @@ impl Client {
     }
 
     /// `result`, or `ClientClosed` when it failed after the pool discarded the
-    /// client: the discard closed the connection under the send.
+    /// client: the discard closed the connection under the send. A server's error
+    /// reply is kept, since the server answered before the connection closed.
     fn closed_if_discarded<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
-        if result.is_err() {
+        if result.as_ref().is_err_and(|error| !error.is_server_reply()) {
             self.reject_if_pool_discarded()?;
         }
         result
@@ -8018,6 +8019,23 @@ mod tests {
             .expect("join")
             .expect_err("the re-AUTH was cut off");
         assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
+    }
+
+    /// A server's error reply that comes back after the pool discarded the client
+    /// is kept: the server answered, so the discard did not cause it.
+    #[test]
+    fn discard_keeps_a_server_error_reply() {
+        let client = create_test_client();
+        client.mark_pool_discarded();
+        let reply = redis::RedisError::from((
+            redis::ErrorKind::ResponseError,
+            redis::SERVER_ERROR_DESCRIPTION,
+            "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
+        ));
+        let error = client
+            .closed_if_discarded::<()>(Err(reply))
+            .expect_err("still an error");
+        assert_eq!(error.kind(), redis::ErrorKind::ResponseError, "{error:?}");
     }
 
     /// The name of the first whole RESP command in `bytes`, and how many bytes the
