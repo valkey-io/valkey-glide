@@ -82,7 +82,8 @@ class _GlideFFI:
                 Map = 6,
                 Sets = 7,
                 Ok = 8,
-                Error = 9
+                Error = 9,
+                BigNumber = 10
             } ResponseType;
 
             typedef struct CommandResponse {

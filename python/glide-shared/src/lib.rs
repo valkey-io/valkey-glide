@@ -230,6 +230,20 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
             }
             obj
         },
+        10 => unsafe {
+            // A big number's decimal digits, NUL-terminated for PyLong_FromString.
+            let digits = std::slice::from_raw_parts(
+                r.string_value as *const u8,
+                r.string_value_len as usize,
+            );
+            let mut digits = digits.to_vec();
+            digits.push(0);
+            ffi::PyLong_FromString(
+                digits.as_ptr() as *const std::ffi::c_char,
+                std::ptr::null_mut(),
+                10,
+            )
+        },
         _ => unsafe {
             {
                 let n = ffi::Py_None();

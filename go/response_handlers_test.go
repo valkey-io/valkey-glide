@@ -17,6 +17,7 @@ func TestResponseTypeName(t *testing.T) {
 		7:  "Sets",
 		8:  "Ok",
 		9:  "Error",
+		10: "BigNumber",
 		99: "Unknown(99)",
 	}
 
