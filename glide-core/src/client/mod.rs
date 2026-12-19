@@ -8009,7 +8009,9 @@ mod tests {
         let mut sender = client.clone();
         let ping =
             tokio::spawn(async move { sender.send_command(&mut redis::cmd("PING"), None).await });
-        received.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the AUTH");
 
         client.mark_pool_discarded();
 
