@@ -4430,8 +4430,7 @@ impl Client {
     /// the stored password on `token_changed` without an immediate AUTH.
     async fn reconcile_iam_before_dispatch(&mut self) -> RedisResult<()> {
         if self.is_pool_managed.load(Ordering::Acquire) {
-            let result = self.prepare_for_borrow().await;
-            return self.closed_if_discarded(result);
+            return self.prepare_for_borrow().await;
         }
         if let Some(iam_manager) = &self.iam_token_manager
             && iam_manager.token_changed()
@@ -4853,16 +4852,17 @@ impl Client {
         // `AuthenticationFailed` maps to `RetryMethod::Reconnect`, which would
         // misreport them to bindings as a disconnect. Kept out of
         // `send_immediate_auth` so `UpdateConnectionPassword` keeps its own kinds.
-        self.send_immediate_auth(Some(current_token))
-            .await
-            .map_err(|e| match e.kind() {
-                ErrorKind::CircuitBreakerOpen | ErrorKind::ClientError => e,
-                _ => RedisError::from((
-                    ErrorKind::AuthenticationFailed,
-                    "IAM borrow re-authentication failed",
-                    e.to_string(),
-                )),
-            })?;
+        // The discard check runs first, so an AUTH the pool cut off reports
+        // `ClientClosed` while the server's own error reply is still wrapped.
+        let auth = self.send_immediate_auth(Some(current_token)).await;
+        self.closed_if_discarded(auth).map_err(|e| match e.kind() {
+            ErrorKind::CircuitBreakerOpen | ErrorKind::ClientError | ErrorKind::ClientClosed => e,
+            _ => RedisError::from((
+                ErrorKind::AuthenticationFailed,
+                "IAM borrow re-authentication failed",
+                e.to_string(),
+            )),
+        })?;
 
         if let Some(iam_manager) = &self.iam_token_manager {
             iam_manager.clear_token_changed();
