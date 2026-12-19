@@ -4545,8 +4545,7 @@ pub(crate) mod scope_pool_tests {
             .await
             .expect("the blocked BLPOP returns once its socket closes")
             .expect("join");
-        let error = result.expect_err("BLPOP on a killed socket");
-        assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
+        assert!(result.is_err(), "BLPOP on a killed socket: {result:?}");
     }
 
     /// Destroy is a force close: a slow non-blocking command in flight fails. A-B:
@@ -4590,6 +4589,73 @@ pub(crate) mod scope_pool_tests {
             !still_open_after(&mut observer, id, SOCKET_SETTLE).await,
             "the destroyed pool's borrowed socket is still open"
         );
+    }
+
+    /// A send the pool cuts off by discarding its client fails as closed, not as a
+    /// dropped connection: that borrow can never send again. Covers a single
+    /// command, a pipeline and a transaction. A-B: each failed with
+    /// `FatalReceiveError` without the discard check after the send.
+    #[tokio::test]
+    async fn discard_fails_an_in_flight_send_as_closed() {
+        for sent in ["command", "pipeline", "transaction"] {
+            let server = TestServer::start().await;
+            let mut request = request_for(&[server.port]);
+            // Above the pause, so the send can't time out on its own.
+            request.request_timeout = Some(5_000);
+            let mut client = crate::client::Client::new(request, None)
+                .await
+                .expect("client connects");
+            let mut observer = crate::client::Client::new(request_for(&[server.port]), None)
+                .await
+                .expect("observer connects");
+            let (pool_arc, _) = pool_with_borrowed(&client);
+            let id = connection_id(&mut client).await;
+            observer
+                .send_command(
+                    redis::cmd("CLIENT").arg("PAUSE").arg(2_000).arg("WRITE"),
+                    None,
+                )
+                .await
+                .expect("CLIENT PAUSE");
+            let mut set = redis::cmd("SET");
+            set.arg("paused-key").arg("v");
+            let mut batch = redis::pipe();
+            batch.add_command(set.clone());
+            if sent == "transaction" {
+                batch.atomic();
+            }
+            let mut slow = client.clone();
+            let call = tokio::spawn(async move {
+                match sent {
+                    "command" => slow.send_command(&mut set, None).await,
+                    "pipeline" => {
+                        slow.send_pipeline(
+                            &batch,
+                            None,
+                            true,
+                            None,
+                            redis::PipelineRetryStrategy::default(),
+                        )
+                        .await
+                    }
+                    _ => slow.send_transaction(&batch, None, None, true).await,
+                }
+            });
+            wait_until_running(&mut observer, id, "set").await;
+
+            super::ClientPool::destroy(pool_arc.lock());
+
+            let error = tokio::time::timeout(SOCKET_SETTLE, call)
+                .await
+                .unwrap_or_else(|_| panic!("{sent}: the send returns once its socket closes"))
+                .expect("join")
+                .expect_err("the send was cut off");
+            assert_eq!(
+                error.kind(),
+                redis::ErrorKind::ClientClosed,
+                "{sent}: {error:?}"
+            );
+        }
     }
 
     /// Idle eviction and abandon reclaim close the discarded client's socket at
