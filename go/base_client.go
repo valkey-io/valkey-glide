@@ -9825,6 +9825,7 @@ func (client *baseClient) PubSubNumSub(ctx context.Context, channels ...string) 
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/
@@ -9862,6 +9863,7 @@ func (client *baseClient) InvokeScript(ctx context.Context, script options.Scrip
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/

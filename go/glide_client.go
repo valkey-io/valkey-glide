@@ -153,6 +153,7 @@ func (client *Client) ExecWithOptions(
 // Return value:
 //
 //	The returned value for the custom command.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [Valkey GLIDE Documentation]: https://glide.valkey.io/concepts/client-features/custom-commands/
 func (client *Client) CustomCommand(ctx context.Context, args []string) (any, error) {
