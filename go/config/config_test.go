@@ -623,6 +623,16 @@ func TestConfig_SearchCoordinator(t *testing.T) {
 	assert.False(t, disabledClusterResult.SearchCoordinator)
 }
 
+func TestConfig_DisableManagementConnections(t *testing.T) {
+	defaultResult, err := NewClusterClientConfiguration().ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, defaultResult.DisableManagementConnections)
+
+	result, err := NewClusterClientConfiguration().WithDisableManagementConnections(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, result.DisableManagementConnections)
+}
+
 func TestConfig_DatabaseId(t *testing.T) {
 	// Test standalone client with database ID
 	standaloneConfig := NewClientConfiguration().WithDatabaseId(5)
