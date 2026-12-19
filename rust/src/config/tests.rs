@@ -667,19 +667,13 @@ fn periodic_checks_default_is_enabled() {
 // ---- recovery request queue size (cluster only) ---------------------
 
 #[test]
-fn recovery_requests_queue_size_zero() {
-    let req = GlideClusterClientConfiguration::with_address("h", 1)
-        .recovery_requests_queue_size(0)
-        .to_request();
-    assert_eq!(req.recovery_requests_queue_size, Some(0));
-}
-
-#[test]
-fn recovery_requests_queue_size_custom() {
-    let req = GlideClusterClientConfiguration::with_address("h", 1)
-        .recovery_requests_queue_size(42)
-        .to_request();
-    assert_eq!(req.recovery_requests_queue_size, Some(42));
+fn recovery_requests_queue_size_is_forwarded() {
+    for size in [0, u32::MAX] {
+        let req = GlideClusterClientConfiguration::with_address("h", 1)
+            .recovery_requests_queue_size(size)
+            .to_request();
+        assert_eq!(req.recovery_requests_queue_size, Some(size));
+    }
 }
 
 // ---- pub/sub subscriptions ------------------------------------------

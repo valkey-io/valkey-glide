@@ -199,7 +199,9 @@ impl GlideClusterClientConfiguration {
     }
 
     /// Set the maximum number of requests buffered during cluster recovery.
-    /// Defaults to 1000. Set to 0 to disable buffering.
+    /// Requests beyond this limit fail immediately with a "Connection in recovery"
+    /// error. Defaults to 1000. Set to 0 to fail every request that arrives
+    /// during recovery.
     pub fn recovery_requests_queue_size(mut self, queue_size: u32) -> Self {
         self.recovery_requests_queue_size = Some(queue_size);
         self
