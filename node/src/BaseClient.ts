@@ -1275,6 +1275,19 @@ export interface BaseClientConfiguration {
      * ```
      */
     lazyConnect?: boolean;
+    /**
+     * Connects in the background instead of during client creation or the first command.
+     *
+     * - **Default**: `false`.
+     *
+     * @remarks
+     * `createClient` returns at once and the client retries, as set by `connectionBackoff`,
+     * until the first connection is up. Until then every command fails at once with a
+     * {@link ConnectionError} that includes the last attempt's error, such as `WRONGPASS`, and
+     * `updateConnectionPassword` with `immediateAuth` `false` stores the password for the next
+     * attempt. When set, `lazyConnect` has no effect.
+     */
+    connectInBackground?: boolean;
 
     /**
      * Configuration for automatic compression of values.
@@ -10250,6 +10263,7 @@ export class BaseClient {
             clientAz: clientAz ?? null,
             connectionRetryStrategy: options.connectionBackoff,
             lazyConnect: options.lazyConnect ?? false,
+            connectInBackground: options.connectInBackground ?? false,
             clientSideCache,
         };
 
