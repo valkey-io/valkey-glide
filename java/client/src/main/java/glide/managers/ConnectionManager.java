@@ -489,6 +489,8 @@ public class ConnectionManager {
                 requestBuilder.setRecoveryRequestsQueueSize(clusterConfig.getRecoveryRequestsQueueSize());
             }
             requestBuilder.setSearchCoordinator(clusterConfig.isSearchCoordinator());
+            requestBuilder.setDisableManagementConnections(
+                    clusterConfig.isDisableManagementConnections());
         }
 
         requestBuilder.setRequestTimeout(requestTimeoutMs);
