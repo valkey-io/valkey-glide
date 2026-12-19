@@ -1672,11 +1672,7 @@ impl Client {
             // allocation per check.
             let cmd_name = CmdName::of(cmd);
             let result = self.send_command_ungated(cmd, cmd_name, routing).await;
-            if result.is_err() {
-                // The pool took the client back and closed its connection under this send.
-                self.reject_if_pool_discarded()?;
-            }
-            result
+            self.closed_if_discarded(result)
         }
     }
 
@@ -2745,7 +2741,7 @@ impl Client {
             if let Some(db) = Self::applied_db_change(&db_changes, &result) {
                 self.apply_batch_db_change(db).await;
             }
-            result
+            self.closed_if_discarded(result)
         })
     }
 
@@ -2892,7 +2888,7 @@ impl Client {
             if let Some(db) = Self::applied_db_change(&db_changes, &result) {
                 self.apply_batch_db_change(db).await;
             }
-            result
+            self.closed_if_discarded(result)
         })
     }
 
@@ -4511,6 +4507,15 @@ impl Client {
             return Ok(());
         }
         unreachable!("Lazy client should have been initialized")
+    }
+
+    /// `result`, or `ClientClosed` when it failed after the pool discarded the
+    /// client: the discard closed the connection under the send.
+    fn closed_if_discarded<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
+        if result.is_err() {
+            self.reject_if_pool_discarded()?;
+        }
+        result
     }
 
     pub(crate) fn reject_if_pool_discarded(&self) -> RedisResult<()> {
