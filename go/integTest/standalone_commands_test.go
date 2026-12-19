@@ -138,6 +138,7 @@ func (suite *GlideTestSuite) TestCustomCommandIncrByFloat_FloatResponse() {
 }
 
 func (suite *GlideTestSuite) TestCustomCommandEval_BigNumberResponse() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T()) // Lua big_number replies
 	client := suite.defaultClient()
 	expected, _ := new(big.Int).SetString("18446744073709551617", 10)
 

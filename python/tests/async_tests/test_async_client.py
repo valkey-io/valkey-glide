@@ -1032,6 +1032,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.skip_if_version_below("7.0.0")  # Lua big_number replies
     async def test_custom_command_big_number_reply(self, glide_client: TGlideClient):
         big = 2**64 + 1
         script = f"return {{big_number='{big}'}}"
