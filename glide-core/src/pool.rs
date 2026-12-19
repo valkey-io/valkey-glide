@@ -1078,6 +1078,42 @@ pub enum ScopeSubscription {
     ShardedChannel(Vec<u8>),
 }
 
+/// The parts of a [`ConnectionState`] that [`update_state_for_command`] changes,
+/// taken before it runs so a command known not to have been sent can be undone.
+/// Subscriptions are only ever appended there, so their count is enough.
+pub struct TrackedBeforeCommand {
+    watch_active: bool,
+    multi_active: bool,
+    tracking_enabled: bool,
+    selected_db: u32,
+    client_name_changed: bool,
+    subscriptions: usize,
+}
+
+impl ConnectionState {
+    /// What [`Self::undo_command`] restores.
+    pub fn before_command(&self) -> TrackedBeforeCommand {
+        TrackedBeforeCommand {
+            watch_active: self.watch_active,
+            multi_active: self.multi_active,
+            tracking_enabled: self.tracking_enabled,
+            selected_db: self.selected_db,
+            client_name_changed: self.client_name_changed,
+            subscriptions: self.subscriptions.len(),
+        }
+    }
+
+    /// Reverts [`update_state_for_command`] for a command that wasn't sent.
+    pub fn undo_command(&mut self, before: TrackedBeforeCommand) {
+        self.watch_active = before.watch_active;
+        self.multi_active = before.multi_active;
+        self.tracking_enabled = before.tracking_enabled;
+        self.selected_db = before.selected_db;
+        self.client_name_changed = before.client_name_changed;
+        self.subscriptions.truncate(before.subscriptions);
+    }
+}
+
 /// Update ConnectionState based on a command about to execute.
 #[allow(clippy::collapsible_if)]
 pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[&[u8]]) {
@@ -2096,6 +2132,58 @@ mod connection_state_tests {
         };
         assert!(on_db_3.is_clean_for(3));
         assert!(!on_db_3.is_clean_for(2));
+    }
+
+    #[test]
+    fn undo_command_reverts_every_tracked_change() {
+        fn tracked(s: &ConnectionState) -> (bool, bool, bool, u32, bool, usize) {
+            (
+                s.watch_active,
+                s.multi_active,
+                s.tracking_enabled,
+                s.selected_db,
+                s.client_name_changed,
+                s.subscriptions.len(),
+            )
+        }
+        let commands: &[(&str, &[&[u8]])] = &[
+            ("SELECT", &[b"7"]),
+            ("SUBSCRIBE", &[b"a", b"b"]),
+            ("PSUBSCRIBE", &[b"p*"]),
+            ("SSUBSCRIBE", &[b"s"]),
+            ("CLIENT", &[b"TRACKING", b"ON"]),
+            ("CLIENT", &[b"TRACKING", b"OFF"]),
+            ("CLIENT", &[b"SETNAME", b"x"]),
+            ("WATCH", &[b"k"]),
+            ("UNWATCH", &[]),
+            ("MULTI", &[]),
+            ("EXEC", &[]),
+            ("DISCARD", &[]),
+        ];
+        for (cmd, args) in commands {
+            // A state where every command changes something.
+            let mut state = ConnectionState {
+                watch_active: true,
+                multi_active: true,
+                tracking_enabled: true,
+                selected_db: 2,
+                subscriptions: vec![super::ScopeSubscription::Channel(b"old".to_vec())],
+                ..Default::default()
+            };
+            if *cmd == "MULTI" || *cmd == "WATCH" {
+                state.multi_active = false;
+                state.watch_active = false;
+            }
+            if args.first() == Some(&&b"TRACKING"[..]) {
+                state.tracking_enabled = args[1] == b"OFF";
+            }
+            let expected = tracked(&state);
+            let before = state.before_command();
+            super::update_state_for_command(&mut state, cmd, args);
+            assert_ne!(tracked(&state), expected, "{cmd} changes the state");
+            state.undo_command(before);
+            assert_eq!(tracked(&state), expected, "{cmd} undone");
+        }
     }
 
     #[test]
