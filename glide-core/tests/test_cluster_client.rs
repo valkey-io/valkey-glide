@@ -438,7 +438,21 @@ mod cluster_client_tests {
             let initial_client_id =
                 extract_client_id(&client_info_str).expect("Failed to extract initial client ID");
 
-            kill_connection(&mut test_basics.client).await;
+            // Kill only this client's connection. `kill_connection` would kill every client on the
+            // shared cluster, including the connections of the tests running beside this one.
+            let mut kill_cmd = redis::cmd("CLIENT");
+            kill_cmd
+                .arg("KILL")
+                .arg("ID")
+                .arg(&initial_client_id)
+                .arg("SKIPME")
+                .arg("NO");
+            let killed = test_basics
+                .client
+                .send_command(&mut kill_cmd, client_info_route.clone())
+                .await
+                .unwrap();
+            assert_eq!(killed, Value::Int(1));
 
             let res = test_basics
                 .client
