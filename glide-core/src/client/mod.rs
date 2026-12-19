@@ -31,7 +31,7 @@ use regex::Regex;
 pub use standalone_client::StandaloneClient;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -480,11 +480,24 @@ pub enum ClientWrapper {
     Lazy(Box<LazyClient>),
 }
 
-/// A client wrapper that defers connection until the first command is executed.
+impl ClientWrapper {
+    /// Closes the sockets now; see [`StandaloneClient::kill`] and [`ClusterConnection::kill`].
+    fn kill(&self) {
+        match self {
+            ClientWrapper::Standalone(client) => client.kill(),
+            ClientWrapper::Cluster { client, .. } => client.kill(),
+            ClientWrapper::Lazy(_) => {}
+        }
+    }
+}
+
+/// A client with no connection yet: lazy, connecting in the background, or pool-discarded.
 #[derive(Clone)]
 pub struct LazyClient {
     config: ConnectionRequest,
     push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
+    /// The last failed background attempt's error.
+    last_error: Option<String>,
 }
 
 /// Immutable shared state of a [`Client`], held behind a single `Arc` so that
@@ -515,9 +528,9 @@ pub struct ClientShared {
     // Set before dispatching any SELECT (single or batch) or batch RESET; cleared
     // only by a successful release reset. `current_database` can under-report the
     // live db — a SELECT can apply on the connection even when the call errors or
-    // times out, or when an earlier batch SELECT applied but a later one was
-    // rejected. The flag makes `reset_connection_state` fail safe: restore whenever
-    // a SELECT may have been issued, not only on observed drift.
+    // times out, or when it was queued inside a raw MULTI/EXEC. The flag makes
+    // `reset_connection_state` fail safe: restore whenever a SELECT may have been
+    // issued, not only on observed drift.
     db_maybe_dirty: Arc<AtomicBool>,
     // Set on dispatch of a command that leaves state no reset command undoes: any
     // (S|P)SUBSCRIBE, MONITOR, RESET, or `CLIENT REPLY OFF|SKIP`, a WATCH that may
@@ -709,6 +722,86 @@ impl std::ops::Deref for Client {
     }
 }
 
+/// A connection-class error (Node `ConnectionError`). Java would close the client on
+/// it, so Java needs its own handling before it exposes the option.
+fn not_connected_yet(last_error: Option<&str>) -> RedisError {
+    let mut detail = "the client is still connecting in the background".to_string();
+    if let Some(error) = last_error {
+        detail.push_str("; last attempt: ");
+        detail.push_str(error);
+    }
+    RedisError::from((
+        ErrorKind::AllConnectionsUnavailable,
+        "Not connected yet",
+        detail,
+    ))
+}
+
+const MAX_LAST_ERROR_LEN: usize = 512;
+
+/// A failed attempt's error as commands and the retry log report it: one line, capped,
+/// without trailing whitespace.
+fn last_attempt_error(error: &str) -> String {
+    error[..error.floor_char_boundary(MAX_LAST_ERROR_LEN)]
+        .trim_end()
+        .replace('\n', " ")
+}
+
+fn background_password(config: &ConnectionRequest) -> Option<String> {
+    config
+        .authentication_info
+        .as_ref()
+        .and_then(|info| info.password.clone())
+}
+
+/// Between attempts the task holds only weak references, so closing the client stops
+/// the retries and the IAM token refresh.
+fn spawn_background_connect(
+    client: &Client,
+    retry_strategy: RetryStrategy,
+    attempt_timeout: Duration,
+) {
+    let shared = Arc::downgrade(&client.shared);
+    let iam_token_manager = client.iam_token_manager.as_ref().map(Arc::downgrade);
+    let otel_metadata = client.otel_metadata.clone();
+    tokio::spawn(async move {
+        let mut backoff = retry_strategy.get_infinite_backoff_dur_iterator();
+        loop {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            // Every client clone holds the IAM manager, so a dead one means no client.
+            let iam_token_manager = match iam_token_manager.as_ref().map(Weak::upgrade) {
+                Some(None) => return,
+                manager => manager.flatten(),
+            };
+            let client = Client {
+                shared,
+                iam_token_manager,
+                otel_metadata: otel_metadata.clone(),
+            };
+            let error =
+                match tokio::time::timeout(attempt_timeout, client.connect_in_background_once())
+                    .await
+                {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => last_attempt_error(&e.to_string()),
+                    Err(_) => "timed out".to_string(),
+                };
+            client.record_background_connect_error(&error).await;
+            drop(client);
+            let Some(delay) = backoff.next() else {
+                return;
+            };
+            log_warn(
+                "background connect",
+                format!("Connect failed ({error}), retrying in {delay:?}"),
+            );
+            tokio::time::sleep(delay).await;
+        }
+    });
+}
+
 /// Counts a request timeout in `glide.timeout_errors`, if telemetry is initialized.
 fn record_timeout_error() {
     if let Err(e) = GlideOpenTelemetry::record_timeout_error() {
@@ -824,9 +917,13 @@ fn get_timeout_from_cmd_arg(
     }
 }
 
-/// Returns true for commands with user-specified blocking timeouts that
-/// should be excluded from latency tracking (they distort p99).
-/// Also used by the pool abandon monitor to skip clients executing blocking commands.
+/// Returns true for commands that can legitimately run long on the server: commands
+/// with a blocking timeout, such as `BLPOP` or `XREAD BLOCK`, the FalkorDB graph
+/// commands the server flags `blocking`, and RDMA transfers (which must not be cut
+/// short). They are excluded from latency tracking (they distort p99), and the pool
+/// abandon monitor skips clients executing them. If one fails with an I/O error,
+/// timeout or dropped connection, its pooled client is discarded rather than
+/// reused, and its scoped connection is treated as poisoned.
 pub fn is_blocking_command(cmd: &Cmd) -> bool {
     let command = cmd.command().unwrap_or_default();
     is_blocking_cmd_named(cmd, &command)
@@ -873,6 +970,14 @@ fn is_blocking_upper_name(upper_name: &[u8]) -> bool {
         // A transfer cut short ends without the server's reply, which revokes its
         // region and loses the caller's buffer.
         b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET" => true,
+        // FalkorDB flags these `blocking`: it runs them on its own worker threads,
+        // and a query, or a `GRAPH.MEMORY USAGE` walk of a large graph, can
+        // legitimately run far longer than an ordinary command.
+        // Being here keeps them out of latency tracking and stops the pool
+        // abandon monitor and the scope watchdog from cutting them short. The
+        // request timeout from `get_request_timeout` still applies.
+        b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE"
+        | b"GRAPH.MEMORY" | b"GRAPH.RECORD" => true,
         _ => false,
     }
 }
@@ -1195,7 +1300,15 @@ impl Client {
     /// Updates the stored password for different client types.
     async fn update_stored_password(&self, password: Option<String>) -> RedisResult<()> {
         let mut guard = self.internal_client.write().await;
-        match &mut *guard {
+        self.update_wrapper_password(&mut guard, password).await
+    }
+
+    async fn update_wrapper_password(
+        &self,
+        wrapper: &mut ClientWrapper,
+        password: Option<String>,
+    ) -> RedisResult<()> {
+        match wrapper {
             ClientWrapper::Standalone(client) => {
                 client.update_connection_password(password).await?;
             }
@@ -1410,8 +1523,12 @@ impl Client {
         self.reject_if_pool_discarded()?;
         {
             let guard = self.internal_client.read().await;
-            if !matches!(&*guard, ClientWrapper::Lazy(_)) {
-                return Ok(guard.clone()); // ✅ Already initialized, return clone
+            match &*guard {
+                ClientWrapper::Lazy(lazy) if lazy.config.connect_in_background => {
+                    return Err(not_connected_yet(lazy.last_error.as_deref()));
+                }
+                ClientWrapper::Lazy(_) => {}
+                _ => return Ok(guard.clone()), // ✅ Already initialized, return clone
             }
         }
 
@@ -1428,54 +1545,14 @@ impl Client {
             }
         };
 
-        // Continue with client initialization
-        let mut config = config;
-        config.lazy_connect = false;
-
         let mut guard = self.internal_client.write().await;
         // A discard while the config was copied leaves the placeholder here.
         self.reject_if_pool_discarded()?;
-        let iam_manager_ref = self.iam_token_manager.as_ref();
         if let ClientWrapper::Lazy(_) = &*guard {
-            // Create the appropriate client based on configuration
-            let real_client = if config.cluster_mode_enabled {
-                // Create cluster client
-                let (client, cert_material_manager, cert_material) = create_cluster_client(
-                    config,
-                    push_sender,
-                    iam_manager_ref,
-                    self.pubsub_synchronizer.clone(),
-                    None,
-                )
-                .await?;
-                let _ = self.cert_material.set(cert_material);
-                ClientWrapper::Cluster {
-                    client,
-                    _cert_material_manager: cert_material_manager,
-                }
-            } else {
-                // Create standalone client
-                let client = StandaloneClient::create_client(
-                    config,
-                    push_sender,
-                    iam_manager_ref,
-                    Some(self.pubsub_synchronizer.clone()),
-                )
-                .await
-                // TODO #7653: Return a connection error, not a request error.
-                .map_err(|e| {
-                    RedisError::from((
-                        ErrorKind::IoError,
-                        "Standalone connect failed",
-                        format!("{e:?}"),
-                    ))
-                })?;
-                let _ = self.cert_material.set(client.cert_material().clone());
-                ClientWrapper::Standalone(client)
-            };
-
             // Replace the lazy client with the real client
-            *guard = real_client;
+            let (wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
+            let _ = self.cert_material.set(cert_material);
+            *guard = wrapper;
         }
 
         // We must drop the guard so the pubsub synchronizer can acquire it when subscribing
@@ -1497,6 +1574,105 @@ impl Client {
         let guard = self.internal_client.read().await;
         self.reject_if_pool_discarded()?;
         Ok(guard.clone()) // ✅ Return clone of the now-initialized wrapper
+    }
+
+    /// Returns the cert material too, to save only once the wrapper is installed.
+    async fn connect_lazy_config(
+        &self,
+        mut config: ConnectionRequest,
+        push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
+    ) -> RedisResult<(ClientWrapper, InheritedCertMaterial)> {
+        config.lazy_connect = false;
+        config.connect_in_background = false;
+        let iam_manager_ref = self.iam_token_manager.as_ref();
+        if config.cluster_mode_enabled {
+            let (client, cert_material_manager, cert_material) = create_cluster_client(
+                config,
+                push_sender,
+                iam_manager_ref,
+                self.pubsub_synchronizer.clone(),
+                None,
+            )
+            .await?;
+            let wrapper = ClientWrapper::Cluster {
+                client,
+                _cert_material_manager: cert_material_manager,
+            };
+            Ok((wrapper, cert_material))
+        } else {
+            let client = StandaloneClient::create_client(
+                config,
+                push_sender,
+                iam_manager_ref,
+                Some(self.pubsub_synchronizer.clone()),
+            )
+            .await
+            // TODO #7653: Return a connection error, not a request error.
+            .map_err(|e| {
+                RedisError::from((
+                    ErrorKind::IoError,
+                    "Standalone connect failed",
+                    format!("{e:?}"),
+                ))
+            })?;
+            let cert_material = client.cert_material().clone();
+            Ok((ClientWrapper::Standalone(client), cert_material))
+        }
+    }
+
+    async fn record_background_connect_error(&self, error: &str) {
+        if let ClientWrapper::Lazy(lazy) = &mut *self.internal_client.write().await
+            && lazy.config.connect_in_background
+        {
+            lazy.last_error = Some(error.into());
+        }
+    }
+
+    /// `None` once connected or pool-discarded.
+    fn background_placeholder<'a>(&self, wrapper: &'a ClientWrapper) -> Option<&'a LazyClient> {
+        match wrapper {
+            ClientWrapper::Lazy(lazy)
+                if lazy.config.connect_in_background
+                    && !self.pool_discarded.load(Ordering::Acquire) =>
+            {
+                Some(lazy)
+            }
+            _ => None,
+        }
+    }
+
+    /// Connects without the wrapper lock, so commands keep failing at once.
+    async fn connect_in_background_once(&self) -> RedisResult<()> {
+        let (config, push_sender) = {
+            let guard = self.internal_client.read().await;
+            let Some(lazy) = self.background_placeholder(&guard) else {
+                return Ok(());
+            };
+            (lazy.config.clone(), lazy.push_sender.clone())
+        };
+        let password = background_password(&config);
+        let (mut wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
+        // Read-only and static discovery build a client even when every node failed.
+        if let ClientWrapper::Standalone(client) = &wrapper {
+            client.ensure_connected_node()?;
+        }
+        {
+            let mut guard = self.internal_client.write().await;
+            let Some(lazy) = self.background_placeholder(&guard) else {
+                return Ok(());
+            };
+            // A password stored while this attempt ran is the one to reconnect with.
+            // Applied before publishing, so a later update cannot be overwritten.
+            let current = background_password(&lazy.config);
+            if current != password {
+                self.update_wrapper_password(&mut wrapper, current).await?;
+            }
+            let _ = self.cert_material.set(cert_material);
+            *guard = wrapper;
+        }
+        // Nothing waits on the subscriptions here, and a wait would hold the client.
+        self.pubsub_synchronizer.trigger_reconciliation();
+        Ok(())
     }
 
     /// Internal command execution logic. Borrows the command for the request's
@@ -1635,19 +1811,120 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
         async move {
-            // Checked first so a discarded pooled client keeps returning `ClientClosed`.
-            self.reject_if_pool_discarded()?;
-            reject_empty_command(cmd)?;
-            // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
-            crate::rdma::refuse_direct_command(cmd)?;
-            // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
-            self.reconcile_iam_before_dispatch().await?;
+            self.admit(cmd).await?;
+            // A typed graph call: core completes the server command and decodes
+            // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
+            if cmd.is_typed_graph_call() {
+                return self
+                    .send_typed_graph_call(cmd, routing)
+                    .await
+                    .map(crate::graph::GraphReply::into_value);
+            }
             // The uppercased command name, computed once (on the stack) and reused
             // by every name-based check below instead of one `Routable::command()`
             // allocation per check.
             let cmd_name = CmdName::of(cmd);
             self.send_command_ungated(cmd, cmd_name, routing).await
         }
+    }
+
+    /// The checks every command passes before it is sent, shared by
+    /// [`Self::send_command`] and [`Self::send_graph_command`].
+    async fn admit(&mut self, cmd: &Cmd) -> RedisResult<()> {
+        // Checked first so a discarded pooled client keeps returning `ClientClosed`.
+        self.reject_if_pool_discarded()?;
+        reject_empty_command(cmd)?;
+        // `BLOB.*` transfers lend a buffer, so only the rdma methods send them.
+        crate::rdma::refuse_direct_command(cmd)?;
+        // Refresh IAM auth before the command (see `reconcile_iam_before_dispatch`).
+        self.reconcile_iam_before_dispatch().await
+    }
+
+    /// Sends a typed graph query and returns core's decoded reply. Glide-core's
+    /// Rust callers use it (the Rust client, which converts the reply to its
+    /// own types); the other bindings send `RequestType::GraphQuery` or
+    /// `GraphRoQuery` through [`Self::send_command`], which returns the tagged
+    /// form of this reply. `routing`, when given, names the one node to send
+    /// it to; otherwise the routing table picks it.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors any command can return (below), a typed call fails
+    /// in one of four ways, which differ in whether the query reached the
+    /// server, and so in whether sending it again is safe:
+    ///
+    /// - **Not sent**, `ClientError` "Unsupported typed graph command": a raw
+    ///   `MULTI` is open on the client. Send it again once the transaction is
+    ///   closed. (A NUL byte in the graph name or the query is refused by
+    ///   [`crate::graph::GraphQuery::new`], and `routing` can name only one
+    ///   node.)
+    /// - **Sent and queued**, `ClientError` "Typed graph command queued in a
+    ///   transaction": the client's tracking missed a transaction open on the
+    ///   connection (a raw `DISCARD` the server rejected, a `MULTI` only some
+    ///   nodes accepted), so the server queued the query and `EXEC` will run it
+    ///   and return its raw reply. Sending it again queues a second copy.
+    /// - **Ran but undecodable**, `TypeError`: for example a value type this
+    ///   version doesn't support yet. A write is not undone, and sending it
+    ///   again repeats it.
+    /// - **The server's own error**, unchanged: a Cypher error, or
+    ///   `GRAPH.RO_QUERY` given a write.
+    ///
+    /// It can also fail as any command does ([`Self::send_command`]): a
+    /// connection error, a timeout (the query may have run), a read-only
+    /// client. The two `ClientError`s differ only in their message until the
+    /// bindings get their own error codes (#8280).
+    pub async fn send_graph_command(
+        &mut self,
+        query: &crate::graph::GraphQuery,
+        routing: Option<SingleNodeRoutingInfo>,
+    ) -> RedisResult<crate::graph::GraphReply> {
+        let mut cmd = query.to_cmd();
+        self.admit(&cmd).await?;
+        self.refuse_graph_query_in_multi()?;
+        self.send_graph_query(&mut cmd, routing.map(RoutingInfo::SingleNode))
+            .await
+    }
+
+    /// The graph hook for a marked command from the bindings, already
+    /// admitted: checks and completes it, then sends it.
+    async fn send_typed_graph_call(
+        &mut self,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<crate::graph::GraphReply> {
+        // First, so a refused command is left as it was given.
+        self.refuse_graph_query_in_multi()?;
+        crate::graph::prepare(cmd, routing.as_ref())?;
+        self.send_graph_query(cmd, routing).await
+    }
+
+    /// Refuses a typed graph call while a raw `MULTI` is open: the server
+    /// would only queue the query, and `EXEC` would return its reply
+    /// undecoded.
+    fn refuse_graph_query_in_multi(&self) -> RedisResult<()> {
+        if self.multi_active.load(Ordering::Acquire) {
+            return Err(crate::graph::GraphError::Unsupported(
+                crate::graph::UnsupportedPlace::OpenMulti,
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Sends a complete, admitted graph query through the normal path (routing
+    /// table, request timeout) and decodes the reply. An error reply returns
+    /// before decoding.
+    async fn send_graph_query(
+        &mut self,
+        cmd: &mut Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<crate::graph::GraphReply> {
+        let cmd_name = CmdName::of(cmd);
+        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        // The callers' open-MULTI refusal reads client-side tracking, which can
+        // miss an open transaction; the server's `QUEUED` is the proof.
+        crate::graph::refuse_queued(&reply)?;
+        Ok(crate::graph::decode_reply(reply)?)
     }
 
     /// Record what an admitted command may change on the connection, for the
@@ -1723,10 +2000,26 @@ impl Client {
         // After the intercept, which answers GLIDE's own pubsub commands, and
         // before the tracking, so a rejected command leaves no state.
         self.reject_write_in_read_only_named(name_bytes(&cmd_name))?;
+        // A MULTI is tracked as open before it is sent. If the server rejects it
+        // (wrong arguments, an ACL denial), no transaction opened, so the flag goes
+        // back to what it was; a MULTI nested in an open one restores `true`. Any
+        // other failure leaves it set: the MULTI may have reached the server. So
+        // does a MULTI a cluster client sends to several nodes, whose one error can
+        // hide a node that accepted it; a standalone client ignores the routing and
+        // sends it once.
+        let multi_was_active = (name_bytes(&cmd_name) == b"MULTI"
+            && !(self.is_cluster && matches!(routing, Some(RoutingInfo::MultiNode(_)))))
+        .then(|| self.multi_active.load(Ordering::Acquire));
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
-        self.dispatch(permit, cmd, cmd_name, routing).await
+        let result = self.dispatch(permit, cmd, cmd_name, routing).await;
+        if let (Some(was_active), Err(err)) = (multi_was_active, &result)
+            && err.is_server_reply()
+        {
+            self.multi_active.store(was_active, Ordering::Release);
+        }
+        result
     }
 
     /// Send `cmd` with the client and in-flight slot in `permit`.
@@ -2080,6 +2373,8 @@ impl Client {
         last_auth_generation: &mut AuthGeneration,
         defer_reauth: bool,
     ) -> RedisResult<Value> {
+        // This path skips the graph hook, so a typed graph call can't go here.
+        crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::ScopedConnection)?;
         // Re-authenticate when the credential rotated (generation advanced since
         // this connection last applied one). `defer_reauth` skips it where AUTH
         // can't run — an open transaction (queued, corrupting the EXEC reply) or
@@ -2426,46 +2721,33 @@ impl Client {
         .await
     }
 
-    fn get_transaction_values(
-        pipeline: &redis::Pipeline,
+    fn unpack_transaction_values(
         mut values: Vec<Value>,
-        command_count: usize,
         offset: usize,
-        raise_on_error: bool,
-    ) -> RedisResult<Value> {
+    ) -> RedisResult<Option<Vec<Value>>> {
         assert_eq!(values.len(), 1);
         let value = values.pop();
-        let values = match value {
-            Some(Value::Array(values)) => values,
-            Some(Value::Nil) => {
-                return Ok(Value::Nil);
-            }
+        match value {
+            Some(Value::Array(values)) => Ok(Some(values)),
+            Some(Value::Nil) => Ok(None),
             Some(value) => {
                 if offset == 2 {
-                    vec![value]
+                    Ok(Some(vec![value]))
                 } else {
-                    return Err((
+                    Err((
                         ErrorKind::ResponseError,
                         "Received non-array response for transaction",
                         format!("(response was {:?})", get_value_type(&value)),
                     )
-                        .into());
+                        .into())
                 }
             }
-            _ => {
-                return Err((
-                    ErrorKind::ResponseError,
-                    "Received empty response for transaction",
-                )
-                    .into());
-            }
-        };
-        Self::convert_pipeline_values_to_expected_types(
-            pipeline,
-            values,
-            command_count,
-            raise_on_error,
-        )
+            None => Err((
+                ErrorKind::ResponseError,
+                "Received empty response for transaction",
+            )
+                .into()),
+        }
     }
 
     fn convert_pipeline_values_to_expected_types(
@@ -2522,13 +2804,20 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
+                crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::Batch)?;
                 self.reject_write_in_read_only(cmd)?;
+                if self.is_reset_command(cmd) {
+                    return Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "RESET is not permitted in a transaction",
+                    )));
+                }
             }
             self.reconcile_iam_before_dispatch().await?;
-            // Capture the batch's SELECTs and RESETs now, flag a possible db change (see
-            // `db_maybe_dirty`), and after dispatch apply the last one the server took.
-            // No MULTI tracking here: redis-rs brackets MULTI/EXEC at pack time and it
-            // always closes.
+            // Capture the batch's SELECTs now, flag a possible db change (see
+            // `db_maybe_dirty`), and after dispatch apply the state changes the server
+            // took. No MULTI tracking here: redis-rs brackets MULTI/EXEC at pack time
+            // and it always closes.
             for cmd in pipeline.cmd_iter() {
                 self.track_unresettable(cmd);
             }
@@ -2545,43 +2834,24 @@ impl Client {
             // which is an array containing the results of all the commands in the pipeline.
             let offset = command_count + 1;
 
-            let result = run_with_timeout(
+            let raw_values = run_with_timeout(
                 Some(to_duration(transaction_timeout, self.request_timeout)),
                 async move {
                     match client {
                         ClientWrapper::Standalone(mut client) => {
-                            let values =
-                                client.send_pipeline_to_primary(pipeline, offset, 1).await?;
-                            Client::get_transaction_values(
-                                pipeline,
-                                values,
-                                command_count,
-                                offset,
-                                raise_on_error,
-                            )
+                            client.send_pipeline_to_primary(pipeline, offset, 1).await
                         }
                         ClientWrapper::Cluster { mut client, .. } => {
-                            let values = match routing {
+                            match routing {
                                 Some(RoutingInfo::SingleNode(route)) => {
                                     client
                                         .route_pipeline(pipeline, offset, 1, Some(route), None)
-                                        .await?
+                                        .await
                                 }
                                 // TODO #7673: Return a client error for `RoutingInfo::MultiNode`;
                                 // keep this path for `None`.
-                                _ => {
-                                    client
-                                        .req_packed_commands(pipeline, offset, 1, None)
-                                        .await?
-                                }
-                            };
-                            Client::get_transaction_values(
-                                pipeline,
-                                values,
-                                command_count,
-                                offset,
-                                raise_on_error,
-                            )
+                                _ => client.req_packed_commands(pipeline, offset, 1, None).await,
+                            }
                         }
                         ClientWrapper::Lazy(_) => {
                             unreachable!("Lazy client should have been initialized")
@@ -2590,13 +2860,26 @@ impl Client {
                 },
             )
             .await;
+            let unpacked =
+                raw_values.and_then(|values| Client::unpack_transaction_values(values, offset));
+            if let Ok(Some(values)) = &unpacked {
+                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
+                    .await;
+            }
+            let result = match unpacked {
+                Ok(Some(values)) => Client::convert_pipeline_values_to_expected_types(
+                    pipeline,
+                    values,
+                    command_count,
+                    raise_on_error,
+                ),
+                Ok(None) => Ok(Value::Nil),
+                Err(error) => Err(error),
+            };
             self.track_blocking_failure(
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
             );
-            if let Some(db) = Self::applied_db_change(&db_changes, &result) {
-                self.apply_batch_db_change(db).await;
-            }
             result
         })
     }
@@ -2636,6 +2919,7 @@ impl Client {
             // Before the tracking below, so a rejected batch leaves no state.
             for cmd in pipeline.cmd_iter() {
                 reject_empty_command(cmd)?;
+                crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::Batch)?;
                 self.reject_write_in_read_only(cmd)?;
             }
             self.reconcile_iam_before_dispatch().await?;
@@ -2683,10 +2967,10 @@ impl Client {
                 )));
             }
 
-            let result = run_with_timeout(
+            let raw_values = run_with_timeout(
                 Some(to_duration(pipeline_timeout, self.request_timeout)),
                 async move {
-                    let values = match client {
+                    match client {
                         ClientWrapper::Standalone(mut client) if multi_open => {
                             client
                                 .send_pipeline_to_primary(pipeline, 0, command_count)
@@ -2725,24 +3009,26 @@ impl Client {
                         ClientWrapper::Lazy(_) => {
                             unreachable!("Lazy client should have been initialized")
                         }
-                    }?;
-
-                    Client::convert_pipeline_values_to_expected_types(
-                        pipeline,
-                        values,
-                        command_count,
-                        raise_on_error,
-                    )
+                    }
                 },
             )
             .await;
+            if let Ok(values) = &raw_values {
+                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
+                    .await;
+            }
+            let result = raw_values.and_then(|values| {
+                Client::convert_pipeline_values_to_expected_types(
+                    pipeline,
+                    values,
+                    command_count,
+                    raise_on_error,
+                )
+            });
             self.track_blocking_failure(
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
             );
-            if let Some(db) = Self::applied_db_change(&db_changes, &result) {
-                self.apply_batch_db_change(db).await;
-            }
             result
         })
     }
@@ -2754,9 +3040,21 @@ impl Client {
         args: &Vec<&[u8]>,
         routing: Option<RoutingInfo>,
     ) -> redis::RedisResult<Value> {
+        self.invoke_script_cmd(hash, eval_cmd(hash, keys, args), routing)
+            .await
+    }
+
+    /// [`Self::invoke_script`] with its `EVALSHA` already built by [`eval_cmd`], for a caller that
+    /// has to build it before handing the call to another task. `eval` must be built for this same
+    /// `hash`, which reloads the script after a `NOSCRIPT` reply.
+    pub async fn invoke_script_cmd(
+        &mut self,
+        hash: &str,
+        mut eval: Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> redis::RedisResult<Value> {
         let _ = self.get_or_initialize_client().await?;
 
-        let mut eval = eval_cmd(hash, keys, args);
         let result = self.send_command(&mut eval, routing.clone()).await;
         let Err(err) = result else {
             return result;
@@ -2840,6 +3138,9 @@ impl Client {
         // Since the password update operation is not a command that go through the regular command pipeline,
         // it is not have the regular timeout handling, as such we need to handle it separately.
         match tokio::time::timeout(timeout, async {
+            if !immediate_auth && self.store_background_connect_password(&password).await {
+                return Ok(Value::Okay);
+            }
             let mut client = self.get_or_initialize_client().await?;
             match client {
                 ClientWrapper::Standalone(ref mut client) => {
@@ -2881,6 +3182,21 @@ impl Client {
             )
             .into()),
         }
+    }
+
+    /// Stores `password` for the next background attempt, if still connecting.
+    async fn store_background_connect_password(&self, password: &Option<String>) -> bool {
+        let mut guard = self.internal_client.write().await;
+        if self.background_placeholder(&guard).is_none() {
+            return false;
+        }
+        if let ClientWrapper::Lazy(lazy) = &mut *guard {
+            lazy.config
+                .authentication_info
+                .get_or_insert_default()
+                .password = password.clone();
+        }
+        true
     }
 
     /// Send AUTH command using IAM token (preferred) or the provided password
@@ -3092,7 +3408,8 @@ fn load_cmd(code: &[u8]) -> Cmd {
     cmd
 }
 
-fn eval_cmd(hash: &str, keys: &Vec<&[u8]>, args: &Vec<&[u8]>) -> Cmd {
+/// The `EVALSHA` that [`Client::invoke_script`] sends.
+pub fn eval_cmd(hash: &str, keys: &Vec<&[u8]>, args: &Vec<&[u8]>) -> Cmd {
     let mut cmd = redis::cmd("EVALSHA");
     cmd.arg(hash).arg(keys.len());
     for key in keys {
@@ -3736,8 +4053,8 @@ impl Client {
         if let Some(lib_ver) = request.lib_ver.as_deref() {
             validate_effective_lib_ver(lib_ver).map_err(ConnectionError::Configuration)?;
         }
-        if let Some(strategy) = &request.connection_retry_strategy {
-            RetryStrategy::try_new(
+        let connection_retry_strategy = match &request.connection_retry_strategy {
+            Some(strategy) => RetryStrategy::try_new(
                 strategy.exponent_base,
                 strategy.factor,
                 strategy.number_of_retries,
@@ -3748,8 +4065,9 @@ impl Client {
                     Some(detail) => format!("invalid reconnect strategy: {detail}"),
                     None => err.to_string(),
                 })
-            })?;
-        }
+            })?,
+            None => RetryStrategy::default(),
+        };
         validate_unix_socket_addresses(&request).map_err(ConnectionError::Configuration)?;
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
@@ -3802,6 +4120,7 @@ impl Client {
                 Arc::new(RwLock::new(ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request.clone(),
                     push_sender: push_sender.clone(),
+                    last_error: None,
                 }))));
 
             let initial_subscriptions = request.pubsub_subscriptions.clone();
@@ -3947,11 +4266,13 @@ impl Client {
                 }
             }
 
-            let is_lazy = request.lazy_connect;
+            let connect_in_background = request.connect_in_background;
+            let is_lazy = request.lazy_connect || connect_in_background;
             let internal_client = if is_lazy {
                 ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request,
                     push_sender,
+                    last_error: None,
                 }))
             } else if request.cluster_mode_enabled {
                 let (client, cert_material_manager, cert_material) = create_cluster_client(
@@ -4006,6 +4327,13 @@ impl Client {
                 let client_guard = client_arc.read().await;
                 client_guard.clone()
             };
+            if connect_in_background {
+                spawn_background_connect(
+                    &client,
+                    connection_retry_strategy,
+                    client_creation_timeout,
+                );
+            }
 
             Ok(client)
         })
@@ -4304,33 +4632,40 @@ impl Client {
     }
 
     /// Mark this client discarded by its pool: every clone's later sends fail
-    /// with [`ErrorKind::ClientClosed`]. Sends already in flight complete.
+    /// with [`ErrorKind::ClientClosed`].
     ///
-    /// Also drops the connection for every clone, so a borrower's handle that
-    /// still holds a clone does not keep the socket open. A send in flight keeps
-    /// its own clone of the connection until it returns.
+    /// Also closes its sockets, so sends in flight fail and the server drops a
+    /// command blocked on them, and drops the connection for every clone.
     pub fn mark_pool_discarded(&self) {
         self.pool_discarded.store(true, Ordering::Release);
+        // Kill before the swap: a sender's clone of the wrapper keeps the
+        // connection, and `try_write` fails while one is being taken.
+        if let Ok(wrapper) = self.internal_client.try_read() {
+            wrapper.kill();
+        }
         let closed = || {
             ClientWrapper::Lazy(Box::new(LazyClient {
                 config: ConnectionRequest::default(),
                 push_sender: None,
+                last_error: None,
             }))
         };
+        // The replaced wrapper is killed too: the `try_read` above fails while a
+        // writer (lazy init, an `update_stored_*`) holds or waits for the lock.
         let internal_client = self.internal_client.clone();
         if let Ok(mut wrapper) = internal_client.try_write() {
-            *wrapper = closed();
+            std::mem::replace(&mut *wrapper, closed()).kill();
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                *internal_client.write().await = closed();
+                std::mem::replace(&mut *internal_client.write().await, closed()).kill();
             });
         } else {
             // Outside a runtime (e.g. a binding thread destroying the pool while
             // holding its lock): wait for the wrapper lock on another thread so
             // disposal never blocks the caller.
-            std::thread::spawn(move || {
+            let _ = std::thread::Builder::new().spawn(move || {
                 futures::executor::block_on(async {
-                    *internal_client.write().await = closed();
+                    std::mem::replace(&mut *internal_client.write().await, closed()).kill();
                 });
             });
         }
@@ -4363,7 +4698,11 @@ impl Client {
 
     /// Track raw MULTI/WATCH: `multi_active` for
     /// [`prepare_for_borrow`](Self::prepare_for_borrow)'s re-AUTH defer,
-    /// `multi_seen`/`watch_seen` for the release reset. `send_transaction` is not
+    /// `multi_seen`/`watch_seen` for the release reset. A single `MULTI` that the
+    /// server rejects puts `multi_active` back after its reply (see
+    /// `send_command_ungated`); `multi_seen` stays set. A `MULTI` sent in a
+    /// non-atomic batch stays tracked as open even when rejected (#8281), which
+    /// errs on the side of an open transaction. `send_transaction` is not
     /// tracked: redis-rs adds its MULTI/EXEC bracket at pack time, outside
     /// `cmd_iter()`, so it always closes, and the server rejects a WATCH inside it.
     /// `upper_name` is the command's `Routable::command()` bytes.
@@ -4506,10 +4845,9 @@ impl Client {
     /// position in the result array. A pure read; never mutates db state, and does
     /// not allocate for a batch without a database change.
     ///
-    /// A standalone batch runs on one node, so a batch `RESET` leaves replicas on
-    /// their database; recording it as db 0 makes replica reads wait until each
-    /// replica has selected db 0 again. Only the database is tracked: the client
-    /// name, protocol and subscriptions a batch `RESET` clears are not.
+    /// The batch replies are applied by
+    /// [`Self::apply_batch_connection_state_changes`], which also tracks the
+    /// connection state cleared by `RESET` and resyncs replica databases.
     fn batch_db_changes(&self, pipeline: &redis::Pipeline) -> Vec<(usize, u32)> {
         pipeline
             .cmd_iter()
@@ -4528,21 +4866,66 @@ impl Client {
             .collect()
     }
 
-    /// The database left on the connection by a batch's `db_changes`: that of the
-    /// last change whose reply shows it applied (see
-    /// [`batch_reply_applied`](Self::batch_reply_applied)), or `None` if none did.
-    /// In `[RESET, SELECT 99]` with `SELECT 99` rejected, the connection is on db 0.
-    ///
-    /// Only an `Ok` result is inspected. When a batch fails as a whole (a timeout,
-    /// a command error with `raise_on_error=true`, or a `RESET` inside a
-    /// transaction, which Valkey runs at once and which makes `EXEC` fail), a
-    /// change the server applied is not recorded (#7705).
-    fn applied_db_change(db_changes: &[(usize, u32)], result: &RedisResult<Value>) -> Option<u32> {
-        db_changes
-            .iter()
-            .rev()
-            .find(|(idx, _)| Self::batch_reply_applied(result, *idx))
-            .map(|&(_, db)| db)
+    /// Apply each successful connection-state command from a batch in execution
+    /// order. `values` are the raw replies, one per command (a transaction's are
+    /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
+    /// later command error does not hide state changes the server already applied.
+    async fn apply_batch_connection_state_changes(
+        &mut self,
+        pipeline: &redis::Pipeline,
+        values: &[Value],
+        db_changes: &[(usize, u32)],
+    ) {
+        let mut last_database = None;
+        for (idx, cmd) in pipeline.cmd_iter().enumerate() {
+            if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
+                continue;
+            }
+            let Some(reply) = values.get(idx) else {
+                continue;
+            };
+            if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
+                if let Err(error) = self.handle_reset_command().await {
+                    log_warn(
+                        "apply_batch_connection_state_changes",
+                        format!("failed to handle batch RESET: {error}"),
+                    );
+                }
+                last_database = Some(0);
+            } else if self.is_select_command(cmd)
+                && matches!(reply, Value::Okay)
+                && let Some((_, db)) = db_changes.iter().find(|(change_idx, _)| *change_idx == idx)
+            {
+                last_database = Some(*db);
+            } else if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
+                if let Err(error) = self.handle_hello_command(cmd).await {
+                    log_warn(
+                        "apply_batch_connection_state_changes",
+                        format!("failed to handle batch HELLO: {error}"),
+                    );
+                }
+            } else if self.is_auth_command(cmd) && matches!(reply, Value::Okay) {
+                if let Err(error) = self.handle_auth_command(cmd).await {
+                    log_warn(
+                        "apply_batch_connection_state_changes",
+                        format!("failed to handle batch AUTH: {error}"),
+                    );
+                }
+            } else if self.is_client_set_name_command(cmd)
+                && matches!(reply, Value::Okay)
+                && let Err(error) = self.handle_client_set_name_command(cmd).await
+            {
+                log_warn(
+                    "apply_batch_connection_state_changes",
+                    format!("failed to handle batch CLIENT SETNAME: {error}"),
+                );
+            }
+        }
+        // The primary has already executed the batch. Replicas need only its
+        // final database, even when it includes several successful changes.
+        if let Some(db) = last_database {
+            self.apply_batch_db_change(db).await;
+        }
     }
 
     /// Record a batch `SELECT` or `RESET`'s db, mirroring the single-command
@@ -4572,23 +4955,12 @@ impl Client {
         self.shared.current_database.store(db, Ordering::Release);
     }
 
-    /// Whether the `SELECT` or `RESET` at `idx` in the batch actually executed. An
-    /// executed `SELECT` replies `+OK` (`Value::Okay`) and an executed `RESET`
-    /// replies `+RESET`; anything else means the db did not change: a rejected
-    /// `SELECT` is a `ServerError` (present in an `Ok` array when
-    /// `raise_on_error=false`), a `SELECT` merely *queued* inside a raw `MULTI` with
-    /// no `EXEC` replies `QUEUED` (`SimpleString`), and a WATCH-aborted `EXEC`
-    /// returns `Nil`. Recording any of these would poison `current_database`
-    /// (authoritative for scope connections, which handshake into it).
-    fn batch_reply_applied(result: &RedisResult<Value>, idx: usize) -> bool {
-        let Ok(Value::Array(values)) = result else {
-            return false;
-        };
-        match values.get(idx) {
-            Some(Value::Okay) => true,
-            Some(Value::SimpleString(reply)) => reply == "RESET",
-            _ => false,
-        }
+    fn batch_reset_reply_applied(reply: &Value) -> bool {
+        matches!(reply, Value::SimpleString(value) if value == "RESET")
+    }
+
+    fn batch_hello_reply_applied(reply: &Value) -> bool {
+        matches!(reply, Value::Map(_) | Value::Array(_))
     }
 
     /// Reconcile per-borrow IAM authentication on the first command after a borrow.
@@ -4632,11 +5004,13 @@ impl Client {
         //
         // `multi_active` is tracked pre-dispatch (like the scope path's
         // `update_state_for_command`), so it assumes sequential use within a borrow:
-        // it reflects intended transaction state, not the wire outcome. A borrower
-        // that fires commands concurrently on one borrowed client, or one whose EXEC
-        // is rejected pre-wire by the inflight limit, can momentarily desync the
-        // flag — both are already out-of-contract usage for a borrowed client and
-        // self-heal on release.
+        // it reflects intended transaction state, except that a MULTI the server
+        // rejects puts it back afterwards (`send_command_ungated`; not a cluster
+        // MULTI sent to several nodes). Neither a MULTI in a batch nor the scope
+        // path puts it back yet (#8281). A borrower that fires commands
+        // concurrently on one borrowed client, or whose EXEC or DISCARD fails
+        // without a server reply (a timeout), can momentarily desync the flag —
+        // both self-heal on release.
         if self.multi_active.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -4846,6 +5220,7 @@ pub fn create_test_glide_client() -> Client {
     let lazy_client = LazyClient {
         config,
         push_sender: None,
+        last_error: None,
     };
 
     // A throwaway runtime just to create the pubsub synchronizer.
@@ -5933,6 +6308,120 @@ mod tests {
         }
     }
 
+    /// Both batch paths refuse a typed graph call before sending anything, so
+    /// a lazy client that never connects gets the refusal. These pin the call
+    /// sites; `graph::tests` pins `refuse_typed` itself.
+    #[test]
+    fn test_a_typed_graph_call_is_refused_in_either_batch() {
+        let typed = || {
+            let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
+            cmd.arg("g").arg("RETURN 1");
+            cmd
+        };
+        let mut pipeline = redis::Pipeline::new();
+        pipeline
+            .add_command(redis::cmd("PING"))
+            .add_command(typed());
+        let mut transaction = redis::Pipeline::new();
+        transaction.atomic().add_command(typed());
+
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let errors = [
+            rt.block_on(client.send_pipeline(
+                &pipeline,
+                None,
+                false,
+                None,
+                redis::PipelineRetryStrategy {
+                    retry_server_error: false,
+                    retry_connection_error: false,
+                },
+            ))
+            .unwrap_err(),
+            rt.block_on(client.send_transaction(&transaction, None, None, false))
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(err.to_string().contains("in a batch"), "{err}");
+        }
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    fn marked_graph_query() -> Cmd {
+        let mut cmd = crate::graph::typed_command(crate::graph::GraphQueryKind::Query);
+        cmd.arg("g").arg("RETURN 1");
+        cmd
+    }
+
+    /// A typed call is refused while a raw MULTI is open, on both paths, and
+    /// before anything else runs: the bindings' command is left as given.
+    #[test]
+    fn test_a_typed_graph_call_is_refused_while_a_raw_multi_is_open() {
+        use crate::graph::{GraphQuery, GraphQueryKind};
+        use std::sync::atomic::Ordering;
+        let mut client = create_test_client();
+        client.multi_active.store(true, Ordering::Release);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let query = GraphQuery::new(GraphQueryKind::Query, "g", "RETURN 1").unwrap();
+        let mut marked = marked_graph_query();
+        let errors = [
+            rt.block_on(client.send_graph_command(&query, None))
+                .unwrap_err(),
+            rt.block_on(client.send_command(&mut marked, None))
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+            assert!(
+                err.to_string().contains("while a raw MULTI is open"),
+                "{err}"
+            );
+        }
+        assert_eq!(marked.args_iter().count(), 3, "nothing was appended");
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// The bindings' path refuses a multi-node route before sending; the Rust
+    /// path's route type can't name one.
+    #[test]
+    fn test_a_typed_graph_call_with_a_multi_node_route_is_refused() {
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo};
+        let route = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+        let err = rt
+            .block_on(client.send_command(&mut marked_graph_query(), Some(route)))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        assert!(
+            err.to_string().contains("route it to a single node"),
+            "{err}"
+        );
+        assert!(client.is_lazy(), "nothing was sent");
+    }
+
+    /// `send_graph_command` calls `admit`, the checks `send_command` runs, before
+    /// its open-MULTI refusal. With `multi_active` set, only `admit` can answer
+    /// `ClientClosed`: without it the MULTI refusal answers first, and the
+    /// discarded check in `get_or_initialize_client` is never reached.
+    #[test]
+    fn test_send_graph_command_is_refused_on_a_discarded_pool_client() {
+        use crate::graph::{GraphQuery, GraphQueryKind};
+        let mut client = create_test_client();
+        client.mark_pool_discarded();
+        client
+            .multi_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let query = GraphQuery::new(GraphQueryKind::RoQuery, "g", "RETURN 1").unwrap();
+        let err = rt
+            .block_on(client.send_graph_command(&query, None))
+            .unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+    }
+
     #[test]
     fn test_is_lazy_until_connected_and_while_the_lock_is_held() {
         let client = create_test_client();
@@ -6039,6 +6528,7 @@ mod tests {
         let lazy_client = LazyClient {
             config,
             push_sender: None,
+            last_error: None,
         };
 
         // Create runtime to initialize a stub pubsub synchronizer
@@ -6749,55 +7239,25 @@ mod tests {
         );
     }
 
-    /// The connection is left on the db of the last change whose reply applied,
-    /// even when a later change was rejected.
     #[test]
-    fn applied_db_change_uses_last_applied_change() {
+    fn batch_reset_and_hello_checks_require_success_replies() {
         use redis::Value;
-        let rejected = || redis::parse_redis_value(b"-ERR DB index is out of range\r\n").unwrap();
-        let reset = || Value::SimpleString("RESET".to_string());
-        // [SELECT 3, RESET, SELECT 99]
-        let changes = [(0, 3), (1, 0), (2, 99)];
 
-        let all_applied = Ok(Value::Array(vec![Value::Okay, reset(), Value::Okay]));
-        assert_eq!(Client::applied_db_change(&changes, &all_applied), Some(99));
-
-        let last_rejected = Ok(Value::Array(vec![Value::Okay, reset(), rejected()]));
-        assert_eq!(Client::applied_db_change(&changes, &last_rejected), Some(0));
-
-        let none_applied = Ok(Value::Array(vec![rejected(), rejected(), rejected()]));
-        assert_eq!(Client::applied_db_change(&changes, &none_applied), None);
-
-        let failed: redis::RedisResult<Value> = Err(redis::RedisError::from((
-            redis::ErrorKind::ResponseError,
-            "batch failed",
+        assert!(Client::batch_reset_reply_applied(&Value::SimpleString(
+            "RESET".to_string()
         )));
-        assert_eq!(Client::applied_db_change(&changes, &failed), None);
-        assert_eq!(Client::applied_db_change(&[], &all_applied), None);
-    }
-
-    /// Only the reply of an executed `SELECT` (`+OK`) or `RESET` (`+RESET`) records
-    /// the change; a rejected, `QUEUED`, other or missing reply does not.
-    #[test]
-    fn batch_reply_applied_accepts_only_executed_database_changes() {
-        use redis::Value;
-        let reply = |value: Value| Ok(Value::Array(vec![value]));
-        assert!(Client::batch_reply_applied(&reply(Value::Okay), 0));
-        assert!(Client::batch_reply_applied(
-            &reply(Value::SimpleString("RESET".to_string())),
-            0
+        assert!(!Client::batch_reset_reply_applied(&Value::Okay));
+        assert!(!Client::batch_reset_reply_applied(&Value::SimpleString(
+            "QUEUED".to_string()
+        )));
+        assert!(Client::batch_hello_reply_applied(&Value::Map(vec![])));
+        assert!(Client::batch_hello_reply_applied(&Value::Array(vec![])));
+        assert!(!Client::batch_hello_reply_applied(&Value::SimpleString(
+            "QUEUED".to_string()
+        )));
+        assert!(!Client::batch_hello_reply_applied(
+            &redis::parse_redis_value(b"-ERR invalid protocol\r\n").unwrap()
         ));
-        assert!(!Client::batch_reply_applied(
-            &reply(redis::parse_redis_value(b"-ERR wrong number of arguments\r\n").unwrap()),
-            0
-        ));
-        assert!(!Client::batch_reply_applied(
-            &reply(Value::SimpleString("QUEUED".to_string())),
-            0
-        ));
-        assert!(!Client::batch_reply_applied(&reply(Value::Nil), 0));
-        assert!(!Client::batch_reply_applied(&reply(Value::Okay), 1));
-        assert!(!Client::batch_reply_applied(&Ok(Value::Nil), 0));
     }
 
     /// A batch SELECT that fails to dispatch must NOT move `current_database` --
@@ -6836,6 +7296,23 @@ mod tests {
             0,
             "a transaction SELECT that never dispatched must not poison current_database"
         );
+    }
+
+    #[test]
+    fn transaction_reset_is_rejected_before_dispatch() {
+        use std::sync::atomic::Ordering;
+
+        let mut client = create_test_client(); // non-IAM, lazy (no network)
+        let rt = borrow_test_runtime();
+        let mut transaction = redis::pipe();
+        transaction.atomic().cmd("RESET");
+
+        let result = rt.block_on(client.send_transaction(&transaction, None, None, true));
+
+        let error = result.expect_err("RESET must be rejected before the lazy client connects");
+        assert!(format!("{error:?}").contains("RESET is not permitted in a transaction"));
+        assert_eq!(client.shared.current_database.load(Ordering::Acquire), 0);
+        assert!(!client.shared.db_maybe_dirty.load(Ordering::Acquire));
     }
 
     /// A MULTI that fails to connect never reached the server, so `send_command` must
@@ -7392,6 +7869,75 @@ mod tests {
     }
 
     #[test]
+    fn test_server_flagged_graph_commands_count_as_blocking() {
+        // FalkorDB 6.2 flags exactly these six graph commands `blocking`
+        // (checked with COMMAND INFO on 6.2.0 and 6.2.1;
+        // `test_graph_blocking_list_matches_server_flags` checks it on a server).
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.RO_QUERY",
+            "GRAPH.EXPLAIN",
+            "GRAPH.PROFILE",
+            "GRAPH.MEMORY",
+            "GRAPH.RECORD",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g").arg("RETURN 1");
+            assert!(is_blocking_command(&cmd), "{name}");
+            assert!(
+                is_blocking_command_name(name.as_bytes(), &[]),
+                "{name} by name"
+            );
+            assert!(
+                is_blocking_command_name(name.to_ascii_lowercase().as_bytes(), &[]),
+                "{name} lowercased"
+            );
+        }
+
+        // The other graph commands aren't flagged `blocking` by the server.
+        for name in [
+            "GRAPH.COPY",
+            "GRAPH.DELETE",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.LIST",
+            "GRAPH.CONFIG",
+            "GRAPH.UDF",
+            "GRAPH.INFO",
+        ] {
+            let mut cmd = Cmd::new();
+            cmd.arg(name).arg("g");
+            assert!(!is_blocking_command(&cmd), "{name}");
+            assert!(!is_blocking_command_name(name.as_bytes(), &[]), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_graph_query_timeout_is_unchanged_by_blocking() {
+        // Being on the blocking list must not drop the request timeout: every
+        // blocking graph command still gets the client's configured timeout.
+        let default_timeout = Duration::from_millis(250);
+        for args in [
+            &["GRAPH.QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.RO_QUERY", "g", "RETURN 1"],
+            &["GRAPH.EXPLAIN", "g", "RETURN 1"],
+            &["GRAPH.PROFILE", "g", "RETURN 1"],
+            &["GRAPH.MEMORY", "USAGE", "g"],
+            &["GRAPH.RECORD", "g", "RETURN 1"],
+        ] {
+            let mut cmd = Cmd::new();
+            for arg in args {
+                cmd.arg(*arg);
+            }
+            assert_eq!(
+                get_request_timeout(&cmd, default_timeout).unwrap(),
+                Some(default_timeout),
+                "{}",
+                args[0]
+            );
+        }
+    }
+
+    #[test]
     fn test_is_blocking_command_name() {
         // Direct cases.
         assert!(is_blocking_command_name(b"BLPOP", &[]));
@@ -7554,6 +8100,114 @@ mod tests {
         assert!(
             non_iam_client.iam_token_manager().is_none(),
             "iam_token_manager() should return None when IAM is not configured"
+        );
+    }
+
+    /// A background-connecting request to a port nothing listens on.
+    fn refused_background_request() -> ConnectionRequest {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: listener.local_addr().unwrap().port(),
+                unix_socket_path: None,
+            }],
+            connect_in_background: true,
+            ..Default::default()
+        }
+    }
+
+    /// Polls until a command reports a failed background attempt.
+    async fn wait_for_failed_attempt(client: &mut Client) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !client
+            .send_command(&mut redis::cmd("PING"), None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("last attempt")
+        {
+            assert!(std::time::Instant::now() < deadline, "no failed attempt");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_releases_the_client_when_dropped() {
+        setup_test_credentials();
+        let request = ConnectionRequest {
+            // 10 s before the next attempt, while the client is dropped.
+            connection_retry_strategy: Some(crate::client::types::ConnectionRetryStrategy {
+                exponent_base: 2,
+                factor: 5_000,
+                number_of_retries: 1,
+                jitter_percent: Some(0),
+            }),
+            tls_mode: Some(TlsMode::SecureTls),
+            authentication_info: Some(crate::client::types::AuthenticationInfo {
+                username: Some("iam-test-user".to_string()),
+                password: None,
+                iam_config: Some(crate::client::types::IamAuthenticationConfig {
+                    cluster_name: "test-cluster".to_string(),
+                    region: "us-east-1".to_string(),
+                    service_type: crate::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds: None,
+                    credentials_provider: None,
+                }),
+            }),
+            ..refused_background_request()
+        };
+        let mut client = Client::new(request, None).await.unwrap();
+        let shared = Arc::downgrade(&client.shared);
+        let manager = Arc::downgrade(client.iam_token_manager().unwrap());
+        wait_for_failed_attempt(&mut client).await;
+        drop(client);
+        // A task holding either would keep retrying or refreshing the IAM token.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.strong_count() + manager.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the task kept the client"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn test_last_attempt_error_is_one_line_without_trailing_whitespace() {
+        use super::{MAX_LAST_ERROR_LEN, last_attempt_error};
+        // The standalone connect error's Debug text ends each node's entry in a newline.
+        assert_eq!(
+            last_attempt_error("Received errors:\na: refused\nb: refused\n"),
+            "Received errors: a: refused b: refused"
+        );
+        // The cap can also cut right after a newline.
+        let long = format!(
+            "{}\n{}",
+            "x".repeat(MAX_LAST_ERROR_LEN - 1),
+            "y".repeat(100)
+        );
+        assert_eq!(
+            last_attempt_error(&long),
+            "x".repeat(MAX_LAST_ERROR_LEN - 1)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_keeps_no_cert_material_from_a_discarded_attempt() {
+        // Static discovery builds a client for the refused node, then the attempt
+        // discards it for having no live node.
+        let request = ConnectionRequest {
+            node_discovery_mode: crate::client::NodeDiscoveryMode::Static,
+            ..refused_background_request()
+        };
+        let mut client = Client::new(request, None).await.unwrap();
+        wait_for_failed_attempt(&mut client).await;
+        assert!(
+            client.cert_material.get().is_none(),
+            "a discarded attempt left its cert material"
         );
     }
 
@@ -7741,6 +8395,94 @@ mod tests {
             client.available_inflight_count(),
             limit,
             "the slot is released once the reply arrives"
+        );
+    }
+
+    /// A send that failed on a connection the client already replaced reports a
+    /// reconnect that must leave the replacement alone. Needs the internal API: a
+    /// late report can't be ordered after the replacement from outside. A-B:
+    /// without the `Arc::ptr_eq` check, the stale report replaces it.
+    #[tokio::test]
+    async fn stale_reconnect_keeps_replacement() {
+        use super::reconnecting_connection::{ReconnectReason, ReconnectingConnection};
+        use redis::aio::ConnectionLike;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"BLPOP",
+                received: received.clone(),
+                release: release.clone(),
+            }),
+        ));
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+        let Ok(connection) = ReconnectingConnection::new(
+            &address,
+            redis::RetryStrategy::default(),
+            redis::RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            None,
+            false,
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("connects");
+        };
+
+        let replaced = connection.try_get_live().expect("connected");
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &replaced);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let replacement = loop {
+            if let Some(live) = connection.try_get_live() {
+                break live;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reconnect never installed a replacement"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(!Arc::ptr_eq(&replacement, &replaced));
+
+        let in_flight = replacement.clone();
+        let blpop = tokio::spawn(async move {
+            in_flight
+                .send_packed_command(redis::cmd("BLPOP").arg("key").arg(0))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the BLPOP");
+
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &replaced);
+        release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(10), blpop)
+            .await
+            .expect("the BLPOP returns")
+            .expect("the BLPOP task does not panic");
+        assert_eq!(reply, Ok(redis::Value::Okay));
+        assert!(!replacement.is_closed());
+        assert!(
+            connection
+                .try_get_live()
+                .is_some_and(|live| Arc::ptr_eq(&live, &replacement)),
+            "the replacement is still installed"
         );
     }
 
