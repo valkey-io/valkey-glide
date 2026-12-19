@@ -78,9 +78,16 @@ public class GlideClusterClientConfiguration extends BaseClientConfiguration {
      * behind in-flight commands and are bounded by the connection timeout, so a blocking command on
      * that connection delays one topology check instead of stopping them.
      *
-     * <p>While a blocking command is in flight, a slot refresh can stall the client for up to twice
-     * the connection timeout (three times when the topology is refreshed from the initial nodes),
-     * plus about 3 seconds of refresh retries if every node it queries is blocked.
+     * <p>While a blocking command is in flight, each attempt of a slot refresh can wait up to twice
+     * the connection timeout (three times when the topology is refreshed from the initial nodes):
+     * once for the topology query behind the blocking command and once for that node's health check.
+     * A refresh makes up to 4 attempts, with about 3 seconds of backoff between them in total, and
+     * each attempt picks its nodes again, so an attempt that picks another blocked node can wait as
+     * long again. While the nodes the checks pick stay blocked, successive checks can find no
+     * topology.
+     *
+     * <p>A raw {@code MULTI} sent as a custom command is refused with an error, because a topology
+     * query could be queued in the open transaction. Use an atomic batch (transaction) instead.
      *
      * <p>If not set, each node gets a management connection (equivalent to {@code false}).
      */
