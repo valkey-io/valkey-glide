@@ -150,6 +150,7 @@ from tests.utils.utils import (
     get_first_result,
     get_info,
     get_random_string,
+    get_standalone_address,
     get_unix_seconds,
     get_version,
     low_busy_reply_threshold,
@@ -12012,27 +12013,40 @@ class TestScripts:
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
 
-        # Create a second client to kill the script
+        # Create a second client to kill the script. An unrouted SCRIPT KILL goes
+        # to every node and reports the last node's error, so it reports
+        # UNKILLABLE only when the script's node replies last. Send it to that
+        # node alone.
         test_client2 = await create_client(
-            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=15000
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=None if cluster_mode else [get_standalone_address()],
         )
+        key = get_random_string(5)
 
         # Add test for script_kill with writing script
         writing_script = Script("""
             redis.call('SET', KEYS[1], 'value')
             local start = redis.call('TIME')[1]
-            while redis.call('TIME')[1] - start < 6 do
+            while redis.call('TIME')[1] - start < 3 do
                 redis.call('SET', KEYS[1], 'value')
             end
         """)
 
         async def run_writing_script():
-            await test_client.invoke_script(writing_script, keys=[get_random_string(5)])
+            await test_client.invoke_script(writing_script, keys=[key])
 
         async def attempt_kill_writing_script():
             async def kill_reports_unkillable() -> bool:
                 try:
-                    await test_client2.script_kill()
+                    if isinstance(test_client2, GlideClusterClient):
+                        await test_client2.script_kill(
+                            SlotKeyRoute(SlotType.PRIMARY, key)
+                        )
+                    else:
+                        await test_client2.script_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False
