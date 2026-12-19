@@ -105,7 +105,11 @@ fn get_pool_runtime() -> &'static tokio::runtime::Runtime {
     POOL_RUNTIME
         .get_or_init(|| {
             PoolRuntime(Some(
-                worker_runtime("glide-pool", Some(2)).expect("Failed to create pool runtime"),
+                worker_runtime(
+                    "glide-pool",
+                    Some(glide_core::worker_pool::pool_worker_threads()),
+                )
+                .expect("Failed to create pool runtime"),
             ))
         })
         .0
@@ -1699,6 +1703,14 @@ mod watchdog_gating_tests {
         assert!(!arms("BZMPOP", &["0", "1", "k", "MIN"]));
         assert!(!arms("WAIT", &["0", "100"]));
         assert!(!arms("WAITAOF", &["1", "0", "0"]));
+        // FalkorDB graph queries; the core request timeout still bounds them.
+        assert!(!arms("GRAPH.QUERY", &["g", "RETURN 1"]));
+        assert!(!arms("GRAPH.RO_QUERY", &["g", "RETURN 1"]));
+        assert!(!arms("GRAPH.EXPLAIN", &["g", "RETURN 1"]));
+        assert!(!arms("GRAPH.PROFILE", &["g", "RETURN 1"]));
+        assert!(!arms("GRAPH.MEMORY", &["USAGE", "g"]));
+        assert!(!arms("GRAPH.RECORD", &["g", "RETURN 1"]));
+        assert!(arms("GRAPH.DELETE", &["g"]));
     }
 
     #[test]

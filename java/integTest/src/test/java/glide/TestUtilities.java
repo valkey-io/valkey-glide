@@ -41,6 +41,7 @@ import glide.api.models.exceptions.RequestException;
 import glide.cluster.ValkeyCluster;
 import java.io.ByteArrayInputStream;
 import java.io.FileOutputStream;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1125,6 +1126,28 @@ public class TestUtilities {
         }
 
         return Long.parseLong(((GlideClient) client).time().get()[0]);
+    }
+
+    /** Returns a local port with no listener, by binding an ephemeral port and releasing it. */
+    @SneakyThrows
+    public static int getFreePort() {
+        try (ServerSocket s = new ServerSocket(0)) {
+            return s.getLocalPort();
+        }
+    }
+
+    /**
+     * Asserts that a MIGRATE to {@code 127.0.0.1:}{@link #getFreePort()} failed on the server with
+     * {@code IOERR}. A client-side {@code TimeoutException} is not a {@link RequestException}, so it
+     * fails this check instead of passing as a connection error.
+     */
+    public static void assertMigrateIoError(ExecutionException exception) {
+        assertInstanceOf(
+                RequestException.class,
+                exception.getCause(),
+                "Expected a server error but got: " + exception.getCause());
+        assertTrue(
+                exception.getCause().getMessage().contains("IOERR"), exception.getCause().getMessage());
     }
 
     /** Asserts that a CLIENT TRACKINGINFO response matches expected tracking state. */
