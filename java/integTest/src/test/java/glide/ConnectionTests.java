@@ -950,6 +950,40 @@ public class ConnectionTests {
     }
 
     @Test
+    @Timeout(30)
+    public void test_connect_in_background_fails_fast_until_connected() throws Exception {
+        int port = getFreePort();
+        GlideClientConfiguration config =
+                GlideClientConfiguration.builder()
+                        .address(NodeAddress.builder().host("127.0.0.1").port(port).build())
+                        .reconnectStrategy(
+                                BackoffStrategy.builder().exponentBase(2).factor(10).numOfRetries(1).build())
+                        .connectInBackground(true)
+                        .build();
+        try (GlideClient client = GlideClient.createClient(config).get()) {
+            // The class a dropped connection raises in Java (#7896).
+            ExecutionException error =
+                    assertThrows(ExecutionException.class, () -> client.get("key").get());
+            assertInstanceOf(ClosingException.class, error.getCause());
+            assertTrue(error.getCause().getMessage().contains("Not connected yet"));
+
+            try (ValkeyCluster server =
+                    new ValkeyCluster(
+                            false, false, 1, 0, null, null, false, Collections.singletonList(port))) {
+                waitFor(
+                        () -> {
+                            try {
+                                return "PONG".equals(client.ping().get());
+                            } catch (ExecutionException e) {
+                                return false;
+                            }
+                        },
+                        "the client did not connect to the started server");
+            }
+        }
+    }
+
+    @Test
     public void testRefreshTopologyFromInitialNodesDefault() {
         // Test that refreshTopologyFromInitialNodes defaults to false when not specified
         AdvancedGlideClusterClientConfiguration config =

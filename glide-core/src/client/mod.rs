@@ -722,8 +722,7 @@ impl std::ops::Deref for Client {
     }
 }
 
-/// A connection-class error (Node `ConnectionError`). Java would close the client on
-/// it, so Java needs its own handling before it exposes the option.
+/// A connection-class error, which each binding raises as it raises a dropped connection.
 fn not_connected_yet(last_error: Option<&str>) -> RedisError {
     let mut detail = "the client is still connecting in the background".to_string();
     if let Some(error) = last_error {

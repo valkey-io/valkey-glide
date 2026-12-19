@@ -23,6 +23,7 @@ class ValkeyCluster:
         addresses: Optional[List[List[str]]] = None,
         tls_auth_clients: bool = False,
         unix_socket: bool = False,
+        ports: Optional[List[int]] = None,
     ) -> None:
         if addresses:
             self.init_from_existing_cluster(addresses)
@@ -45,6 +46,8 @@ class ValkeyCluster:
                     )
                 for module in load_module:
                     args_list.extend(["--load-module", module])
+            if ports:
+                args_list.extend(["-p", *map(str, ports)])
             args_list.append(f"-n {shard_count}")
             args_list.append(f"-r {replica_count}")
             p = subprocess.Popen(

@@ -539,8 +539,8 @@ client machine. libfabric is loaded only when a client asks for RDMA, so the pub
 `valkey-glide-sync` wheel runs anywhere.
 
 RDMA is only in the sync client. It cannot be combined with enabled compression, `lazy_connect`,
-read-only mode or static node discovery, and `ClientPool` does not support it. Transfers always go
-to the key's primary.
+`connect_in_background`, read-only mode or static node discovery, and `ClientPool` does not support
+it. Transfers always go to the key's primary.
 
 ### Basic RDMA Setup
 
