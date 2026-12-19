@@ -12132,9 +12132,6 @@ class TestSyncScripts:
         test_client.close()
         test_client2.close()
 
-        test_client.close()
-        test_client2.close()
-
     @pytest.mark.skip_if_version_below("8.0.0")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
