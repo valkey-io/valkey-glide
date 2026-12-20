@@ -2,6 +2,7 @@
 """Decodes glide-core's shared graph reply fixtures with the Python converter,
 so it can't drift from core's tagged form or from the other bindings."""
 
+import gc
 import json
 import math
 from pathlib import Path
@@ -123,7 +124,8 @@ def test_graph_rows_release_the_undecoded_reply():
     started = iter(result)
     assert next(started) == [1]
     assert result.rows == [[1], [2]]
-    assert result._raw_rows is None
+    # The result no longer references the undecoded reply.
+    assert all(ref is not raw_rows for ref in gc.get_referents(result))
     # An iterator started before the conversion still reads the raw reply.
     assert next(started) == [2]
     # Later reads use the converted rows.
@@ -168,10 +170,12 @@ def test_graph_malformed_cells_raise_request_error_naming_the_position():
         # A list nested deeper than the interpreter recurses.
         _deep_list(5000),
     ):
-        result = _decode_query_reply([1, [b"c"], [[bad]], {b"lines": []}])
+        result = _decode_query_reply(
+            [1, [b"user_secret_column"], [[bad]], {b"lines": []}]
+        )
         with pytest.raises(RequestError, match="graph row 1, column 1") as raised:
             list(result)
-        assert "`c`" not in str(raised.value)
+        assert "user_secret_column" not in str(raised.value)
 
 
 def _deep_list(depth: int):
@@ -185,6 +189,9 @@ def test_graph_malformed_rows_raise_request_error():
     for rows, message in (
         (5, "malformed graph reply"),
         ([5], "graph row 1: malformed row"),
+        # A row whose cell count differs from the column count.
+        ([[[3, 1], [3, 2]]], "graph row 1: 2 cells for 1 columns"),
+        ([[]], "graph row 1: 0 cells for 1 columns"),
     ):
         with pytest.raises(RequestError, match=message):
             result = _decode_query_reply([1, [b"c"], rows, {b"lines": []}])

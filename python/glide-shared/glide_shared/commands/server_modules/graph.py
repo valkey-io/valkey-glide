@@ -7,7 +7,7 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
-from typing import Any, Dict, Iterator, List, Optional, cast
+from typing import Any, Dict, Iterator, List, Union
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -99,6 +99,16 @@ class GraphStatistics:
         return f"GraphStatistics({self.lines!r})"
 
 
+class _Converted:
+    """A `GraphResult`'s rows once converted. A separate type, so one store of
+    `_rows` tells converted rows from the undecoded reply (always a `list`)."""
+
+    __slots__ = ("rows",)
+
+    def __init__(self, rows: List[List[Any]]) -> None:
+        self.rows = rows
+
+
 class GraphResult:
     """A query result: column names, rows and statistics.
 
@@ -117,7 +127,7 @@ class GraphResult:
     internal reply format and can change.
     """
 
-    __slots__ = ("columns", "statistics", "_raw_rows", "_rows")
+    __slots__ = ("columns", "statistics", "_rows")
 
     columns: List[str]
     statistics: GraphStatistics
@@ -127,10 +137,10 @@ class GraphResult:
     ) -> None:
         self.columns = columns
         self.statistics = statistics
-        # Released once `rows` has converted every row. `_rows` is set before
-        # it is released, so a reader that finds it released finds `_rows`.
-        self._raw_rows: Optional[List[Any]] = raw_rows
-        self._rows: Optional[List[List[Any]]] = None
+        # The undecoded rows until `rows` converts them, then `_Converted`.
+        # One attribute, so a single store switches it and a reader on
+        # another thread (free-threaded 3.14t) sees one state or the other.
+        self._rows: Union[List[Any], _Converted] = raw_rows
 
     def _row(self, raw_row: List[Any], row: int) -> List[Any]:
         if type(raw_row) is not list:
@@ -166,34 +176,26 @@ class GraphResult:
     @property
     def rows(self) -> List[List[Any]]:
         """Every row, as a list of values in column order."""
-        rows = self._rows
-        if rows is None:
-            raw_rows = self._raw_rows
-            if raw_rows is None:
-                # Another thread converted them after the check above.
-                return self._converted()
-            rows = [self._row(raw, row) for row, raw in enumerate(raw_rows, start=1)]
-            self._rows = rows
-            # An iterator already in progress holds its own reference.
-            self._raw_rows = None
+        data = self._rows
+        if isinstance(data, _Converted):
+            return data.rows
+        rows = [self._row(raw, row) for row, raw in enumerate(data, start=1)]
+        # Drops the undecoded reply; an iterator already in progress holds its
+        # own reference. A failed conversion raises above and keeps it.
+        self._rows = _Converted(rows)
         return rows
 
-    def _converted(self) -> List[List[Any]]:
-        # Only called once `_raw_rows` is released, which `rows` does after
-        # setting `_rows`.
-        return cast(List[List[Any]], self._rows)
-
     def __iter__(self) -> Iterator[List[Any]]:
-        raw_rows = self._raw_rows
-        if raw_rows is None:
-            return iter(self._converted())
-        return (self._row(raw, row) for row, raw in enumerate(raw_rows, start=1))
+        data = self._rows
+        if isinstance(data, _Converted):
+            return iter(data.rows)
+        return (self._row(raw, row) for row, raw in enumerate(data, start=1))
 
     def __len__(self) -> int:
         """The number of rows. A write that returns no rows is falsy even when
         its statistics show changes."""
-        raw_rows = self._raw_rows
-        return len(self._converted() if raw_rows is None else raw_rows)
+        data = self._rows
+        return len(data.rows if isinstance(data, _Converted) else data)
 
     def as_dicts(self) -> List[Dict[str, Any]]:
         """Every row as a dict from column name to value."""
