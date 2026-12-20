@@ -119,10 +119,25 @@ jobs:
               with:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
-            - name: Install cargo-public-api and its nightly toolchain
-              run: |
-                  rustup toolchain install "$NIGHTLY" --profile minimal
-                  cargo install cargo-public-api --locked --version 0.53.0
+            - name: Install the nightly toolchain
+              run: rustup toolchain install "$NIGHTLY" --profile minimal
+
+            - name: Cache cargo-public-api
+              id: public-api-tool
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ~/.cargo/bin/cargo-public-api
+                  key: cargo-public-api-0.53.0-${{ runner.os }}
+
+            - name: Install cargo-public-api
+              if: steps.public-api-tool.outputs.cache-hit != 'true'
+              run: cargo install cargo-public-api --locked --version 0.53.0
+
+            - name: Cache the rustdoc build
+              uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+              with:
+                  key: ${{ env.NIGHTLY }}
+                  workspaces: ./rust
 
             - name: No glide-core type in the public API
               working-directory: ./rust
@@ -142,8 +157,8 @@ jobs:
                   fi
 
     # The Rust client's typed graph queries against FalkorDB. glide-core's own
-    # graph job tests the decoding on every supported Valkey; this one checks
-    # the client's side on the latest image.
+    # graph job tests the decoding (and Valkey 7.2-9.0 on nightly runs); this
+    # one checks the client's side on the pinned image.
     test-graph:
         name: Graph - Rust client (FalkorDB ${{ matrix.falkordb }})
         runs-on: ubuntu-24.04

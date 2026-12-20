@@ -12,16 +12,17 @@ on:
             - release-*
             - v*
         paths:
+            # ffi: the sync client; core.py: both clients' `_graph_command`.
+            - ffi/src/**
             - glide-core/src/**
             - glide-core/redis-rs/redis/src/**
+            - python/glide-async/python/glide/async_commands/core.py
             - python/glide-async/python/glide/async_commands/ft.py
             - python/glide-async/python/glide/async_commands/glide_graph.py
             - python/glide-async/python/glide/async_commands/glide_json.py
+            - python/glide-sync/glide_sync/sync_commands/core.py
             - python/glide-sync/glide_sync/sync_commands/ft.py
             - python/glide-sync/glide_sync/sync_commands/glide_graph.py
-            - python/glide-async/python/glide/async_commands/core.py
-            - python/glide-sync/glide_sync/sync_commands/core.py
-            - ffi/src/**
             - python/glide-sync/glide_sync/sync_commands/glide_json.py
             - python/glide-shared/glide_shared/commands/server_modules/**
             - python/tests/async_tests/tests_server_modules/**
@@ -39,16 +40,17 @@ on:
             - utils/start-falkordb-docker.sh
     pull_request:
         paths:
+            # ffi: the sync client; core.py: both clients' `_graph_command`.
+            - ffi/src/**
             - glide-core/src/**
             - glide-core/redis-rs/redis/src/**
+            - python/glide-async/python/glide/async_commands/core.py
             - python/glide-async/python/glide/async_commands/ft.py
             - python/glide-async/python/glide/async_commands/glide_graph.py
             - python/glide-async/python/glide/async_commands/glide_json.py
+            - python/glide-sync/glide_sync/sync_commands/core.py
             - python/glide-sync/glide_sync/sync_commands/ft.py
             - python/glide-sync/glide_sync/sync_commands/glide_graph.py
-            - python/glide-async/python/glide/async_commands/core.py
-            - python/glide-sync/glide_sync/sync_commands/core.py
-            - ffi/src/**
             - python/glide-sync/glide_sync/sync_commands/glide_json.py
             - python/glide-shared/glide_shared/commands/server_modules/**
             - python/tests/async_tests/tests_server_modules/**
@@ -86,6 +88,9 @@ jobs:
         name: Modules Tests (Linux)
         runs-on: ubuntu-24.04
         timeout-minutes: 35
+        # Runs third-party server images; it needs no OIDC token.
+        permissions:
+            contents: read
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -127,53 +132,9 @@ jobs:
                     --html=pytest_report.html \
                     --self-contained-html
 
-            - name: Ensure Python module build and tests leave the worktree clean
-              uses: ./.github/actions/ensure-clean-tree
-              with:
-                  context: Python module wrapper build and tests
-
-            - name: Upload test reports
-              if: always()
-              continue-on-error: true
-              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-              with:
-                  name: test-reports-modules-python-docker
-                  path: |
-                      python/pytest_report.html
-
-    # FalkorDB graph commands against FalkorDB servers (standalone with a replica,
-    # and a cluster). Pinned by version; bump it with glide-core.yml's graph job.
-    test-graph-linux:
-        name: Graph Tests (Linux)
-        runs-on: ubuntu-24.04
-        timeout-minutes: 35
-        steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              with:
-                  persist-credentials: false
-
-            - name: Set up Python
-              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-              with:
-                  python-version: "3.12"
-
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-              with:
-                  path: |
-                      python/target
-                  key: x86_64-unknown-linux-gnu-python
-                  restore-keys: |
-                      x86_64-unknown-linux-gnu-glide-core
-                      x86_64-unknown-linux-gnu
-
-            - name: Build Python wrapper
-              uses: ./.github/actions/build-python-wrapper
-              with:
-                  os: ubuntu
-                  target: x86_64-unknown-linux-gnu
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
-                  engine-version: "9.0"
-
+            # FalkorDB graph commands, against a standalone primary and a cluster.
+            # The modules tests above skip them: those servers don't load FalkorDB.
+            # Pinned by version; bump it with glide-core.yml's graph job.
             - uses: ./.github/actions/start-falkordb-docker
               with:
                   image: falkordb/falkordb:6.4.0
@@ -187,12 +148,7 @@ jobs:
                     -k "graph" \
                     --async-backend=asyncio
 
-            - name: Ensure Python graph tests leave the worktree clean
-              uses: ./.github/actions/ensure-clean-tree
-              with:
-                  context: Python graph tests
-
-            - name: Server logs
+            - name: FalkorDB server logs
               if: failure()
               run: |
                   for name in $(docker ps -a --format '{{.Names}}' | grep '^glide-falkordb-'); do
@@ -200,6 +156,20 @@ jobs:
                       docker logs "$name" 2>&1 | tail -50
                       echo "::endgroup::"
                   done
+
+            - name: Ensure Python module build and tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Python module wrapper build and tests
+
+            - name: Upload test reports
+              if: always()
+              continue-on-error: true
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: test-reports-modules-python-docker
+                  path: |
+                      python/pytest_report.html
 
     test-modules:
         if: github.repository_owner == 'valkey-io' && github.event_name == 'workflow_dispatch'
