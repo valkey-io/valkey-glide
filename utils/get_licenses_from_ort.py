@@ -49,7 +49,7 @@ APPROVED_LICENSES = [
     "(Apache-2.0 OR ISC) AND ISC",
     "(Apache-2.0 OR ISC) AND ISC AND OpenSSL",
     "CDLA-Permissive-2.0",
-    "Apache-2.0 AND (Apache-2.0 OR ISC) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) AND BSD-3-Clause AND ISC AND MIT"
+    "Apache-2.0 AND (Apache-2.0 OR ISC) AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) AND BSD-3-Clause AND ISC AND MIT",
 ]
 
 # Packages with non-pre-approved licenses that received manual approval.
