@@ -2286,8 +2286,9 @@ mod standalone_client_tests {
             let server = RedisServer::new_with_tls(true, Some(tls_paths));
 
             let server_addr = server.get_client_addr();
-            // Skip wait_for_server_to_become_ready since it uses default OS verifier
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await; // Give server time to start
+            // The address skips certificate verification (`insecure: true`), so the
+            // readiness check doesn't need the custom root certificate.
+            wait_for_server_to_become_ready(&server_addr).await;
 
             // Create connection request with custom root certificate
             let mut connection_request = create_connection_request(
