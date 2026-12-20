@@ -11,11 +11,11 @@
 //! cd rust && cargo test --test it_graph -- --ignored
 //! ```
 
-use glide::commands::graph::{GraphCommands, GraphValue, QueryOptions};
 use glide::{
     CustomCommand, GlideClient, GlideClientConfiguration, GlideClusterClient,
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
+use glide::{GraphCommands, GraphValue, QueryOptions};
 use std::collections::HashMap;
 use std::time::Duration;
 

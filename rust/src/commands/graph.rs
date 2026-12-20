@@ -54,7 +54,8 @@ use async_trait::async_trait;
 use glide_core::graph::{GraphQuery, GraphQueryKind};
 use std::collections::HashMap;
 
-/// Sends a typed graph command through glide-core's graph hook.
+/// Sends a typed graph request to glide-core's `Client::send_graph_command`
+/// and converts the decoded reply into this crate's types; no `Cmd` is built.
 /// Implemented by [`crate::GlideClient`] and [`crate::GlideClusterClient`].
 #[doc(hidden)]
 #[sealed::sealed(pub(crate))]
@@ -62,8 +63,9 @@ pub trait GraphDispatch {
     fn glide_graph_command<'a>(&'a self, request: GraphRequest) -> ValkeyFuture<'a, GraphResult>;
 }
 
-/// A typed graph request. Only [`GraphCommands`] builds one, so a raw command
-/// can't be sent through [`GraphDispatch`] as a typed call.
+/// A typed graph request: glide-core's `GraphQuery`, already checked (no NUL
+/// byte in the graph name or the query). Only [`GraphCommands`] builds one,
+/// so nothing else reaches `send_graph_command` through [`GraphDispatch`].
 #[doc(hidden)]
 pub struct GraphRequest {
     query: GraphQuery,
@@ -407,7 +409,7 @@ impl ColumnIndex for usize {
             Ok(*self)
         } else {
             Err(GlideError::Request(format!(
-                "graph column {self} is out of range: the result has {} columns",
+                "graph column index {self} is out of range: the result has {} columns",
                 columns.len()
             )))
         }
@@ -643,7 +645,7 @@ mod tests {
             other => panic!("expected a request error, got {other:?}"),
         }
         assert!(
-            matches!(row.get::<i64>(5), Err(GlideError::Request(m)) if m.contains("out of range"))
+            matches!(row.get::<i64>(5), Err(GlideError::Request(m)) if m.contains("graph column index 5 is out of range"))
         );
     }
 
