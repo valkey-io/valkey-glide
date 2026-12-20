@@ -3460,6 +3460,7 @@ mod standalone_client_tests {
     /// before it reads any command. Client creation with a password keeps retrying until a
     /// slot frees up, instead of failing at once with an authentication error.
     #[rstest]
+    #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_client_creation_with_password_retries_while_server_is_full(
         #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
