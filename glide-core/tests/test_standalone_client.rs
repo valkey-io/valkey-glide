@@ -2564,7 +2564,8 @@ mod standalone_client_tests {
             );
 
             let server_addr = server.get_client_addr();
-            // Skip wait_for_server_to_become_ready since it uses default OS verifier
+            // Skip wait_for_server_to_become_ready: the server requires a client
+            // certificate (`tls_auth_clients`), which the readiness check doesn't send.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await; // Give server time to start
 
             // Create connection request with custom root certificate
