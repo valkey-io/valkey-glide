@@ -1231,6 +1231,416 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A listener that accepts connections and never answers. Abort the handle to stop
+    /// accepting and drop every held connection.
+    async fn silent_listener() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        (port, handle)
+    }
+
+    /// A standalone background-connecting request to `port`, with a short backoff
+    /// (20, 40, 80 ms, then 80 ms) so retries come quickly.
+    fn background_connect_request(
+        port: u16,
+        connection_timeout_ms: u32,
+    ) -> glide_core::connection_request::ConnectionRequest {
+        let mut request = create_connection_request(
+            &[redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port)],
+            &TestConfiguration {
+                connection_retry_strategy: Some(
+                    glide_core::connection_request::ConnectionRetryStrategy {
+                        exponent_base: 2,
+                        factor: 10,
+                        number_of_retries: 3,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            },
+        );
+        request.connect_in_background = true;
+        request.connection_timeout = connection_timeout_ms;
+        request
+    }
+
+    fn password_auth(
+        password: &str,
+    ) -> protobuf::MessageField<glide_core::connection_request::AuthenticationInfo> {
+        protobuf::MessageField::some(glide_core::connection_request::AuthenticationInfo {
+            password: password.into(),
+            ..Default::default()
+        })
+    }
+
+    /// A proxy to `server_port` that holds each connection until `release` sends
+    /// `true`. `accepted` counts the connections it took, `proxied` the ones that
+    /// reached the server, and `open` the ones still open.
+    struct HeldProxy {
+        port: u16,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        proxied: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    async fn held_proxy(server_port: u16) -> HeldProxy {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let proxied = std::sync::Arc::new(AtomicUsize::new(0));
+        let open = std::sync::Arc::new(AtomicUsize::new(0));
+        let (release, released) = tokio::sync::watch::channel(false);
+        let (accepted_c, proxied_c, open_c) = (accepted.clone(), proxied.clone(), open.clone());
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                accepted_c.fetch_add(1, Ordering::SeqCst);
+                let (proxied, open, mut released) =
+                    (proxied_c.clone(), open_c.clone(), released.clone());
+                tokio::spawn(async move {
+                    let _ = released.wait_for(|released| *released).await;
+                    let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server_port))
+                        .await
+                        .unwrap();
+                    open.fetch_add(1, Ordering::SeqCst);
+                    proxied.fetch_add(1, Ordering::SeqCst);
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        HeldProxy {
+            port,
+            accepted,
+            proxied,
+            open,
+            release,
+        }
+    }
+
+    /// Polls `accepted` until it reaches `n`, at most 10 s.
+    async fn wait_for_accepts(accepted: &std::sync::atomic::AtomicUsize, n: usize) {
+        retry_until_timeout(
+            || async { (accepted.load(std::sync::atomic::Ordering::SeqCst) >= n).then_some(()) },
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_fails_commands_at_once_while_not_connected() {
+        block_on_all(async {
+            // The server never answers, so a command that waited for the connect would
+            // take the whole 5 s connection timeout.
+            let (port, _listener) = silent_listener().await;
+            let mut client = Client::new(background_connect_request(port, 5_000).into(), None)
+                .await
+                .expect("creation does not wait for the server");
+
+            let started = std::time::Instant::now();
+            let err = send_get(&mut client, "foo").await.unwrap_err();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "the command waited {:?} for the connect",
+                started.elapsed()
+            );
+            assert_eq!(
+                glide_core::errors::error_type(&err),
+                glide_core::errors::RequestErrorType::Disconnect,
+                "expected a connection error, got: {err}"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_reports_the_last_attempt_error(
+        // Static discovery creates a client even when every node failed AUTH.
+        #[values(false, true)] static_discovery: bool,
+    ) {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let redis::ConnectionAddr::Tcp(_, port) = addr.clone() else {
+                panic!("expected a TCP server");
+            };
+            setup_acl(
+                &addr,
+                &redis::RedisConnectionInfo {
+                    password: Some("right-password".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut request = background_connect_request(port, 5_000);
+            request.authentication_info = password_auth("wrong-password");
+            if static_discovery {
+                request.node_discovery_mode =
+                    glide_core::connection_request::NodeDiscoveryMode::Static.into();
+            }
+            let client = Client::new(request.into(), None).await.unwrap();
+            // Every attempt fails AUTH, so commands keep failing fast. Once one attempt
+            // has failed, the error carries the server's reply, WRONGPASS.
+            let err = retry_until_timeout(
+                || {
+                    let mut client = client.clone();
+                    async move {
+                        let err = send_get(&mut client, "foo").await.unwrap_err();
+                        err.to_string().contains("WRONGPASS").then_some(err)
+                    }
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            assert_eq!(
+                glide_core::errors::error_type(&err),
+                glide_core::errors::RequestErrorType::Disconnect,
+                "expected a connection error, got: {err}"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_keeps_a_pool_discarded_client_closed() {
+        block_on_all(async {
+            use std::sync::atomic::Ordering;
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let redis::ConnectionAddr::Tcp(_, server_port) = server.get_client_addr() else {
+                panic!("expected a TCP server");
+            };
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+            // The proxy holds the attempt, so the discard lands while it is in flight.
+            let proxy = held_proxy(server_port).await;
+
+            let client = Client::new(background_connect_request(proxy.port, 5_000).into(), None)
+                .await
+                .unwrap();
+            wait_for_accepts(&proxy.accepted, 1).await;
+            client.mark_pool_discarded();
+            proxy.release.send(true).unwrap();
+
+            // The attempt now reaches the server and succeeds. A discarded client must
+            // drop that connection instead of installing it, so the connection closes.
+            retry_until_timeout(
+                || async {
+                    let closed = proxy.proxied.load(Ordering::SeqCst) > 0
+                        && proxy.open.load(Ordering::SeqCst) == 0;
+                    closed.then_some(())
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_uses_a_password_updated_before_it_connects() {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let redis::ConnectionAddr::Tcp(_, server_port) = addr.clone() else {
+                panic!("expected a TCP server");
+            };
+            setup_acl(
+                &addr,
+                &RedisConnectionInfo {
+                    password: Some("new-password".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            // The proxy keeps the server out of reach until the password is updated.
+            let proxy = held_proxy(server_port).await;
+            let mut request = background_connect_request(proxy.port, 5_000);
+            request.authentication_info = password_auth("old-password");
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            wait_for_accepts(&proxy.accepted, 1).await;
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("a store-only update works before the first connect");
+            proxy.release.send(true).unwrap();
+            // The held attempt fails AUTH with the old password, the next one uses
+            // the new password.
+            retry_until_timeout(
+                || {
+                    let mut client = client.clone();
+                    async move { send_get(&mut client, "foo").await.ok() }
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_reconnects_with_a_password_updated_during_the_attempt(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            // The stop script runs after the rotation, so it gets the final password.
+            let new_password = RedisConnectionInfo {
+                password: Some("new-password".to_string()),
+                ..Default::default()
+            };
+            let cluster = use_cluster
+                .then(|| RedisCluster::new(false, &Some(new_password.clone()), Some(3), Some(0)));
+            let server = (!use_cluster).then(|| RedisServer::new(ServerType::Tcp { tls: false }));
+            let addrs = match (&cluster, &server) {
+                (Some(cluster), _) => cluster.get_server_addresses(),
+                (_, Some(server)) => vec![server.get_client_addr()],
+                _ => unreachable!(),
+            };
+            let redis::ConnectionAddr::Tcp(_, seed_port) = addrs[0].clone() else {
+                panic!("expected a TCP server");
+            };
+            if !use_cluster {
+                // The cluster is ready once started; the standalone server may not be yet.
+                wait_for_server_to_become_ready(&addrs[0]).await;
+            }
+            let mut admin = Client::new(
+                create_connection_request(
+                    &addrs,
+                    &TestConfiguration {
+                        cluster_mode: if use_cluster {
+                            ClusterMode::Enabled
+                        } else {
+                            ClusterMode::Disabled
+                        },
+                        connection_info: use_cluster.then_some(new_password),
+                        ..Default::default()
+                    },
+                )
+                .into(),
+                None,
+            )
+            .await
+            .unwrap();
+            let all_nodes = use_cluster.then_some(RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::AllNodes,
+                None,
+            )));
+            // Mid-rotation, the server takes both passwords.
+            admin
+                .send_command(
+                    cmd("ACL")
+                        .arg("SETUSER")
+                        .arg("default")
+                        .arg(">old-password")
+                        .arg(">new-password"),
+                    all_nodes.clone(),
+                )
+                .await
+                .unwrap();
+            let proxy = held_proxy(seed_port).await;
+            let mut request = background_connect_request(proxy.port, 5_000);
+            request.authentication_info = password_auth("old-password");
+            request.cluster_mode_enabled = use_cluster;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            wait_for_accepts(&proxy.accepted, 1).await;
+            // The attempt is held with the old password when the new one is stored.
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .unwrap();
+            proxy.release.send(true).unwrap();
+            let get = || {
+                let mut client = client.clone();
+                async move { send_get(&mut client, "foo").await.ok() }
+            };
+            retry_until_timeout(get, std::time::Duration::from_secs(10)).await;
+
+            // The rotation ends and the connections drop, so the client must
+            // reconnect with the new password.
+            admin
+                .send_command(
+                    cmd("ACL")
+                        .arg("SETUSER")
+                        .arg("default")
+                        .arg("<old-password"),
+                    all_nodes.clone(),
+                )
+                .await
+                .unwrap();
+            admin
+                .send_command(
+                    cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal"),
+                    all_nodes,
+                )
+                .await
+                .unwrap();
+            retry_until_timeout(get, std::time::Duration::from_secs(10)).await;
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_background_connect_subscribes_once_connected() {
+        block_on_all(async {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let redis::ConnectionAddr::Tcp(_, port) = server.get_client_addr() else {
+                panic!("expected a TCP server");
+            };
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+            let mut request = background_connect_request(port, 5_000);
+            let mut channels = glide_core::connection_request::PubSubChannelsOrPatterns::new();
+            channels
+                .channels_or_patterns
+                .push("bg-connect-channel".as_bytes().into());
+            let mut subscriptions = glide_core::connection_request::PubSubSubscriptions::new();
+            subscriptions
+                .channels_or_patterns_by_type
+                .insert(0, channels);
+            request.pubsub_subscriptions = protobuf::MessageField::some(subscriptions);
+            let _subscriber = Client::new(request.into(), None).await.unwrap();
+
+            let observer = Client::new(
+                create_connection_request(&[server.get_client_addr()], &Default::default()).into(),
+                None,
+            )
+            .await
+            .unwrap();
+            // Well before the 3 s periodic reconciliation, so this needs the subscribe
+            // that follows the background connect.
+            retry_until_timeout(
+                || {
+                    let mut observer = observer.clone();
+                    async move {
+                        let reply = observer
+                            .send_command(
+                                redis::cmd("PUBSUB").arg("NUMSUB").arg("bg-connect-channel"),
+                                None,
+                            )
+                            .await
+                            .ok()?;
+                        let counts: HashMap<String, i64> =
+                            redis::from_owned_redis_value(reply).ok()?;
+                        (counts.get("bg-connect-channel") == Some(&1)).then_some(())
+                    }
+                },
+                std::time::Duration::from_millis(1_500),
+            )
+            .await;
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -8699,6 +9109,212 @@ pub(crate) mod shared_client_tests {
                     );
                 }
             }
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_select_is_recorded_before_error_conversion(#[values(false, true)] atomic: bool) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = format!("str-key-{}", generate_random_string(8));
+            let mut pipeline = redis::Pipeline::new();
+            pipeline
+                .cmd("SELECT")
+                .arg(3)
+                .cmd("SET")
+                .arg(&key)
+                .arg("hello")
+                .cmd("LPUSH")
+                .arg(&key)
+                .arg("value");
+
+            let result = if atomic {
+                pipeline.atomic();
+                test_basics
+                    .client
+                    .send_transaction(&pipeline, None, None, true)
+                    .await
+            } else {
+                test_basics
+                    .client
+                    .send_pipeline(&pipeline, None, true, None, Default::default())
+                    .await
+            };
+            let error = result.expect_err("LPUSH on a string must fail");
+            assert!(
+                error.to_string().contains("WRONGTYPE"),
+                "expected a WRONGTYPE error, got: {error}"
+            );
+            assert_eq!(
+                test_basics.client.current_database(),
+                3,
+                "the successful SELECT must be recorded before the later error is raised"
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::reset_then_select(&["RESET", "SELECT 3"], 3, "", "resp=2", false, false)]
+    #[case::select_then_reset(&["SELECT 3", "RESET"], 0, "", "resp=2", false, false)]
+    #[case::select_then_rejected_select(
+        &["SELECT 3", "SELECT 999"],
+        3, "before-batch", "resp=3", true, false
+    )]
+    #[case::reset_then_hello(
+        &["RESET", "HELLO 3 SETNAME after-reset"],
+        0, "after-reset", "resp=3", false, false
+    )]
+    #[case::client_setname(
+        &["CLIENT SETNAME after-batch"],
+        0, "after-batch", "resp=3", false, false
+    )]
+    #[case::rejected_client_setname(
+        &["CLIENT SETNAME bad name"],
+        0, "before-batch", "resp=3", true, false
+    )]
+    #[case::transaction_client_setname(
+        &["CLIENT SETNAME after-batch"],
+        0, "after-batch", "resp=3", false, true
+    )]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_connection_state_survives_reconnect(
+        #[case] commands: &[&str],
+        #[case] database: u32,
+        #[case] name: &str,
+        #[case] protocol: &str,
+        #[case] rejected_command: bool,
+        #[case] atomic: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_name: Some("before-batch".to_string()),
+                    protocol: ProtocolVersion::RESP3,
+                    ..Default::default()
+                },
+            )
+            .await;
+            // `CLIENT INFO` reports `resp=` from 7.0 on.
+            let reports_protocol = version_greater_or_equal(&mut test_basics.client, "7.0.0").await;
+
+            let mut pipeline = redis::Pipeline::new();
+            for command in commands {
+                if let Some(name) = command.strip_prefix("CLIENT SETNAME ") {
+                    pipeline.cmd("CLIENT").arg("SETNAME").arg(name);
+                    continue;
+                }
+                let mut args = command.split_ascii_whitespace();
+                pipeline.cmd(args.next().expect("test command name"));
+                for arg in args {
+                    pipeline.arg(arg);
+                }
+            }
+            let result = if atomic {
+                pipeline.atomic();
+                test_basics
+                    .client
+                    .send_transaction(&pipeline, None, None, !rejected_command)
+                    .await
+            } else {
+                test_basics
+                    .client
+                    .send_pipeline(&pipeline, None, !rejected_command, None, Default::default())
+                    .await
+            }
+            .expect("the batch should return its replies");
+            if rejected_command {
+                assert!(
+                    matches!(result, Value::Array(values) if matches!(values.last(), Some(Value::ServerError(_)))),
+                    "expected the final batch command to be rejected"
+                );
+            }
+            assert_eq!(test_basics.client.current_database(), database);
+
+            let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            for expected in [
+                Some(format!("db={database}")),
+                Some(format!("name={name}")),
+                reports_protocol.then(|| protocol.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(
+                    info.split_ascii_whitespace().any(|field| field == expected),
+                    "expected {expected} after reconnect, got: {info}"
+                );
+            }
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_auth_user_survives_reconnect(
+        #[values(false, true)] use_hello: bool,
+        #[values(false, true)] valid_password: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(false, Default::default()).await;
+            let mut set_user = redis::cmd("ACL");
+            set_user
+                .arg("SETUSER")
+                .arg("batch-user")
+                .arg("on")
+                .arg(">batch-password")
+                .arg("~*")
+                .arg("+@all");
+            test_basics
+                .client
+                .send_command(&mut set_user, None)
+                .await
+                .expect("create the test ACL user");
+
+            let mut pipeline = redis::Pipeline::new();
+            if use_hello {
+                pipeline.cmd("HELLO").arg(3).arg("AUTH");
+            } else {
+                pipeline.cmd("AUTH");
+            }
+            let password = if valid_password {
+                "batch-password"
+            } else {
+                "wrong-password"
+            };
+            pipeline.arg("batch-user").arg(password);
+            let result = test_basics
+                .client
+                .send_pipeline(&pipeline, None, false, None, Default::default())
+                .await
+                .expect("batch should return the authentication reply");
+            let Value::Array(replies) = result else {
+                panic!("expected a batch reply array");
+            };
+            assert_eq!(replies.len(), 1);
+            assert_eq!(matches!(replies[0], Value::ServerError(_)), !valid_password);
+
+            let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            let user = if valid_password {
+                "user=batch-user"
+            } else {
+                "user=default"
+            };
+            assert!(
+                info.split_ascii_whitespace().any(|field| field == user),
+                "expected {user} after reconnect, got: {info}"
+            );
         });
     }
 }
