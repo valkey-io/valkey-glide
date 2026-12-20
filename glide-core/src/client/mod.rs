@@ -4870,6 +4870,14 @@ impl Client {
     /// order. `values` are the raw replies, one per command (a transaction's are
     /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
     /// later command error does not hide state changes the server already applied.
+    ///
+    /// A batch that fails as a whole (a timeout, or a reply nested deeper than the
+    /// parser's limit) has no replies to read, so a `SELECT`, `RESET`, `AUTH`,
+    /// `HELLO` or `CLIENT SETNAME` the server applied is not recorded (#8380). On a
+    /// client that isn't pooled, the connection then keeps the new state while
+    /// replica reads, scoped connections and reconnects use the recorded one;
+    /// pooled clients are reset on release (`db_maybe_dirty`). For a too-deep
+    /// reply, redis-rs has already dropped the batch's other replies.
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
