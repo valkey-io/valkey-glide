@@ -442,8 +442,13 @@ where
             // A read error is fatal to the stream (server errors arrive as
             // `Value::ServerError`, not `Err`), and `FramedRead` yields `None` on
             // the next poll. Store before the error reaches a caller, as at EOF.
-            if item.is_err() {
-                self.is_stream_closed.store(true, Ordering::Relaxed);
+            // The one exception is a reply nested past the parser's limit: the
+            // codec drops its frame and keeps reading, so the connection stays
+            // open and only that reply's request fails.
+            if let Err(err) = &item {
+                if !crate::parser::is_too_deep_reply_error(err) {
+                    self.is_stream_closed.store(true, Ordering::Relaxed);
+                }
             }
             // A response (or push) arrived from the server: record liveness so
             // producers blocked on a full channel can tell "slow" from "dead".
@@ -1883,6 +1888,10 @@ mod tests {
                 Ok(Value::BulkString(b"after".to_vec().into()))
             );
             assert!(!driver.is_finished(), "the connection must stay open");
+            assert!(
+                !connection.is_closed(),
+                "the connection must not read closed"
+            );
         }
     }
 
@@ -1908,6 +1917,10 @@ mod tests {
             Ok(Value::BulkString(b"after".to_vec().into()))
         );
         assert!(!driver.is_finished(), "the connection must stay open");
+        assert!(
+            !connection.is_closed(),
+            "the connection must not read closed"
+        );
     }
 
     /// A too-deep reply anywhere in a batch fails the whole batch, once all of
@@ -1964,6 +1977,10 @@ mod tests {
             assert!(
                 !driver.is_finished(),
                 "{case}: the connection must stay open"
+            );
+            assert!(
+                !connection.is_closed(),
+                "{case}: the connection must not read closed"
             );
         }
     }

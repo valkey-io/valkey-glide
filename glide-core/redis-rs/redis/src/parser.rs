@@ -966,8 +966,23 @@ mod aio_support {
         RedisError::from((
             ErrorKind::ResponseError,
             "Response nested too deeply",
-            format!("a reply nests aggregates more than {MAX_RECURSE_DEPTH} levels deep"),
+            too_deep_reply_detail(),
         ))
+    }
+
+    fn too_deep_reply_detail() -> String {
+        format!("a reply nests aggregates more than {MAX_RECURSE_DEPTH} levels deep")
+    }
+
+    /// Whether `err` is the error [`too_deep_reply_error`] makes: the one error
+    /// the codec yields as a reply while the stream stays usable. Every other
+    /// `Err` from the codec ends the stream, so a reader that marks the
+    /// connection closed on an error must skip this one.
+    pub(crate) fn is_too_deep_reply_error(err: &RedisError) -> bool {
+        err.kind() == ErrorKind::ResponseError
+            && err
+                .detail()
+                .is_some_and(|detail| detail == too_deep_reply_detail())
     }
 
     #[cfg(test)]
