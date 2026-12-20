@@ -117,6 +117,31 @@ def test_graph_iteration_converts_each_row_when_reached():
         next(rows)
 
 
+def test_graph_rows_release_the_undecoded_reply():
+    raw_rows = [[[3, 1]], [[3, 2]]]
+    result = _decode_query_reply([1, [b"v"], raw_rows, {b"lines": []}])
+    started = iter(result)
+    assert next(started) == [1]
+    assert result.rows == [[1], [2]]
+    assert result._raw_rows is None
+    # An iterator started before the conversion still reads the raw reply.
+    assert next(started) == [2]
+    # Later reads use the converted rows.
+    raw_rows[1][0][1] = 99
+    assert len(result) == 2
+    assert list(result) == [[1], [2]]
+    assert result.as_dicts() == [{"v": 1}, {"v": 2}]
+
+
+def test_graph_rows_keep_the_undecoded_reply_when_a_row_fails():
+    result = _decode_query_reply([1, [b"v"], [[[3, 1]], [[99, None]]], {b"lines": []}])
+    for _ in range(2):
+        with pytest.raises(RequestError, match="graph row 2, column 1"):
+            result.rows
+    assert len(result) == 2
+    assert next(iter(result)) == [1]
+
+
 def test_graph_malformed_cells_raise_request_error_naming_the_position():
     for bad in (
         [2, 5],
