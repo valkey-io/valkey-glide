@@ -57,8 +57,11 @@ include = [
     "glide_shared/glide_ffi.dll",
 ]
 # glide_shared is now the wheel's main module, so maturin would add every file
-# in it; keep the wheel to the files it had before.
+# in it; keep the wheel to the files it had before. The glide package is pure
+# Python, so also keep out the PyO3 module an older `maturin develop` left there.
 exclude = [
     { path = "python/glide_shared/py.typed", format = "wheel" },
     { path = "python/glide_shared/**/*.pyi", format = "wheel" },
+    { path = "python/glide/*.so", format = "wheel" },
+    { path = "python/glide/*.pyd", format = "wheel" },
 ]
