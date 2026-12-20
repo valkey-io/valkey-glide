@@ -128,6 +128,12 @@ jobs:
               working-directory: ./rust
               run: |
                   cargo +"$NIGHTLY" public-api --simplified > "$RUNNER_TEMP/public-api.txt"
+                  # An empty or partial listing would pass the check below, so
+                  # first require an item the API is known to have.
+                  if ! grep -q 'trait .*GraphCommands' "$RUNNER_TEMP/public-api.txt"; then
+                      echo "::error::cargo public-api listed no GraphCommands trait; the check below would prove nothing"
+                      exit 1
+                  fi
                   # `redis` is the lib name of glide-core's redis-rs fork; the
                   # glide_ crates are glide-core, glide-logger and glide-telemetry.
                   if grep -nE '(\bglide_[a-z_]+|\bredis)::' "$RUNNER_TEMP/public-api.txt"; then
