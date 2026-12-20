@@ -866,8 +866,10 @@ impl StandaloneClient {
         index == self.inner.primary_index || self.inner.database_sync.node_is_current(index)
     }
 
-    /// Round-robins through replicas (skipping the primary) and returns the first connected one
-    /// that is on the current database. Falls back to the primary if there is none.
+    /// Round-robins through replicas in normal mode and all nodes in read-only mode,
+    /// returning the first connected node that is on the current database.
+    /// Falls back to the primary connection (node at index 0 in read-only mode)
+    /// if no suitable node is found.
     fn round_robin_read_from_replica(
         &self,
         latest_read_replica_index: &Arc<AtomicUsize>,
