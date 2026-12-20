@@ -161,6 +161,12 @@ jobs:
               with:
                   folder_path: "${{ github.workspace }}/python/glide-sync"
 
+              # Both Python wheels ship the _fast_response module built from this crate.
+            - name: Run ORT tools for Python Shared Code
+              uses: ./.github/actions/run-ort-tools
+              with:
+                  folder_path: "${{ github.workspace }}/python/glide-shared"
+
               ### Rust glide-core ###
             - name: Run ORT tools for glide-core
               uses: ./.github/actions/run-ort-tools
@@ -294,9 +300,10 @@ jobs:
                   : Workaround for empty attributions for go packages. See discussions in https://github.com/valkey-io/valkey-glide/pull/3469 and in https://github.com/oss-review-toolkit/ort/issues/10454
                   curl https://raw.githubusercontent.com/valkey-io/valkey-glide/9c9ef0ae2c2ee865c7867f6ac0d3f9aac054bac8/go/THIRD_PARTY_LICENSES_GO -o "$GO_ATTRIBUTIONS"
                   cat go/ort_results/NOTICE_DEFAULT >> "$GO_ATTRIBUTIONS"
-                  : Merge FFI attributions into GO and PYTHON_SYNC attributions
+                  : Merge the FFI and glide-shared crate attributions into the clients that ship those libraries
                   cat ffi/ort_results/NOTICE_DEFAULT >> "$GO_ATTRIBUTIONS"
-                  cat ffi/ort_results/NOTICE_DEFAULT >> "$PYTHON_SYNC_ATTRIBUTIONS"
+                  cat ffi/ort_results/NOTICE_DEFAULT python/glide-shared/ort_results/NOTICE_DEFAULT >> "$PYTHON_ASYNC_ATTRIBUTIONS"
+                  cat ffi/ort_results/NOTICE_DEFAULT python/glide-shared/ort_results/NOTICE_DEFAULT >> "$PYTHON_SYNC_ATTRIBUTIONS"
                   GIT_DIFF=$(git diff "$PYTHON_ASYNC_ATTRIBUTIONS" "$PYTHON_SYNC_ATTRIBUTIONS" "$NODE_ATTRIBUTIONS" "$RUST_ATTRIBUTIONS" "$JAVA_ATTRIBUTIONS" "$GO_ATTRIBUTIONS")
                   if [ -n "$GIT_DIFF" ]; then
                     echo "FOUND_DIFF=true" >> "$GITHUB_ENV"
