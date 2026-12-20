@@ -959,7 +959,9 @@ mod aio_support {
     /// again runs it twice. Because the batch fails as a whole, the replies of
     /// its other commands are dropped, so glide-core can't record a `SELECT`
     /// or `RESET` that ran earlier in it: the connection stays on that database
-    /// while glide-core keeps the old one (valkey-io/valkey-glide#7705).
+    /// while glide-core keeps the old one. glide-core records a failed batch's
+    /// changes from its replies (valkey-io/valkey-glide#7731), which this case
+    /// doesn't have.
     fn too_deep_reply_error() -> RedisError {
         RedisError::from((
             ErrorKind::ResponseError,
