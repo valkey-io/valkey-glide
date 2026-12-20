@@ -7,10 +7,14 @@
 //! so a [`GraphResult`] holds typed values, not raw replies.
 //!
 //! ```rust,no_run
-//! use glide::commands::graph::{GraphCommands, QueryOptions};
+//! use glide::commands::graph::{GraphCommands, GraphQueryOptions};
 //! # async fn demo(client: glide::GlideClient) -> glide::ValkeyResult<()> {
 //! let res = client
-//!     .graph_query("social", "UNWIND range(1, 3) AS n RETURN n, n * 0.5 AS half", QueryOptions::default())
+//!     .graph_query(
+//!         "social",
+//!         "UNWIND range(1, 3) AS n RETURN n, n * 0.5 AS half",
+//!         GraphQueryOptions::default(),
+//!     )
 //!     .await?;
 //! for row in &res {
 //!     let n: i64 = row.get("n")?;
@@ -31,7 +35,7 @@
 //! a write is applied even when its result can't be decoded: return
 //! properties (`n.name`) rather than the node itself.
 //!
-//! Every call waits for the client's request timeout (250 ms by default). A
+//! Every call waits for the client's request timeout. A
 //! longer query fails with a [`GlideError::Timeout`] while it keeps running on
 //! the server, so a write's outcome is then unknown; use a client with a
 //! larger request timeout for long queries.
@@ -79,12 +83,14 @@ impl GraphRequest {
         graph: K,
         query: &str,
     ) -> ValkeyResult<Self> {
-        // A `ToSingleValkeyArg` writes exactly one argument.
-        let graph = graph
-            .to_valkey_args()
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        // A `ToSingleValkeyArg` writes exactly one argument; refuse rather
+        // than send an empty name if an implementation breaks that.
+        let mut args = graph.to_valkey_args().into_iter();
+        let (Some(graph), None) = (args.next(), args.next()) else {
+            return Err(GlideError::Request(
+                "a graph name must be exactly one argument".into(),
+            ));
+        };
         GraphQuery::new(kind, graph, query)
             .map(|query| GraphRequest { query })
             .map_err(GlideError::from_redis_error)
@@ -96,11 +102,12 @@ impl GraphRequest {
 }
 
 /// Options for [`GraphCommands::graph_query`] and
-/// [`GraphCommands::graph_ro_query`]. It has no options yet. Its fields are
-/// public, so write it as `QueryOptions { ..Default::default() }` or
-/// `QueryOptions::default()`; both keep compiling when options are added.
+/// [`GraphCommands::graph_ro_query`]. It has no options yet. Build it with
+/// `GraphQueryOptions::default()` or `GraphQueryOptions { ..Default::default() }`:
+/// both keep compiling when options are added, a bare `GraphQueryOptions {}`
+/// doesn't.
 #[derive(Clone, Debug, Default)]
-pub struct QueryOptions {}
+pub struct GraphQueryOptions {}
 
 /// FalkorDB graph commands.
 #[async_trait]
@@ -114,9 +121,10 @@ pub trait GraphCommands: GraphDispatch {
         &self,
         graph: K,
         query: &str,
-        options: QueryOptions,
+        options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        let QueryOptions {} = options;
+        // Destructured so that a new option fails to compile until it is sent.
+        let GraphQueryOptions {} = options;
         self.glide_graph_command(GraphRequest::new(GraphQueryKind::Query, graph, query)?)
             .await
     }
@@ -128,9 +136,9 @@ pub trait GraphCommands: GraphDispatch {
         &self,
         graph: K,
         query: &str,
-        options: QueryOptions,
+        options: GraphQueryOptions,
     ) -> ValkeyResult<GraphResult> {
-        let QueryOptions {} = options;
+        let GraphQueryOptions {} = options;
         self.glide_graph_command(GraphRequest::new(GraphQueryKind::RoQuery, graph, query)?)
             .await
     }
@@ -155,7 +163,7 @@ pub enum GraphValue {
     /// A list; each item keeps its own type.
     List(Vec<GraphValue>),
     /// A map, as key and value pairs in the server's key order. Keys are
-    /// unique. Read it as a `HashMap` with [`Row::get`] when the order
+    /// unique. Read it as a `HashMap` with [`GraphRow::get`] when the order
     /// doesn't matter.
     Map(Vec<(String, GraphValue)>),
 }
@@ -272,7 +280,7 @@ impl GraphStatistics {
 
 /// A decoded query result: column names, rows and statistics.
 ///
-/// Iterate it with `for row in &result`, and read a cell with [`Row::get`].
+/// Iterate it with `for row in &result`, and read a cell with [`GraphRow::get`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GraphResult {
     columns: Vec<String>,
@@ -314,8 +322,8 @@ impl GraphResult {
     }
 
     /// The rows, in the order the server sent them.
-    pub fn rows(&self) -> Rows<'_> {
-        Rows {
+    pub fn rows(&self) -> GraphRows<'_> {
+        GraphRows {
             columns: &self.columns,
             rows: self.rows.iter(),
         }
@@ -323,27 +331,27 @@ impl GraphResult {
 }
 
 impl<'a> IntoIterator for &'a GraphResult {
-    type Item = Row<'a>;
-    type IntoIter = Rows<'a>;
+    type Item = GraphRow<'a>;
+    type IntoIter = GraphRows<'a>;
 
-    fn into_iter(self) -> Rows<'a> {
+    fn into_iter(self) -> GraphRows<'a> {
         self.rows()
     }
 }
 
 /// An iterator over the rows of a [`GraphResult`].
 #[derive(Clone, Debug)]
-pub struct Rows<'a> {
+pub struct GraphRows<'a> {
     columns: &'a [String],
     rows: std::slice::Iter<'a, Vec<GraphValue>>,
 }
 
-impl<'a> Iterator for Rows<'a> {
-    type Item = Row<'a>;
+impl<'a> Iterator for GraphRows<'a> {
+    type Item = GraphRow<'a>;
 
-    fn next(&mut self) -> Option<Row<'a>> {
+    fn next(&mut self) -> Option<GraphRow<'a>> {
         let values = self.rows.next()?;
-        Some(Row {
+        Some(GraphRow {
             columns: self.columns,
             values,
         })
@@ -354,16 +362,16 @@ impl<'a> Iterator for Rows<'a> {
     }
 }
 
-impl ExactSizeIterator for Rows<'_> {}
+impl ExactSizeIterator for GraphRows<'_> {}
 
 /// One row of a [`GraphResult`].
 #[derive(Clone, Copy, Debug)]
-pub struct Row<'a> {
+pub struct GraphRow<'a> {
     columns: &'a [String],
     values: &'a [GraphValue],
 }
 
-impl<'a> Row<'a> {
+impl<'a> GraphRow<'a> {
     /// Reads the cell at `column`, a column name or a position, as `T`.
     ///
     /// The conversion is strict: an integer doesn't read as a `f64`, and a
@@ -371,7 +379,7 @@ impl<'a> Row<'a> {
     /// a [`GlideError::Request`]. It gives the column's index (from 0, as
     /// `get` takes it), never its name: a column name can hold user data, as
     /// in `RETURN 'secret'`.
-    pub fn get<T: FromGraphValue>(&self, column: impl ColumnIndex) -> ValkeyResult<T> {
+    pub fn get<T: FromGraphValue>(&self, column: impl GraphColumnIndex) -> ValkeyResult<T> {
         let index = column.index_in(self.columns)?;
         T::from_graph_value(&self.values[index]).map_err(|e| {
             GlideError::Request(format!("graph column index {index}: {}", e.message()))
@@ -394,16 +402,16 @@ impl<'a> Row<'a> {
     }
 }
 
-/// A column of a [`Row`]: its name (`&str`, `String`, `&String`) or its
+/// A column of a [`GraphRow`]: its name (`&str`, `String`, `&String`) or its
 /// position (`usize`).
 #[sealed::sealed]
-pub trait ColumnIndex {
+pub trait GraphColumnIndex {
     #[doc(hidden)]
     fn index_in(&self, columns: &[String]) -> ValkeyResult<usize>;
 }
 
 #[sealed::sealed]
-impl ColumnIndex for usize {
+impl GraphColumnIndex for usize {
     fn index_in(&self, columns: &[String]) -> ValkeyResult<usize> {
         if *self < columns.len() {
             Ok(*self)
@@ -417,7 +425,7 @@ impl ColumnIndex for usize {
 }
 
 #[sealed::sealed]
-impl ColumnIndex for &str {
+impl GraphColumnIndex for &str {
     fn index_in(&self, columns: &[String]) -> ValkeyResult<usize> {
         columns
             .iter()
@@ -430,14 +438,14 @@ impl ColumnIndex for &str {
 }
 
 #[sealed::sealed]
-impl ColumnIndex for String {
+impl GraphColumnIndex for String {
     fn index_in(&self, columns: &[String]) -> ValkeyResult<usize> {
         self.as_str().index_in(columns)
     }
 }
 
 #[sealed::sealed]
-impl ColumnIndex for &String {
+impl GraphColumnIndex for &String {
     fn index_in(&self, columns: &[String]) -> ValkeyResult<usize> {
         self.as_str().index_in(columns)
     }
@@ -553,6 +561,77 @@ mod tests {
             }
         }
         assert!(GraphRequest::new(GraphQueryKind::RoQuery, "g", "RETURN 1").is_ok());
+    }
+
+    /// A broken `ToSingleValkeyArg` (zero or two arguments) is refused, not
+    /// sent as an empty or truncated graph name.
+    #[test]
+    fn a_graph_name_that_is_not_one_argument_is_refused() {
+        struct Args(usize);
+        impl crate::ToValkeyArgs for Args {
+            fn write_valkey_args<W: ?Sized + crate::ValkeyWrite>(&self, out: &mut W) {
+                for _ in 0..self.0 {
+                    out.write_arg(b"g");
+                }
+            }
+        }
+        impl ToSingleValkeyArg for Args {}
+        for n in [0, 2] {
+            assert!(
+                matches!(
+                    GraphRequest::new(GraphQueryKind::Query, Args(n), "RETURN 1"),
+                    Err(GlideError::Request(m)) if m == "a graph name must be exactly one argument"
+                ),
+                "{n} arguments"
+            );
+        }
+        assert!(GraphRequest::new(GraphQueryKind::Query, Args(1), "RETURN 1").is_ok());
+    }
+
+    /// Each getter reads its own counter: every line has a distinct value.
+    #[test]
+    fn every_statistic_reads_its_own_line() {
+        let lines = [
+            "Labels added: 1",
+            "Labels removed: 2",
+            "Nodes created: 3",
+            "Nodes deleted: 4",
+            "Properties set: 5",
+            "Properties removed: 6",
+            "Relationships created: 7",
+            "Relationships deleted: 8",
+            "Indices created: 9",
+            "Indices deleted: 10",
+            "Cached execution: 1",
+            "Query internal execution time: 0.25 milliseconds",
+        ];
+        let reply =
+            glide_core::graph::decode_query_reply(redis::Value::Array(vec![redis::Value::Array(
+                lines
+                    .iter()
+                    .map(|l| redis::Value::BulkString(l.as_bytes().to_vec().into()))
+                    .collect(),
+            )]))
+            .unwrap();
+        let s = GraphResult::from_core(reply).unwrap().statistics().clone();
+        assert_eq!(
+            [
+                s.labels_added(),
+                s.labels_removed(),
+                s.nodes_created(),
+                s.nodes_deleted(),
+                s.properties_set(),
+                s.properties_removed(),
+                s.relationships_created(),
+                s.relationships_deleted(),
+                s.indices_created(),
+                s.indices_deleted(),
+            ],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
+        assert!(s.cached_execution());
+        assert_eq!(s.internal_execution_time(), 0.25);
+        assert_eq!(s.lines(), lines);
     }
 
     fn result() -> GraphResult {

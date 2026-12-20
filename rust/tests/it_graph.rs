@@ -15,7 +15,7 @@ use glide::{
     CustomCommand, GlideClient, GlideClientConfiguration, GlideClusterClient,
     GlideClusterClientConfiguration, GlideError, ProtocolVersion, ValkeyValue,
 };
-use glide::{GraphCommands, GraphValue, QueryOptions};
+use glide::{GraphCommands, GraphQueryOptions, GraphValue};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -63,7 +63,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
             graph.as_str(),
             "CREATE (:P {v: 1}), (:P {v: 2}) WITH 1 AS one \
              RETURN one, 'x' AS s, 0.5 AS d, true AS b, null AS z, [1, 'a'] AS l, {k: 2.5} AS m",
-            QueryOptions::default(),
+            GraphQueryOptions::default(),
         )
         .await
         .unwrap();
@@ -90,7 +90,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         .graph_ro_query(
             graph.as_str(),
             "MATCH (p:P) RETURN p.v AS v ORDER BY v",
-            QueryOptions::default(),
+            GraphQueryOptions::default(),
         )
         .await
         .unwrap();
@@ -99,7 +99,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
 
     // RO_QUERY rejects a write; the server's error passes through.
     let err = client
-        .graph_ro_query(graph.as_str(), "CREATE ()", QueryOptions::default())
+        .graph_ro_query(graph.as_str(), "CREATE ()", GraphQueryOptions::default())
         .await
         .unwrap_err();
     assert!(
@@ -112,7 +112,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         .graph_ro_query(
             graph.as_str(),
             "MATCH (p:P) RETURN p LIMIT 1",
-            QueryOptions::default(),
+            GraphQueryOptions::default(),
         )
         .await
         .unwrap_err();
@@ -147,7 +147,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
     binary.extend_from_slice(&[0xff, 0xfe, 0x80]);
     for name in [tagged.into_bytes(), binary] {
         let res = client
-            .graph_query(name.as_slice(), "CREATE (:T)", QueryOptions::default())
+            .graph_query(name.as_slice(), "CREATE (:T)", GraphQueryOptions::default())
             .await
             .unwrap();
         assert_eq!(res.statistics().nodes_created(), 1);
@@ -155,7 +155,7 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
             .graph_ro_query(
                 name.clone(),
                 "MATCH (t:T) WHERE false RETURN t.x AS x",
-                QueryOptions::default(),
+                GraphQueryOptions::default(),
             )
             .await
             .unwrap();
