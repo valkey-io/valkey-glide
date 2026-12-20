@@ -3925,7 +3925,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
                 .await
                 .expect_err("the current borrower must not be able to commit");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
             assert!(pool.lock().release(scope_id, registry));
             assert!(pool.lock().idle.is_empty());
             assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
@@ -3954,7 +3954,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
                 .await
                 .expect_err("unexpected probe reply must prevent EXEC");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
             assert!(pool.lock().release(scope_id, registry));
             assert!(pool.lock().idle.is_empty());
             assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
@@ -3984,7 +3984,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "EXEC", &mut [], &short_timeout_parent)
                 .await
                 .expect_err("timed-out probe must prevent EXEC");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
             assert!(pool.lock().release(scope_id, registry));
             assert!(pool.lock().idle.is_empty());
             assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
@@ -4029,7 +4029,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
                 .await
                 .expect_err("the current borrower must not be able to commit");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
             assert!(pool.lock().release(scope_id, registry));
             assert!(pool.lock().idle.is_empty());
             assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
@@ -4554,7 +4554,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
                 .await
                 .expect_err("cancelled in-flight transaction exit must kill socket");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
 
             drop(connection);
             assert!(pool.lock().release(scope_id, registry));
@@ -4861,7 +4861,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "PING", &mut [], &parent)
                 .await
                 .expect_err("killed connection must not accept subsequent commands");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
 
             drop(connection);
             assert!(pool.lock().release(scope_id, registry));
@@ -4891,7 +4891,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "PING", &mut [], &short_timeout_parent)
                 .await
                 .expect_err("killed connection must not accept subsequent commands");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
 
             drop(connection);
             assert!(pool.lock().release(scope_id, registry));
@@ -4921,7 +4921,7 @@ mod tests {
             let err = super::send_scope_command(scope_id, "PING", &mut [], &parent)
                 .await
                 .expect_err("desynced connection must be killed");
-            assert!(err.is_connection_dropped(), "{err}");
+            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
 
             drop(connection);
             assert!(pool.lock().release(scope_id, registry));
@@ -5028,7 +5028,7 @@ mod tests {
         let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
             .await
             .expect_err("cancelled RESET must kill the socket");
-        assert!(err.is_connection_dropped(), "{err}");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
 
         drop(connection);
         assert!(pool.lock().release(scope_id, registry));
