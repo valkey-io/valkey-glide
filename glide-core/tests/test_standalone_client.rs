@@ -3518,7 +3518,23 @@ mod standalone_client_tests {
                 let result = GlideClient::new(request.into(), None).await;
                 (result, start.elapsed())
             });
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            // The server counts each connection it refuses at `maxclients`. Raise the
+            // limit only once creation has been refused, so it must retry to succeed.
+            retry_until_timeout(
+                || {
+                    let mut admin = admin.clone();
+                    async move {
+                        let info: redis::InfoDict = redis::cmd("INFO")
+                            .arg("stats")
+                            .query_async(&mut admin)
+                            .await
+                            .unwrap();
+                        (info.get::<u64>("rejected_connections")? >= 1).then_some(())
+                    }
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await;
             let _: () = redis::cmd("CONFIG")
                 .arg("SET")
                 .arg("maxclients")
@@ -3531,10 +3547,6 @@ mod standalone_client_tests {
             if let Err(err) = result {
                 panic!("client creation failed after {elapsed:?}: {err}");
             }
-            assert!(
-                elapsed >= std::time::Duration::from_secs(1),
-                "client creation should wait for the free slot, took {elapsed:?}"
-            );
         });
     }
 }
