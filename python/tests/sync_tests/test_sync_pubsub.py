@@ -2324,7 +2324,10 @@ class TestSyncPubSub:
             assert num_patterns == 2
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
-    def test_sync_pubsub_numsub(self, request, cluster_mode: bool):
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_pubsub_numsub(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
         """
         Tests the pubsub_numsub command functionality.
 
@@ -2383,6 +2386,25 @@ class TestSyncPubSub:
                         channel4_bytes: 0,
                     }
 
+                    with create_sync_client(
+                        request, cluster_mode, protocol=protocol
+                    ) as duplicate_client:
+                        assert (
+                            duplicate_client.pubsub_numsub(
+                                [
+                                    channel1_bytes,
+                                    channel2_bytes,
+                                    channel1_bytes,
+                                    channel3_bytes,
+                                    channel2_bytes,
+                                    channel3_bytes,
+                                    channel4_bytes,
+                                    channel4_bytes,
+                                ]
+                            )
+                            == subscribers
+                        )
+
                     # Test pubsub_numsub with no channels
                     empty_subscribers = query_client.pubsub_numsub()
                     assert empty_subscribers == {}
@@ -2436,7 +2458,10 @@ class TestSyncPubSub:
 
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
-    def test_sync_pubsub_shardnumsub(self, request, cluster_mode: bool):
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_pubsub_shardnumsub(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
         """
         Tests the pubsub_shardnumsub command functionality.
 
@@ -2497,6 +2522,26 @@ class TestSyncPubSub:
                         channel3_bytes: 3,
                         channel4_bytes: 0,
                     }
+
+                    with create_sync_client(
+                        request, cluster_mode, protocol=protocol
+                    ) as duplicate_client:
+                        assert isinstance(duplicate_client, GlideClusterClient)
+                        assert (
+                            duplicate_client.pubsub_shardnumsub(
+                                [
+                                    channel1,
+                                    channel2,
+                                    channel1,
+                                    channel3,
+                                    channel2,
+                                    channel3,
+                                    channel4,
+                                    channel4,
+                                ]
+                            )
+                            == subscribers
+                        )
 
                     # Test pubsub_shardnumsub with no channels
                     empty_subscribers = query_client.pubsub_shardnumsub()
