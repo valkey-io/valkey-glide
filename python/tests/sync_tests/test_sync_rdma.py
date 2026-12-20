@@ -2108,7 +2108,13 @@ class _DroppingProxy:
             end.close()
 
     def close(self):
-        self._listener.close()
+        # Closing alone can leave accept() blocked on Linux.
+        try:
+            self._listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        finally:
+            self._listener.close()
 
 
 @pytest.mark.requires_tcp
@@ -2125,36 +2131,106 @@ def test_a_transfer_whose_connection_is_lost_closes_its_region(
     if not GlideClient.rdma_usable():
         pytest.skip("needs libfabric to open a tcp fabric")
     proxy = _DroppingProxy(glide_sync_client._config.addresses[0], b"BLOB.RDMA")
-    client = _create_tcp_client(
-        GlideClient,
-        GlideClientConfiguration(
-            addresses=[proxy.address],
-            rdma=RdmaConfiguration(provider=RdmaProvider.Tcp()),
-        ),
-    )
     try:
-        region = client.register_rdma_region(bytearray(REGION_BYTES))
+        client = _create_tcp_client(
+            GlideClient,
+            GlideClientConfiguration(
+                addresses=[proxy.address],
+                rdma=RdmaConfiguration(provider=RdmaProvider.Tcp()),
+            ),
+        )
+        try:
+            region = client.register_rdma_region(bytearray(REGION_BYTES))
 
-        with pytest.raises(ConnectionError):
-            client.rdma_get(b"glide-py-rdma-lost", region.window())
+            with pytest.raises(ConnectionError):
+                client.rdma_get(b"glide-py-rdma-lost", region.window())
 
-        assert proxy.dropped.is_set()
-        assert region.closed is True
-        # On tcp a write could still land, so the memory stays held until the
-        # client's fabric closes.
-        assert region.memory_released is False
-        with pytest.raises(RdmaError, match="closed"):
-            region.window()
+            assert proxy.dropped.is_set()
+            assert region.closed is True
+            # On tcp a write could still land, so the memory stays held until the
+            # client's fabric closes.
+            assert region.memory_released is False
+            with pytest.raises(RdmaError, match="closed"):
+                region.window()
 
-        client.set(b"glide-py-rdma-lost", b"still works")
-        assert client.get(b"glide-py-rdma-lost") == b"still works"
-        fresh = client.register_rdma_region(bytearray(REGION_BYTES))
-        fresh.close()
-        client.delete([b"glide-py-rdma-lost"])
+            client.set(b"glide-py-rdma-lost", b"still works")
+            assert client.get(b"glide-py-rdma-lost") == b"still works"
+            fresh = client.register_rdma_region(bytearray(REGION_BYTES))
+            fresh.close()
+            client.delete([b"glide-py-rdma-lost"])
+        finally:
+            client.close()
     finally:
-        client.close()
         proxy.close()
     assert region.memory_released is True, "closing the client lets it go"
+
+
+@pytest.mark.parametrize("failure", ["provider", "setup", "transfer", "close"])
+def test_a_proxy_is_closed_when_transfer_setup_or_execution_fails(monkeypatch, failure):
+    proxies = []
+
+    class ObservedProxy(_DroppingProxy):
+        def __init__(self, server, trigger):
+            self.accept_finished = threading.Event()
+            super().__init__(server, trigger)
+            proxies.append(self)
+
+        def _accept(self):
+            try:
+                super()._accept()
+            finally:
+                self.accept_finished.set()
+
+    base = _offline_client()
+    base._config = GlideClientConfiguration(addresses=[NodeAddress("127.0.0.1", 0)])
+    client = _offline_client()
+    client._core_client = object()
+    close_client = client.close
+
+    def fail_transfer(memory):
+        raise RuntimeError("transfer setup failed")
+
+    def finish_client():
+        close_client()
+        if failure == "close":
+            raise RuntimeError("client close failed")
+
+    def create_client(config):
+        if failure == "provider":
+            raise RdmaError(_TCP_PROVIDER_NOT_BUILT)
+        if failure == "setup":
+            raise RuntimeError("client setup failed")
+        return client
+
+    monkeypatch.setattr(GlideClient, "rdma_usable", staticmethod(lambda: True))
+    monkeypatch.setattr(GlideClient, "create", staticmethod(create_client))
+    monkeypatch.setattr(client, "register_rdma_region", fail_transfer)
+    monkeypatch.setattr(client, "close", finish_client)
+    monkeypatch.setitem(globals(), "_DroppingProxy", ObservedProxy)
+    expected = pytest.skip.Exception if failure == "provider" else RuntimeError
+
+    try:
+        with pytest.raises(
+            expected,
+            match={
+                "provider": "this build has no tcp RDMA provider",
+                "setup": "client setup failed",
+                "transfer": "transfer setup failed",
+                "close": "client close failed",
+            }[failure],
+        ):
+            test_a_transfer_whose_connection_is_lost_closes_its_region(base)
+        assert len(proxies) == 1
+        assert proxies[0]._listener.fileno() == -1, "the listener was closed"
+        assert proxies[0].accept_finished.wait(5), "the accept thread returned"
+        assert len(client._lib.client_closes) == (
+            0 if failure in {"provider", "setup"} else 1
+        )
+    finally:
+        for proxy in proxies:
+            proxy.close()
+            assert proxy.accept_finished.wait(5), "the test released its proxy"
+        close_client()
 
 
 @pytest.mark.parametrize("cluster_mode", [False])
