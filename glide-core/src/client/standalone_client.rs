@@ -882,7 +882,7 @@ impl StandaloneClient {
                 return self.get_primary_connection();
             }
             let index = (initial_index + check_count) % self.inner.nodes.len();
-            if index == self.inner.primary_index {
+            if index == self.inner.primary_index && !self.inner.read_only {
                 continue;
             }
             let Some(connection) = self.inner.nodes.get(index) else {
