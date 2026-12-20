@@ -11,9 +11,11 @@ from typing import Any
 import pytest
 from glide_shared.commands.server_modules.graph import (
     _decode_query_reply,
+    _GraphRequest,
     _value,
 )
 from glide_shared.exceptions import RequestError
+from glide_shared.request_type import RequestType
 
 FIXTURES = (
     Path(__file__).resolve().parents[2]
@@ -197,6 +199,65 @@ def test_graph_malformed_rows_raise_request_error():
             result = _decode_query_reply([1, [b"c"], rows, {b"lines": []}])
             len(result)
             list(result)
+
+
+def test_graph_malformed_replies_raise_request_error():
+    for reply, message in (
+        (None, "unexpected graph reply"),
+        ([1, [], []], "unexpected graph reply"),
+        ([1, [], [], {}, None], "unexpected graph reply"),
+        # A column name that isn't text.
+        ([1, [5], [], {}], "expected a graph string, got int"),
+        ([1, [b"\xff"], [], {}], r"malformed graph reply \(UnicodeDecodeError\)"),
+        # Statistics that aren't a map, or a counter that isn't a number.
+        ([1, [], [], 5], r"malformed graph reply \(AttributeError\)"),
+        (
+            [1, [], [], {b"nodes_created": b"x"}],
+            r"malformed graph reply \(ValueError\)",
+        ),
+    ):
+        with pytest.raises(RequestError, match=message):
+            _decode_query_reply(reply)
+
+
+def test_graph_errors_drop_the_exception_that_held_the_value():
+    # A UnicodeDecodeError's `object` is the whole undecoded value; `from None`
+    # would only hide it, so the error must not chain to it at all.
+    cell_reply = [1, [b"c"], [[[2, b"secret\xff"]]], {}]
+    column_reply = [1, [b"secret\xff"], [], {}]
+    for read in (
+        lambda: _decode_query_reply(cell_reply).rows,
+        lambda: list(_decode_query_reply(cell_reply)),
+        lambda: _decode_query_reply(column_reply),
+    ):
+        with pytest.raises(RequestError) as raised:
+            read()
+        assert raised.value.__context__ is None
+        assert raised.value.__cause__ is None
+        assert "secret" not in str(raised.value)
+
+
+def test_graph_statistics_have_their_documented_types():
+    # Core sends a bool and a float; an int in either still reads as the
+    # documented type.
+    stats = _decode_query_reply(
+        [1, [], [], {b"cached_execution": 1, b"internal_execution_time": 2}]
+    ).statistics
+    assert stats.cached_execution is True
+    assert type(stats.internal_execution_time) is float
+    assert stats.internal_execution_time == 2.0
+
+
+def test_graph_request_is_built_only_for_graph_queries():
+    with pytest.raises(TypeError):
+        _GraphRequest()
+    query = _GraphRequest.query(b"g", "RETURN 1")
+    assert (query.request_type, query.args) == (
+        RequestType.GraphQuery,
+        [b"g", "RETURN 1"],
+    )
+    ro = _GraphRequest.ro_query("g", "RETURN 1")
+    assert (ro.request_type, ro.args) == (RequestType.GraphRoQuery, ["g", "RETURN 1"])
 
 
 def test_graph_format_version_must_be_the_integer_one():

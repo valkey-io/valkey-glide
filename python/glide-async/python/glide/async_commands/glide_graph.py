@@ -23,10 +23,9 @@ by position, counting from 1. The query still runs on the server, so a write is 
 when its result can't be decoded: return properties (`n.name`) rather than the
 node itself.
 
-Every call waits for the client's request timeout (250 ms by default). A longer
-query fails with a `TimeoutError` while it keeps running on the server, so a
-write's outcome is then unknown; use a client with a larger request timeout for
-long queries.
+Every call waits for the client's request timeout. A longer query fails with a
+`TimeoutError` while it keeps running on the server, so a write's outcome is
+then unknown; use a client with a larger request timeout for long queries.
 
 A graph name or a query that holds a NUL byte is refused before anything is
 sent, since FalkorDB would cut it there. While a raw `MULTI` is open on the
@@ -43,7 +42,6 @@ from glide_shared.commands.server_modules.graph import (
     _GraphRequest,
 )
 from glide_shared.constants import TEncodable
-from glide_shared.request_type import RequestType
 
 from ..glide_client import TGlideClient
 
@@ -69,9 +67,7 @@ async def query(client: TGlideClient, graph: TEncodable, query: str) -> GraphRes
         >>> result.statistics.nodes_created
             1
     """
-    reply = await client._graph_command(
-        _GraphRequest(RequestType.GraphQuery, [graph, query])
-    )
+    reply = await client._graph_command(_GraphRequest.query(graph, query))
     return _decode_query_reply(reply)
 
 
@@ -94,7 +90,5 @@ async def ro_query(client: TGlideClient, graph: TEncodable, query: str) -> Graph
         >>> result.as_dicts()
             [{'name': 'Alice'}]
     """
-    reply = await client._graph_command(
-        _GraphRequest(RequestType.GraphRoQuery, [graph, query])
-    )
+    reply = await client._graph_command(_GraphRequest.ro_query(graph, query))
     return _decode_query_reply(reply)

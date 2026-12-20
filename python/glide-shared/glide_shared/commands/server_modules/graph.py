@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterator, List, Union
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
+from glide_shared.request_type import RequestType
 
 # The tagged reply format this client decodes.
 _GRAPH_REPLY_FORMAT_VERSION = 1
@@ -42,14 +43,34 @@ _COUNTERS = (
 
 
 class _GraphRequest:
-    """Internal: a graph request type and its arguments. Only `glide_graph`
-    builds one; not part of the public API, and free to change."""
+    """Internal: a typed graph request. Built only by `query` and `ro_query`,
+    so a client's `_graph_command` sends nothing but a graph request. Not part
+    of the public API, and free to change."""
 
     __slots__ = ("request_type", "args")
 
-    def __init__(self, request_type: int, args: List[TEncodable]) -> None:
-        self.request_type = request_type
-        self.args = args
+    request_type: int
+    args: List[TEncodable]
+
+    def __init__(self) -> None:
+        raise TypeError("use _GraphRequest.query() or _GraphRequest.ro_query()")
+
+    @classmethod
+    def _new(cls, request_type: int, graph: TEncodable, query: str) -> "_GraphRequest":
+        request = object.__new__(cls)
+        request.request_type = request_type
+        request.args = [graph, query]
+        return request
+
+    @classmethod
+    def query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
+        """`GRAPH.QUERY graph query`."""
+        return cls._new(RequestType.GraphQuery, graph, query)
+
+    @classmethod
+    def ro_query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
+        """`GRAPH.RO_QUERY graph query`."""
+        return cls._new(RequestType.GraphRoQuery, graph, query)
 
 
 class GraphStatistics:
@@ -115,8 +136,10 @@ class GraphResult:
     Values are `None`, `str`, `int`, `bool`, `float`, `list` and `dict` (a dict
     keeps the server's key order). Iterating converts each row when it is
     reached, on every pass, until `rows` or `as_dicts()` is first used: they
-    convert every row once and then release the undecoded reply, so later
-    passes read the converted rows.
+    convert every row and then release the undecoded reply, so later passes
+    read the converted rows. Use `rows` to read the result more than once.
+    Threads that call `rows` for the first time at once may each convert;
+    they get equal values.
 
     A query that returns a value this client version can't decode, such as a
     node, fails when it is called, with a `RequestError` naming the row and
@@ -214,15 +237,17 @@ def _text(value: Any) -> str:
 
 
 def _value(cell: Any, row: int, column: int) -> Any:
+    # The error is raised after the `except` block, so it has no `__context__`:
+    # the original exception can hold the cell's value (a UnicodeDecodeError's
+    # `object`), and `from None` only hides it.
     try:
         return _decode(cell)
     except RequestError as e:
-        raise RequestError(f"graph row {row}, column {column}: {e}") from None
+        message = str(e)
     except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as e:
         # A shape core never sends; still a RequestError naming the position.
-        raise RequestError(
-            f"graph row {row}, column {column}: malformed cell ({type(e).__name__})"
-        ) from None
+        message = f"malformed cell ({type(e).__name__})"
+    raise RequestError(f"graph row {row}, column {column}: {message}")
 
 
 def _decode(cell: Any) -> Any:
@@ -277,4 +302,6 @@ def _decode_query_reply(reply: Any) -> GraphResult:
             [_text(c) for c in columns], rows, GraphStatistics(statistics)
         )
     except (TypeError, ValueError, AttributeError) as e:
-        raise RequestError(f"malformed graph reply ({type(e).__name__})") from None
+        # Raised below, without a `__context__` (see `_value`).
+        error = type(e).__name__
+    raise RequestError(f"malformed graph reply ({error})")
