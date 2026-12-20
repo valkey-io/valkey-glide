@@ -355,6 +355,9 @@ def build_async_client(
     )
     install_glide_shared(env, release=release, ffi_features=ffi_features)
     generate_protobuf_files()
+    # maturin runs from glide-async but builds the glide-shared crate, so resolve a
+    # relative CARGO_TARGET_DIR against that crate, as cargo_target_dir() does.
+    env["CARGO_TARGET_DIR"] = str(cargo_target_dir(GLIDE_SHARED_DIR))
 
     if wheel:
         return build_async_client_wheel(env, release)
@@ -703,6 +706,9 @@ Examples:
         no_cache = args.no_cache
         wheel = args.wheel
         features = args.features
+        if features and wheel and args.client == ClientTarget.SYNC:
+            # setup.py builds the sync wheel's FFI library and only reads --rdma.
+            build_parser.error("--features does not apply to a sync-only --wheel build")
         if not args.rdma:
             ffi_features = ""
         elif release:
