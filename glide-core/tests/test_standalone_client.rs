@@ -2376,8 +2376,10 @@ mod standalone_client_tests {
             let server =
                 RedisServer::new_with_tls(true, Some(build_tls_file_paths(&server_tempdir)));
             let server_addr = server.get_client_addr();
-            // Started, so the time bound below measures only the failed creation.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // Listening, so the time bound below measures only the failed creation and not
+            // retries of a refused connection. The address skips certificate verification
+            // (`insecure: true`), so the readiness check doesn't need the test CA.
+            wait_for_server_to_become_ready(&server_addr).await;
 
             let mut request = create_connection_request(
                 &[server_addr],
