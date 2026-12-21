@@ -100,12 +100,14 @@ public class JedisPooled extends UnifiedJedis {
     //    }
 
     // Pool-related constructors (simplified for GLIDE compatibility)
-    // Note: In original Jedis, these use Connection type, but we use Object for simplicity
-    public JedisPooled(PooledObjectFactory<Object> factory) {
+    // The wildcard types accept the GenericObjectPoolConfig<Connection> and
+    // PooledObjectFactory<Connection> that upstream Jedis takes, and any other type argument.
+    // The pool settings are ignored.
+    public JedisPooled(PooledObjectFactory<?> factory) {
         this(); // Use default connection since GLIDE handles pooling internally
     }
 
-    public JedisPooled(final GenericObjectPoolConfig<Object> poolConfig) {
+    public JedisPooled(final GenericObjectPoolConfig<?> poolConfig) {
         this(poolConfig, "localhost", 6379);
     }
 
@@ -115,17 +117,17 @@ public class JedisPooled extends UnifiedJedis {
      * @param poolConfig pool configuration (ignored in GLIDE compatibility)
      * @param url the connection URL
      */
-    public JedisPooled(final GenericObjectPoolConfig<Object> poolConfig, final String url) {
+    public JedisPooled(final GenericObjectPoolConfig<?> poolConfig, final String url) {
         this(poolConfig, URI.create(url));
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig, final String host, final int port) {
+            final GenericObjectPoolConfig<?> poolConfig, final String host, final int port) {
         this(poolConfig, host, port, 2000); // Default timeout
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             final int port,
             final boolean ssl) {
@@ -133,7 +135,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             final int port,
             final boolean ssl,
@@ -144,7 +146,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             final int port,
             final String user,
@@ -153,7 +155,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             final int port,
             final int timeout) {
@@ -161,7 +163,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             final int port,
             final int timeout,
@@ -170,7 +172,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             final int port,
             final int timeout,
@@ -191,7 +193,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -200,7 +202,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -210,7 +212,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -233,7 +235,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -243,7 +245,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -254,7 +256,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -264,7 +266,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -275,7 +277,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -300,7 +302,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -311,7 +313,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -323,7 +325,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -334,7 +336,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -346,7 +348,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -373,7 +375,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -385,7 +387,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             int timeout,
@@ -399,7 +401,7 @@ public class JedisPooled extends UnifiedJedis {
 
     // Core constructor that all others delegate to
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -412,7 +414,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -437,7 +439,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -466,7 +468,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -489,7 +491,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -516,7 +518,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -547,7 +549,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -579,7 +581,7 @@ public class JedisPooled extends UnifiedJedis {
 
     // Ultimate constructor that all others delegate to
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -604,7 +606,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final String host,
             int port,
             final int connectionTimeout,
@@ -673,12 +675,12 @@ public class JedisPooled extends UnifiedJedis {
                 hostnameVerifier);
     }
 
-    public JedisPooled(final GenericObjectPoolConfig<Object> poolConfig, final URI uri) {
+    public JedisPooled(final GenericObjectPoolConfig<?> poolConfig, final URI uri) {
         this(poolConfig, uri, 2000);
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final URI uri,
             final SSLSocketFactory sslSocketFactory,
             final SSLParameters sslParameters,
@@ -687,12 +689,12 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig, final URI uri, final int timeout) {
+            final GenericObjectPoolConfig<?> poolConfig, final URI uri, final int timeout) {
         this(poolConfig, uri, timeout, timeout);
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final URI uri,
             final int timeout,
             final SSLSocketFactory sslSocketFactory,
@@ -702,7 +704,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final URI uri,
             final int connectionTimeout,
             final int soTimeout) {
@@ -716,7 +718,7 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final URI uri,
             final int connectionTimeout,
             final int soTimeout,
@@ -736,14 +738,13 @@ public class JedisPooled extends UnifiedJedis {
     }
 
     // Additional constructors for compatibility
-    public JedisPooled(
-            final HostAndPort hostAndPort, final GenericObjectPoolConfig<Object> poolConfig) {
+    public JedisPooled(final HostAndPort hostAndPort, final GenericObjectPoolConfig<?> poolConfig) {
         this(hostAndPort, DefaultJedisClientConfig.builder().build());
         // poolConfig is ignored since GLIDE handles pooling internally
     }
 
     public JedisPooled(
-            final GenericObjectPoolConfig<Object> poolConfig,
+            final GenericObjectPoolConfig<?> poolConfig,
             final HostAndPort hostAndPort,
             final JedisClientConfig clientConfig) {
         this(hostAndPort, clientConfig);
@@ -753,7 +754,7 @@ public class JedisPooled extends UnifiedJedis {
     public JedisPooled(
             final HostAndPort hostAndPort,
             final JedisClientConfig clientConfig,
-            final GenericObjectPoolConfig<Object> poolConfig) {
+            final GenericObjectPoolConfig<?> poolConfig) {
         this(hostAndPort, clientConfig);
         // poolConfig is ignored since GLIDE handles pooling internally
     }
@@ -788,8 +789,7 @@ public class JedisPooled extends UnifiedJedis {
     //        this(); // Use default connection since GLIDE handles pooling internally
     //    }
 
-    public JedisPooled(
-            PooledObjectFactory<Object> factory, GenericObjectPoolConfig<Object> poolConfig) {
+    public JedisPooled(PooledObjectFactory<?> factory, GenericObjectPoolConfig<?> poolConfig) {
         this(); // Use default connection since GLIDE handles pooling internally
     }
 
