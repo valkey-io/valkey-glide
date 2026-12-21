@@ -29,6 +29,13 @@ pub(crate) mod test_cache {
         }
     }
 
+    fn primary_for(key: &str) -> RoutingInfo {
+        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+            get_slot(key.as_bytes()),
+            SlotAddr::Master,
+        )))
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -43,12 +50,7 @@ pub(crate) mod test_cache {
             let hot = "{raw-multi}hot";
             let cold = "{raw-multi}cold";
             // MULTI, EXEC and DISCARD have no key. Keep the whole transaction on one primary.
-            let route = use_cluster.then(|| {
-                RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                    get_slot(hot.as_bytes()),
-                    SlotAddr::Master,
-                )))
-            });
+            let route = use_cluster.then(|| primary_for(hot));
             let mut send =
                 async |cmd: &mut redis::Cmd| client.send_command(cmd, route.clone()).await.unwrap();
             let mut get = redis::cmd("GET");
@@ -93,6 +95,42 @@ pub(crate) mod test_cache {
             assert_eq!(send(&mut get).await, one);
             assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(3));
             assert_eq!(client.cache_hit_rate().unwrap(), Value::Double(1.0 / 3.0));
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_raw_multi_bypasses_cache_on_split_mget() {
+        block_on_all(async {
+            let mut basics = setup_test_basics(true, raw_multi_config("raw_multi_split")).await;
+            let client = &mut basics.client;
+            let hot = "{user1000}raw-multi";
+            let other = "{foo}raw-multi";
+            let primary = Some(primary_for(hot));
+            client
+                .send_command(redis::cmd("SET").arg(hot).arg("one"), None)
+                .await
+                .unwrap();
+            let one = Value::BulkString(b"one".to_vec().into());
+            assert_eq!(send_get(client, hot).await.unwrap(), one);
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
+            client
+                .send_command(&mut redis::cmd("MULTI"), primary.clone())
+                .await
+                .unwrap();
+
+            // Leave MGET unrouted so it splits. QUEUED and an array can't be
+            // combined, so check what the primary actually queued via EXEC.
+            let _ = client
+                .send_command(redis::cmd("MGET").arg(hot).arg(other), None)
+                .await;
+            let exec = client
+                .send_command(&mut redis::cmd("EXEC"), primary)
+                .await
+                .unwrap();
+            assert_eq!(exec, Value::Array(vec![Value::Array(vec![one])]));
+            assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(1));
         });
     }
 
