@@ -290,7 +290,10 @@ def _decode_query_reply(reply: Any) -> GraphResult:
     if not isinstance(reply, list) or len(reply) != 4:
         raise RequestError("unexpected graph reply from glide-core")
     version, columns, rows, statistics = reply
-    if type(version) is not int or version != _GRAPH_REPLY_FORMAT_VERSION:
+    if type(version) is not int:
+        # Not echoed: a malformed reply may hold data in this slot.
+        raise RequestError("malformed graph reply (format version)")
+    if version != _GRAPH_REPLY_FORMAT_VERSION:
         raise RequestError(
             f"graph reply format {version}; this client supports "
             f"{_GRAPH_REPLY_FORMAT_VERSION}"

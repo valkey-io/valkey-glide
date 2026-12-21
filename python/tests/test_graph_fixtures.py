@@ -262,8 +262,17 @@ def test_graph_request_is_built_only_for_graph_queries():
 
 def test_graph_format_version_must_be_the_integer_one():
     for version in (True, 1.0, b"1"):
-        with pytest.raises(RequestError, match="graph reply format"):
+        with pytest.raises(RequestError, match="graph reply format|format version"):
             _decode_query_reply([version, [], [], {b"lines": []}])
+    with pytest.raises(RequestError, match="graph reply format 2;"):
+        _decode_query_reply([2, [], [], {b"lines": []}])
+
+
+def test_graph_non_integer_format_version_is_not_echoed():
+    for version in (b"user_secret_value", [b"user_secret_value"], "user_secret_value"):
+        with pytest.raises(RequestError) as raised:
+            _decode_query_reply([version, [], [], {b"lines": []}])
+        assert "user_secret_value" not in str(raised.value)
 
 
 def test_graph_row_fast_path_matches_the_cell_decoder():

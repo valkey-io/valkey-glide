@@ -4,7 +4,7 @@ the ones `utils/start-falkordb-docker.sh` starts do:
 
     IMAGE=falkordb/falkordb:6.4.0 utils/start-falkordb-docker.sh
     source utils/.falkordb-endpoints.env
-    python3 dev.py test --args -k graph \\
+    python3 python/dev.py test --args -k graph \\
         --standalone-endpoints=${GRAPH_STANDALONE_ENDPOINTS%%,*} \\
         --cluster-endpoints=$GRAPH_CLUSTER_ENDPOINTS
 """
