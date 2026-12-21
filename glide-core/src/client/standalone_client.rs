@@ -505,8 +505,9 @@ impl StandaloneClient {
                     .map_err(|err| (address.endpoint(), err))
                 }
             })
-            // In order, so that `nodes` follows the configured addresses. Read-only and static
-            // mode treat the first one as the primary.
+            // In order, so that `nodes` follows the configured addresses.
+            // Static mode treats the first one as the primary, and read-only
+            // mode uses the first one that connected.
             .buffered(node_count);
 
         let mut nodes = Vec::with_capacity(node_count);
