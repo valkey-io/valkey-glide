@@ -1749,8 +1749,6 @@ impl Client {
         {
             let mut guard = self.internal_client.write().await;
             let Some(lazy) = self.background_placeholder(&guard) else {
-                // Killed or discarded while this attempt ran: close what it opened.
-                wrapper.kill();
                 return Ok(());
             };
             // A password stored while this attempt ran is the one to reconnect with.
