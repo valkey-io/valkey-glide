@@ -8,6 +8,7 @@ import math
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -1137,6 +1138,21 @@ class TestCommands:
         big = 2**64 + 1
         script = f"return {{big_number='{big}'}}"
         assert glide_sync_client.custom_command(["EVAL", script, "0"]) == big
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.skip_if_version_below("7.0.0")  # Lua big_number replies
+    def test_sync_custom_command_big_number_over_int_digit_limit(
+        self, glide_sync_client: TGlideClient
+    ):
+        # Python refuses to turn a longer decimal string into an int.
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if limit == 0:
+            pytest.skip("this interpreter has no int max str digits limit")
+        digits = "1" * (limit + 1)
+        script = f"return {{big_number='{digits}'}}"
+        result = glide_sync_client.custom_command(["EVAL", script, "0"])
+        assert result == digits.encode()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

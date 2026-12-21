@@ -238,11 +238,18 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
             );
             let mut digits = digits.to_vec();
             digits.push(0);
-            ffi::PyLong_FromString(
+            let int = ffi::PyLong_FromString(
                 digits.as_ptr() as *const std::ffi::c_char,
                 std::ptr::null_mut(),
                 10,
-            )
+            );
+            if int.is_null() {
+                // More digits than sys.get_int_max_str_digits() allows: return them as bytes,
+                // as the server sends a big number over RESP2.
+                ffi::PyErr_Clear();
+                return ffi::PyBytes_FromStringAndSize(r.string_value, r.string_value_len as isize);
+            }
+            int
         },
         _ => unsafe {
             {

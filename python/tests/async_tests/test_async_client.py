@@ -1038,6 +1038,21 @@ class TestCommands:
         script = f"return {{big_number='{big}'}}"
         assert await glide_client.custom_command(["EVAL", script, "0"]) == big
 
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.skip_if_version_below("7.0.0")  # Lua big_number replies
+    async def test_custom_command_big_number_over_int_digit_limit(
+        self, glide_client: TGlideClient
+    ):
+        # Python refuses to turn a longer decimal string into an int.
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if limit == 0:
+            pytest.skip("this interpreter has no int max str digits limit")
+        digits = "1" * (limit + 1)
+        script = f"return {{big_number='{digits}'}}"
+        result = await glide_client.custom_command(["EVAL", script, "0"])
+        assert result == digits.encode()
+
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_request_error_raises_exception(self, glide_client: TGlideClient):
