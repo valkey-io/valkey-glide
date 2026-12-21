@@ -36,13 +36,12 @@ fn shutdown_exports_metrics_even_when_http_tracing_stalls() {
 
             // Shutdown occupies the sole runtime thread while the HTTP exporter waits.
             GlideOpenTelemetry::shutdown();
+            done_tx.send(()).unwrap();
         });
-        done_tx.send(()).unwrap();
     });
     done_rx
         .recv_timeout(Duration::from_secs(8))
         .expect("shutdown should return even when the trace exporter stalls");
-    worker.join().unwrap();
 
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(metrics_path).unwrap()).unwrap();
@@ -53,4 +52,5 @@ fn shutdown_exports_metrics_even_when_http_tracing_stalls() {
         .find(|metric| metric["name"] == "glide.retry_attempts")
         .expect("metrics must be flushed before shutdown returns");
     assert_eq!(retry["data_points"][0]["value"].as_u64(), Some(1));
+    worker.join().unwrap();
 }
