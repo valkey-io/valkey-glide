@@ -14,8 +14,11 @@ import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 public class AsyncRegistryTest {
 
@@ -280,6 +283,33 @@ public class AsyncRegistryTest {
         assertDoesNotThrow(
                 () -> AsyncRegistry.register(pooled, 1, collidingHandle, pooledKey, 0),
                 "pooled client must not share the direct client's inflight counter");
+    }
+
+    enum Completion {
+        REPLY,
+        ERROR,
+        JAVA_TIMEOUT
+    }
+
+    @ParameterizedTest
+    @EnumSource(Completion.class)
+    void completion_freesInflightSlotBeforeCallerStagesRun(Completion completion) throws Exception {
+        long key = 42L;
+        CompletableFuture<Object> first = new CompletableFuture<>();
+        long id = AsyncRegistry.register(first, 1, key, completion == Completion.JAVA_TIMEOUT ? 1 : 0);
+        // Chained after register(), like CommandManager's response handling: a sequential caller
+        // sends its next command at the limit of 1 as soon as this one completes.
+        CompletableFuture<Long> next =
+                first.handle(
+                        (result, error) -> AsyncRegistry.register(new CompletableFuture<>(), 1, key, 0));
+
+        if (completion == Completion.REPLY) {
+            AsyncRegistry.completeCallback(id, "OK");
+        } else if (completion == Completion.ERROR) {
+            AsyncRegistry.completeCallbackWithErrorCode(id, 0, "ERR");
+        }
+
+        assertTrue(next.get(10, TimeUnit.SECONDS) > 0);
     }
 
     private static void assertClosingException(CompletableFuture<?> future, String expectedMessage) {
