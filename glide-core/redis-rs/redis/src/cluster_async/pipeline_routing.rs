@@ -2,12 +2,12 @@ use crate::aio::ConnectionLike;
 use crate::cluster::ReadyToDialAddress;
 use crate::cluster_async::ClusterConnInner;
 use crate::cluster_async::Connect;
-use crate::cluster_routing::RoutingInfo;
 use crate::cluster_routing::SlotAddr;
 use crate::cluster_routing::{
     command_for_multi_slot_indices, MultipleNodeRoutingInfo, Redirect, ResponsePolicy,
     SingleNodeRoutingInfo,
 };
+use crate::cluster_routing::{is_cursor_cmd, RoutingInfo};
 use crate::cluster_slotmap::ReadFromReplicaStrategy;
 use crate::types::{RetryMethod, ServerError};
 use crate::Pipeline;
@@ -439,8 +439,9 @@ mod tests {
     fn only_commands_every_other_node_redirects_follow_the_slot_node() {
         // A script called with a key reaches its primary by key, and every other node redirects
         // it with MOVED. Any node answers a script called with no keys from its own data, and a
-        // keyless search query under `search_coordinator` goes to a random slot, so the batch must
-        // not send those to the node it recorded for the slot.
+        // keyless search query under `search_coordinator` goes to a random slot, and a scan must
+        // reach the node that issued its cursor, so the batch must not send those to the node it
+        // recorded for the slot.
         for (name, cmd, search_coordinator, follows) in [
             (
                 "FT.SEARCH",
@@ -457,6 +458,12 @@ mod tests {
             (
                 "EVALSHA with no keys",
                 crate::cmd("EVALSHA").arg("sha").arg(0).clone(),
+                false,
+                false,
+            ),
+            (
+                "HSCAN",
+                crate::cmd("HSCAN").arg("bar").arg(0).clone(),
                 false,
                 false,
             ),
@@ -980,10 +987,13 @@ where
 }
 
 /// Whether the batch records and reuses the node of `cmd`'s slot: every other node redirects `cmd`
-/// with MOVED, and it is not a keyless search query, which `search_coordinator` sends to any slot.
+/// with MOVED, it is not a keyless search query, which `search_coordinator` sends to any slot, and
+/// it is not a scan, which must not go to a random node because a cursor is valid only on the node
+/// that issued it.
 fn follows_slot_node(cmd: &Cmd, search_coordinator: bool) -> bool {
     RoutingInfo::is_redirected_by_other_nodes(cmd)
         && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
+        && !cmd.arg_idx(0).is_some_and(is_cursor_cmd)
 }
 
 /// Collects and sends pending requests for the given pipeline map, and waits for their responses.
