@@ -1,8 +1,8 @@
 name: glide-core Valgrind
 
 # Memory-error and leak check of glide-core under Valgrind.
-# Valgrind slows execution 10-50x, so this runs nightly and on demand, and on PRs that
-# change this setup, not on every PR.
+# Valgrind slows execution 10-50x. It runs on every PR that touches glide-core or its Rust
+# dependencies (about 20 minutes), nightly, and on demand.
 
 permissions:
     contents: read
@@ -12,9 +12,26 @@ on:
         - cron: "0 3 * * *"
     pull_request:
         paths:
-            # Self-test when the Valgrind setup itself changes
+            # The same code paths as glide-core CI, so a PR that touches the core is checked
+            - glide-core/**
+            - glide-logger/**
+            - glide-telemetry/**
+            - deny.toml
+            - .cargo/config.toml
+
+            # The Valgrind setup itself, and what it builds on
             - .github/workflows/glide-core-valgrind.yml
             - .github/valgrind/**
+            - .github/actions/install-shared-dependencies/action.yml
+            - .github/actions/install-engine/action.yml
+            - .github/actions/install-protoc/action.yml
+            - .github/actions/install-rust/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - utils/cluster_manager.py
+
+            # Exclusions
+            - "!**/*.md"
+            - "!**/THIRD_PARTY_LICENSES*"
     workflow_dispatch:
         inputs:
             tests:

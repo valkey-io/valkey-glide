@@ -75,7 +75,7 @@ Tests that start a TCP server of their own still use TCP. CI runs this in the ni
 
 ### Valgrind Tests
 
-`.github/workflows/glide-core-valgrind.yml` runs selected tests under Valgrind (memcheck) nightly and on demand.
+`.github/workflows/glide-core-valgrind.yml` runs selected tests under Valgrind (memcheck) on pull requests that touch glide-core, nightly and on demand.
 Valgrind runs on Linux only. To reproduce a report locally, build a test binary and run it under Valgrind:
 
 ```bash
