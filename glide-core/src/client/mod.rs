@@ -1548,6 +1548,9 @@ impl Client {
             let guard = self.internal_client.read().await;
             match &*guard {
                 ClientWrapper::Lazy(lazy) if lazy.config.connect_in_background => {
+                    if self.killed.load(Ordering::Acquire) {
+                        return Err(client_closed());
+                    }
                     return Err(not_connected_yet(lazy.last_error.as_deref()));
                 }
                 ClientWrapper::Lazy(_) => {}
@@ -1713,12 +1716,13 @@ impl Client {
         }
     }
 
-    /// `None` once connected or pool-discarded.
+    /// `None` once connected, pool-discarded or killed.
     fn background_placeholder<'a>(&self, wrapper: &'a ClientWrapper) -> Option<&'a LazyClient> {
         match wrapper {
             ClientWrapper::Lazy(lazy)
                 if lazy.config.connect_in_background
-                    && !self.pool_discarded.load(Ordering::Acquire) =>
+                    && !self.pool_discarded.load(Ordering::Acquire)
+                    && !self.killed.load(Ordering::Acquire) =>
             {
                 Some(lazy)
             }
@@ -1744,6 +1748,8 @@ impl Client {
         {
             let mut guard = self.internal_client.write().await;
             let Some(lazy) = self.background_placeholder(&guard) else {
+                // Killed or discarded while this attempt ran: close what it opened.
+                wrapper.kill();
                 return Ok(());
             };
             // A password stored while this attempt ran is the one to reconnect with.
