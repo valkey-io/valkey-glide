@@ -23,6 +23,7 @@ import warnings
 import weakref
 
 import pytest
+from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.config import (
     GlideClientConfiguration,
     NodeAddress,
@@ -668,6 +669,32 @@ def test_a_region_collected_while_its_keeper_is_locked_does_not_hang():
     hold["released"] = True
     _RETAINED_RDMA_MEMORY.release_what_is_free()
     assert not _RETAINED_RDMA_MEMORY.holds(memory)
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+def test_a_region_collected_while_cffi_is_locked_does_not_hang():
+    glide_ffi = _GlideFFI()
+    ffi = glide_ffi.ffi
+    client = _offline_client()
+    client._ffi = ffi
+    client._lib = glide_ffi.lib
+    region = RdmaRegion(client, bytearray(REGION_BYTES), ffi.NULL)
+    finalizer = region._finalizer
+    finished = threading.Event()
+
+    def collect_while_locked():
+        nonlocal region
+        # This is CFFI's internal lock that the finalizer can deadlock on.
+        with ffi._lock, warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            del region
+            gc.collect()
+        finished.set()
+
+    collector = threading.Thread(target=collect_while_locked, daemon=True)
+    collector.start()
+    assert finished.wait(5), "the finalizer waited on the CFFI lock its thread held"
+    assert not finalizer.alive
 
 
 def test_a_closed_region_is_not_freed_again_when_collected():

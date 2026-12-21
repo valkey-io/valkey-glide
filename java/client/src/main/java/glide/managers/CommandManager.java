@@ -31,6 +31,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -58,7 +59,15 @@ public class CommandManager {
                             "XREAD",
                             "XREADGROUP",
                             "WAIT",
-                            "WAITAOF"));
+                            "WAITAOF",
+                            // FalkorDB flags these `blocking`; glide-core's request
+                            // timeout still bounds them.
+                            "GRAPH.QUERY",
+                            "GRAPH.RO_QUERY",
+                            "GRAPH.EXPLAIN",
+                            "GRAPH.PROFILE",
+                            "GRAPH.MEMORY",
+                            "GRAPH.RECORD"));
 
     /** Core client connection. */
     private final GlideCoreClient coreClient;
@@ -304,7 +313,7 @@ public class CommandManager {
         return arguments != null
                 && arguments.length > 0
                 && arguments[0] != null
-                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toUpperCase());
+                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toUpperCase(Locale.ROOT));
     }
 
     /** Check if a custom command is a blocking command by inspecting the first argument. */
@@ -312,7 +321,7 @@ public class CommandManager {
         return arguments != null
                 && arguments.length > 0
                 && arguments[0] != null
-                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toString().toUpperCase());
+                && BLOCKING_COMMAND_NAMES.contains(arguments[0].toString().toUpperCase(Locale.ROOT));
     }
 
     /** Specialized path for ObjectEncoding with GlideString args but textual response. */
@@ -730,10 +739,7 @@ public class CommandManager {
         try {
             DirectRouteArgs routeArgs = computeRouteArgs(route);
 
-            long spanPtr = 0;
-            if (OpenTelemetry.isInitialized() && OpenTelemetry.shouldSample()) {
-                spanPtr = OpenTelemetryResolver.createLeakedOtelSpan(requestType.name());
-            }
+            long spanPtr = createSpan(requestType.name());
 
             CompletableFuture<Object> jniFuture =
                     coreClient.executeCommandAsync(
@@ -780,10 +786,7 @@ public class CommandManager {
         try {
             DirectRouteArgs routeArgs = computeRouteArgs(route);
 
-            long spanPtr = 0;
-            if (OpenTelemetry.isInitialized() && OpenTelemetry.shouldSample()) {
-                spanPtr = OpenTelemetryResolver.createLeakedOtelSpan(requestType.name());
-            }
+            long spanPtr = createSpan(requestType.name());
 
             CompletableFuture<Object> jniFuture =
                     coreClient.executeCommandAsync(
@@ -869,10 +872,7 @@ public class CommandManager {
             DirectRouteArgs routeArgs = computeRouteArgs(route);
             long timeoutMs = timeout > 0 ? timeout : coreClient.getRequestTimeoutMillis();
 
-            long spanPtr = 0;
-            if (OpenTelemetry.isInitialized() && OpenTelemetry.shouldSample()) {
-                spanPtr = OpenTelemetryResolver.createLeakedOtelSpan("Batch");
-            }
+            long spanPtr = createSpan("Batch");
 
             return coreClient
                     .executeBatchAsync(
@@ -897,6 +897,23 @@ public class CommandManager {
             errorFuture.completeExceptionally(e);
             return errorFuture;
         }
+    }
+
+    /** Call on the submitting thread so the provider sees the caller's current context. */
+    private static long createSpan(String name) {
+        if (!OpenTelemetry.shouldSample()) {
+            return 0;
+        }
+        OpenTelemetry.GlideSpanContext parent = OpenTelemetry.getParentSpanContext();
+        if (parent == null) {
+            return OpenTelemetryResolver.createLeakedOtelSpan(name);
+        }
+        return OpenTelemetryResolver.createLeakedOtelSpanWithTraceContext(
+                name,
+                parent.getTraceId(),
+                parent.getSpanId(),
+                parent.getTraceFlags(),
+                parent.getTraceState());
     }
 
     /** Extract cursor ID from ClusterScanCursor. */
