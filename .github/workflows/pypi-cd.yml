@@ -332,8 +332,9 @@ jobs:
                   archive="$RUNNER_TEMP/cargo-cyclonedx-$TARGET.tar.xz"
                   curl -fsSL --retry 3 -o "$archive" \
                     "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-$version/cargo-cyclonedx-$TARGET.tar.xz"
+                  # macOS 15's /sbin/sha256sum reads a checksum list only from a named file, so pass `-`.
                   if command -v sha256sum > /dev/null; then
-                    echo "$sha256  $archive" | sha256sum --check
+                    echo "$sha256  $archive" | sha256sum --check -
                   else
                     echo "$sha256  $archive" | shasum -a 256 --check
                   fi
