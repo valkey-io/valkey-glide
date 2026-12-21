@@ -1532,3 +1532,23 @@ def test_search_coordinator_in_protobuf_request(configured, expected):
     )
     request = config._create_a_protobuf_conn_request(cluster_mode=True)
     assert request.search_coordinator is expected
+
+
+@pytest.mark.parametrize(
+    "config_class", [GlideClientConfiguration, GlideClusterClientConfiguration]
+)
+@pytest.mark.parametrize(
+    "configured,expected",
+    [(None, False), (False, False), (True, True)],
+)
+def test_connect_in_background_in_protobuf_request(config_class, configured, expected):
+    addresses = [NodeAddress("127.0.0.1")]
+    config = (
+        config_class(addresses)
+        if configured is None
+        else config_class(addresses, connect_in_background=configured)
+    )
+    request = config._create_a_protobuf_conn_request(
+        cluster_mode=config_class is GlideClusterClientConfiguration
+    )
+    assert request.connect_in_background is expected
