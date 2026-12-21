@@ -139,6 +139,7 @@ publishing {
             artifactId = 'valkey-glide-jedis-4-compatibility'
             version = System.getenv("GLIDE_RELEASE_VERSION") ?: project.ext.defaultReleaseVersion
             pom {
+                packaging = 'jar'
                 name = 'valkey-glide-jedis-4-compatibility'
                 description = 'Jedis 4.x compatibility layer for Valkey GLIDE'
                 url = 'https://github.com/valkey-io/valkey-glide.git'
