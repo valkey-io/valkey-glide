@@ -513,6 +513,9 @@ impl ReconnectingConnection {
     }
 
     pub(super) fn mark_as_dropped(&self) {
+        // Under the state lock, so a reconnect that completes meanwhile is either counted
+        // in before this counts it out, or sees the flag and is never counted in.
+        let _state = self.inner.state.lock().unwrap();
         let was_dropped = self
             .inner
             .backend
