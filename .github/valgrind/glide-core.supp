@@ -7,3 +7,52 @@
 # paste the generated block here with a comment saying why it is safe.
 #
 # Format reference: https://valgrind.org/docs/manual/manual-core.html#manual-core.suppress
+
+# --- Suppressions from the first CI run (glide-core unit tests, `lib`) ---
+# Each one is narrow: it matches the top frames of the leak, so a leak made by other code
+# is still reported. If a block stops matching, copy the block that --gen-suppressions=all
+# prints for it.
+
+# The global timeout watchdog lives for the whole process. Its pointer is kept in an
+# anonymous mmap page (MADV_WIPEONFORK, see global_slot in timeout_watchdog.rs), which
+# Valgrind does not scan, so the instance looks unreachable.
+{
+   glide-core-timeout-watchdog-global
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:*TimeoutWatchdog*init_global*
+}
+
+# The watchdog thread runs until the process exits. What it allocates (the deadline map)
+# is referenced only from the instance above.
+{
+   glide-core-timeout-watchdog-thread
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:*TimeoutWatchdog*run
+}
+
+# glibc allocates a record when a thread registers a thread-local destructor. A thread that
+# is still running at exit (the watchdog thread) never frees it.
+{
+   glibc-thread-atexit-record-of-a-live-thread
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:calloc
+   fun:__cxa_thread_atexit_impl
+   ...
+}
+
+# libtest allocates the output-capture buffer of each test thread.
+{
+   libtest-output-capture
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:*box_new_uninit*
+   fun:*ArcInner*
+   fun:new*
+   fun:run_test_in_process
+}

@@ -21,7 +21,7 @@ on:
                 description: "Space-separated targets: 'lib' (the unit tests) or glide-core integration test names"
                 type: string
                 # Keep in sync with VALGRIND_TESTS below.
-                default: "lib test_compression test_unix_socket test_socket_listener"
+                default: "lib test_compression test_unix_socket"
             name:
                 required: false
                 type: string
@@ -46,9 +46,10 @@ jobs:
         env:
             CARGO_INCREMENTAL: "0"
             # Targets that run under Valgrind; override through workflow_dispatch.
-            # Tests with tight wall-clock timeouts (test_pubsub, test_standalone_client)
-            # are left out: the slowdown fails them without any memory error.
-            VALGRIND_TESTS: ${{ inputs.tests || 'lib test_compression test_unix_socket test_socket_listener' }}
+            # Tests with wall-clock timeouts (test_pubsub, test_standalone_client,
+            # test_socket_listener) are left out: the slowdown fails them without any memory
+            # error. They can still be run through workflow_dispatch.
+            VALGRIND_TESTS: ${{ inputs.tests || 'lib test_compression test_unix_socket' }}
 
         steps:
             - name: Validate the test targets
@@ -103,13 +104,15 @@ jobs:
             # Only the test process runs under Valgrind. The servers that the tests spawn
             # through cluster_manager.py are not traced (no --trace-children).
             # Exit 99 means Valgrind found an error or a definite leak. Any other non-zero
-            # exit is a test failure or a missing binary.
+            # exit is a test failure or a missing binary. The lib tests that fork are skipped:
+            # a forked child stays under Valgrind and exits with 99 when it reports an error,
+            # which those tests read as a failure.
             - name: Run the tests under Valgrind
               working-directory: ./glide-core
               env:
                   SUPPRESSIONS: ${{ github.workspace }}/.github/valgrind/glide-core.supp
               run: |
-                  set -f
+                  set -f -o pipefail
                   mkdir -p "$RUNNER_TEMP/valgrind"
                   status=0
                   for t in $VALGRIND_TESTS; do
@@ -123,6 +126,9 @@ jobs:
                           status=1
                           continue
                       fi
+                      extra=()
+                      if [[ "$t" == lib ]]; then extra=(--skip fork); fi
+                      out="$RUNNER_TEMP/valgrind/$t.out"
                       echo "::group::test output under Valgrind: $t"
                       rc=0
                       valgrind \
@@ -136,9 +142,14 @@ jobs:
                           --gen-suppressions=all \
                           --suppressions="$SUPPRESSIONS" \
                           --log-file="$RUNNER_TEMP/valgrind/$t.log" \
-                          "$bin" --test-threads=1 || rc=$?
+                          "$bin" --test-threads=1 "${extra[@]}" 2>&1 | tee "$out" || rc=$?
                       echo "::endgroup::"
                       echo "$t: exit code $rc"
+                      failed=$(grep -m1 "^test result: FAILED" "$out" || true)
+                      if [[ -n "$failed" ]]; then
+                          echo "::error::$t: ${failed}"
+                          status=1
+                      fi
                       case "$rc" in
                           0) ;;
                           99) echo "::error::$t: Valgrind reported memory errors or definite leaks"; status=1 ;;
@@ -154,8 +165,11 @@ jobs:
                       [[ -e "$f" ]] || continue
                       name=$(basename "$f" .log)
                       echo "::group::$name"
-                      head -n 400 "$f"
-                      [[ $(wc -l < "$f") -le 400 ]] || echo "... truncated, the full log is in the valgrind-reports artifact"
+                      # The --track-fds listing can fill the first hundreds of lines and push the
+                      # errors out of view, so leave it out here. It is kept in the artifact.
+                      awk '/^==[0-9]+== FILE DESCRIPTORS/ {print; skip = 1; next}
+                           /^==[0-9]+== HEAP SUMMARY/ {skip = 0}
+                           !skip' "$f" | head -n 600
                       echo "::endgroup::"
                       # Surface the totals as annotations.
                       summary=$(grep -m1 "ERROR SUMMARY" "$f" || true)
@@ -178,7 +192,7 @@ jobs:
                   name: valgrind-reports
                   path: ${{ runner.temp }}/valgrind/
                   if-no-files-found: ignore
-                  retention-days: 14
+                  retention-days: 7
 
             - name: Ensure the Valgrind run leaves the worktree clean
               uses: ./.github/actions/ensure-clean-tree

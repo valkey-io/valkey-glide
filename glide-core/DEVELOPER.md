@@ -82,10 +82,11 @@ Valgrind runs on Linux only. To reproduce a report locally, build a test binary 
 cargo test --no-run --features "proto,socket-layer,standalone_heartbeat" --lib   # or --test <name>
 valgrind --leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite \
     --error-exitcode=99 --num-callers=40 --track-fds=yes --fair-sched=yes \
-    --suppressions=../.github/valgrind/glide-core.supp <test binary> --test-threads=1
+    --suppressions=../.github/valgrind/glide-core.supp <test binary> --test-threads=1 --skip fork   # --skip fork: lib only
 ```
 
 Cargo prints the binary path on its `Executable` line. Only the test process is traced, not the servers it starts.
+The `lib` tests that fork are skipped: a forked child stays under Valgrind and exits with the error code.
 Valgrind slows execution 10-50x, so a test with a tight timeout can fail for that reason alone: exit code 99 means a
 memory error or a definite leak, any other non-zero exit is a test failure. In the workflow, `workflow_dispatch` takes
 a `tests` input to run other targets (`lib` runs the unit tests).
