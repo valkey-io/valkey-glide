@@ -3358,7 +3358,8 @@ mod tests {
                     }
                 }
             }
-            requests.get_ref().readable().await.unwrap();
+            // `readable` can report readiness with nothing to read, so wait for a byte.
+            requests.get_mut().peek(&mut [0u8; 1]).await.unwrap();
             let _ = set_tx.send(());
             std::future::pending::<()>().await;
         });
