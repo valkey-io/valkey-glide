@@ -1,6 +1,6 @@
 # Valgrind suppressions for .github/workflows/glide-core-valgrind.yml
 #
-# Starts empty. After the first CI run, review each report in the valgrind-reports
+# After each CI run, review each report in the valgrind-reports
 # artifact. Suppress only third-party noise (for example a one-time allocation in
 # aws-lc, rustls or the Rust runtime), never a leak or error in glide code.
 # Generate an entry by adding --gen-suppressions=all to the valgrind command, then
@@ -9,30 +9,10 @@
 # Format reference: https://valgrind.org/docs/manual/manual-core.html#manual-core.suppress
 
 # --- Suppressions from the first CI run (glide-core unit tests, `lib`) ---
-# Each one is narrow: it matches the top frames of the leak, so a leak made by other code
-# is still reported. If a block stops matching, copy the block that --gen-suppressions=all
-# prints for it.
-
-# The global timeout watchdog lives for the whole process. Its pointer is kept in an
-# anonymous mmap page (MADV_WIPEONFORK, see global_slot in timeout_watchdog.rs), which
-# Valgrind does not scan, so the instance looks unreachable.
-{
-   glide-core-timeout-watchdog-global
-   Memcheck:Leak
-   match-leak-kinds: definite,indirect
-   ...
-   fun:*TimeoutWatchdog*init_global*
-}
-
-# The watchdog thread runs until the process exits. What it allocates (the deadline map)
-# is referenced only from the instance above.
-{
-   glide-core-timeout-watchdog-thread
-   Memcheck:Leak
-   match-leak-kinds: definite,indirect
-   ...
-   fun:*TimeoutWatchdog*run
-}
+# Both are third-party noise (glibc and libtest), matched on their own frames.
+# The glide-core watchdog leaks are not suppressed: the test that drops a watchdog on
+# purpose keeps it reachable instead (PREVIOUS_GLOBAL in timeout_watchdog.rs).
+# If a block stops matching, copy the block that --gen-suppressions=all prints for it.
 
 # glibc allocates a record when a thread registers a thread-local destructor. A thread that
 # is still running at exit (the watchdog thread) never frees it.

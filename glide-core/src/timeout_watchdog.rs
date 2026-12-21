@@ -1262,9 +1262,12 @@ mod tests {
         const THREADS: usize = 8;
 
         // Clear the slot so every thread races to start the global. The old
-        // instance is leaked, as in a forked child.
+        // instance is never dropped, as in a forked child. Keep its address in a
+        // static so leak checkers (Valgrind) still see it as reachable.
+        static PREVIOUS_GLOBAL: AtomicPtr<TimeoutWatchdog> = AtomicPtr::new(ptr::null_mut());
         TimeoutWatchdog::global();
         let previous = global_slot().swap(ptr::null_mut(), Ordering::AcqRel);
+        PREVIOUS_GLOBAL.store(previous, Ordering::Release);
 
         let barrier = Arc::new(std::sync::Barrier::new(THREADS));
         // Addresses, because `*const T` is not `Send`.

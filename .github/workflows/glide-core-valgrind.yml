@@ -146,7 +146,7 @@ jobs:
                           --fair-sched=yes \
                           --gen-suppressions=all \
                           --suppressions="$SUPPRESSIONS" \
-                          --log-file="$RUNNER_TEMP/valgrind/$t.log" \
+                          --log-file="$RUNNER_TEMP/valgrind/$t.%p.log" \
                           "$bin" --test-threads=1 "${extra[@]}" 2>&1 | tee "$out" || rc=$?
                       echo "::endgroup::"
                       echo "$t: exit code $rc"
@@ -169,6 +169,8 @@ jobs:
                   for f in "$RUNNER_TEMP"/valgrind/*.log; do
                       [[ -e "$f" ]] || continue
                       name=$(basename "$f" .log)
+                      # One log per process (%p). A forked child that execs a server never writes a summary.
+                      grep -q "ERROR SUMMARY" "$f" || continue
                       echo "::group::$name"
                       # The --track-fds listing can fill the first hundreds of lines and push the
                       # errors out of view, so leave it out here. It is kept in the artifact.
@@ -183,7 +185,7 @@ jobs:
                       fi
                       # --track-fds lists the descriptors still open at exit; they are not
                       # reported as errors. Descriptors inherited from the runner are not ours.
-                      open=$(grep -c "Open file descriptor" "$f" || true)
+                      open=$(grep -cE "Open (file descriptor|AF_[A-Z0-9]+ socket|pf-[0-9]+ socket) [0-9]+:" "$f" || true)
                       inherited=$(grep -c "<inherited from parent>" "$f" || true)
                       if [[ $((open - inherited)) -gt 0 ]]; then
                           echo "::warning title=Valgrind $name::$((open - inherited)) file descriptor(s) opened by the test are still open at exit"
