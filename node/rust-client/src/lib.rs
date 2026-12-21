@@ -2647,6 +2647,25 @@ pub fn init(level: Option<Level>, file_name: Option<String>) -> Level {
     logger_level.into()
 }
 
+/// Converts one field of a push message (channel, pattern or payload).
+///
+/// With `string_decoder`, a bulk string that is valid UTF-8 becomes a JS string, as in
+/// `resp_value_to_js`. One that is not valid UTF-8 becomes a `Buffer` instead of an error, so a
+/// binary pub/sub message is delivered and not dropped. Other values convert as usual.
+fn push_item_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Result<Unknown<'a>> {
+    match val {
+        Value::BulkString(data) if string_decoder => match std::str::from_utf8(data.as_ref()) {
+            Ok(str) => js_env
+                .create_string(str)
+                .and_then(|val| val.into_unknown(js_env)),
+            Err(_) => {
+                BufferSlice::from_data(js_env, redis::bytes_into_vec(data))?.into_unknown(js_env)
+            }
+        },
+        other => resp_value_to_js(other, js_env, string_decoder),
+    }
+}
+
 fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Result<Unknown<'a>> {
     match val {
         Value::Nil => Null.into_unknown(js_env),
@@ -2753,7 +2772,7 @@ fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Re
             obj.set_named_property("kind", format!("{kind:?}"))?;
             let js_array_view = data
                 .into_iter()
-                .map(|item| resp_value_to_js(item, js_env, string_decoder))
+                .map(|item| push_item_to_js(item, js_env, string_decoder))
                 .collect::<Result<Vec<_>, _>>()?;
             obj.set_named_property("values", js_array_view)?;
             obj.into_unknown(js_env)
@@ -3679,6 +3698,8 @@ mod tests {
                     credentials_provider: None,
                 }),
             }),
+            // IAM requires TLS. Lazy clients never connect, so no certificate is needed.
+            tls_mode: Some(TlsMode::SecureTls),
             ..Default::default()
         }
     }
