@@ -288,6 +288,8 @@ pub(crate) struct Pipeline<SinkItem> {
     progress: Arc<AtomicU64>,
     /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
     abort_handle: AbortHandle,
+    /// Dropped with the last clone, which ends the driver (see [`Self::new_with_buffer_size`]).
+    _last_handle: Arc<oneshot::Sender<()>>,
     /// Set once the server tracks keys for the client-side cache on this connection
     /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
     /// when the connection closes.
@@ -793,8 +795,8 @@ where
     fn poll_close(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), Self::Error>> {
         // A caller borrows a `Pipeline` while it waits (see `send_recv`), so once the last one is
         // dropped nobody waits for a reply. Close without reading the replies still owed, and
-        // without waiting to write the rest of the requests either: a server that stopped reading
-        // would keep the socket open for good.
+        // without waiting to write the rest of the requests either, as a server that stopped
+        // reading would never take them.
         let _ = self.project().sink_stream.poll_close(cx);
         Poll::Ready(Ok(()))
     }
@@ -870,9 +872,17 @@ where
             progress.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
-        let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
+        let (last_handle, last_handle_dropped) = oneshot::channel::<()>();
+        let forward = stream::poll_fn(move |cx| receiver.poll_recv(cx))
             .map(Ok)
             .forward(sink);
+        // `forward` stops reading the channel while a request waits for room in the socket, so it
+        // would not see the last handle drop if the server stopped reading. Nobody waits for a
+        // reply by then (see `poll_close`), so end the driver.
+        let f = async move {
+            futures_util::pin_mut!(forward);
+            let _ = futures_util::future::select(forward, last_handle_dropped).await;
+        };
         let f = Abortable::new(f, abort_registration).map(|_| ());
         (
             Pipeline {
@@ -882,6 +892,7 @@ where
                 progress,
                 abort_handle,
                 tracking_on,
+                _last_handle: Arc::new(last_handle),
             },
             f,
         )
@@ -3372,17 +3383,40 @@ mod tests {
                 .unwrap();
         let driver = tokio::spawn(driver);
         hang_tx.send(()).unwrap();
+        let pipeline = connection.pipeline.clone();
 
-        // The caller gives up on a SET too large for the socket buffers, like a timed-out or
-        // cancelled request, and drops the last handle. Its reply is owed and most of it is unsent.
+        // The callers give up on a SET too large for the socket buffers, like timed-out or
+        // cancelled requests, and on a GET that waits in the driver for room in the socket, and
+        // drop the last handle. The SET's reply is owed and most of it is unsent.
         let request = tokio::spawn(async move {
             let mut command = crate::cmd("SET");
             command.arg("key").arg(vec![0u8; 64 << 20]);
             connection.send_packed_command(&command).await
         });
         set_rx.await.expect("SET must reach the server");
+        let (output, reply) = oneshot::channel();
+        let sent = pipeline.sender.send(PipelineMessage {
+            input: crate::cmd::SendBuf::Contiguous(
+                crate::cmd("GET").arg("key").get_packed_command(),
+            ),
+            output,
+            pipeline_response_count: None,
+            is_transaction: false,
+            is_fenced: false,
+            asking: false,
+        });
+        assert!(sent.await.is_ok());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pipeline.sender.capacity() < pipeline.sender.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver must take the GET from the channel");
+        drop(reply);
         request.abort();
         let _ = request.await;
+        drop(pipeline);
 
         tokio::time::timeout(Duration::from_secs(1), driver)
             .await
