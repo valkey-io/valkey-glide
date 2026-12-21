@@ -1154,14 +1154,23 @@ impl Client {
     async fn handle_select_command(&mut self, cmd: &Cmd) -> RedisResult<()> {
         let database_id = self.extract_database_id_from_select(cmd)?;
 
+        // The server already applied the SELECT, so record it before anything that can fail.
+        self.set_current_database(database_id as u32);
         self.update_stored_database_id(database_id).await?;
         // Keep OTel db.namespace in sync
         Arc::make_mut(&mut self.otel_metadata).db_namespace = database_id.to_string();
-        // Keep current_database in sync (used by scope connections to inherit parent state)
-        self.shared
-            .current_database
-            .store(database_id as u32, Ordering::Release);
         Ok(())
+    }
+
+    /// Records the database the connection is on after a `SELECT` or `RESET` the
+    /// server applied, for scope connections and the pool's release check. The
+    /// client-side cache is keyed by key name only, so its entries hold values from
+    /// the previous database: flush it, for every client that shares the cache.
+    fn set_current_database(&self, db: u32) {
+        if let Some(cache) = &self.client_side_cache {
+            cache.flush_all();
+        }
+        self.shared.current_database.store(db, Ordering::Release);
     }
 
     /// Updates the stored database ID for different client types.
@@ -1471,7 +1480,9 @@ impl Client {
         // https://valkey.io/commands/reset/
         //
         // TRACKED - glide-core updates these so reconnections restore the post-RESET state:
-        //   SELECTs database 0                       -> update_stored_database_id(0)
+        //   SELECTs database 0                       -> update_stored_database_id(0),
+        //                                               and set_current_database(0) flushes
+        //                                               the client-side cache
         //   Clears client name                       -> update_stored_client_name(None)
         //   Sets protocol to RESP2                   -> update_stored_protocol(RESP2)
         //   Aborts Pub/Sub subscription state        -> remove_desired_subscriptions(all kinds)
@@ -1497,10 +1508,10 @@ impl Client {
         //   Exits MONITOR mode                          anyway (see above)
         //   Turns off NO-EVICT mode                  -> not tracked; per-connection hint
         //   Turns off NO-TOUCH mode                  -> not tracked; per-connection hint
-        self.update_stored_database_id(0).await?;
         // RESET returns the connection to db 0; keep the drift signal the pool
         // release check reads (`current_database`) in sync, not just the resync db.
-        self.shared.current_database.store(0, Ordering::Release);
+        self.set_current_database(0);
+        self.update_stored_database_id(0).await?;
         self.update_stored_client_name(None).await?;
         self.update_stored_protocol(redis::ProtocolVersion::RESP2)
             .await?;
@@ -4931,7 +4942,8 @@ impl Client {
     /// Record a batch `SELECT` or `RESET`'s db, mirroring the single-command
     /// `handle_select_command` so all three db trackers stay in step: the reconnect
     /// db (through the standalone or cluster client), the OTel `db_namespace`, and
-    /// `current_database` (read by scope connections).
+    /// `current_database` (read by scope connections, and flushing the client-side
+    /// cache).
     ///
     /// A standalone batch ran the change on the primary only. The standalone
     /// client records it without the `internal_client` write lock and selects the
@@ -4952,7 +4964,7 @@ impl Client {
             );
         }
         Arc::make_mut(&mut self.otel_metadata).db_namespace = db.to_string();
-        self.shared.current_database.store(db, Ordering::Release);
+        self.set_current_database(db);
     }
 
     fn batch_reset_reply_applied(reply: &Value) -> bool {
