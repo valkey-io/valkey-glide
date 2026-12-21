@@ -955,23 +955,22 @@ mod standalone_client_tests {
         received.sort();
         assert_eq!(received, [0, 0, CURSOR_CALLS]);
     }
-    // The unreachable node refuses its first connection before the healthy one is ready,
-    // but the scan must still go to the first configured address.
-    #[rstest]
-    #[serial_test::serial]
-    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_read_only_cursor_commands_use_the_first_configured_node() {
-        let server = create_replica_only_mock();
-        let unreachable_port = get_listener_on_available_port()
+    /// A closed port as a node address, with no retries so it fails at once.
+    fn unreachable_node_request(
+        server: &ServerMock,
+        unreachable_first: bool,
+    ) -> glide_core::connection_request::ConnectionRequest {
+        let port = get_listener_on_available_port()
             .local_addr()
             .unwrap()
             .port();
-        let mut addresses = get_mock_addresses(std::slice::from_ref(&server));
-        addresses.push(redis::ConnectionAddr::Tcp(
-            "127.0.0.1".to_string(),
-            unreachable_port,
-        ));
-        // No retries, so the unreachable node fails at once.
+        let mut addresses = get_mock_addresses(std::slice::from_ref(server));
+        let unreachable = redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port);
+        if unreachable_first {
+            addresses.insert(0, unreachable);
+        } else {
+            addresses.push(unreachable);
+        }
         let configuration = TestConfiguration {
             connection_retry_strategy: Some(
                 glide_core::connection_request::ConnectionRetryStrategy {
@@ -981,15 +980,37 @@ mod standalone_client_tests {
             ),
             ..Default::default()
         };
-        let mut connection_request = create_connection_request(&addresses, &configuration);
+        create_connection_request(&addresses, &configuration)
+    }
+    // A node that is down at startup must not get the scans of a read-only client.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_cursor_commands_use_a_connected_node() {
+        let server = create_replica_only_mock();
+        let mut connection_request = unreachable_node_request(&server, true);
         connection_request.read_only = Some(true);
         connection_request.read_from = ReadFrom::PreferReplica.into();
-        connection_request.request_timeout = 1000;
         let received = send_cursor_calls(
             std::slice::from_ref(&server),
             connection_request,
             &cursor_command("HSCAN"),
         );
+        assert_eq!(received, [CURSOR_CALLS]);
+    }
+    // Static mode treats the first address as the primary, even when a later one
+    // finishes connecting first (#8330).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_static_discovery_sends_writes_to_the_first_address() {
+        let server = create_replica_only_mock();
+        let mut connection_request = unreachable_node_request(&server, false);
+        connection_request.node_discovery_mode =
+            glide_core::connection_request::NodeDiscoveryMode::Static.into();
+        let mut set = redis::cmd("SET");
+        set.arg("key").arg("value");
+        let received = send_cursor_calls(std::slice::from_ref(&server), connection_request, &set);
         assert_eq!(received, [CURSOR_CALLS]);
     }
     #[rstest]

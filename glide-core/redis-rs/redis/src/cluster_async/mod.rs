@@ -9455,7 +9455,7 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[test]
-    fn cursor_cmd_in_finds_the_first_cursor_command() {
+    fn cursor_cmd_in_finds_a_cursor_command() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.get("key");
         assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_none());

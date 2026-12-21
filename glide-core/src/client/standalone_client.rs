@@ -742,7 +742,12 @@ impl StandaloneClient {
                     addresses_and_errors,
                 ));
             }
-            0 // primary_index won't be used for writes in read-only mode
+            // There is no primary, so use the first node that connected. Cursor commands,
+            // which must stay on one node, go to it.
+            nodes
+                .iter()
+                .position(ReconnectingConnection::is_connected)
+                .unwrap_or(0)
         } else {
             // Normal mode requires a primary
             match primary_index {
