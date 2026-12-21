@@ -176,6 +176,20 @@ export namespace GlideClusterClientConfiguration {
         channelsAndPatterns: Partial<Record<PubSubChannelModes, Set<string>>>;
 
         /**
+         * Decoder for incoming pub/sub messages. It applies to every message the client
+         * receives, including those of channels subscribed later with `subscribe()`, and
+         * does not affect command replies or subscription acknowledgements. Defaults to the
+         * client's `defaultDecoder`.
+         *
+         * Use `Decoder.Bytes` to receive messages as `Buffer`s, for binary payloads, without
+         * changing `defaultDecoder` for other commands.
+         *
+         * With `Decoder.String`, a message, channel or pattern that is not valid UTF-8 is
+         * delivered as a `Buffer` instead of being dropped.
+         */
+        decoder?: Decoder;
+
+        /**
          * Optional callback to accept the incoming messages.
          */
         /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
