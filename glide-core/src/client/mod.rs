@@ -5048,8 +5048,11 @@ impl Client {
         // Keep the stored password in step with the live session, as
         // `update_connection_password(.., true)` does; IAM reconnect itself re-reads
         // the manager's cache, so this is not what protects the reconnect path.
-        self.update_connection_password(Some(current_token.clone()), false)
-            .await?;
+        // A lazy client connects here, so a discard can cut this off too.
+        let stored = self
+            .update_connection_password(Some(current_token.clone()), false)
+            .await;
+        self.closed_if_discarded(stored)?;
 
         // `AuthenticationFailed` is never emitted by the server, so it lets the
         // borrower tell a stale-token failure from a command's own auth error (same
@@ -8315,6 +8318,19 @@ mod tests {
             request_timeout: Some(5_000),
             ..Default::default()
         };
+        let (client, ping) = ping_after_rotation(request, &received).await;
+        (client, release, ping)
+    }
+
+    /// A pool-managed IAM client for `request` after a token rotation, and a
+    /// PING running its borrow-time re-AUTH, once the server signals `received`.
+    async fn ping_after_rotation(
+        request: ConnectionRequest,
+        received: &tokio::sync::Notify,
+    ) -> (
+        Client,
+        tokio::task::JoinHandle<redis::RedisResult<redis::Value>>,
+    ) {
         let manager = test_iam_manager().await;
         let client = Client::new(request, None).await.expect("connects");
         let client = attach_iam(client, manager.clone(), manager.token_generation());
@@ -8325,8 +8341,8 @@ mod tests {
             tokio::spawn(async move { sender.send_command(&mut redis::cmd("PING"), None).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), received.notified())
             .await
-            .expect("the server receives the AUTH");
-        (client, release, ping)
+            .expect("the re-AUTH reaches the server");
+        (client, ping)
     }
 
     /// A borrow-time re-AUTH the pool cuts off by discarding its client fails as
@@ -8343,6 +8359,49 @@ mod tests {
             .expect("the send returns once its socket closes")
             .expect("join")
             .expect_err("the re-AUTH was cut off");
+        assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
+    }
+
+    /// A lazy client connects during its borrow-time re-AUTH; a discard that cuts
+    /// that connect off fails it as closed. A-B: it failed with `IoError` (the
+    /// update's timeout) without the discard check on the password update.
+    #[tokio::test]
+    async fn discard_during_lazy_borrow_reauth_connect_fails_as_closed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        // Hold the connect's first bytes, then drop the socket and the listener,
+        // so the connect fails and any retry is refused.
+        tokio::spawn({
+            let (received, release) = (received.clone(), release.clone());
+            async move {
+                use tokio::io::AsyncReadExt;
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 64]).await;
+                received.notify_one();
+                release.notified().await;
+            }
+        });
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            ..Default::default()
+        };
+        let (client, ping) = ping_after_rotation(request, &received).await;
+
+        client.mark_pool_discarded();
+        release.notify_one();
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), ping)
+            .await
+            .expect("the send returns once the connect fails")
+            .expect("join")
+            .expect_err("the connect was cut off");
         assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
     }
 
