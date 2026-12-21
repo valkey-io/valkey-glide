@@ -1,0 +1,140 @@
+name: glide-core Valgrind
+
+# Memory-error and leak check of the glide-core integration tests under Valgrind.
+# Valgrind slows execution 10-50x, so this runs nightly and on demand, not on every PR.
+
+permissions:
+    contents: read
+
+on:
+    schedule:
+        - cron: "0 3 * * *"
+    pull_request:
+        paths:
+            # Self-test when the Valgrind setup itself changes
+            - .github/workflows/glide-core-valgrind.yml
+            - .github/valgrind/**
+    workflow_dispatch:
+        inputs:
+            tests:
+                description: "Space-separated glide-core integration test targets to run"
+                type: string
+                default: "test_standalone_client test_socket_listener test_pubsub"
+            name:
+                required: false
+                type: string
+                description: "(Optional) Test run name"
+
+concurrency:
+    group: glide-core-valgrind-${{ github.head_ref || github.ref }}
+    cancel-in-progress: true
+
+env:
+    CARGO_TERM_COLOR: always
+
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.name != '' && inputs.name || '' }}
+
+jobs:
+    valgrind:
+        # Avoid running the nightly on forks
+        if: github.repository_owner == 'valkey-io' || github.event_name != 'schedule'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 120
+        env:
+            CARGO_INCREMENTAL: "0"
+            # Targets that run under Valgrind; override through workflow_dispatch.
+            VALGRIND_TESTS: ${{ inputs.tests || 'test_standalone_client test_socket_listener test_pubsub' }}
+
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install shared software dependencies
+              uses: ./.github/actions/install-shared-dependencies
+              with:
+                  os: ubuntu
+                  target: x86_64-unknown-linux-gnu
+                  engine-version: "9.2"
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Install Valgrind
+              run: |
+                  sudo apt-get update -y
+                  sudo apt-get install -y valgrind jq
+                  valgrind --version
+
+            # The dev profile keeps debug symbols, which Valgrind needs for readable stacks.
+            - name: Build the test binaries
+              working-directory: ./glide-core
+              run: |
+                  args=()
+                  for t in $VALGRIND_TESTS; do args+=(--test "$t"); done
+                  cargo test --locked --no-run --features "proto,socket-layer,standalone_heartbeat" \
+                      "${args[@]}" --message-format=json > "$RUNNER_TEMP/build.json"
+
+            # Only the test process runs under Valgrind. The servers that the tests spawn
+            # through cluster_manager.py are not traced (no --trace-children).
+            - name: Run the tests under Valgrind
+              working-directory: ./glide-core
+              env:
+                  SUPPRESSIONS: ${{ github.workspace }}/.github/valgrind/glide-core.supp
+              run: |
+                  mkdir -p "$RUNNER_TEMP/valgrind"
+                  status=0
+                  for t in $VALGRIND_TESTS; do
+                      bin=$(jq -r --arg t "$t" \
+                          'select(.reason == "compiler-artifact" and .profile.test == true and .target.name == $t) | .executable' \
+                          "$RUNNER_TEMP/build.json" | head -1)
+                      if [[ -z "$bin" || "$bin" == "null" ]]; then
+                          echo "::error::No test binary found for $t"
+                          status=1
+                          continue
+                      fi
+                      echo "::group::valgrind $t"
+                      valgrind \
+                          --leak-check=full \
+                          --show-leak-kinds=definite \
+                          --errors-for-leak-kinds=definite \
+                          --error-exitcode=99 \
+                          --num-callers=40 \
+                          --track-fds=yes \
+                          --suppressions="$SUPPRESSIONS" \
+                          --log-file="$RUNNER_TEMP/valgrind/$t.log" \
+                          "$bin" --test-threads=1 || status=1
+                      echo "::endgroup::"
+                  done
+                  exit "$status"
+
+            - name: Print the Valgrind reports
+              if: always()
+              run: |
+                  for f in "$RUNNER_TEMP"/valgrind/*.log; do
+                      [[ -e "$f" ]] || continue
+                      echo "::group::$(basename "$f")"
+                      cat "$f"
+                      echo "::endgroup::"
+                      # Surface the totals as annotations. File descriptors left open
+                      # are reported but do not fail the job (Valgrind does not count them).
+                      summary=$(grep -m1 "ERROR SUMMARY" "$f" || true)
+                      if [[ -n "$summary" && "$summary" != *"ERROR SUMMARY: 0 errors"* ]]; then
+                          echo "::error title=Valgrind $(basename "$f" .log)::${summary#*== }"
+                      fi
+                      fds=$(grep -c "Open file descriptor" "$f" || true)
+                      if [[ "$fds" -gt 0 ]]; then
+                          echo "::warning title=Valgrind $(basename "$f" .log)::${fds} file descriptor(s) still open at exit"
+                      fi
+                  done
+
+            - name: Upload the Valgrind reports
+              if: always()
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: valgrind-reports
+                  path: ${{ runner.temp }}/valgrind/
+                  if-no-files-found: ignore
+
+            - name: Ensure the Valgrind run leaves the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: glide-core Valgrind tests
