@@ -100,10 +100,9 @@ public class JedisPooled extends UnifiedJedis {
     //    }
 
     // Pool-related constructors (simplified for GLIDE compatibility)
-    // The wildcard types accept the GenericObjectPoolConfig<Connection> and
-    // PooledObjectFactory<Connection> that upstream Jedis takes, and any other type argument.
-    // The pool settings are ignored.
-    public JedisPooled(PooledObjectFactory<?> factory) {
+    // The pool config wildcard accepts the GenericObjectPoolConfig<Connection> that upstream Jedis
+    // takes, and any other type argument. The pool settings are ignored.
+    public JedisPooled(PooledObjectFactory<Object> factory) {
         this(); // Use default connection since GLIDE handles pooling internally
     }
 
@@ -789,7 +788,7 @@ public class JedisPooled extends UnifiedJedis {
     //        this(); // Use default connection since GLIDE handles pooling internally
     //    }
 
-    public JedisPooled(PooledObjectFactory<?> factory, GenericObjectPoolConfig<?> poolConfig) {
+    public JedisPooled(PooledObjectFactory<Object> factory, GenericObjectPoolConfig<?> poolConfig) {
         this(); // Use default connection since GLIDE handles pooling internally
     }
 
