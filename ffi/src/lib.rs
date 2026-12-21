@@ -5157,6 +5157,14 @@ impl ResponseArena {
                 // Encoded as Map with 2 entries: wrapper + "kind"->str, wrapper + "values"->array
                 7 + data.iter().map(Self::count_nodes).sum::<usize>()
             }
+            Value::Attribute { data, attributes } => {
+                // Encoded as Map with 2 entries: wrapper + "value"->data, wrapper + "attributes"->map
+                6 + Self::count_nodes(data)
+                    + attributes
+                        .iter()
+                        .map(|(k, v)| 1 + Self::count_nodes(k) + Self::count_nodes(v))
+                        .sum::<usize>()
+            }
             _ => 1,
         }
     }
@@ -5701,6 +5709,22 @@ mod tests_response_arena {
             );
             free_response_arena(arena_ptr);
         }
+    }
+
+    /// `count_nodes` reserves every node an attribute builds.
+    #[test]
+    fn count_nodes_counts_every_attribute_node() {
+        let value = Value::Attribute {
+            data: Box::new(Value::Array(vec![Value::Int(1), Value::Int(2)])),
+            attributes: vec![(
+                Value::BulkString(bytes::Bytes::from_static(b"ttl")),
+                Value::Int(3),
+            )],
+        };
+        let expected = ResponseArena::count_nodes(&value);
+        let mut arena = ResponseArena::from_pool(&value);
+        arena.build(value, &[]).expect("build failed");
+        assert_eq!(arena.nodes.len(), expected);
     }
 }
 
