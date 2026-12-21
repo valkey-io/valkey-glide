@@ -207,6 +207,73 @@ mod cluster_client_tests {
 
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_key_scans_return_every_entry_with_read_from_replica() {
+        // (scan, fill command, values per entry in a scan reply). 1000 entries is above
+        // the compact-encoding limit, so the cursors are hash-table positions.
+        const CASES: [(&str, &str, usize); 3] = [
+            ("HSCAN", "HSET", 2),
+            ("SSCAN", "SADD", 1),
+            ("ZSCAN", "ZADD", 2),
+        ];
+        const ENTRIES: usize = 1000;
+        block_on_all(async {
+            let mut test_basics = setup_cluster_with_replicas(
+                TestConfiguration {
+                    cluster_mode: ClusterMode::Enabled,
+                    shared_server: false,
+                    read_from: Some(ReadFrom::PreferReplica),
+                    ..Default::default()
+                },
+                2,
+                3,
+            )
+            .await;
+            let client = &mut test_basics.client;
+            for (scan, add, _) in CASES {
+                let mut fill = redis::cmd(add);
+                fill.arg(format!("{{scan}}:{scan}"));
+                for i in 0..ENTRIES {
+                    match add {
+                        "HSET" => fill.arg(format!("f{i}")).arg(format!("v{i}")),
+                        "ZADD" => fill.arg(i).arg(format!("m{i}")),
+                        _ => fill.arg(format!("m{i}")),
+                    };
+                }
+                client.send_command(&mut fill, None).await.unwrap();
+            }
+            // Both replicas must hold the data, or the result would depend on timing.
+            let primary = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(b"scan"),
+                SlotAddr::Master,
+            )));
+            let mut wait = redis::cmd("WAIT");
+            wait.arg(2).arg(5000);
+            let acked = client.send_command(&mut wait, Some(primary)).await.unwrap();
+            assert_eq!(acked, Value::Int(2));
+            for (scan, _, stride) in CASES {
+                let mut seen = std::collections::HashSet::new();
+                let mut cursor = "0".to_string();
+                for _ in 0..ENTRIES {
+                    let mut cmd = redis::cmd(scan);
+                    cmd.arg(format!("{{scan}}:{scan}"))
+                        .arg(&cursor)
+                        .arg("COUNT")
+                        .arg(10);
+                    let reply = client.send_command(&mut cmd, None).await.unwrap();
+                    let (next, items): (String, Vec<String>) =
+                        redis::from_owned_redis_value(reply).unwrap();
+                    seen.extend(items.into_iter().step_by(stride));
+                    cursor = next;
+                    if cursor == "0" {
+                        break;
+                    }
+                }
+                assert_eq!(seen.len(), ENTRIES, "{scan} returned an incomplete set");
+            }
+        });
+    }
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_send_routing_by_slot_to_replica_override_read_from_replica_configuration() {
         block_on_all(async {
             let mut test_basics = setup_test_basics_internal(TestConfiguration {
