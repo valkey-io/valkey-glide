@@ -2104,6 +2104,11 @@ impl Client {
         // connection, letting that connection suppress false-positive
         // response-wait warnings (#6283).
         cmd.set_is_blocking(is_blocking_cmd);
+        // A raw MULTI must queue the original command, even on a cache hit.
+        // Set this on every dispatch because callers can reuse a Cmd after EXEC.
+        cmd.set_bypass_cache(
+            self.client_side_cache.is_some() && self.multi_active.load(Ordering::Acquire),
+        );
         // No per-command `Cmd` clone (its `data` and `args` Vecs were two
         // allocations, plus a tracker refcount bump): the request borrows the
         // caller's `Cmd` for its whole lifetime (a partial-results fan-out makes

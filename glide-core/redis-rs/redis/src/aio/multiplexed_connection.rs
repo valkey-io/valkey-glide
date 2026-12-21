@@ -1229,9 +1229,11 @@ impl MultiplexedConnection {
     /// shared by every clone), so a caller can send through a shared
     /// `Arc<MultiplexedConnection>` without cloning it.
     pub async fn send_packed_command(&self, cmd: &Cmd) -> RedisResult<Value> {
-        let cache = self.cache.clone();
+        // In MULTI, a partial MGET hit would queue only the missing keys,
+        // and a GET miss would cache the QUEUED reply as the key's value.
+        let cache = self.cache.as_ref().filter(|_| !cmd.bypass_cache());
 
-        if let Some(cache) = &cache {
+        if let Some(cache) = cache {
             if let Some(lookup) = cache.get_cached_mget(cmd) {
                 if lookup.is_complete() {
                     return lookup.into_value();
@@ -1257,7 +1259,7 @@ impl MultiplexedConnection {
         // First try to get from cache. A cache miss registers a fill for this
         // key before the request is sent, so only that key's invalidation can
         // prevent the response from populating the cache.
-        let cache_fill = if let Some(cache) = &cache {
+        let cache_fill = if let Some(cache) = cache {
             let (value, fill) = cache.get_cached_cmd_with_fill(cmd);
             if let Some(value) = value {
                 return Ok(value);
@@ -1270,9 +1272,13 @@ impl MultiplexedConnection {
         let result = self.send_packed_command_inner(cmd).await;
 
         // Store in cache if applicable
-        if let (Some(cache), Some(fill)) = (&cache, cache_fill) {
+        if let (Some(cache), Some(fill)) = (cache, cache_fill) {
             if let Ok(value) = &result {
-                if *value != Value::Nil {
+                // A rejected DISCARD can leave the server in MULTI despite local tracking.
+                // Never cache the queue status. A stored "QUEUED" is a bulk string.
+                if *value != Value::Nil
+                    && !matches!(value, Value::SimpleString(status) if status == "QUEUED")
+                {
                     cache.complete_cached_cmd(cmd, value.clone(), fill);
                 }
             }

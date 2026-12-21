@@ -59,11 +59,8 @@ pub struct Cmd {
     /// (and discards) the extra reply; set it only for commands sent there, never in a
     /// pipeline.
     asking: bool,
-    /// Whether this is a blocking command (e.g. XREAD BLOCK, BLPOP). When true,
-    /// the response-wait warning in the multiplexed connection is suppressed for
-    /// waits that are within the blocking window, because long waits are expected
-    /// and not indicative of a slow connection.
-    is_blocking: bool,
+    // Pack the per-dispatch flags together to keep Cmd within 104 bytes.
+    dispatch_flags: u8,
     /// Whether glide-core's graph hook builds and decodes this command: set only
     /// for typed graph calls, never for a raw `GRAPH.*` command. Batches and
     /// scoped connections refuse a marked command.
@@ -99,7 +96,7 @@ impl Clone for Cmd {
             span: self.span.clone(),
             is_fenced: self.is_fenced,
             asking: self.asking,
-            is_blocking: self.is_blocking,
+            dispatch_flags: self.dispatch_flags,
             is_typed_graph_call: self.is_typed_graph_call,
             response_timeout: self.response_timeout,
             allow_partial_results: self.allow_partial_results,
@@ -566,7 +563,7 @@ impl Cmd {
             span: None,
             is_fenced: false,
             asking: false,
-            is_blocking: false,
+            dispatch_flags: 0,
             is_typed_graph_call: false,
             response_timeout: None,
             allow_partial_results: false,
@@ -587,7 +584,7 @@ impl Cmd {
             span: None,
             is_fenced: false,
             asking: false,
-            is_blocking: false,
+            dispatch_flags: 0,
             is_typed_graph_call: false,
             response_timeout: None,
             allow_partial_results: false,
@@ -1009,20 +1006,44 @@ impl Cmd {
         self.asking
     }
 
+    const BLOCKING: u8 = 1;
+    const BYPASS_CACHE: u8 = 1 << 1;
+
+    #[inline]
+    fn set_dispatch_flag(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.dispatch_flags |= flag;
+        } else {
+            self.dispatch_flags &= !flag;
+        }
+    }
+
     /// Mark this command as blocking (e.g. XREAD BLOCK, BLPOP). Blocking
     /// commands intentionally wait for a server event and thus have long
     /// response times; the pipeline layer suppresses its response-wait warning
     /// for these commands to avoid spurious noise.
     #[inline]
     pub fn set_is_blocking(&mut self, blocking: bool) -> &mut Cmd {
-        self.is_blocking = blocking;
+        self.set_dispatch_flag(Self::BLOCKING, blocking);
         self
     }
 
     /// Check whether this command is a blocking command.
     #[inline]
     pub fn is_blocking(&self) -> bool {
-        self.is_blocking
+        self.dispatch_flags & Self::BLOCKING != 0
+    }
+
+    /// Skip cache lookups and fills while a raw transaction is open.
+    #[inline]
+    pub fn set_bypass_cache(&mut self, bypass: bool) {
+        self.set_dispatch_flag(Self::BYPASS_CACHE, bypass);
+    }
+
+    #[cfg(any(feature = "aio", feature = "cluster-async", test))]
+    #[inline]
+    pub(crate) fn bypass_cache(&self) -> bool {
+        self.dispatch_flags & Self::BYPASS_CACHE != 0
     }
 
     /// Mark this command as a typed graph call, which glide-core's graph hook
@@ -1304,6 +1325,21 @@ mod tests {
 
         cmd.set_is_blocking(false);
         assert!(!cmd.is_blocking());
+    }
+
+    #[test]
+    fn test_cache_bypass_is_independent_of_blocking() {
+        for mut cmd in [Cmd::new(), Cmd::with_capacity(2, 8)] {
+            assert!(!cmd.bypass_cache());
+            cmd.set_bypass_cache(true);
+            cmd.set_is_blocking(true);
+            let mut cloned = cmd.clone();
+            cloned.set_is_blocking(false);
+            assert!(cloned.bypass_cache());
+            cmd.set_bypass_cache(false);
+            assert!(!cmd.bypass_cache());
+            assert!(cmd.is_blocking());
+        }
     }
 
     #[test]
