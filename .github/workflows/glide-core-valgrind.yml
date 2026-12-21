@@ -106,7 +106,8 @@ jobs:
             # Exit 99 means Valgrind found an error or a definite leak. Any other non-zero
             # exit is a test failure or a missing binary. The lib tests that fork are skipped:
             # a forked child stays under Valgrind and exits with 99 when it reports an error,
-            # which those tests read as a failure.
+            # which those tests read as a failure. A few cases are skipped because Valgrind's
+            # slowdown outlasts their timeouts; see the case statement below.
             - name: Run the tests under Valgrind
               working-directory: ./glide-core
               env:
@@ -127,7 +128,11 @@ jobs:
                           continue
                       fi
                       extra=()
-                      if [[ "$t" == lib ]]; then extra=(--skip fork); fi
+                      case "$t" in
+                          lib) extra=(--skip fork) ;;
+                          # The TLS handshake (aws-lc) outlasts the 2 s connection timeout under Valgrind.
+                          test_unix_socket) extra=(--skip use_tls_2_true) ;;
+                      esac
                       out="$RUNNER_TEMP/valgrind/$t.out"
                       echo "::group::test output under Valgrind: $t"
                       rc=0
