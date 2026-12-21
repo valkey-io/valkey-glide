@@ -312,13 +312,47 @@ jobs:
               working-directory: ./python
               run: cp -r glide-shared/glide_shared glide-async/python
 
+            # maturin's own SBOM in the async wheel covers only the glide-shared crate, so
+            # add one for the FFI library the wheel also ships. One per job; every
+            # interpreter's wheel bundles the same file.
+            - name: Generate the FFI library SBOM for the async wheels
+              shell: bash
+              env:
+                  TARGET: ${{ matrix.build.TARGET }}
+              run: |
+                  set -euo pipefail
+                  version=0.5.10
+                  case "$TARGET" in
+                    x86_64-unknown-linux-gnu) sha256=2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f ;;
+                    aarch64-unknown-linux-gnu) sha256=6931b234914fa9be8686f46bd1ce71358b4be6d4cd3ce6b7082bec2313e59a8e ;;
+                    x86_64-apple-darwin) sha256=5f14c5123796e278a7a655686162ef7158421836658540270bddfc481e51641c ;;
+                    aarch64-apple-darwin) sha256=4c39e13494d51c9d7f63e2923e7afdb5648a7a806a9ed7684dbe3786d2e2d1da ;;
+                    *) echo "::error::No pinned cargo-cyclonedx build for $TARGET"; exit 1 ;;
+                  esac
+                  archive="$RUNNER_TEMP/cargo-cyclonedx-$TARGET.tar.xz"
+                  curl -fsSL --retry 3 -o "$archive" \
+                    "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-$version/cargo-cyclonedx-$TARGET.tar.xz"
+                  if command -v sha256sum > /dev/null; then
+                    echo "$sha256  $archive" | sha256sum --check
+                  else
+                    echo "$sha256  $archive" | shasum -a 256 --check
+                  fi
+                  tar -xJf "$archive" -C "$RUNNER_TEMP"
+                  # Same features as the FFI library builds below.
+                  (cd ffi && "$RUNNER_TEMP/cargo-cyclonedx-$TARGET/cargo-cyclonedx" cyclonedx \
+                    --format json --spec-version 1.5 --features rdma --target "$TARGET" \
+                    --override-filename glide-ffi.cyclonedx)
+                  # target/ is ignored, so the worktree check below stays clean.
+                  mkdir -p python/glide-async/target
+                  mv ffi/glide-ffi.cyclonedx.json python/glide-async/target/
+
             - name: Build Python Async client wheels (linux)
               if: startsWith(matrix.build.NAMED_OS, 'linux')
               uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
               with:
                   working-directory: ./python/glide-async
                   target: ${{ matrix.build.TARGET }}
-                  args: --locked --release --strip --out wheels -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
+                  args: --locked --release --strip --out wheels --sbom-include target/glide-ffi.cyclonedx.json -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
                   manylinux: auto
                   container: ${{ matrix.build.CONTAINER != '' && matrix.build.CONTAINER || '2014' }}
                   docker-options: --pull always --rm
@@ -398,7 +432,7 @@ jobs:
                   maturin-version: 1.14.1
                   working-directory: ./python/glide-async
                   target: ${{ matrix.build.TARGET }}
-                  args: --locked --release --strip --out wheels -i  ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
+                  args: --locked --release --strip --out wheels --sbom-include target/glide-ffi.cyclonedx.json -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
 
             ### SYNC CLIENT ###
 
