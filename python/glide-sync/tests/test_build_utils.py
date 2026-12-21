@@ -97,8 +97,6 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
         monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
     monkeypatch.setenv("RELEASE_MODE", "1" if release else "0")
     monkeypatch.setenv("GLIDE_SYNC_RDMA", "1" if rdma else "0")
-    # What cibuildwheel sets for CPython 3.14 on x86_64.
-    monkeypatch.setenv("MACOSX_DEPLOYMENT_TARGET", "10.15")
     ffi_path = tmp_path / "ffi"
     shared_path = tmp_path / "glide-shared"
     shared_path.mkdir()
@@ -139,14 +137,7 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
         ffi_command.append("--release")
     if rdma:
         ffi_command.extend(["--features", "rdma"])
-    ffi_run, shared_run = setup_module.subprocess.run.call_args_list
-    assert ffi_run.args[0] == ffi_command
-    # One libglide_ffi build serves every interpreter. _fast_response uses the
-    # Python C API, so it keeps the interpreter's target.
-    assert ffi_run.kwargs["env"]["MACOSX_DEPLOYMENT_TARGET"] == (
-        "10.12" if current_platform == "darwin" else "10.15"
-    )
-    assert shared_run.kwargs["env"]["MACOSX_DEPLOYMENT_TARGET"] == "10.15"
+    assert setup_module.subprocess.run.call_args_list[0].args[0] == ffi_command
 
     profile = "release" if release else "debug"
     ffi_name = rust_cdylib_filename("glide_ffi", current_platform)
@@ -160,3 +151,29 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
             build_lib / "glide_shared" / "_fast_response.ext",
         ),
     ]
+
+
+def test_build_ext_pins_macos_deployment_target_for_ffi_only(
+    monkeypatch, tmp_path, setup_module
+):
+    # What cibuildwheel sets for CPython 3.14 on x86_64.
+    monkeypatch.setenv("MACOSX_DEPLOYMENT_TARGET", "10.15")
+    monkeypatch.setattr(
+        setup_module,
+        "sys",
+        SimpleNamespace(platform="darwin", executable=sys.executable),
+    )
+    monkeypatch.setattr(setup_module.subprocess, "run", Mock())
+    monkeypatch.setattr(setup_module.shutil, "copy2", Mock())
+    monkeypatch.setattr(setup_module.build_ext_orig, "run", Mock())
+    monkeypatch.setattr(setup_module, "cleanup_vendored", Mock())
+    command = setup_module.build_ext(setup_module.BinaryDistribution())
+    command.build_lib = str(tmp_path)
+
+    command.run()
+
+    ffi_run, shared_run = setup_module.subprocess.run.call_args_list
+    # One libglide_ffi build serves every interpreter. _fast_response uses the
+    # Python C API, so it keeps the interpreter's target.
+    assert ffi_run.kwargs["env"]["MACOSX_DEPLOYMENT_TARGET"] == "10.12"
+    assert shared_run.kwargs["env"]["MACOSX_DEPLOYMENT_TARGET"] == "10.15"
