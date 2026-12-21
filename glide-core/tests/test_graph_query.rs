@@ -1041,7 +1041,10 @@ mod graph_query {
             let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("raw MULTI"), "{err}");
+            assert!(
+                err.to_string().contains("while a raw MULTI is open"),
+                "{err}"
+            );
             assert_eq!(
                 send(&mut client, raw(&["DISCARD"])).await.unwrap(),
                 Value::Okay
@@ -1182,7 +1185,10 @@ mod graph_query {
             let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("raw MULTI is open"), "{err}");
+            assert!(
+                err.to_string().contains("while a raw MULTI is open"),
+                "{err}"
+            );
             // The server had none open; a DISCARD clears the tracking.
             send(&mut client, raw(&["DISCARD"])).await.unwrap_err();
             let reply = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
@@ -1214,7 +1220,10 @@ mod graph_query {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(err.to_string().contains("raw MULTI"), "{err}");
+            assert!(
+                err.to_string().contains("while a raw MULTI is open"),
+                "{err}"
+            );
             assert_eq!(
                 send(&mut client, raw(&["EXEC"])).await.unwrap(),
                 Value::Array(vec![]),
