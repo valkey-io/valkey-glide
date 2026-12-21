@@ -1591,15 +1591,16 @@ impl Client {
             // Bounded like an eager creation: a server that accepts the connection but never
             // answers would otherwise hold the write lock, and every queued command, forever.
             let timeout = creation_timeout(&config);
-            let created = tokio::time::timeout(timeout, self.connect_lazy_config(config, push_sender))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(RedisError::from((
-                        ErrorKind::IoError,
-                        "Lazy connect failed",
-                        "connection attempt timed out".to_string(),
-                    )))
-                });
+            let created =
+                tokio::time::timeout(timeout, self.connect_lazy_config(config, push_sender))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(RedisError::from((
+                            ErrorKind::IoError,
+                            "Lazy connect failed",
+                            "connection attempt timed out".to_string(),
+                        )))
+                    });
             let (wrapper, cert_material) = match created {
                 Ok(created) => created,
                 Err(err) => {
