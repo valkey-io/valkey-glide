@@ -466,6 +466,29 @@ impl StandaloneClient {
         let discovery_rdma_fabric = rdma_fabric.clone();
         let first_pass_rdma_fabric = discovery_rdma_fabric.clone();
 
+        type NodeResult = Result<
+            (ReconnectingConnection, Option<Value>),
+            (String, Box<(ReconnectingConnection, RedisError)>),
+        >;
+        // A node that finished connecting. `buffered` holds it until the nodes before it
+        // finish, so a creation that fails or is cancelled meanwhile drops it here, and its
+        // redial would outlive the creation unless it is killed.
+        struct KillUnlessTaken(Option<NodeResult>);
+        impl KillUnlessTaken {
+            fn take(mut self) -> NodeResult {
+                self.0.take().expect("a node result is taken once")
+            }
+        }
+        impl Drop for KillUnlessTaken {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(Ok((node, _))) => node.kill(),
+                    Some(Err((_, failed))) => failed.0.kill(),
+                    None => {}
+                }
+            }
+        }
+
         let mut stream = stream::iter(addresses)
             .map(move |address| {
                 let info = valkey_connection_info.clone();
@@ -484,7 +507,7 @@ impl StandaloneClient {
                 let cert_handle = cert_material_handle.clone();
                 let rdma_fabric = first_pass_rdma_fabric.clone();
                 async move {
-                    get_connection_and_replication_info(
+                    let result = get_connection_and_replication_info(
                         &address,
                         &retry,
                         &info,
@@ -502,7 +525,8 @@ impl StandaloneClient {
                         rdma_fabric.clone(),
                     )
                     .await
-                    .map_err(|err| (address.endpoint(), err))
+                    .map_err(|err| (address.endpoint(), err));
+                    KillUnlessTaken(Some(result))
                 }
             })
             // In order, so that `nodes` follows the configured addresses.
@@ -542,7 +566,7 @@ impl StandaloneClient {
         let mut replication_infos: Vec<Option<String>> = Vec::with_capacity(node_count);
 
         while let Some(result) = stream.next().await {
-            match result {
+            match result.take() {
                 Ok((connection, replication_status)) => {
                     nodes.push(connection);
                     // Parse replication info string and store for potential discovery.
