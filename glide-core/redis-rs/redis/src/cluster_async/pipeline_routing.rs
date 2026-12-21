@@ -375,6 +375,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mapped_slot_nodes_keeps_the_node_of_a_slots_latest_command() {
+        // Two writes of "bar" (slot 5061) reached two nodes, as when the slot moves from 6380 to
+        // 6382 between their lookups. When the batch first falls back, it must record the later
+        // write's node, so a later read runs behind that write. Each pipeline map iterates its
+        // nodes in its own order, so the case is built many times.
+        let (old_a, new_a, other) = (
+            "resolved-node:6380",
+            "resolved-node:6382",
+            "resolved-node:6381",
+        );
+        for _ in 0..64 {
+            let core = core_with_slots(
+                vec![
+                    Slot::new(0, 8191, new_a.to_owned(), vec![]),
+                    Slot::new(8192, 16383, other.to_owned(), vec![]),
+                ],
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+            );
+            for (address, port) in [(old_a, 6380), (new_a, 6382)] {
+                complete_refresh(&core, address, port);
+            }
+            let mut pipeline = crate::pipe();
+            pipeline.cmd("SET").arg("bar").arg("1");
+            pipeline.cmd("SET").arg("bar").arg("2");
+            let mut pipeline_map = NodePipelineMap::new();
+            for (index, (address, cmd)) in [old_a, new_a]
+                .into_iter()
+                .zip(pipeline.cmd_iter())
+                .enumerate()
+            {
+                let conn = core
+                    .conn_lock
+                    .read()
+                    .connection_for_address(address)
+                    .unwrap()
+                    .1;
+                add_command_to_node_pipeline_map(
+                    &mut pipeline_map,
+                    address.to_owned(),
+                    conn.await,
+                    cmd.clone(),
+                    index,
+                    None,
+                    false,
+                    false,
+                );
+            }
+            let routing = BatchRouting {
+                batch: &pipeline,
+                search_coordinator: false,
+                node_by_slot: None,
+            };
+            assert_eq!(
+                routing.mapped_slot_nodes(&pipeline_map, &core)[&5061],
+                new_a
+            );
+        }
+    }
+
     #[test]
     fn only_commands_every_other_node_redirects_follow_the_slot_node() {
         // A script called with a key reaches its primary by key, and every other node redirects
@@ -775,7 +835,7 @@ impl BatchRouting<'_> {
         C: Clone,
     {
         // Routing the commands hashes their keys, so it runs before the connections lock is taken.
-        let routed: Vec<_> = pipeline_map
+        let mut routed: Vec<_> = pipeline_map
             .iter()
             .flat_map(|(address, context)| {
                 context
@@ -787,22 +847,25 @@ impl BatchRouting<'_> {
                             SingleNode(SingleNodeRoutingInfo::SpecificNode(route))
                                 if follows_slot_node(cmd, self.search_coordinator) =>
                             {
-                                Some((route, address))
+                                Some((*index, route, address))
                             }
                             _ => None,
                         },
                     )
             })
             .collect();
+        // A slot's commands reach two nodes only when the slot map changed between their lookups;
+        // the later lookup decides.
+        routed.sort_unstable_by_key(|(index, ..)| *index);
         // A mapped read that may have gone to a replica counts only when the node it reached is a
         // primary: the slot map may have changed since the read was mapped.
         let container = core.conn_lock.read();
         routed
             .into_iter()
-            .filter(|(route, address)| {
+            .filter(|(_, route, address)| {
                 !container.route_uses_node_rotation(route) || container.is_primary(address)
             })
-            .map(|(route, address)| (route.slot(), address.clone()))
+            .map(|(_, route, address)| (route.slot(), address.clone()))
             .collect()
     }
 }
