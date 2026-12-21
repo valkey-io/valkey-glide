@@ -12,6 +12,7 @@ import {
     jest,
 } from "@jest/globals";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { AddressInfo, createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
@@ -22,6 +23,7 @@ import {
     ClosingError,
     ClientSideCache,
     ConfigurationError,
+    ConnectionError,
     Decoder,
     FlushMode,
     FunctionRestorePolicy,
@@ -2428,6 +2430,33 @@ describe("GlideClient", () => {
                 );
             } finally {
                 lazyClient.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "connectInBackground fails commands with ConnectionError until connected",
+        async () => {
+            // Nothing listens on the port, so creation would fail without the option.
+            const server = createServer();
+            await new Promise<void>((resolve) =>
+                server.listen(0, "127.0.0.1", resolve),
+            );
+            const { port } = server.address() as AddressInfo;
+            await new Promise((resolve) => server.close(resolve));
+
+            const client = await GlideClient.createClient({
+                addresses: [{ host: "127.0.0.1", port }],
+                connectInBackground: true,
+            });
+
+            try {
+                await expect(client.get("key")).rejects.toThrow(
+                    ConnectionError,
+                );
+            } finally {
+                client.close();
             }
         },
         TIMEOUT,

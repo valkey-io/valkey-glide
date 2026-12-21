@@ -479,12 +479,20 @@ jobs:
                   CIBW_ARCHS_LINUX: auto
                   CIBW_ARCHS_MACOS: auto
                   CIBW_ENABLE: ${{ steps.cibw_config.outputs.enable_flags }}
+                  # Replaces pyproject.toml's macOS before-build: keeps its Rust install, drops its
+                  # `brew install protobuf`. "Install protoc 3.20.0" already puts protoc first on PATH, and
+                  # on macos-15-intel Homebrew builds that formula from source (27 to 41 minutes).
+                  CIBW_BEFORE_BUILD_MACOS: "curl https://sh.rustup.rs -sSf | sh -s -- -y"
                   MACOSX_DEPLOYMENT_TARGET: "10.12"
                   # Build RDMA into every published wheel. Users opt in per client,
                   # and libfabric is only loaded when they do.
                   # This replaces [tool.cibuildwheel.environment] in pyproject.toml
                   # rather than adding to it, so RELEASE_MODE must be repeated here.
-                  CIBW_ENVIRONMENT: RELEASE_MODE=1 GLIDE_SYNC_RDMA=1
+                  # One cargo target dir for all interpreters of this run (setup.py reads it too):
+                  # libglide_ffi does not use the Python C API, so it builds once and later wheels only
+                  # rebuild _fast_response. Cargo still rebuilds on changed inputs, such as macOS
+                  # x86_64's per-interpreter MACOSX_DEPLOYMENT_TARGET.
+                  CIBW_ENVIRONMENT: RELEASE_MODE=1 GLIDE_SYNC_RDMA=1 CARGO_TARGET_DIR=/tmp/glide-sync-target
 
             - name: Smoke test wheels
               run: |
