@@ -790,22 +790,13 @@ where
         }
     }
 
-    fn poll_close(
-        mut self: Pin<&mut Self>,
-        cx: &mut task::Context,
-    ) -> Poll<Result<(), Self::Error>> {
-        // Wait only for replies a caller still awaits, as waiting for abandoned ones would keep the
-        // socket open, for good if the server never answers.
-        let awaited = |sink: &Self| sink.in_flight.iter().any(|entry| !entry.output.is_closed());
-        // Check again after `poll_flush`, which returns Pending right after the last awaited reply
-        // arrives with nothing left to wake this task.
-        if awaited(&self) && self.as_mut().poll_flush(cx)?.is_pending() && awaited(&self) {
-            return Poll::Pending;
-        }
-        let this = self.as_mut().project();
-        this.sink_stream.poll_close(cx).map_err(|err| {
-            self.send_result(Err(err));
-        })
+    fn poll_close(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), Self::Error>> {
+        // A caller borrows a `Pipeline` while it waits (see `send_recv`), so once the last one is
+        // dropped nobody waits for a reply. Close without reading the replies still owed, and
+        // without waiting to write the rest of the requests either: a server that stopped reading
+        // would keep the socket open for good.
+        let _ = self.project().sink_stream.poll_close(cx);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -3345,30 +3336,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_socket_closes_when_last_handle_drops_with_an_abandoned_request() {
-        // A server that answers the handshake but never answers GET, like a hung node.
+    async fn test_driver_stops_when_last_handle_drops_with_an_abandoned_request() {
+        // A server that answers the handshake, then stops reading, like a hung node.
         let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        let (get_tx, get_rx) = oneshot::channel();
+        let (hang_tx, mut hang_rx) = oneshot::channel::<()>();
+        let (set_tx, set_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let (read, mut write) = socket.into_split();
             let mut requests = tokio_util::codec::FramedRead::new(read, ValueCodec::default());
-            let mut get_tx = Some(get_tx);
-            // Ends when the client closes the socket.
-            while let Some(Ok(Ok(Value::Array(args)))) = requests.next().await {
-                if args.first() == Some(&Value::BulkString(b"GET".to_vec().into())) {
-                    if let Some(tx) = get_tx.take() {
-                        let _ = tx.send(());
+            loop {
+                tokio::select! {
+                    _ = &mut hang_rx => break,
+                    Some(Ok(_)) = requests.next() => {
+                        ::tokio::io::AsyncWriteExt::write_all(&mut write, b"+OK\r\n")
+                            .await
+                            .unwrap();
                     }
-                } else {
-                    ::tokio::io::AsyncWriteExt::write_all(&mut write, b"+OK\r\n")
-                        .await
-                        .unwrap();
                 }
             }
+            requests.get_ref().readable().await.unwrap();
+            let _ = set_tx.send(());
+            std::future::pending::<()>().await;
         });
         let info =
             crate::IntoConnectionInfo::into_connection_info(format!("redis://{addr}")).unwrap();
@@ -3377,23 +3369,25 @@ mod tests {
             MultiplexedConnection::new(&info, stream, GlideConnectionOptions::default())
                 .await
                 .unwrap();
-        tokio::spawn(driver);
+        let driver = tokio::spawn(driver);
+        hang_tx.send(()).unwrap();
 
-        // The caller gives up while the reply is owed, like a timed-out or cancelled request,
-        // and drops the last handle.
+        // The caller gives up on a SET too large for the socket buffers, like a timed-out or
+        // cancelled request, and drops the last handle. Its reply is owed and most of it is unsent.
         let request = tokio::spawn(async move {
-            let mut command = crate::cmd("GET");
-            command.arg("key");
+            let mut command = crate::cmd("SET");
+            command.arg("key").arg(vec![0u8; 64 << 20]);
             connection.send_packed_command(&command).await
         });
-        get_rx.await.expect("GET must reach the server");
+        set_rx.await.expect("SET must reach the server");
         request.abort();
         let _ = request.await;
 
-        tokio::time::timeout(Duration::from_secs(1), server)
+        tokio::time::timeout(Duration::from_secs(1), driver)
             .await
-            .expect("the socket must close once the last handle drops")
+            .expect("the driver must stop once the last handle drops")
             .unwrap();
+        server.abort();
     }
 
     /// Runs `total` concurrent commands of `payload` bytes through a pipeline with
