@@ -2729,10 +2729,6 @@ class BaseClient(CoreCommands):
                 msg = self._ffi.string(resp.string_value).decode("utf-8")
                 raise RuntimeError(f"Server error: {msg}")
             raise RuntimeError("Server error (unknown)")
-        # Big number: its decimal digits
-        elif resp_type == 10:  # ResponseType::BigNumber
-            digits = self._ffi.buffer(resp.string_value, resp.string_value_len)[:]
-            return digits.decode()
         else:
             # Fallback for Map, Sets, etc.
             return None
