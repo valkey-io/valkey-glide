@@ -103,15 +103,22 @@ impl GraphRequest {
 
 /// Options for [`GraphCommands::graph_query`] and
 /// [`GraphCommands::graph_ro_query`]. It has no options yet. Build it with
-/// `GraphQueryOptions::default()` or `GraphQueryOptions { ..Default::default() }`:
-/// both keep compiling when options are added, a bare `GraphQueryOptions {}`
-/// doesn't.
+/// `GraphQueryOptions::default()`; options will be set through methods, so
+/// adding one doesn't break callers. A struct literal doesn't compile:
+///
+/// ```compile_fail
+/// let options = glide::GraphQueryOptions {};
+/// ```
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct GraphQueryOptions {}
 
 /// FalkorDB graph commands.
+///
+/// `Sync` is a supertrait so that code generic over `C: GraphCommands` can
+/// call the methods: their futures borrow `&self` across an `.await`.
 #[async_trait]
-pub trait GraphCommands: GraphDispatch {
+pub trait GraphCommands: GraphDispatch + Sync {
     /// Runs a Cypher query on `graph` (`GRAPH.QUERY`), on the primary that
     /// owns the graph's key.
     ///
@@ -375,7 +382,8 @@ impl<'a> GraphRow<'a> {
     /// Reads the cell at `column`, a column name or a position, as `T`.
     ///
     /// The conversion is strict: an integer doesn't read as a `f64`, and a
-    /// null reads only as an `Option`. A missing column or a type mismatch is
+    /// null reads only as `None` through an `Option`, or as
+    /// [`GraphValue::Null`]. A missing column or a type mismatch is
     /// a [`GlideError::Request`]. It gives the column's index (from 0, as
     /// `get` takes it), never its name: a column name can hold user data, as
     /// in `RETURN 'secret'`.
@@ -540,6 +548,15 @@ impl<T: FromGraphValue> FromGraphValue for HashMap<String, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Code generic over the trait alone can call it (fails to compile
+    /// without the `Sync` supertrait).
+    #[allow(dead_code)]
+    async fn generic_caller<C: GraphCommands>(client: &C) -> ValkeyResult<GraphResult> {
+        client
+            .graph_ro_query("g", "RETURN 1", GraphQueryOptions::default())
+            .await
+    }
 
     /// glide-core refuses a NUL byte before anything is sent; the client
     /// reports it as a request error.
@@ -786,10 +803,21 @@ mod tests {
         use redis::Value;
         use serde_json::Value as Json;
 
-        let fixtures: Json = serde_json::from_str(include_str!(
-            "../../../glide-core/tests/graph_fixtures/query_plain_values.json"
-        ))
-        .unwrap();
+        // Read at run time: the fixtures live in glide-core, outside this
+        // crate, so `include_str!` would break building the published crate's
+        // tests. They are always there in the repository, which `tests/` (not
+        // packaged) marks; only an unpacked crate skips.
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = manifest.join("../glide-core/tests/graph_fixtures/query_plain_values.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) if !manifest.join("tests").is_dir() => {
+                eprintln!("skipped: no graph fixtures outside the repository");
+                return;
+            }
+            Err(e) => panic!("can't read {}: {e}", path.display()),
+        };
+        let fixtures: Json = serde_json::from_str(&text).unwrap();
 
         // `server_reply`'s typed JSON (see the fixtures' README).
         fn resp(json: &Json) -> Value {
