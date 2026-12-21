@@ -2,17 +2,36 @@
 
 //! Sizing of the Tokio worker pools that serve client work.
 //!
-//! Shared by every wrapper that sizes a Tokio runtime or pool for client work: the
-//! legacy socket listener in glide-core, the Node client's pool in `node/rust-client`,
-//! and the multi-thread runtimes of the Java native layer and the FFI. Kept ungated
-//! (not behind the `socket-layer` feature) so every consumer compiles it.
+//! `GLIDE_TOKIO_WORKER_THREADS` sets the worker count of the Tokio runtimes and worker pools that
+//! GLIDE builds for client work. Each one reads it once, when it is built:
+//!
+//! - the Java client runtime, one per process (default 1);
+//! - the FFI async client runtime (Go, Python async), one per client (default 1);
+//! - the FFI sync client's background runtime (Python sync, PHP, Ruby), one per client (default 1);
+//! - the FFI pool runtime, one per process (default 2, see [`pool_worker_threads`]);
+//! - the FFI monitor runtime, one per monitor client (default: Tokio's own default);
+//! - the Node pool runtime, one per process (default 2, see [`pool_worker_threads`]);
+//! - the Rust crate's sync runtime, one per process (default: Tokio's own default).
+//!
+//! An explicit value is clamped to `1..=64`. When the variable is unset or unparsable, every
+//! runtime keeps its default.
+//!
+//! The Node client pool and the socket listener's pool pin each client to one `current_thread`
+//! runtime, so their size is a count of those pinned threads rather than of a runtime's workers.
+//! They are sized by `GLIDE_SOCKET_LISTENER_WORKERS` alone; see [`socket_listener_pool_size`].
+//!
+//! Kept ungated (not behind the `socket-layer` feature) so every consumer compiles it.
 
-/// Environment variable that sets the worker thread count of the multi-thread Tokio
-/// runtime used by the Java client and by the FFI's async clients (Go, Python async).
+/// Environment variable that sets the worker thread count of the GLIDE runtimes listed in the
+/// module docs.
 const TOKIO_WORKER_THREADS_ENV: &str = "GLIDE_TOKIO_WORKER_THREADS";
 
 /// Worker thread count when [`TOKIO_WORKER_THREADS_ENV`] is unset or unparsable.
 const DEFAULT_TOKIO_WORKER_THREADS: usize = 1;
+
+/// Worker thread count of the FFI and Node pool runtimes when [`TOKIO_WORKER_THREADS_ENV`] is
+/// unset or unparsable.
+const DEFAULT_POOL_WORKER_THREADS: usize = 2;
 
 /// Upper bound on an explicit [`TOKIO_WORKER_THREADS_ENV`], so a wrong value cannot overflow
 /// Tokio's thread sizing or the Java runtime's `worker_threads * 2` blocking-thread limit.
@@ -46,34 +65,56 @@ pub fn socket_listener_pool_size() -> usize {
     )
 }
 
-/// `override_value` is the value of [`SOCKET_LISTENER_WORKERS_ENV`], if set. As for
-/// `GLIDE_TOKIO_WORKER_THREADS`, an unparsable value falls back to the default and `0` is
-/// raised to `1`, since `LocalPoolHandle::new` panics on an empty pool.
-///
-/// An explicit value may exceed the default cap but is clamped to
-/// [`MAX_SOCKET_LISTENER_WORKERS`].
+/// `override_value` is the value of [`SOCKET_LISTENER_WORKERS_ENV`], if set. It is read by
+/// [`parse_count`] with the cap [`MAX_SOCKET_LISTENER_WORKERS`], so it may exceed the default cap.
+/// When it is unset or unparsable, the size is the CPU count capped at
+/// [`DEFAULT_MAX_SOCKET_LISTENER_WORKERS`].
 fn socket_listener_pool_size_from(override_value: Option<&str>, num_cpus: usize) -> usize {
-    override_value
-        .and_then(|value| value.parse::<usize>().ok())
+    parse_count(override_value, MAX_SOCKET_LISTENER_WORKERS)
         .unwrap_or_else(|| num_cpus.clamp(1, DEFAULT_MAX_SOCKET_LISTENER_WORKERS))
-        .clamp(1, MAX_SOCKET_LISTENER_WORKERS)
 }
 
-/// The worker thread count for a wrapper's multi-thread Tokio runtime, read from
-/// `GLIDE_TOKIO_WORKER_THREADS`.
+/// The worker thread count for a runtime whose default is one worker (the Java runtime, and the
+/// FFI async and sync background runtimes), read from `GLIDE_TOKIO_WORKER_THREADS`.
 pub fn tokio_worker_threads() -> usize {
     tokio_worker_threads_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
 }
 
+/// The worker thread count for the FFI and Node pool runtimes, whose default is two workers, read
+/// from `GLIDE_TOKIO_WORKER_THREADS`.
+pub fn pool_worker_threads() -> usize {
+    pool_worker_threads_from(std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref())
+}
+
+/// The explicit `GLIDE_TOKIO_WORKER_THREADS`, clamped to `1..=64`, or `None` when it is unset or
+/// unparsable, so that a runtime whose default comes from Tokio keeps it.
+pub fn tokio_worker_threads_override() -> Option<usize> {
+    parse_count(
+        std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref(),
+        MAX_TOKIO_WORKER_THREADS,
+    )
+}
+
 /// `value` is the value of [`TOKIO_WORKER_THREADS_ENV`], if set. An unset or unparsable
-/// value gives [`DEFAULT_TOKIO_WORKER_THREADS`], and the result is clamped to
-/// `1..=`[`MAX_TOKIO_WORKER_THREADS`], since Tokio's multi-thread builder panics on
-/// `worker_threads(0)`.
+/// value gives [`DEFAULT_TOKIO_WORKER_THREADS`].
 fn tokio_worker_threads_from(value: Option<&str>) -> usize {
-    value
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_TOKIO_WORKER_THREADS)
-        .clamp(1, MAX_TOKIO_WORKER_THREADS)
+    parse_count(value, MAX_TOKIO_WORKER_THREADS).unwrap_or(DEFAULT_TOKIO_WORKER_THREADS)
+}
+
+/// `value` is the value of [`TOKIO_WORKER_THREADS_ENV`], if set. An unset or unparsable
+/// value gives [`DEFAULT_POOL_WORKER_THREADS`].
+fn pool_worker_threads_from(value: Option<&str>) -> usize {
+    parse_count(value, MAX_TOKIO_WORKER_THREADS).unwrap_or(DEFAULT_POOL_WORKER_THREADS)
+}
+
+/// The worker count in `value`, the value of a worker count variable if it is set: `None` when it
+/// is unset or unparsable, else the count clamped to `1..=max`, since Tokio's multi-thread builder
+/// and `LocalPoolHandle::new` both panic on zero workers.
+fn parse_count(value: Option<&str>, max: usize) -> Option<usize> {
+    value?
+        .parse::<usize>()
+        .ok()
+        .map(|count| count.clamp(1, max))
 }
 
 #[cfg(test)]
@@ -86,6 +127,12 @@ mod tests {
         assert_eq!(tokio_worker_threads_from(Some("")), 1);
         assert_eq!(tokio_worker_threads_from(Some("many")), 1);
         assert_eq!(tokio_worker_threads_from(Some("-1")), 1);
+    }
+
+    #[test]
+    fn pool_worker_threads_defaults_to_two_when_unset_or_invalid() {
+        assert_eq!(pool_worker_threads_from(None), 2);
+        assert_eq!(pool_worker_threads_from(Some("many")), 2);
     }
 
     #[test]

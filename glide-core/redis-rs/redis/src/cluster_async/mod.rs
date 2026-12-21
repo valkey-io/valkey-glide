@@ -35,7 +35,7 @@ use crate::{
     client::GlideConnectionOptions,
     cluster,
     cluster::ReadyToDialAddress,
-    cluster_routing::{RoutingInfo, ShardUpdateResult},
+    cluster_routing::{is_cursor_cmd, Routable, RoutingInfo, ShardUpdateResult},
     cluster_slotmap::SlotMap,
     cluster_topology::{
         calculate_topology, SlotRefreshState, TopologyHash,
@@ -4403,7 +4403,7 @@ where
                     let connection = Self::get_connection(
                         route.unwrap_or(InternalSingleNodeRouting::Random),
                         core,
-                        None,
+                        Self::cursor_cmd_in(&pipeline),
                     );
                     Self::try_pipeline_request(pipeline, offset, count, async move {
                         let (address, mut conn) = connection.await?;
@@ -4613,6 +4613,15 @@ where
         final_responses
     }
 
+    /// The first cursor command of `pipeline`. A pipeline reaches `get_connection` without a
+    /// command, so this lets it keep a cursor command off the random-node fallback.
+    pub(crate) fn cursor_cmd_in(pipeline: &crate::Pipeline) -> Option<Arc<Cmd>> {
+        pipeline
+            .cmd_iter()
+            .find(|cmd| cmd.arg_idx(0).is_some_and(is_cursor_cmd))
+            .cloned()
+    }
+
     pub(crate) async fn get_connection(
         routing: InternalSingleNodeRouting<C>,
         core: Core<C>,
@@ -4659,16 +4668,23 @@ where
                     // - For any other command, avoid attempting redirection to a random node
                     //   as it wouldn't result in MOVED hints and can lead to unwanted results
                     //   (e.g., sending management command to a different node than the user asked for); instead, raise the error.
-                    if cmd
-                        .as_deref()
-                        .is_some_and(|cmd| !RoutingInfo::is_redirected_by_other_nodes(cmd))
-                    {
-                        return Err((
+                    let routable_cmd = cmd.as_deref().and_then(|cmd| cmd.command());
+                    let not_found = || -> RedisError {
+                        (
                             ErrorKind::ConnectionNotFoundForRoute,
                             "Requested connection not found for route",
                             format!("{route:?}"),
                         )
-                            .into());
+                            .into()
+                    };
+                    // Cursor commands wait for a pending reconnect like key commands. `SCAN` has
+                    // no key, but it still must not go to a random node.
+                    if cmd
+                        .as_deref()
+                        .is_some_and(|cmd| !RoutingInfo::is_redirected_by_other_nodes(cmd))
+                        && !routable_cmd.as_deref().is_some_and(is_cursor_cmd)
+                    {
+                        return Err(not_found());
                     }
 
                     log_debug_lazy!(
@@ -4713,6 +4729,10 @@ where
 
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
+                    } else if routable_cmd.as_deref().is_some_and(is_cursor_cmd) {
+                        // A random node may be a READONLY replica, which would answer with a
+                        // cursor it did not issue. Failing refreshes the slot map instead.
+                        return Err(not_found());
                     } else {
                         log_debug_lazy!(
                             "cluster",
@@ -9394,6 +9414,55 @@ pub(super) mod refresh_task_resolution_tests {
         let (found_address, connection) = lookup.await.expect("connection found after refresh");
         assert_eq!(found_address, address);
         assert_eq!(connection.port, 6381);
+    }
+
+    #[tokio::test]
+    async fn specific_node_routing_cursor_command_waits_for_in_progress_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let address = "resolved-node:6381";
+        let route = Route::new(0, SlotAddr::Master);
+        // `SCAN` has no key, so it is not a key-routing command, but it waits all the same.
+        for name in ["HSCAN", "SCAN"] {
+            let core = core_with_single_node_slot_map(address);
+            let mut scan = crate::cmd::cmd(name);
+            scan.arg("key").arg("0");
+            let scan = Arc::new(scan);
+            let lookup = |core: &Arc<InnerCore<RecordingConnection>>| {
+                Box::pin(ClusterConnInner::get_connection(
+                    InternalSingleNodeRouting::SpecificNode(route),
+                    core.clone(),
+                    Some(scan.clone()),
+                ))
+            };
+
+            // Without a refresh in progress, the scan fails instead of going to a random node.
+            let Some(Err(err)) = lookup(&core).now_or_never() else {
+                panic!("{name}: expected no connection for the route");
+            };
+            assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{name}");
+
+            // With a refresh in progress, the scan waits for it.
+            insert_in_progress_refresh(&core, address, false);
+            let mut pending = lookup(&core);
+            assert!((&mut pending).now_or_never().is_none(), "{name}");
+            complete_refresh(&core, address, 6381);
+            let (found_address, connection) =
+                pending.await.expect("connection found after refresh");
+            assert_eq!(found_address, address, "{name}");
+            assert_eq!(connection.port, 6381, "{name}");
+        }
+    }
+
+    #[test]
+    fn cursor_cmd_in_finds_a_cursor_command() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.get("key");
+        assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_none());
+        pipeline.cmd("hscan").arg("key").arg("0");
+        assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_some());
     }
 
     #[tokio::test]
