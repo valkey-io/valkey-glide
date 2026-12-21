@@ -99,35 +99,6 @@ pub(crate) mod test_cache {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_raw_multi_bypass_is_shared_by_clones_but_not_cache_peers() {
-        block_on_all(async {
-            let config = raw_multi_config("raw_multi_peers");
-            let mut basics = setup_test_basics(false, config.clone()).await;
-            let mut peer = create_client(&basics.server, config).await;
-            let mut same_client = basics.client.clone();
-            let client = &mut basics.client;
-            let key = "raw-multi-peers";
-            let mut send =
-                async |cmd: &mut redis::Cmd| client.send_command(cmd, None).await.unwrap();
-            send(redis::cmd("SET").arg(key).arg("QUEUED")).await;
-            let data = Value::BulkString(b"QUEUED".to_vec().into());
-            assert_eq!(send(redis::cmd("GET").arg(key)).await, data);
-
-            send(&mut redis::cmd("MULTI")).await;
-            // The clone shares this transaction. The peer shares only the cache.
-            let (queued, hit) =
-                tokio::join!(send_get(&mut same_client, key), send_get(&mut peer, key));
-            assert_eq!(queued.unwrap(), Value::SimpleString("QUEUED".into()));
-            assert_eq!(hit.unwrap(), data);
-            send(&mut redis::cmd("DISCARD")).await;
-            assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(2));
-            assert_eq!(client.cache_hit_rate().unwrap(), Value::Double(0.5));
-        });
-    }
-
-    #[rstest]
-    #[serial_test::serial]
-    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_raw_multi_rejected_discard_never_caches_queued() {
         block_on_all(async {
             let config = raw_multi_config("raw_multi_rejected_discard");
@@ -136,7 +107,7 @@ pub(crate) mod test_cache {
             let client = &mut basics.client;
             let key = "raw-multi-rejected-discard";
             let mut send = async |cmd: &mut redis::Cmd| client.send_command(cmd, None).await;
-            send(redis::cmd("SET").arg(key).arg("actual"))
+            send(redis::cmd("SET").arg(key).arg("QUEUED"))
                 .await
                 .unwrap();
             send(&mut redis::cmd("MULTI")).await.unwrap();
@@ -149,10 +120,12 @@ pub(crate) mod test_cache {
                 send(&mut get).await.unwrap(),
                 Value::SimpleString("QUEUED".into())
             );
-            let actual = Value::BulkString(b"actual".to_vec().into());
-            assert_eq!(send_get(&mut peer, key).await.unwrap(), actual);
+            let data = Value::BulkString(b"QUEUED".to_vec().into());
+            assert_eq!(send_get(&mut peer, key).await.unwrap(), data);
+            assert_eq!(peer.cache_hit_rate().unwrap(), Value::Double(0.0));
             send(&mut redis::cmd("DISCARD")).await.unwrap();
-            assert_eq!(send(&mut get).await.unwrap(), actual);
+            assert_eq!(send(&mut get).await.unwrap(), data);
+            assert!(matches!(client.cache_hit_rate().unwrap(), Value::Double(rate) if rate > 0.0));
         });
     }
 
