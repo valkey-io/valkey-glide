@@ -189,6 +189,12 @@ jobs:
                       inherited=$(grep -c "<inherited from parent>" "$f" || true)
                       if [[ $((open - inherited)) -gt 0 ]]; then
                           echo "::warning title=Valgrind $name::$((open - inherited)) file descriptor(s) opened by the test are still open at exit"
+                          # Show what they are, without the ones inherited from the runner.
+                          echo "::group::open descriptors: $name"
+                          awk '/^==[0-9]+== Open / {blk = $0 ORS; keep = 1; inb = 1; next}
+                               inb && /^==[0-9]+== *$/ {if (keep) printf "%s\n", blk; inb = 0; next}
+                               inb {if ($0 ~ /<inherited from parent>/) keep = 0; blk = blk $0 ORS}' "$f" | head -n 200
+                          echo "::endgroup::"
                       fi
                   done
 
