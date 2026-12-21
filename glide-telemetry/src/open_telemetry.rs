@@ -1234,6 +1234,7 @@ impl GlideOpenTelemetry {
         GlideSpan::new(name)
     }
 
+    /// Run one provider's shutdown on its own thread and return a receiver for the result.
     fn start_shutdown(
         signal: &'static str,
         shutdown: impl FnOnce() -> Result<(), OTelSdkError> + Send + 'static,
