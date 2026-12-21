@@ -1,8 +1,11 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package redis.clients.jedis;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import glide.api.models.configuration.AdvancedBaseClientConfiguration;
 import glide.api.models.configuration.BaseClientConfiguration;
 import java.util.Collections;
 import java.util.function.Function;
@@ -35,5 +38,25 @@ class ConfigurationMapperTlsTest {
                 DefaultJedisClientConfig.builder().sslOptions(SslOptions.builder().build()).build();
 
         assertTrue(mapper.apply(config).isUseTLS());
+    }
+
+    /** SslVerifyMode.INSECURE is kept next to the default connection timeout. */
+    @ParameterizedTest
+    @MethodSource("mappers")
+    void insecureVerifyModeIsKeptWithConnectionTimeout(
+            Function<JedisClientConfig, BaseClientConfiguration> mapper) {
+        JedisClientConfig config =
+                DefaultJedisClientConfig.builder()
+                        .ssl(true)
+                        .sslOptions(SslOptions.builder().sslVerifyMode(SslVerifyMode.INSECURE).build())
+                        .build();
+
+        AdvancedBaseClientConfiguration advanced = mapper.apply(config).getAdvancedConfiguration();
+
+        assertAll(
+                () -> assertTrue(advanced.getTlsAdvancedConfiguration().isUseInsecureTLS()),
+                () ->
+                        assertEquals(
+                                DefaultJedisClientConfig.DEFAULT_TIMEOUT_MILLIS, advanced.getConnectionTimeout()));
     }
 }

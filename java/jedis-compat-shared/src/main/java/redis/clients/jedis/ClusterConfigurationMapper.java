@@ -74,6 +74,9 @@ public class ClusterConfigurationMapper {
 
         GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder builder =
                 GlideClusterClientConfiguration.builder();
+        // Shared by the TLS and the advanced settings mapping, so neither replaces the other's.
+        AdvancedGlideClusterClientConfiguration.AdvancedGlideClusterClientConfigurationBuilder
+                advancedBuilder = AdvancedGlideClusterClientConfiguration.builder();
 
         // Map cluster nodes
         mapClusterNodes(nodes, builder);
@@ -82,10 +85,11 @@ public class ClusterConfigurationMapper {
         mapConnectionSettings(jedisConfig, builder, jedis5CompatibilityLayer);
 
         // Map authentication and SSL/TLS settings
-        mapCredentialsAndSsl(jedisConfig, builder);
+        mapCredentialsAndSsl(jedisConfig, builder, advancedBuilder);
 
         // Map advanced settings
-        mapAdvancedSettings(jedisConfig, builder);
+        mapAdvancedSettings(jedisConfig, advancedBuilder);
+        builder.advancedConfiguration(advancedBuilder.build());
 
         // Set libName for Jedis compatibility layer
         builder.libName(JEDIS_ADAPTER_LIB_NAME);
@@ -163,7 +167,9 @@ public class ClusterConfigurationMapper {
     /** Maps authentication and SSL/TLS settings with comprehensive certificate conversion. */
     private static void mapCredentialsAndSsl(
             JedisClientConfig jedisConfig,
-            GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder builder) {
+            GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder builder,
+            AdvancedGlideClusterClientConfiguration.AdvancedGlideClusterClientConfigurationBuilder
+                    advancedBuilder) {
 
         ServerCredentials.ServerCredentialsBuilder credentialsBuilder = null;
 
@@ -187,7 +193,7 @@ public class ClusterConfigurationMapper {
                 credentialsBuilder = ServerCredentials.builder();
             }
 
-            mapSslConfiguration(jedisConfig, credentialsBuilder, builder);
+            mapSslConfiguration(jedisConfig, credentialsBuilder, advancedBuilder);
         }
 
         // Set credentials if any were configured
@@ -203,12 +209,11 @@ public class ClusterConfigurationMapper {
     private static void mapSslConfiguration(
             JedisClientConfig jedisConfig,
             ServerCredentials.ServerCredentialsBuilder credentialsBuilder,
-            GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder glideBuilder) {
+            AdvancedGlideClusterClientConfiguration.AdvancedGlideClusterClientConfigurationBuilder
+                    advancedBuilder) {
 
         logger.info("Mapping SSL/TLS configuration from Jedis to GLIDE cluster mode");
 
-        AdvancedGlideClusterClientConfiguration.AdvancedGlideClusterClientConfigurationBuilder
-                advancedBuilder = AdvancedGlideClusterClientConfiguration.builder();
         boolean needsAdvancedConfig = false;
 
         if (jedisConfig.getSslOptions() != null) {
@@ -229,9 +234,7 @@ public class ClusterConfigurationMapper {
             needsAdvancedConfig = needsAdvancedConfig || sslParamsNeedAdvanced;
         }
 
-        // Apply advanced configuration if needed
         if (needsAdvancedConfig) {
-            glideBuilder.advancedConfiguration(advancedBuilder.build());
             logger.info("Applied advanced TLS configuration to GLIDE cluster client");
         } else {
             logger.info("Using default secure TLS configuration for cluster mode");
@@ -339,22 +342,12 @@ public class ClusterConfigurationMapper {
     /** Maps advanced settings from Jedis to GLIDE cluster configuration. */
     private static void mapAdvancedSettings(
             JedisClientConfig jedisConfig,
-            GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder builder) {
-
-        AdvancedGlideClusterClientConfiguration.AdvancedGlideClusterClientConfigurationBuilder
-                advancedBuilder = AdvancedGlideClusterClientConfiguration.builder();
-
-        boolean hasAdvancedConfig = false;
+            AdvancedGlideClusterClientConfiguration.AdvancedGlideClusterClientConfigurationBuilder
+                    advancedBuilder) {
 
         // Connection timeout - always map if specified
         if (jedisConfig.getConnectionTimeoutMillis() > 0) {
             advancedBuilder.connectionTimeout(jedisConfig.getConnectionTimeoutMillis());
-            hasAdvancedConfig = true;
-        }
-
-        // Add advanced configuration if any advanced settings were configured
-        if (hasAdvancedConfig) {
-            builder.advancedConfiguration(advancedBuilder.build());
         }
     }
 
