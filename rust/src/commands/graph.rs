@@ -176,14 +176,15 @@ pub enum GraphValue {
 }
 
 impl GraphValue {
-    fn from_core(value: glide_core::graph::GraphValue) -> ValkeyResult<Self> {
+    /// Converts one value core decoded. The error is the detail of
+    /// [`undecodable`]; the caller adds the cell's position.
+    fn from_core(value: glide_core::graph::GraphValue) -> Result<Self, &'static str> {
         use glide_core::graph::GraphValue as Core;
         Ok(match value {
             Core::Null => GraphValue::Null,
             // Core checked the UTF-8; this is the one copy into a `String`.
             Core::String(s) => GraphValue::String(
-                String::from_utf8(Vec::from(s))
-                    .map_err(|_| GlideError::Request("a graph string is not valid UTF-8".into()))?,
+                String::from_utf8(Vec::from(s)).map_err(|_| "a graph string is not valid UTF-8")?,
             ),
             Core::Integer(i) => GraphValue::Integer(i),
             Core::Boolean(b) => GraphValue::Boolean(b),
@@ -192,21 +193,17 @@ impl GraphValue {
                 items
                     .into_iter()
                     .map(GraphValue::from_core)
-                    .collect::<ValkeyResult<_>>()?,
+                    .collect::<Result<_, _>>()?,
             ),
             Core::Map(entries) => GraphValue::Map(
                 entries
                     .into_iter()
                     .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
-                    .collect::<ValkeyResult<_>>()?,
+                    .collect::<Result<_, &str>>()?,
             ),
-            // Core's enum is non-exhaustive. Every value it decodes has a
-            // variant here; a new one is added in the same change.
-            _ => {
-                return Err(GlideError::Request(
-                    "a graph value type core decoded has no client type".into(),
-                ));
-            }
+            // Core's enum is non-exhaustive, so a type core adds later lands
+            // here with no build error.
+            _ => return Err(NO_CLIENT_TYPE),
         })
     }
 
@@ -222,6 +219,38 @@ impl GraphValue {
             GraphValue::Map(_) => "map",
         }
     }
+}
+
+/// The detail of the error for a value type core decoded but this client has
+/// no type for.
+const NO_CLIENT_TYPE: &str = "a graph value type this client version has no type for";
+
+/// Converts core's rows. A value that doesn't convert fails the call with
+/// [`undecodable`], naming its cell by position.
+fn convert_rows(
+    rows: Vec<Vec<glide_core::graph::GraphValue>>,
+) -> ValkeyResult<Vec<Vec<GraphValue>>> {
+    rows.into_iter()
+        .zip(1..)
+        .map(|(row, r)| {
+            row.into_iter()
+                .zip(1..)
+                .map(|(value, c)| GraphValue::from_core(value).map_err(|d| undecodable(r, c, d)))
+                .collect()
+        })
+        .collect()
+}
+
+/// The error for a cell that doesn't convert, worded as core's error for a
+/// reply it can't decode: the query ran on the server, so a write was
+/// applied. It names the row and the column by position, from 1, never the
+/// value or the column name, which can hold user data.
+fn undecodable(row: usize, column: usize, detail: &str) -> GlideError {
+    GlideError::from_redis_error(redis::RedisError::from((
+        redis::ErrorKind::TypeError,
+        "The graph query ran on the server, but its reply could not be decoded",
+        format!("row {row}, column {column}: {detail}"),
+    )))
 }
 
 /// Query statistics: the counters FalkorDB reports, and every line it sent.
@@ -300,10 +329,7 @@ impl GraphResult {
         let (columns, rows, statistics) = reply.into_parts();
         Ok(GraphResult {
             columns,
-            rows: rows
-                .into_iter()
-                .map(|row| row.into_iter().map(GraphValue::from_core).collect())
-                .collect::<ValkeyResult<_>>()?,
+            rows: convert_rows(rows)?,
             statistics: GraphStatistics { inner: statistics },
         })
     }
@@ -795,6 +821,65 @@ mod tests {
         );
     }
 
+    /// A value that doesn't convert fails with core's wording for a reply it
+    /// can't decode (the query ran) and the cell's row and column, from 1;
+    /// a nested value gives its cell's position. Never the value.
+    #[test]
+    fn an_unconvertible_value_names_its_cell_and_says_the_query_ran() {
+        use glide_core::graph::GraphValue as Core;
+        let secret = || Core::String(bytes::Bytes::from_static(b"user_secret\xff"));
+        let rows = vec![
+            vec![Core::Integer(1), Core::Null],
+            vec![Core::Null, Core::List(vec![Core::Integer(2), secret()])],
+        ];
+        let err = convert_rows(rows).unwrap_err();
+        let GlideError::Request(text) = &err else {
+            panic!("a request error, got {err:?}");
+        };
+        assert_eq!(
+            text,
+            "The graph query ran on the server, but its reply could not be decoded - \
+             TypeError: row 2, column 2: a graph string is not valid UTF-8"
+        );
+        assert!(!text.contains("user_secret"), "{text}");
+    }
+
+    /// A value type core decodes but this client has no type for reads as
+    /// core's own error for a type it doesn't support: same wording, same
+    /// position format, only the detail differs.
+    #[test]
+    fn a_value_type_without_a_client_type_reads_as_cores_error() {
+        use redis::Value;
+        // A node in row 1, column 1: core's error for a value it can't decode.
+        let cell = Value::Array(vec![
+            Value::Int(8),
+            Value::Array(vec![
+                Value::Int(0),
+                Value::Array(vec![]),
+                Value::Array(vec![]),
+            ]),
+        ]);
+        let core = glide_core::graph::decode_query_reply(Value::Array(vec![
+            Value::Array(vec![Value::Array(vec![
+                Value::Int(1),
+                Value::BulkString(b"n".to_vec().into()),
+            ])]),
+            Value::Array(vec![Value::Array(vec![cell])]),
+            Value::Array(vec![]),
+        ]))
+        .unwrap_err();
+        let GlideError::Request(core) = GlideError::from_redis_error(core) else {
+            panic!("core's decode error is a request error");
+        };
+        let GlideError::Request(ours) = undecodable(1, 1, NO_CLIENT_TYPE) else {
+            panic!("a request error");
+        };
+        let prefix = "The graph query ran on the server, but its reply could not be decoded - \
+                      TypeError: row 1, column 1: ";
+        assert!(core.starts_with(prefix), "{core}");
+        assert_eq!(ours, format!("{prefix}{NO_CLIENT_TYPE}"));
+    }
+
     /// Every case of the shared fixtures (glide-core/tests/graph_fixtures),
     /// decoded by core and converted by this client: columns, rows, the key
     /// order of maps, and the statistics each case lists.
@@ -807,17 +892,24 @@ mod tests {
         // crate, so `include_str!` would break building the published crate's
         // tests. They are always there in the repository, which `tests/` (not
         // packaged) marks; only an unpacked crate skips.
+        // Every `*.json` file in the folder, so a fixture file added later
+        // reaches this conversion too.
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let path = manifest.join("../glide-core/tests/graph_fixtures/query_plain_values.json");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+        let dir = manifest.join("../glide-core/tests/graph_fixtures");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
             Err(_) if !manifest.join("tests").is_dir() => {
                 eprintln!("skipped: no graph fixtures outside the repository");
                 return;
             }
-            Err(e) => panic!("can't read {}: {e}", path.display()),
+            Err(e) => panic!("can't read {}: {e}", dir.display()),
         };
-        let fixtures: Json = serde_json::from_str(&text).unwrap();
+        let mut paths: Vec<_> = entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "no fixture files in {}", dir.display());
 
         // `server_reply`'s typed JSON (see the fixtures' README).
         fn resp(json: &Json) -> Value {
@@ -897,66 +989,80 @@ mod tests {
             }
         }
 
-        let cases = fixtures["cases"].as_array().unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let name = case["name"].as_str().unwrap();
-            let reply = glide_core::graph::decode_query_reply(resp(&case["server_reply"]))
-                .unwrap_or_else(|e| panic!("{name}: core decode: {e}"));
-            let mut core_keys = Vec::new();
-            reply
-                .rows()
-                .iter()
-                .flatten()
-                .for_each(|v| core_map_keys(v, &mut core_keys));
-            let result = GraphResult::from_core(reply).unwrap();
-            let expected = &case["expected"];
+        for path in &paths {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("can't read {}: {e}", path.display()));
+            let fixtures: Json = serde_json::from_str(&text).unwrap();
+            check_cases(&fixtures, &path.display().to_string());
+        }
 
-            let columns: Vec<&str> = expected["columns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c.as_str().unwrap())
-                .collect();
-            assert_eq!(result.columns(), columns, "{name}: columns");
+        fn check_cases(fixtures: &Json, file: &str) {
+            let cases = fixtures["cases"].as_array().unwrap();
+            assert!(!cases.is_empty(), "{file}: no cases");
+            for case in cases {
+                let name = format!("{file}: {}", case["name"].as_str().unwrap());
+                let reply = glide_core::graph::decode_query_reply(resp(&case["server_reply"]))
+                    .unwrap_or_else(|e| panic!("{name}: core decode: {e}"));
+                let mut core_keys = Vec::new();
+                reply
+                    .rows()
+                    .iter()
+                    .flatten()
+                    .for_each(|v| core_map_keys(v, &mut core_keys));
+                let result = GraphResult::from_core(reply).unwrap();
+                let expected = &case["expected"];
 
-            let rows = expected["rows"].as_array().unwrap();
-            assert_eq!(result.len(), rows.len(), "{name}: row count");
-            let mut keys = Vec::new();
-            for (got, want) in result.rows().zip(rows) {
-                let want = want.as_array().unwrap();
-                assert_eq!(got.len(), want.len(), "{name}: cells");
-                for (g, w) in got.values().iter().zip(want) {
-                    assert!(same(g, w), "{name}: got {g:?}, want {w}");
-                    map_keys(g, &mut keys);
+                let columns: Vec<&str> = expected["columns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.as_str().unwrap())
+                    .collect();
+                assert_eq!(result.columns(), columns, "{name}: columns");
+
+                let rows = expected["rows"].as_array().unwrap();
+                assert_eq!(result.len(), rows.len(), "{name}: row count");
+                let mut keys = Vec::new();
+                for (got, want) in result.rows().zip(rows) {
+                    let want = want.as_array().unwrap();
+                    assert_eq!(got.len(), want.len(), "{name}: cells");
+                    for (g, w) in got.values().iter().zip(want) {
+                        assert!(same(g, w), "{name}: got {g:?}, want {w}");
+                        map_keys(g, &mut keys);
+                    }
                 }
-            }
-            assert_eq!(keys, core_keys, "{name}: map key order");
+                assert_eq!(keys, core_keys, "{name}: map key order");
 
-            let stats = result.statistics();
-            if let Some(want) = expected.get("statistics").and_then(Json::as_object) {
-                for (key, value) in want {
-                    let counter = |got: u64| assert_eq!(Some(got), value.as_u64(), "{name}: {key}");
-                    match key.as_str() {
-                        "cached_execution" => {
-                            assert_eq!(Some(stats.cached_execution()), value.as_bool(), "{name}")
+                let stats = result.statistics();
+                if let Some(want) = expected.get("statistics").and_then(Json::as_object) {
+                    for (key, value) in want {
+                        let counter =
+                            |got: u64| assert_eq!(Some(got), value.as_u64(), "{name}: {key}");
+                        match key.as_str() {
+                            "cached_execution" => {
+                                assert_eq!(
+                                    Some(stats.cached_execution()),
+                                    value.as_bool(),
+                                    "{name}"
+                                )
+                            }
+                            "internal_execution_time" => assert_eq!(
+                                Some(stats.internal_execution_time()),
+                                value.as_f64(),
+                                "{name}"
+                            ),
+                            "labels_added" => counter(stats.labels_added()),
+                            "labels_removed" => counter(stats.labels_removed()),
+                            "nodes_created" => counter(stats.nodes_created()),
+                            "nodes_deleted" => counter(stats.nodes_deleted()),
+                            "properties_set" => counter(stats.properties_set()),
+                            "properties_removed" => counter(stats.properties_removed()),
+                            "relationships_created" => counter(stats.relationships_created()),
+                            "relationships_deleted" => counter(stats.relationships_deleted()),
+                            "indices_created" => counter(stats.indices_created()),
+                            "indices_deleted" => counter(stats.indices_deleted()),
+                            other => panic!("{name}: no client getter for statistic {other}"),
                         }
-                        "internal_execution_time" => assert_eq!(
-                            Some(stats.internal_execution_time()),
-                            value.as_f64(),
-                            "{name}"
-                        ),
-                        "labels_added" => counter(stats.labels_added()),
-                        "labels_removed" => counter(stats.labels_removed()),
-                        "nodes_created" => counter(stats.nodes_created()),
-                        "nodes_deleted" => counter(stats.nodes_deleted()),
-                        "properties_set" => counter(stats.properties_set()),
-                        "properties_removed" => counter(stats.properties_removed()),
-                        "relationships_created" => counter(stats.relationships_created()),
-                        "relationships_deleted" => counter(stats.relationships_deleted()),
-                        "indices_created" => counter(stats.indices_created()),
-                        "indices_deleted" => counter(stats.indices_deleted()),
-                        other => panic!("{name}: no client getter for statistic {other}"),
                     }
                 }
             }
