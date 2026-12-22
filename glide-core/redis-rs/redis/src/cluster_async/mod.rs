@@ -7807,6 +7807,7 @@ pub(super) mod refresh_task_resolution_tests {
         let core = Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 SlotMap::new(
                     vec![Slot::new(0, 16383, addr.clone(), vec![])],
@@ -7898,6 +7899,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 SlotMap::new(
                     vec![Slot::new(0, 16383, addr, vec![])],
@@ -10006,6 +10008,7 @@ pub(super) mod refresh_task_resolution_tests {
         Arc::new(InnerCore {
             in_recovery: AtomicBool::new(false),
             server_assisted_cache: false,
+            client_side_cache: false,
             conn_lock: ParkingLotRwLock::new(Connections::new(ConnectionsContainer::new(
                 slot_map,
                 connections,
