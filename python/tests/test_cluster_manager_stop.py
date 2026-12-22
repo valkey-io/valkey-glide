@@ -27,6 +27,7 @@ from cluster_manager import (  # type: ignore[import-not-found]  # noqa: E402
     kill_logged_server,
     start_server,
     stop_cluster,
+    stop_server,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -84,6 +85,12 @@ def test_node_that_refuses_shutdown_is_killed(tmp_path, locked_server):
     server, _ = locked_server
     stop_cluster("127.0.0.1", str(tmp_path), False, None, None, keep_folder=True)
     assert _wait_until_gone(server.pid)
+
+
+def test_refused_shutdown_fails_without_waiting_for_the_node(tmp_path, locked_server):
+    server, _ = locked_server
+    with pytest.raises(Exception, match="refused to shut down: NOAUTH"):
+        stop_server(server, str(tmp_path), False, None)
 
 
 def test_running_node_that_ping_cannot_reach_is_killed(

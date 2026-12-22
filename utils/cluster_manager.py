@@ -1168,6 +1168,11 @@ def stop_server(server: Server, cluster_folder: str, use_tls: bool, auth: str):
                 raise Exception(
                     f"Failed to execute command: {str(p.args)}\n Return code: {p.returncode}\n Error: {err}"
                 )
+            if output.strip():
+                # SHUTDOWN prints nothing when it works; a reply such as NOAUTH is a refusal.
+                err_msg = f"Server {server} refused to shut down: {output.strip()}"
+                logging.error(err_msg)
+                raise Exception(err_msg)
             if not wait_for_server_shutdown(server, cluster_folder, use_tls, auth):
                 err_msg = "Timeout elapsed while waiting for the node to shutdown"
                 logging.error(err_msg)
