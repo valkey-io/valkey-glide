@@ -196,6 +196,7 @@ name proves only "a Serverless cache in this region".
 | Params type | `TlsConnParams`, `redis-rs/redis/src/tls.rs` | Gains `accepted_server_names: Vec<ServerName<'static>>` and a config cache (5.3) |
 | Standalone, inline certificates | TLS setup in `StandaloneClient::create_client_with_rdma`, `standalone_client.rs`, before the `InheritedCertMaterial` snapshot and `discovery_tls_params` | Attach the names to the params that every node and scope inherits |
 | Cluster, inline certificates | `create_cluster_client`, `client/mod.rs`, before the snapshot and the TLS builder calls | Attach the names. `builder.certs(..)` makes `ClusterClientBuilder` re-parse the raw bytes (`ClusterParams::from`, `cluster_client.rs`) and would drop them, so with names the builder gets the parsed params through `tls_params(..)` |
+| No certificate material, both modes | The same two functions, which set `tls_params` to `None` when no certificates are configured | With names, create a `TlsConnParams` that holds only the names (platform roots, no client certificate), so nodes, scopes and reconnects get them like any other params. This is the common ElastiCache case |
 | Path-based certificates and reload | `glide-core/src/tls_reload/mod.rs`: `ClientCertReloadState`, `CertReloadManager::new`, `handle_reload`, `CertReloadHandle::current_params` | Holds the names and attaches them to every params value it produces (5.4) |
 | Verifier | `create_rustls_config`, `connection.rs` | Builds the wrapped verifier when names are set (5.2) |
 | Connect | `tls_connect_with_cert_retry` and `connect_tcp_tls`, `aio/tokio.rs` | Uses the per-params cached config (5.3). `ServerName::try_from(hostname)` in `connect_tcp_tls` is untouched, so SNI is untouched |
@@ -245,6 +246,13 @@ So `TlsConnParams` carries a lazily built, shared config:
 - `accepted_names_config: Arc<RwLock<Option<Arc<rustls::ClientConfig>>>>`.
   Clones share it, so all connections of a client (seeds, nodes, reconnects,
   scopes) use one config, one root store and one session cache.
+- `tls_connect_with_cert_retry` picks this config before it looks at
+  `has_custom_params`. Params with only names have neither custom roots nor a
+  client certificate, so they count as default params today. Without that
+  order, a names-only client would read, fill or invalidate
+  `TLS_CONFIG_DEFAULT`, which `get_cached_tls_config` builds from the first
+  caller's params and shares with every default-TLS client in the process.
+  Its names would then be accepted by clients that never configured them.
 - `set_accepted_server_names` resets it. Each reload produces new params with
   a fresh cache, so a rotated client certificate is picked up.
 - With platform roots, a certificate error invalidates the cache once and
@@ -466,7 +474,7 @@ file.
 | Topology refresh after `CLUSTER FAILOVER`, with default refresh and with refresh from initial nodes | The slot map moves to the promoted replica |
 | Standalone and cluster scopes, with inline certificates and with a reload handle | PONG |
 | Config rejection in both modes: insecure TLS, TLS off, each malformed name, a list mixing good and bad names, and each of these with `lazy_connect` | Configuration error before any connect |
-| Platform verifier: CA trusted through `SSL_CERT_FILE`, no `root_certs` | No names or a wrong name fails, the right name connects. It needs its own process, so it runs as a separate CI step |
+| Platform verifier: CA trusted through `SSL_CERT_FILE`, no `root_certs`. In one process, in this order: the right name, then no names, then a wrong name | PONG, mismatch, mismatch. The right name goes first so it would be the client that builds `TLS_CONFIG_DEFAULT`, and the client with no names then shows the names stayed out of it. It needs its own process, so it runs as a separate CI step |
 | Config cache built once: two connects with the same params, with platform and with custom roots | The same `Arc<ClientConfig>`, a deterministic guard for section 5.3 |
 | MonitorClient through the alias with names | Connects. Added with #7693 |
 
@@ -506,6 +514,8 @@ red:
 | Remove the insecure or TLS-off rejection | Config rejection |
 | Move validation below the lazy-connect branch | Config rejection with `lazy_connect` |
 | Rebuild the config on every connect | Config cache built once |
+| A names-only client reads or fills `TLS_CONFIG_DEFAULT` | Platform verifier, the client with no names |
+| Create no params for names without certificates | Platform verifier, the right name |
 
 ## 10. Rollout
 
