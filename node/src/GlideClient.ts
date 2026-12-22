@@ -125,6 +125,20 @@ export namespace GlideClientConfiguration {
          */
         /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
         context?: any;
+
+        /**
+         * Decoder for incoming pub/sub messages. It applies to every message the client
+         * receives, including those of channels subscribed later with `subscribe()`, and
+         * does not affect command replies or subscription acknowledgements. Defaults to the
+         * client's `defaultDecoder`.
+         *
+         * Use `Decoder.Bytes` to receive messages as `Buffer`s, for binary payloads, without
+         * changing `defaultDecoder` for other commands.
+         *
+         * With `Decoder.String`, a message, channel or pattern that is not valid UTF-8 is
+         * delivered as a `Buffer` instead of being dropped.
+         */
+        decoder?: Decoder;
     }
 }
 
@@ -340,7 +354,7 @@ export class GlideClient extends BaseClient {
     ): Promise<GlideClient> {
         return super.createClientInternal<GlideClient>(
             options,
-            (options?: GlideClientConfiguration) => new GlideClient(options),
+            (options: GlideClientConfiguration) => new GlideClient(options),
         );
     }
 
@@ -389,8 +403,7 @@ export class GlideClient extends BaseClient {
     } {
         return super.serializeConnectionRequest(
             options,
-            (opts?: BaseClientConfiguration) =>
-                new GlideClient(opts as GlideClientConfiguration),
+            (opts: GlideClientConfiguration) => new GlideClient(opts),
         );
     }
 

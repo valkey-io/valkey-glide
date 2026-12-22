@@ -78,6 +78,26 @@ public class IsolatedScopeIntegrationTest {
     }
 
     @Test
+    public void testScopeNoScriptErrorKeepsServerText() throws Exception {
+        GlideClient client = GlideClient.createClient(getTestClientConfig()).get(10, TimeUnit.SECONDS);
+        try (IsolatedScope scope =
+                client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS)) {
+            ExecutionException exception =
+                    assertThrows(
+                            ExecutionException.class,
+                            () ->
+                                    scope
+                                            .executeCommand("EVALSHA", "ffffffffffffffffffffffffffffffffffffffff", "0")
+                                            .get(5, TimeUnit.SECONDS));
+            assertInstanceOf(RequestException.class, exception.getCause());
+            String message = exception.getCause().getMessage();
+            assertTrue(message.matches("NOSCRIPT No matching script\\.( Please use EVAL\\.)?"), message);
+        } finally {
+            client.close();
+        }
+    }
+
+    @Test
     public void testWatchMultiExecSuccess() throws Exception {
         System.out.println("\n=== Test: WATCH/MULTI/EXEC success ===");
 
@@ -227,6 +247,33 @@ public class IsolatedScopeIntegrationTest {
 
         client.close();
         System.out.println("Scope reuse test PASSED!");
+    }
+
+    /** A scope whose connection the server closed fails its next command as closed. */
+    @Test
+    public void testKilledScopeConnectionIsReported() throws Exception {
+        try (GlideClient client =
+                GlideClient.createClient(getTestClientConfig()).get(10, TimeUnit.SECONDS)) {
+            IsolatedScope scope =
+                    client.scopedConnection(Duration.ofSeconds(10)).get(10, TimeUnit.SECONDS);
+            String scopeClientId = scope.executeCommand("CLIENT", "ID").get(5, TimeUnit.SECONDS);
+            assertEquals(
+                    1L,
+                    client
+                            .customCommand(new String[] {"CLIENT", "KILL", "ID", scopeClientId})
+                            .get(5, TimeUnit.SECONDS));
+
+            ExecutionException exception =
+                    assertThrows(ExecutionException.class, () -> scope.ping().get(5, TimeUnit.SECONDS));
+            assertInstanceOf(ClosingException.class, exception.getCause());
+            String message = exception.getCause().getMessage();
+            assertTrue(
+                    message.matches(
+                            "Scope connection closed - ClientClosed: `.*`\\. Release the scope and acquire a new"
+                                    + " one"),
+                    message);
+            scope.close();
+        }
     }
 
     @Test

@@ -138,6 +138,10 @@ def test_statistics_layout():
     smoke.assert_statistics_layout()
 
 
+def test_cmd_info_layout():
+    smoke.assert_cmd_info_layout()
+
+
 def test_windows_checkout_does_not_persist_credentials():
     step = windows_step("Checkout")
     assert 'submodules: "true"' in step
