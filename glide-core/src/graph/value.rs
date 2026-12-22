@@ -48,6 +48,14 @@
 //! node, path, point, vector, temporal values); a binding fails a reply with a
 //! tag it doesn't know.
 //!
+//! A binding checks the format version and fails an unknown tag; it relies
+//! on everything else this section guarantees (the layout, each payload's
+//! type, one cell per column, every statistics key with its type) and checks
+//! none of it again. It decodes each known tag as core sends it. A reply
+//! that breaks a guarantee is a bug in core: the binding fails it with one
+//! malformed-reply error, raised where the reply is decoded, that holds no
+//! value. An unknown tag's error names its cell's row and column, from 1.
+//!
 //! A failed call never returns this form: a server error, a `ClientError`, or
 //! a `TypeError` for a reply that doesn't decode (the query has run by then)
 //! is the command's error.
