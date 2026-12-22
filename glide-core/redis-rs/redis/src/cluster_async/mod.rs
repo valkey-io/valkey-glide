@@ -4197,7 +4197,7 @@ where
                     // the request refreshes slots and retries.
                     if connections.is_empty() {
                         return OperationResult::Err((
-                            OperationTarget::FanOut,
+                            OperationTarget::NotFound,
                             no_fan_out_connections_error(),
                         ));
                     }
@@ -4268,9 +4268,13 @@ where
             };
         }
         // The sub-commands of a multi-slot command have already retried on their own, so the
-        // command is not retried again, as a scan is not.
+        // command is not retried again, as a scan is not. A command that reached no node ran
+        // nowhere, so it is retried as a single-node command with no connection is, even if
+        // running it twice would do harm.
         let target = if matches!(routing, MultipleNodeRoutingInfo::MultiSlot(_)) {
             OperationTarget::FatalError
+        } else if receivers.is_empty() {
+            OperationTarget::NotFound
         } else {
             OperationTarget::FanOut
         };
@@ -9153,6 +9157,42 @@ pub(super) mod refresh_task_resolution_tests {
             panic!("every part failed");
         };
         assert!(matches!(target, OperationTarget::FanOut), "{target:?}");
+    }
+
+    #[tokio::test]
+    async fn cmd_that_reaches_no_node_is_retried_as_not_found() {
+        // The slot map's only primary has no connection, so the command is sent nowhere. It is
+        // then safe to send again, even for a command that must not run twice on a node.
+        let core = core_with_slots(
+            vec![Slot::new(0, 16383, "resolved-node:6381".to_owned(), vec![])],
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        // A node the slot map does not list, so the client still has a connection.
+        complete_refresh(&core, "resolved-node:6382", 6382);
+        let mut info_with_partial_results = crate::cmd("INFO");
+        info_with_partial_results.set_allow_partial_results(true);
+        for cmd in [
+            crate::cmd("FUNCTION").arg("LOAD").arg("code").clone(),
+            info_with_partial_results,
+        ] {
+            let (routing, response_policy) = multi_node_routing(&cmd);
+            let cmd = Arc::new(cmd);
+            let result = ClusterConnInner::execute_on_multiple_nodes(
+                &cmd,
+                &routing,
+                core.clone(),
+                response_policy,
+                None,
+            )
+            .await;
+            let Err((target, _)) = result else {
+                panic!("{cmd:?} reached no node");
+            };
+            assert!(
+                matches!(target, OperationTarget::NotFound),
+                "{cmd:?}: {target:?}"
+            );
+        }
     }
 
     #[tokio::test]
