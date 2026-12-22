@@ -11,7 +11,8 @@ use glide_logger::log_warn;
 use glide_telemetry::Telemetry;
 use redis::aio::ConnectionLike;
 use redis::cluster_routing::{
-    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_readonly_cmd,
+    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_cursor_cmd,
+    is_readonly_cmd,
 };
 use redis::{AddressResolver, PushInfo, RedisError, RedisResult, RetryStrategy, Value};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -170,6 +171,8 @@ struct DropWrapper {
     /// The TLS certificate material this client connected with, so scoped
     /// connections can inherit it (see [`super::InheritedCertMaterial`]).
     cert_material: super::InheritedCertMaterial,
+    /// The nodes' errors from creation, if any failed to connect.
+    connect_errors: Option<String>,
 }
 
 impl Drop for DropWrapper {
@@ -502,7 +505,10 @@ impl StandaloneClient {
                     .map_err(|err| (address.endpoint(), err))
                 }
             })
-            .buffer_unordered(node_count);
+            // In order, so that `nodes` follows the configured addresses.
+            // Static mode treats the first one as the primary, and read-only
+            // mode uses the first one that connected.
+            .buffered(node_count);
 
         let mut nodes = Vec::with_capacity(node_count);
         let mut addresses_and_errors = Vec::with_capacity(node_count);
@@ -737,7 +743,12 @@ impl StandaloneClient {
                     addresses_and_errors,
                 ));
             }
-            0 // primary_index won't be used for writes in read-only mode
+            // There is no primary, so use the first node that connected. Cursor commands,
+            // which must stay on one node, go to it.
+            nodes
+                .iter()
+                .position(ReconnectingConnection::is_connected)
+                .unwrap_or(0)
         } else {
             // Normal mode requires a primary
             match primary_index {
@@ -745,6 +756,23 @@ impl StandaloneClient {
                 None => {
                     let mut errors = addresses_and_errors;
                     if errors.is_empty() {
+                        // Every node connected and replied, but none reported `role:master`.
+                        // Show what each provided node answered so the cause is visible; a
+                        // `None` entry means its reply was not text. `nodes` and
+                        // `replication_infos` line up for the provided addresses; nodes found by
+                        // discovery come after them and have no entry here.
+                        let replies = nodes
+                            .iter()
+                            .zip(&replication_infos)
+                            .map(|(node, info)| {
+                                format!(
+                                    "{}: {}",
+                                    node.node_address(),
+                                    describe_replication_info(info.as_deref())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
                         errors.insert(
                             0,
                             (
@@ -752,6 +780,7 @@ impl StandaloneClient {
                                 RedisError::from((
                                     redis::ErrorKind::ClientError,
                                     "No primary node found",
+                                    format!("INFO REPLICATION replies: {replies}"),
                                 )),
                             ),
                         )
@@ -769,6 +798,12 @@ impl StandaloneClient {
                 ),
             );
         }
+        let connect_errors = (!addresses_and_errors.is_empty()).then(|| {
+            format!(
+                "{:?}",
+                StandaloneClientConnectionError::FailedConnection(addresses_and_errors)
+            )
+        });
         let read_from = if read_only && read_from_option.is_none() {
             // Default to PreferReplica when read_only=true and no ReadFrom specified
             ReadFrom::PreferReplica {
@@ -800,8 +835,24 @@ impl StandaloneClient {
                 read_only,
                 _cert_material_manager: cert_material_manager,
                 cert_material,
+                connect_errors,
             }),
         })
+    }
+
+    /// Fails with the nodes' connect errors unless a node has a live connection.
+    pub(super) fn ensure_connected_node(&self) -> RedisResult<()> {
+        if self.inner.nodes.iter().any(|n| n.try_get_live().is_some()) {
+            return Ok(());
+        }
+        Err(RedisError::from((
+            redis::ErrorKind::IoError,
+            "No node connected",
+            self.inner
+                .connect_errors
+                .clone()
+                .unwrap_or_else(|| "every node failed to connect".to_string()),
+        )))
     }
 
     /// The TLS certificate material this client connected with. Read when a
@@ -1042,12 +1093,13 @@ impl StandaloneClient {
             .store(redis::PHASE_SENT, std::sync::atomic::Ordering::Release);
         // Shared (`Arc`) handle: no per-command `GlideConnection` clone, `state`
         // mutex or connection-available wait while connected.
-        let connection = reconnecting_connection.get_shared_connection().await?;
-        let result = connection.send_packed_command(cmd).await;
+        let live = reconnecting_connection.get_shared_connection().await?;
+        let result = live.send_packed_command(cmd).await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {
                 log_warn("send request", format!("received disconnect error `{err}`"));
-                reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                reconnecting_connection
+                    .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
                 Err(err)
             }
             _ => result,
@@ -1157,6 +1209,14 @@ impl StandaloneClient {
         result
     }
 
+    /// Closes every node's socket now, without waiting for replies in flight, so the
+    /// server drops a command blocked on it. Sends then fail and no node reconnects.
+    pub fn kill(&self) {
+        for node in self.inner.nodes.iter() {
+            node.kill();
+        }
+    }
+
     pub async fn send_command(&mut self, cmd: &redis::Cmd) -> RedisResult<Value> {
         let name = Routable::command(cmd);
         self.send_command_with_name(cmd, name.as_deref()).await
@@ -1188,8 +1248,11 @@ impl StandaloneClient {
             }
             return self.send_request_to_all_nodes(cmd, response_policy).await;
         }
-        self.send_request_to_single_node(cmd, is_readonly_cmd(cmd_bytes))
-            .await
+        self.send_request_to_single_node(
+            cmd,
+            is_readonly_cmd(cmd_bytes) && !uses_cursor(cmd, cmd_bytes),
+        )
+        .await
     }
 
     /// Sends a batch to one node. A non-atomic batch of only read-only commands
@@ -1236,7 +1299,8 @@ impl StandaloneClient {
         offset: usize,
         count: usize,
     ) -> RedisResult<Vec<Value>> {
-        let mut connection = reconnecting_connection.get_connection().await?;
+        let live = reconnecting_connection.get_shared_connection().await?;
+        let mut connection = (*live).clone();
         let result = connection
             .send_packed_commands(pipeline, offset, count)
             .await;
@@ -1246,7 +1310,8 @@ impl StandaloneClient {
                     "pipeline request",
                     format!("received disconnect error `{err}`"),
                 );
-                reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                reconnecting_connection
+                    .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
                 Err(err)
             }
             _ => result,
@@ -1267,7 +1332,7 @@ impl StandaloneClient {
                     return;
                 }
 
-                let Some(connection) = reconnecting_connection.try_get_connection().await else {
+                let Some(live) = reconnecting_connection.try_get_live() else {
                     log_debug(
                         "StandaloneClient",
                         "heartbeat stopped while connection is reconnecting",
@@ -1276,13 +1341,14 @@ impl StandaloneClient {
                     continue;
                 };
                 log_debug("StandaloneClient", "performing heartbeat");
-                if connection
+                if live
                     .send_packed_command(&redis::cmd("PING"))
                     .await
                     .is_err_and(|err| err.is_connection_dropped() || err.is_connection_refusal())
                 {
                     log_debug("StandaloneClient", "heartbeat triggered reconnect");
-                    reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                    reconnecting_connection
+                        .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
                 }
             }
         });
@@ -1308,7 +1374,7 @@ impl StandaloneClient {
                     return;
                 }
 
-                let Some(connection) = reconnecting_connection.try_get_connection().await else {
+                let Some(live) = reconnecting_connection.try_get_live() else {
                     log_debug(
                         "StandaloneClient",
                         "connection checker is skipping a connections since its reconnecting",
@@ -1317,12 +1383,13 @@ impl StandaloneClient {
                     continue;
                 };
 
-                if connection.is_closed() {
+                if live.is_closed() {
                     log_debug(
                         "StandaloneClient",
                         "connection checker has triggered reconnect",
                     );
-                    reconnecting_connection.reconnect(ReconnectReason::ConnectionDropped);
+                    reconnecting_connection
+                        .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
                 }
             }
         });
@@ -1546,20 +1613,20 @@ async fn select_database_on_replicas(
             *index != inner.primary_index && !sync.node_has_applied(*index, generation)
         });
         future::join_all(stale_replicas.map(|(index, node)| async move {
-            let Some(connection) = node.try_get_connection().await else {
+            let Some(live) = node.try_get_live() else {
                 return Err(RedisError::from((
                     redis::ErrorKind::AllConnectionsUnavailable,
                     "replica is reconnecting",
                 )));
             };
-            match connection.send_packed_command(select).await {
+            match live.send_packed_command(select).await {
                 Ok(_) => {
                     sync.mark_node_applied(index, generation);
                     Ok(())
                 }
                 Err(err) => {
                     if err.is_unrecoverable_error() {
-                        node.reconnect(ReconnectReason::ConnectionDropped);
+                        node.reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
                     }
                     Err(err)
                 }
@@ -1697,9 +1764,12 @@ fn requires_primary_pipeline_routing(command: &redis::Cmd, command_name: &[u8]) 
                 | b"SHUTDOWN"
                 | b"SPUBLISH"
         )
-        // Cursor commands: the next call must reach the same node, and a
-        // round-robin strategy may pick another replica.
-        || matches!(command_name, b"SCAN" | b"HSCAN" | b"SSCAN" | b"ZSCAN")
+        || uses_cursor(command, command_name)
+}
+/// Whether the next call of `command` must reach the node that issued its cursor, which a
+/// round-robin read strategy cannot guarantee.
+fn uses_cursor(command: &redis::Cmd, command_name: &[u8]) -> bool {
+    is_cursor_cmd(command_name)
         // `FT.AGGREGATE ... WITHCURSOR`, which cluster routing sends to a primary.
         || (matches!(command_name, b"FT.AGGREGATE" | b"FT.SEARCH")
             && matches!(
@@ -1763,6 +1833,33 @@ fn parse_primary_address(replication_info: &str) -> Option<NodeAddress> {
         }),
         _ => None,
     }
+}
+
+/// Describe a node's INFO REPLICATION reply for the "No primary node found" error, keeping
+/// only the fields that explain the missing primary.
+fn describe_replication_info(replication_info: Option<&str>) -> String {
+    // `master_sync_in_progress` tells a replica in a full sync, whose link is also down,
+    // apart from one whose primary is gone.
+    const FIELDS: [&str; 5] = [
+        "role:",
+        "master_host:",
+        "master_port:",
+        "master_link_status:",
+        "master_sync_in_progress:",
+    ];
+    let Some(info) = replication_info else {
+        return "<reply is not text>".to_string();
+    };
+    let fields = info
+        .lines()
+        .map(str::trim)
+        .filter(|line| FIELDS.iter().any(|field| line.starts_with(field)))
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        // For example a Sentinel, which answers INFO REPLICATION with an empty string.
+        return "<reply has no replication fields>".to_string();
+    }
+    fields.join(", ")
 }
 
 /// Check if replication info indicates a primary node.
@@ -1845,6 +1942,8 @@ mod tests {
             "SCAN",
             "SSCAN",
             "ZSCAN",
+            // FalkorDB: readonly, but sent to every node.
+            "GRAPH.CONFIG SET",
         ] {
             assert!(is_readonly_cmd(command.as_bytes()), "{command}");
             let mut words = command.split(' ');
@@ -1867,8 +1966,18 @@ mod tests {
             assert!(is_readonly_nonatomic_pipeline(&admin_read), "{command}");
         }
 
-        // Not yet in `is_readonly_cmd` (#7703), so they keep a batch on the primary,
-        // as the binding docs state.
+        // FalkorDB's readonly graph commands may use replicas too.
+        for args in [
+            &["GRAPH.RO_QUERY", "g", "RETURN 1"][..],
+            &["GRAPH.LIST"],
+            &["GRAPH.CONFIG", "GET", "TIMEOUT"],
+        ] {
+            let mut graph_read = redis::Pipeline::new();
+            graph_read.cmd(args[0]).arg(&args[1..]);
+            assert!(is_readonly_nonatomic_pipeline(&graph_read), "{args:?}");
+        }
+
+        // Hash field TTL reads are read-only, so a batch of them follows `ReadFrom`.
         for command in ["HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME"] {
             let mut field_ttl = redis::Pipeline::new();
             field_ttl
@@ -1877,7 +1986,7 @@ mod tests {
                 .arg("FIELDS")
                 .arg(1)
                 .arg("f");
-            assert!(!is_readonly_nonatomic_pipeline(&field_ttl), "{command}");
+            assert!(is_readonly_nonatomic_pipeline(&field_ttl), "{command}");
         }
 
         let mut aggregate = redis::Pipeline::new();

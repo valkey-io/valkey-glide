@@ -10016,17 +10016,19 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_migrate(self, glide_client: TGlideClient):
+    async def test_migrate(self, glide_client: TGlideClient, refused_port: int):
         key = get_random_string(10)
         value = get_random_string(5)
         await glide_client.set(key, value)
 
-        with pytest.raises(RequestError):
-            await glide_client.migrate("invalid-host", 6379, key, 0, 5000)
+        # Nothing listens on refused_port, so MIGRATE fails at once. A hostname would
+        # make the server block on DNS and stall every test sharing it (#6738).
+        with pytest.raises(RequestError, match="IOERR"):
+            await glide_client.migrate("127.0.0.1", refused_port, key, 0, 1000)
 
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError, match="IOERR"):
             await glide_client.migrate(
-                "invalid-host", 6379, key, 0, 5000, MigrateOptions(copy=True)
+                "127.0.0.1", refused_port, key, 0, 1000, MigrateOptions(copy=True)
             )
 
         with pytest.raises(ValueError):
@@ -10039,22 +10041,24 @@ class TestCommands:
             key3 = f"{hash_tag}b"
             await glide_client.set(key2, "value2")
             await glide_client.set(key3, "value3")
-            with pytest.raises(RequestError):
-                await glide_client.migrate("invalid-host", 6379, [key2, key3], 0, 5000)
+            with pytest.raises(RequestError, match="IOERR"):
+                await glide_client.migrate(
+                    "127.0.0.1", refused_port, [key2, key3], 0, 1000
+                )
 
             # Multi-key: empty keys list raises ValueError
             with pytest.raises(ValueError):
-                await glide_client.migrate("invalid-host", 6379, [], 0, 5000)
+                await glide_client.migrate("127.0.0.1", refused_port, [], 0, 1000)
 
             # Multi-key NOKEY: non-existent keys return NOKEY immediately (no connection made).
             non_existent1 = get_random_string(5)
             non_existent2 = get_random_string(5)
             result = await glide_client.migrate(
-                "invalid-host",
-                6379,
+                "127.0.0.1",
+                refused_port,
                 [non_existent1, non_existent2],
                 0,
-                5000,
+                1000,
             )
             assert result == b"NOKEY"
 
