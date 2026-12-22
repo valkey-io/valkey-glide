@@ -47,10 +47,9 @@ public class PoolImportTest {
     }
 
     @Test
-    public void testJedisPooledFactoryConstructorsKeepObjectFactoryType() throws Exception {
-        // These constructors ignore the factory and connect to localhost:6379, so a wider factory
-        // type would let upstream PooledObjectFactory<Connection> code compile and use the wrong
-        // server.
+    public void testJedisPooledFactoryConstructorsKeepObjectTypes() throws Exception {
+        // These constructors ignore their arguments and connect to localhost:6379, so a wider type
+        // here would let code built for another server compile and use the wrong one.
         Type[] single =
                 JedisPooled.class.getConstructor(PooledObjectFactory.class).getGenericParameterTypes();
         Type[] withConfig =
@@ -60,6 +59,9 @@ public class PoolImportTest {
         String expected = "org.apache.commons.pool2.PooledObjectFactory<java.lang.Object>";
         assertEquals(expected, single[0].getTypeName());
         assertEquals(expected, withConfig[0].getTypeName());
+        assertEquals(
+                "org.apache.commons.pool2.impl.GenericObjectPoolConfig<java.lang.Object>",
+                withConfig[1].getTypeName());
     }
 
     @Test

@@ -788,7 +788,8 @@ public class JedisPooled extends UnifiedJedis {
     //        this(); // Use default connection since GLIDE handles pooling internally
     //    }
 
-    public JedisPooled(PooledObjectFactory<Object> factory, GenericObjectPoolConfig<?> poolConfig) {
+    public JedisPooled(
+            PooledObjectFactory<Object> factory, GenericObjectPoolConfig<Object> poolConfig) {
         this(); // Use default connection since GLIDE handles pooling internally
     }
 
