@@ -983,6 +983,11 @@ impl RoutingInfo {
         }
     }
 
+    /// Returns true if `cmd` is routed by a slot argument, such as CLUSTER COUNTKEYSINSLOT.
+    pub(crate) fn is_slot_argument_command(cmd: &[u8]) -> bool {
+        matches!(base_routing(cmd), RouteBy::SecondArgSlot)
+    }
+
     /// Which nodes other than the owner of its slot may be sent `r` when the owner has no
     /// connection. Every path that sends a command away from its slot's owner asks this.
     pub(crate) fn other_nodes<R>(r: &R) -> OtherNodes

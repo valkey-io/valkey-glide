@@ -4677,12 +4677,14 @@ where
                         )
                             .into()
                     };
-                    let other_nodes = cmd.as_deref().map(RoutingInfo::other_nodes);
-                    // Cursor commands wait for a pending reconnect like key commands. `SCAN` has
-                    // no key, but it still must not go to a random node.
-                    if other_nodes == Some(OtherNodes::None)
-                        && !routable_cmd.as_deref().is_some_and(is_cursor_cmd)
-                    {
+                    // A command routed by its keys, its slot argument or its cursor waits for a
+                    // pending reconnect of the owner; where it may go without one is decided after
+                    // the wait. Any other command, such as FLUSHALL with a route, fails at once.
+                    if routable_cmd.as_deref().is_some_and(|name| {
+                        !RoutingInfo::is_key_routing_command(name)
+                            && !RoutingInfo::is_slot_argument_command(name)
+                            && !is_cursor_cmd(name)
+                    }) {
                         return Err(not_found());
                     }
 
@@ -4728,11 +4730,14 @@ where
 
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
-                    } else if other_nodes
-                        .is_some_and(|other_nodes| other_nodes != OtherNodes::Redirect)
+                    } else if cmd
+                        .as_deref()
+                        .is_some_and(|cmd| RoutingInfo::other_nodes(cmd) != OtherNodes::Redirect)
                     {
-                        // A random node may be a READONLY replica, which would answer with a
-                        // cursor it did not issue. Failing refreshes the slot map instead.
+                        // A random node may answer the command wrongly: a READONLY replica answers
+                        // a scan with a cursor it did not issue, and any node answers a slot
+                        // argument command or a script called with no keys from its own data.
+                        // Failing refreshes the slot map instead.
                         return Err(not_found());
                     } else {
                         log_debug_lazy!(
@@ -9418,34 +9423,42 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[tokio::test]
-    async fn specific_node_routing_cursor_command_waits_for_in_progress_refresh() {
+    async fn specific_node_routing_command_for_its_owner_only_waits_for_in_progress_refresh() {
         use crate::cluster_routing::{Route, SlotAddr};
         use futures::FutureExt;
 
         let _guard = gated_test_guard().await;
         let address = "resolved-node:6381";
         let route = Route::new(0, SlotAddr::Master);
-        // `SCAN` has no key, so it is not a key-routing command, but it waits all the same.
-        for name in ["HSCAN", "SCAN"] {
+        // None of these may go to a random node, but each waits for its owner like a key command.
+        // `SCAN` has no key, CLUSTER COUNTKEYSINSLOT is routed by its slot argument, and a script
+        // called with no keys is routed by the slot it was added with.
+        for args in [
+            &["HSCAN", "key", "0"][..],
+            &["SCAN", "key", "0"],
+            &["CLUSTER", "COUNTKEYSINSLOT", "0"],
+            &["EVALSHA", "sha", "0"],
+        ] {
+            let name = args[..2].join(" ");
             let core = core_with_single_node_slot_map(address);
-            let mut scan = crate::cmd::cmd(name);
-            scan.arg("key").arg("0");
-            let scan = Arc::new(scan);
+            let mut command = crate::cmd::cmd(args[0]);
+            command.arg(&args[1..]);
+            let command = Arc::new(command);
             let lookup = |core: &Arc<InnerCore<RecordingConnection>>| {
                 Box::pin(ClusterConnInner::get_connection(
                     InternalSingleNodeRouting::SpecificNode(route),
                     core.clone(),
-                    Some(scan.clone()),
+                    Some(command.clone()),
                 ))
             };
 
-            // Without a refresh in progress, the scan fails instead of going to a random node.
+            // Without a refresh in progress, it fails instead of going to a random node.
             let Some(Err(err)) = lookup(&core).now_or_never() else {
                 panic!("{name}: expected no connection for the route");
             };
             assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{name}");
 
-            // With a refresh in progress, the scan waits for it.
+            // With a refresh in progress, it waits for it.
             insert_in_progress_refresh(&core, address, false);
             let mut pending = lookup(&core);
             assert!((&mut pending).now_or_never().is_none(), "{name}");
