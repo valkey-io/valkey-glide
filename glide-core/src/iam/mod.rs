@@ -1902,10 +1902,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_a_first_token_fetch_that_failed_while_nobody_waited_is_not_reported() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = calls.clone();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let manager = manager_without_token(Arc::new(move || {
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 std::thread::sleep(Duration::from_millis(200));
                 return Err(GlideIAMError::CredentialsError("provider down".to_string()));
             }
@@ -1924,6 +1923,28 @@ mod tests {
         })
         .await;
         manager.ensure_token().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_caller_behind_a_running_first_token_fetch_waits_on_it() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let manager = manager_without_token(Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        }));
+        let running = async || manager.first_fetch.lock().await.as_ref().unwrap().id();
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), manager.ensure_token()).await;
+        assert!(gave_up.is_err());
+        let first = running().await;
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), manager.ensure_token()).await;
+        assert!(gave_up.is_err());
+        assert_eq!(
+            running().await,
+            first,
+            "the second caller started another fetch"
+        );
+        drop(release);
     }
 
     fn manager_without_token(provider: CredentialsProvider) -> IAMTokenManager {
