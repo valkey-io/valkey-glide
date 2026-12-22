@@ -291,6 +291,16 @@ cluster scopes never connected, and the caller saw
 `DeadlineExceeded { last: Pending }` after the 10 s acquire deadline instead
 of a certificate error.
 
+A lazy parent that has not connected yet has neither a reload handle nor a
+snapshot, because both come from the `cert_material` cell that its first
+command fills. For certificates, `build_scope_connection` (`scope.rs`) catches
+this and fails the acquire with `ParentCertMaterialUnavailable`. That guard
+reads `request_configures_cert_material` (`client/mod.rs`), which looks only at
+the certificate fields, so a parent with names and platform roots would slip
+past it and its scope would dial the alias with no names. Names therefore count
+as configured material in `request_configures_cert_material`, and such a scope
+fails with `ParentCertMaterialUnavailable` exactly as it does for certificates.
+
 ### 5.5 Errors
 
 A connection that matches no name fails with the dial-host
@@ -473,6 +483,7 @@ file.
 | Pub/sub: standalone exact, cluster exact, cluster sharded | Messages arrive |
 | Topology refresh after `CLUSTER FAILOVER`, with default refresh and with refresh from initial nodes | The slot map moves to the promoted replica |
 | Standalone and cluster scopes, with inline certificates and with a reload handle | PONG |
+| Scope on a lazy parent with names and no certificates, before the parent connects | `ParentCertMaterialUnavailable`, as with certificates |
 | Config rejection in both modes: insecure TLS, TLS off, each malformed name, a list mixing good and bad names, and each of these with `lazy_connect` | Configuration error before any connect |
 | Platform verifier: CA trusted through `SSL_CERT_FILE`, no `root_certs`. In one process, in this order: the right name, then no names, then a wrong name | PONG, mismatch, mismatch. The right name goes first so it would be the client that builds `TLS_CONFIG_DEFAULT`, and the client with no names then shows the names stayed out of it. It needs its own process, so it runs as a separate CI step |
 | Config cache built once: two connects with the same params, with platform and with custom roots | The same `Arc<ClientConfig>`, a deterministic guard for section 5.3 |
@@ -516,6 +527,7 @@ red:
 | Rebuild the config on every connect | Config cache built once |
 | A names-only client reads or fills `TLS_CONFIG_DEFAULT` | Platform verifier, the client with no names |
 | Create no params for names without certificates | Platform verifier, the right name |
+| Leave names out of `request_configures_cert_material` | Scope on a lazy parent with names |
 
 ## 10. Rollout
 
