@@ -128,7 +128,7 @@ describe("GlideClusterClient", () => {
                 getServerVersion,
             );
         }
-    }, 120000);
+    }, 180000); // Longer than cluster_manager.py's 120 s create limit.
 
     afterEach(async () => {
         await flushClient(client);

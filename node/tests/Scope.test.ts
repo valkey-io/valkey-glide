@@ -828,7 +828,7 @@ describe("IsolatedScope (cluster)", () => {
         }) as GlideClusterClientConfiguration;
 
         client = await GlideClusterClient.createClient(config);
-    }, 120_000);
+    }, 180_000); // Longer than cluster_manager.py's 120 s create limit.
 
     afterAll(async () => {
         client?.close();

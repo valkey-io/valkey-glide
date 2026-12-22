@@ -53,7 +53,9 @@ class ValkeyCluster:
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            output, err = p.communicate(timeout=80)
+            # Longer than CLUSTER_CREATE_TIMEOUT_SECONDS in cluster_manager.py, so a
+            # stuck create fails in the script, which reports it and cleans up.
+            output, err = p.communicate(timeout=180)
             if p.returncode != 0:
                 raise Exception(
                     f"Failed to create a cluster. Executed: {p}" + ":" + f"\n{err}"
