@@ -33,10 +33,10 @@ not name:
 Cluster clients report the name error shown in the table. Standalone clients
 do not: with default settings they retry until `connection_timeout` and then
 fail with ``Received error for address `<alias>:<port>`: timed out``, because
-#7692 drops the TLS cause. With valkey-glide-sync 2.7.0, dialing `localhost`
-against a certificate issued only for `primary.valkey.example` failed that way
-after 2.01 s, while insecure TLS and dialing `primary.valkey.example` both
-connected.
+the TLS cause is dropped (#7692). With valkey-glide-sync 2.7.0, dialing
+`localhost` against a certificate issued only for `primary.valkey.example`
+failed that way after 2.01 s, while insecure TLS and dialing
+`primary.valkey.example` both connected.
 
 The TLS mode has three values (`NoTls`, `SecureTls`, `InsecureTls`) and no name
 setting, so the only way to connect is insecure TLS. Insecure TLS installs a
@@ -157,7 +157,8 @@ that client's current style.
 Core and protocol:
 
 - Protobuf: `repeated string tls_accepted_server_names = 39;` in
-  `ConnectionRequest` (`connection_request.proto`, after `connect_in_background = 38`).
+  `ConnectionRequest` (`connection_request.proto`, after
+  `connect_in_background = 38`).
   A list costs no more than a string on the wire. Starting with a single string
   and widening it later would be an API break in every client.
 - `glide-core`: `ConnectionRequest.tls_accepted_server_names: Vec<String>`
@@ -580,9 +581,9 @@ of 6 or more nodes never refreshes its slot map:
 `calculate_topology_from_random_nodes` queries only the seed but measures
 agreement against the full query count (its `calculate_topology` call in
 `cluster_async/mod.rs`), so 1/6 falls below `MIN_AGREEMENT_RATE`
-(`calculate_topology` in `cluster_topology.rs`) on every check. That bug is
-#8158. CNAME users are the most likely to run with one alias as the only seed,
-so it should be fixed ahead of this work.
+(`calculate_topology` in `cluster_topology.rs`) on every check. This is
+issue #8158. CNAME users are the most likely to run with one alias as the only
+seed, so it should be fixed ahead of this work.
 
 ## 11. Open questions
 
