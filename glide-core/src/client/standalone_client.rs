@@ -466,29 +466,6 @@ impl StandaloneClient {
         let discovery_rdma_fabric = rdma_fabric.clone();
         let first_pass_rdma_fabric = discovery_rdma_fabric.clone();
 
-        type NodeResult = Result<
-            (ReconnectingConnection, Option<Value>),
-            (String, Box<(ReconnectingConnection, RedisError)>),
-        >;
-        // A node that finished connecting. `buffered` holds it until the nodes before it
-        // finish, so a creation that fails or is cancelled meanwhile drops it here, and its
-        // redial would outlive the creation unless it is killed.
-        struct KillUnlessTaken(Option<NodeResult>);
-        impl KillUnlessTaken {
-            fn take(mut self) -> NodeResult {
-                self.0.take().expect("a node result is taken once")
-            }
-        }
-        impl Drop for KillUnlessTaken {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(Ok((node, _))) => node.kill(),
-                    Some(Err((_, failed))) => failed.0.kill(),
-                    None => {}
-                }
-            }
-        }
-
         let mut stream = stream::iter(addresses)
             .map(move |address| {
                 let info = valkey_connection_info.clone();
@@ -507,7 +484,7 @@ impl StandaloneClient {
                 let cert_handle = cert_material_handle.clone();
                 let rdma_fabric = first_pass_rdma_fabric.clone();
                 async move {
-                    let result = get_connection_and_replication_info(
+                    let (node, result) = match get_connection_and_replication_info(
                         &address,
                         &retry,
                         &info,
@@ -525,8 +502,16 @@ impl StandaloneClient {
                         rdma_fabric.clone(),
                     )
                     .await
-                    .map_err(|err| (address.endpoint(), err));
-                    KillUnlessTaken(Some(result))
+                    {
+                        Ok((node, replication_status)) => (node, Ok(replication_status)),
+                        Err(failed) => {
+                            let (node, err) = *failed;
+                            (node, Err((address.endpoint(), err)))
+                        }
+                    };
+                    // `buffered` holds a finished node until the nodes before it finish, so it
+                    // is killed if the creation gives up meanwhile.
+                    (KillUnlessKept(vec![node]), result)
                 }
             })
             // In order, so that `nodes` follows the configured addresses.
@@ -565,10 +550,10 @@ impl StandaloneClient {
         };
         let mut replication_infos: Vec<Option<String>> = Vec::with_capacity(node_count);
 
-        while let Some(result) = stream.next().await {
-            match result.take() {
-                Ok((connection, replication_status)) => {
-                    nodes.push(connection);
+        while let Some((mut node, result)) = stream.next().await {
+            nodes.append(&mut node);
+            match result {
+                Ok(replication_status) => {
                     // Parse replication info string and store for potential discovery.
                     // None if STATIC mode or connection error; empty string is handled
                     // gracefully by parsing functions (no matches → no discovery).
@@ -593,9 +578,7 @@ impl StandaloneClient {
                         primary_index = Some(nodes.len().saturating_sub(1));
                     }
                 }
-                Err((address, boxed_err)) => {
-                    let (connection, err) = *boxed_err;
-                    nodes.push(connection);
+                Err((address, err)) => {
                     replication_infos.push(None);
                     addresses_and_errors.push((Some(address), err));
                 }
