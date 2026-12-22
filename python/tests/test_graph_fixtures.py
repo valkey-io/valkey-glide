@@ -3,7 +3,6 @@
 so it can't drift from core's tagged form or from the other bindings."""
 
 import dataclasses
-import gc
 import json
 import math
 from pathlib import Path
@@ -11,9 +10,9 @@ from typing import Any
 
 import pytest
 from glide_shared.commands.server_modules.graph import (
+    GraphResult,
     _decode_query_reply,
     _GraphRequest,
-    _value,
 )
 from glide_shared.exceptions import RequestError
 from glide_shared.request_type import RequestType
@@ -80,7 +79,6 @@ def test_graph_fixture_decodes_to_its_expected_value(case):
         result.as_dicts(),
         [dict(zip(expected["columns"], row)) for row in expected["rows"]],
     )
-    assert len(result) == len(expected["rows"])
     stats = expected.get("statistics")
     if stats:
         # Every key the case lists, by its name in the tagged form.
@@ -93,8 +91,7 @@ def test_graph_fixture_decodes_to_its_expected_value(case):
 @pytest.mark.parametrize("case", CASES["tagged_errors"], ids=lambda c: c["name"])
 def test_graph_fixture_tagged_error(case):
     with pytest.raises(RequestError, match=case["error"]):
-        result = _decode_query_reply(to_python(case["tagged"]))
-        list(result)
+        _decode_query_reply(to_python(case["tagged"]))
 
 
 def test_graph_maps_keep_the_server_key_order():
@@ -104,149 +101,121 @@ def test_graph_maps_keep_the_server_key_order():
     assert list(m) == ["b", "a", "n"]
 
 
-def test_graph_iteration_converts_each_row_when_reached():
-    result = _decode_query_reply(
-        [
-            1,
-            [b"v"],
-            [[[3, 1]], [[99, None]]],
-            {b"lines": []},
-        ]
-    )
-    rows = iter(result)
-    assert next(rows) == [1]
+def statistics(**values: Any) -> dict:
+    """A statistics map as core sends it: every key, with its type."""
+    raw: dict = {key.encode(): 0 for key in _COUNTER_NAMES}
+    raw[b"cached_execution"] = False
+    raw[b"internal_execution_time"] = 0.0
+    raw[b"lines"] = []
+    raw.update({key.encode(): value for key, value in values.items()})
+    return raw
+
+
+_COUNTER_NAMES = (
+    "labels_added",
+    "labels_removed",
+    "nodes_created",
+    "nodes_deleted",
+    "properties_set",
+    "properties_removed",
+    "relationships_created",
+    "relationships_deleted",
+    "indices_created",
+    "indices_deleted",
+)
+
+
+def test_graph_rows_are_converted_in_place_when_decoded():
+    # Each row is converted where it sits in the reply, and the result holds
+    # only the converted values: no undecoded reply, one state.
+    raw_rows = [[[3, 1], [2, b"a"]], [[6, [[5, 0.5]]], [10, {b"k": [1, None]}]]]
+    result = _decode_query_reply([1, [b"x", b"y"], raw_rows, statistics()])
+    assert result.rows is raw_rows
+    assert raw_rows == [[1, "a"], [[0.5], {"k": None}]]
+    assert list(result) == raw_rows
+    assert GraphResult.__slots__ == ("columns", "rows", "statistics")
+
+
+def test_graph_unknown_tag_fails_the_call_naming_its_position():
+    # The error comes from the query call, not from reading the rows later.
     with pytest.raises(
         RequestError, match="graph row 2, column 1: unknown graph value tag 99"
-    ):
-        next(rows)
-
-
-def test_graph_rows_release_the_undecoded_reply():
-    raw_rows = [[[3, 1]], [[3, 2]]]
-    result = _decode_query_reply([1, [b"v"], raw_rows, {b"lines": []}])
-    started = iter(result)
-    assert next(started) == [1]
-    assert result.rows == [[1], [2]]
-    # The result no longer references the undecoded reply.
-    assert all(ref is not raw_rows for ref in gc.get_referents(result))
-    # An iterator started before the conversion still reads the raw reply.
-    assert next(started) == [2]
-    # Later reads use the converted rows.
-    raw_rows[1][0][1] = 99
-    assert len(result) == 2
-    assert list(result) == [[1], [2]]
-    assert result.as_dicts() == [{"v": 1}, {"v": 2}]
-
-
-def test_graph_rows_keep_the_undecoded_reply_when_a_row_fails():
-    result = _decode_query_reply([1, [b"v"], [[[3, 1]], [[99, None]]], {b"lines": []}])
-    for _ in range(2):
-        with pytest.raises(RequestError, match="graph row 2, column 1"):
-            result.rows
-    assert len(result) == 2
-    assert next(iter(result)) == [1]
-
-
-def test_graph_malformed_cells_raise_request_error_naming_the_position():
-    for bad in (
-        [2, 5],
-        [6, 5],
-        [10, [1]],
-        [2, b"\xff"],
-        # A payload of the wrong type for its tag.
-        [3, b"x"],
-        [3, True],
-        [4, 1],
-        [5, 1],
-        # An empty payload of the wrong type for a list or a map.
-        [6, b""],
-        [6, ""],
-        [6, {}],
-        [6, ()],
-        [10, []],
-        [10, b""],
-        # A null with a payload; core always sends nil.
-        [1, 5],
-        # A tag that only compares equal to one.
-        [True, None],
-        [3.0, 1],
-        # A list nested deeper than the interpreter recurses.
-        _deep_list(5000),
-    ):
-        result = _decode_query_reply(
-            [1, [b"user_secret_column"], [[bad]], {b"lines": []}]
+    ) as raised:
+        _decode_query_reply(
+            [1, [b"user_secret_column"], [[[3, 1]], [[99, None]]], statistics()]
         )
-        with pytest.raises(RequestError, match="graph row 1, column 1") as raised:
-            list(result)
-        assert "user_secret_column" not in str(raised.value)
+    assert "user_secret_column" not in str(raised.value)
 
 
-def _deep_list(depth: int):
-    cell = [6, []]
-    for _ in range(depth):
-        cell = [6, [cell]]
-    return cell
+def test_graph_result_is_truthy_without_rows():
+    # A write that returned no rows still changed the graph.
+    result = _decode_query_reply([1, [], [], statistics(nodes_created=2)])
+    assert result
+    assert len(result.rows) == 0
+    with pytest.raises(TypeError):
+        len(result)  # type: ignore[arg-type]
+    assert repr(result) == "GraphResult(columns=[], rows=0)"
 
 
-def test_graph_malformed_rows_raise_request_error():
-    for rows, message in (
-        (5, "malformed graph reply"),
-        ([5], "graph row 1: malformed row"),
-        # A row whose cell count differs from the column count.
-        ([[[3, 1], [3, 2]]], "graph row 1: 2 cells for 1 columns"),
-        ([[]], "graph row 1: 0 cells for 1 columns"),
-    ):
-        with pytest.raises(RequestError, match=message):
-            result = _decode_query_reply([1, [b"c"], rows, {b"lines": []}])
-            len(result)
-            list(result)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        5,
+        [1, [], []],
+        [1, [], [], {}, None],
+        # Columns: not a list of bytes.
+        [1, "user_secret", [], statistics()],
+        [1, b"user_secret", [], statistics()],
+        [1, ["user_secret"], [], statistics()],
+        [1, [5], [], statistics()],
+        [1, [b"\xff"], [], statistics()],
+        # Statistics: a missing key, `str` keys, not a map, a line not bytes.
+        [1, [], [], {b"lines": []}],
+        [1, [], [], {k.decode(): v for k, v in statistics().items()}],
+        [1, [], [], 5],
+        [1, [], [], statistics(lines=["user_secret"])],
+        # Rows and cells of a shape core never sends.
+        [1, [b"c"], 5, statistics()],
+        [1, [b"c"], [5], statistics()],
+        [1, [b"c"], [[5]], statistics()],
+        [1, [b"c"], [[[3]]], statistics()],
+        [1, [b"c"], [[[3, 1, 2]]], statistics()],
+        # A string payload that isn't bytes, or isn't UTF-8.
+        [1, [b"c"], [[[2, "user_secret"]]], statistics()],
+        [1, [b"c"], [[[2, b"user_secret\xff"]]], statistics()],
+        # A list or map payload of the wrong shape.
+        [1, [b"c"], [[[6, 5]]], statistics()],
+        [1, [b"c"], [[[6, [5]]]], statistics()],
+        [1, [b"c"], [[[10, []]]], statistics()],
+        [1, [b"c"], [[[10, {"user_secret": [3, 1]}]]], statistics()],
+        # A tag that isn't an integer isn't echoed as an unknown tag.
+        [1, [b"c"], [[[b"user_secret", None]]], statistics()],
+    ],
+)
+def test_graph_malformed_reply_is_one_request_error(reply):
+    with pytest.raises(RequestError) as raised:
+        _decode_query_reply(reply)
+    assert str(raised.value) == "malformed graph reply"
+    assert raised.value.__context__ is None
+    assert raised.value.__cause__ is None
 
 
-def test_graph_malformed_replies_raise_request_error():
-    for reply, message in (
-        (None, "unexpected graph reply"),
-        ([1, [], []], "unexpected graph reply"),
-        ([1, [], [], {}, None], "unexpected graph reply"),
-        # A column name that isn't text.
-        ([1, [5], [], {}], "expected a graph string, got int"),
-        ([1, [b"\xff"], [], {}], r"malformed graph reply \(UnicodeDecodeError\)"),
-        # Statistics that aren't a map, or a counter that isn't a number.
-        ([1, [], [], 5], r"malformed graph reply \(AttributeError\)"),
-        (
-            [1, [], [], {b"nodes_created": b"x"}],
-            r"malformed graph reply \(ValueError\)",
-        ),
-    ):
-        with pytest.raises(RequestError, match=message):
-            _decode_query_reply(reply)
-
-
-def test_graph_errors_drop_the_exception_that_held_the_value():
-    # A UnicodeDecodeError's `object` is the whole undecoded value; `from None`
-    # would only hide it, so the error must not chain to it at all.
-    cell_reply = [1, [b"c"], [[[2, b"secret\xff"]]], {}]
-    column_reply = [1, [b"secret\xff"], [], {}]
-    for read in (
-        lambda: _decode_query_reply(cell_reply).rows,
-        lambda: list(_decode_query_reply(cell_reply)),
-        lambda: _decode_query_reply(column_reply),
-    ):
-        with pytest.raises(RequestError) as raised:
-            read()
-        assert raised.value.__context__ is None
-        assert raised.value.__cause__ is None
-        assert "secret" not in str(raised.value)
-
-
-def test_graph_statistics_have_their_documented_types():
-    # Core sends a bool and a float; an int in either still reads as the
-    # documented type.
-    stats = _decode_query_reply(
-        [1, [], [], {b"cached_execution": 1, b"internal_execution_time": 2}]
-    ).statistics
+def test_graph_statistics_read_as_core_sends_them():
+    raw = statistics(
+        nodes_created=2,
+        cached_execution=True,
+        internal_execution_time=0.25,
+        lines=[b"Nodes created: 2"],
+    )
+    # A key this client doesn't know is ignored.
+    raw[b"a_later_key"] = 7
+    stats = _decode_query_reply([1, [], [], raw]).statistics
+    assert stats.nodes_created == 2
+    assert stats.labels_added == 0
     assert stats.cached_execution is True
-    assert type(stats.internal_execution_time) is float
-    assert stats.internal_execution_time == 2.0
+    assert stats.internal_execution_time == 0.25
+    assert stats.lines == ["Nodes created: 2"]
 
 
 def test_graph_request_is_built_only_for_graph_queries():
@@ -269,59 +238,14 @@ def test_graph_request_is_built_only_for_graph_queries():
 
 def test_graph_format_version_must_be_the_integer_one():
     for version in (True, 1.0, b"1"):
-        with pytest.raises(RequestError, match="graph reply format|format version"):
-            _decode_query_reply([version, [], [], {b"lines": []}])
+        with pytest.raises(RequestError, match="^malformed graph reply$"):
+            _decode_query_reply([version, [], [], statistics()])
     with pytest.raises(RequestError, match="graph reply format 2;"):
-        _decode_query_reply([2, [], [], {b"lines": []}])
+        _decode_query_reply([2, [], [], statistics()])
 
 
 def test_graph_non_integer_format_version_is_not_echoed():
     for version in (b"user_secret_value", [b"user_secret_value"], "user_secret_value"):
         with pytest.raises(RequestError) as raised:
-            _decode_query_reply([version, [], [], {b"lines": []}])
+            _decode_query_reply([version, [], [], statistics()])
         assert "user_secret_value" not in str(raised.value)
-
-
-def test_graph_row_fast_path_matches_the_cell_decoder():
-    # GraphResult._row decodes well-formed scalar cells inline; every cell
-    # must give the same value, or the same error, as `_value`.
-    class Text(bytes):
-        pass
-
-    cells = [
-        [tag, payload]
-        for tag in (1, 2, 3, 4, 5, 6, 10, 99, True, False, 3.0, b"3")
-        for payload in (
-            None,
-            0,
-            1,
-            -1,
-            2**63,
-            True,
-            False,
-            0.5,
-            -0.0,
-            float("nan"),
-            float("inf"),
-            b"x",
-            b"",
-            b"\xff",
-            Text(b"t"),
-            "s",
-            [],
-            [[3, 1]],
-            {},
-        )
-    ] + [[3], [3, 1, 2], (3, 1), None, 5, b"x", {}]
-
-    def outcome(decode):
-        try:
-            return ("ok", repr(decode()))
-        except RequestError as e:
-            return ("error", str(e))
-
-    for cell in cells:
-        result = _decode_query_reply([1, [b"c"], [[cell]], {b"lines": []}])
-        fast = outcome(lambda: result.rows[0][0])
-        slow = outcome(lambda: _value(cell, 1, 1))
-        assert fast == slow, cell

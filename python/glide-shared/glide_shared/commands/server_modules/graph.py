@@ -8,7 +8,7 @@ cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Union
+from typing import Any, Dict, Iterator, List
 
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
@@ -25,9 +25,8 @@ _DOUBLE = 5
 _LIST = 6
 _MAP = 10
 
-# The exact Python type of each scalar tag's payload. Exact, so that `True`
-# isn't taken for an integer.
-_SCALAR_TYPES = {_INTEGER: int, _DOUBLE: float, _BOOLEAN: bool}
+# The tags whose payload is already the Python value: None, int, bool, float.
+_AS_SENT = frozenset((_NULL, _INTEGER, _BOOLEAN, _DOUBLE))
 
 _COUNTERS = (
     "labels_added",
@@ -41,6 +40,7 @@ _COUNTERS = (
     "indices_created",
     "indices_deleted",
 )
+_COUNTER_KEYS = tuple((name, name.encode()) for name in _COUNTERS)
 
 
 @dataclass(frozen=True)
@@ -107,201 +107,127 @@ class GraphStatistics:
     lines: List[str]
 
     def __init__(self, raw: Dict[bytes, Any]) -> None:
-        for name in _COUNTERS:
-            setattr(self, name, int(raw.get(name.encode(), 0)))
-        self.cached_execution = bool(raw.get(b"cached_execution", False))
-        self.internal_execution_time = float(raw.get(b"internal_execution_time", 0.0))
-        self.lines = [_text(line) for line in raw.get(b"lines", [])]
+        # Core always sends every key, with its documented type, and fills in
+        # the ones the server didn't report; keys this client doesn't know
+        # are ignored.
+        for name, key in _COUNTER_KEYS:
+            setattr(self, name, raw[key])
+        self.cached_execution = raw[b"cached_execution"]
+        self.internal_execution_time = raw[b"internal_execution_time"]
+        self.lines = [line.decode() for line in raw[b"lines"]]
 
     def __repr__(self) -> str:
         return f"GraphStatistics({self.lines!r})"
-
-
-class _Converted:
-    """A `GraphResult`'s rows once converted. A separate type, so one store of
-    `_rows` tells converted rows from the undecoded reply (always a `list`)."""
-
-    __slots__ = ("rows",)
-
-    def __init__(self, rows: List[List[Any]]) -> None:
-        self.rows = rows
 
 
 class GraphResult:
     """A query result: column names, rows and statistics.
 
     Values are `None`, `str`, `int`, `bool`, `float`, `list` and `dict` (a dict
-    keeps the server's key order). Iterating converts each row when it is
-    reached, on every pass, until `rows` or `as_dicts()` is first used: they
-    convert every row and then release the undecoded reply, so later passes
-    read the converted rows. Use `rows` to read the result more than once.
-    Threads that call `rows` for the first time at once may each convert;
-    they get equal values.
+    keeps the server's key order). Every row is converted before the query
+    call returns. Iterating a result iterates `rows`. A result is always
+    truthy, even with no rows: count rows with `len(result.rows)`.
 
     A query that returns a value this client version can't decode, such as a
     node, fails when it is called, with a `RequestError` naming the row and
     column by position (from 1). Errors never quote values or column names,
     which can hold user data.
 
-    Built by `glide_graph`; the constructor's arguments are glide-core's
-    internal reply format and can change.
+    Built by `glide_graph`; the constructor's arguments can change.
     """
 
-    __slots__ = ("columns", "statistics", "_rows")
+    __slots__ = ("columns", "rows", "statistics")
 
+    #: The column names, in the order of the `RETURN` clause.
     columns: List[str]
+    #: Every row, as a list of values in column order.
+    rows: List[List[Any]]
+    #: The query statistics.
     statistics: GraphStatistics
 
     def __init__(
-        self, columns: List[str], raw_rows: List[Any], statistics: GraphStatistics
+        self, columns: List[str], rows: List[List[Any]], statistics: GraphStatistics
     ) -> None:
         self.columns = columns
+        self.rows = rows
         self.statistics = statistics
-        # The undecoded rows until `rows` converts them, then `_Converted`.
-        # One attribute, so a single store switches it and a reader on
-        # another thread (free-threaded 3.14t) sees one state or the other.
-        self._rows: Union[List[Any], _Converted] = raw_rows
-
-    def _row(self, raw_row: List[Any], row: int) -> List[Any]:
-        if type(raw_row) is not list:
-            raise RequestError(f"graph row {row}: malformed row")
-        if len(raw_row) != len(self.columns):
-            raise RequestError(
-                f"graph row {row}: {len(raw_row)} cells for {len(self.columns)} columns"
-            )
-        values: List[Any] = []
-        append = values.append
-        for column, cell in enumerate(raw_row, start=1):
-            # Inline fast path for a well-formed scalar cell, the common case;
-            # anything else takes `_value`, which checks it and names the
-            # position on an error.
-            if type(cell) is list and len(cell) == 2:
-                tag, payload = cell
-                if type(tag) is int:
-                    kind = type(payload)
-                    if _SCALAR_TYPES.get(tag) is kind or (
-                        tag == _NULL and payload is None
-                    ):
-                        append(payload)
-                        continue
-                    if tag == _STRING and kind is bytes:
-                        try:
-                            append(payload.decode())
-                            continue
-                        except UnicodeDecodeError:
-                            pass  # `_value` raises it with the position.
-            append(_value(cell, row, column))
-        return values
-
-    @property
-    def rows(self) -> List[List[Any]]:
-        """Every row, as a list of values in column order."""
-        data = self._rows
-        if isinstance(data, _Converted):
-            return data.rows
-        rows = [self._row(raw, row) for row, raw in enumerate(data, start=1)]
-        # Drops the undecoded reply; an iterator already in progress holds its
-        # own reference. A failed conversion raises above and keeps it.
-        self._rows = _Converted(rows)
-        return rows
 
     def __iter__(self) -> Iterator[List[Any]]:
-        data = self._rows
-        if isinstance(data, _Converted):
-            return iter(data.rows)
-        return (self._row(raw, row) for row, raw in enumerate(data, start=1))
-
-    def __len__(self) -> int:
-        """The number of rows. A write that returns no rows is falsy even when
-        its statistics show changes."""
-        data = self._rows
-        return len(data.rows if isinstance(data, _Converted) else data)
+        return iter(self.rows)
 
     def as_dicts(self) -> List[Dict[str, Any]]:
         """Every row as a dict from column name to value."""
         return [dict(zip(self.columns, row)) for row in self.rows]
 
     def __repr__(self) -> str:
-        return f"GraphResult(columns={self.columns!r}, rows={len(self)})"
+        return f"GraphResult(columns={self.columns!r}, rows={len(self.rows)})"
 
 
-def _text(value: Any) -> str:
-    if isinstance(value, bytes):
-        return value.decode()
-    if isinstance(value, str):
-        return value
-    raise RequestError(f"expected a graph string, got {type(value).__name__}")
+class _UnknownTag(Exception):
+    """A cell tag this client doesn't know. `_decode_query_reply` turns it into
+    the `RequestError` that names the cell's position."""
+
+    def __init__(self, tag: Any) -> None:
+        super().__init__()
+        self.tag = tag
 
 
-def _value(cell: Any, row: int, column: int) -> Any:
-    # The error is raised after the `except` block, so it has no `__context__`:
-    # the original exception can hold the cell's value (a UnicodeDecodeError's
-    # `object`), and `from None` only hides it.
-    try:
-        return _decode(cell)
-    except RequestError as e:
-        message = str(e)
-    except (TypeError, ValueError, AttributeError, KeyError, RecursionError) as e:
-        # A shape core never sends; still a RequestError naming the position.
-        message = f"malformed cell ({type(e).__name__})"
-    raise RequestError(f"graph row {row}, column {column}: {message}")
-
-
-def _decode(cell: Any) -> Any:
-    # Exact type checks keep `True` from passing as the tag 1 or as an
-    # integer payload.
-    if type(cell) is not list or len(cell) != 2:
-        raise RequestError("expected a [tag, payload] graph cell")
-    tag, payload = cell
-    if type(tag) is not int:
-        raise RequestError("expected an integer graph tag")
-    scalar = _SCALAR_TYPES.get(tag)
-    if scalar is not None:
-        if type(payload) is not scalar:
-            raise RequestError(
-                f"tag {tag}: unexpected payload type {type(payload).__name__}"
-            )
+def _decode(tag: Any, payload: Any) -> Any:
+    """One cell's value, decoded as core's tagged form specifies it. A shape
+    core never sends fails here with a TypeError, ValueError, AttributeError
+    or KeyError, which `_decode_query_reply` reports as a malformed reply."""
+    if tag in _AS_SENT:
         return payload
     if tag == _STRING:
-        return _text(payload)
-    if tag == _NULL:
-        if payload is None:
-            return None
-        raise RequestError(
-            f"tag {tag}: unexpected payload type {type(payload).__name__}"
-        )
-    if tag == _LIST and type(payload) is list:
-        return [_decode(item) for item in payload]
-    if tag == _MAP and type(payload) is dict:
-        return {_text(key): _decode(value) for key, value in payload.items()}
-    if tag in (_LIST, _MAP):
-        raise RequestError(
-            f"tag {tag}: unexpected payload type {type(payload).__name__}"
-        )
-    raise RequestError(f"unknown graph value tag {tag}")
+        return payload.decode()
+    if tag == _LIST:
+        return [_decode(*cell) for cell in payload]
+    if tag == _MAP:
+        return {key.decode(): _decode(*cell) for key, cell in payload.items()}
+    raise _UnknownTag(tag)
 
 
 def _decode_query_reply(reply: Any) -> GraphResult:
-    """Decodes the tagged query reply glide-core returns. The rows are
-    converted when read (see `GraphResult`)."""
-    if not isinstance(reply, list) or len(reply) != 4:
-        raise RequestError("unexpected graph reply from glide-core")
-    version, columns, rows, statistics = reply
-    if type(version) is not int:
-        # Not echoed: a malformed reply may hold data in this slot.
-        raise RequestError("malformed graph reply (format version)")
-    if version != _GRAPH_REPLY_FORMAT_VERSION:
-        raise RequestError(
-            f"graph reply format {version}; this client supports "
-            f"{_GRAPH_REPLY_FORMAT_VERSION}"
-        )
-    if type(rows) is not list:
-        raise RequestError("malformed graph reply (rows)")
+    """Decodes the tagged query reply glide-core returns, as the tagged form in
+    `glide-core/src/graph/value.rs` specifies it: it fails a format version or
+    a tag it doesn't know, and relies on core for the rest. Each row is
+    converted where it sits in the reply's list, so an undecoded row is
+    released as its converted row replaces it."""
+    row = column = 0
     try:
-        return GraphResult(
-            [_text(c) for c in columns], rows, GraphStatistics(statistics)
+        version, columns, rows, statistics = reply
+        # Exact, so that `True` isn't taken for 1. Not echoed: a malformed
+        # reply may hold data in this slot.
+        if type(version) is not int:
+            raise TypeError
+        if version != _GRAPH_REPLY_FORMAT_VERSION:
+            raise RequestError(
+                f"graph reply format {version}; this client supports "
+                f"{_GRAPH_REPLY_FORMAT_VERSION}"
+            )
+        names = [name.decode() for name in columns]
+        for row, cells in enumerate(rows, start=1):
+            for column, (tag, payload) in enumerate(cells, start=1):
+                # Inline for the common scalar cells; `_decode` for the rest.
+                if tag in _AS_SENT:
+                    value = payload
+                elif tag == _STRING:
+                    value = payload.decode()
+                else:
+                    value = _decode(tag, payload)
+                cells[column - 1] = value
+        return GraphResult(names, rows, GraphStatistics(statistics))
+    except _UnknownTag as e:
+        message = (
+            f"graph row {row}, column {column}: unknown graph value tag {e.tag}"
+            # A tag that isn't an integer is a malformed reply, and may be data.
+            if type(e.tag) is int
+            else "malformed graph reply"
         )
-    except (TypeError, ValueError, AttributeError) as e:
-        # Raised below, without a `__context__` (see `_value`).
-        error = type(e).__name__
-    raise RequestError(f"malformed graph reply ({error})")
+    except (TypeError, ValueError, AttributeError, KeyError):
+        # Any shape core never sends. The message never holds the exception's
+        # text, and the error is raised below the `except` blocks, so it has
+        # no `__context__`: the exception can hold a value (a
+        # UnicodeDecodeError's `object`), and `from None` would only hide it.
+        message = "malformed graph reply"
+    raise RequestError(message)
