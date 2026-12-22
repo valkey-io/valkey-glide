@@ -392,36 +392,13 @@ impl StandaloneClient {
             )])
         })?;
 
-        // Validate read_only mode is not combined with AZAffinity strategies
-        if connection_request.read_only
-            && matches!(
-                connection_request.read_from,
-                Some(ClientReadFrom::AZAffinity(_))
-                    | Some(ClientReadFrom::AZAffinityReplicasAndPrimary(_))
-                    | Some(ClientReadFrom::AZAffinityAllNodes(_))
-            )
-        {
-            return Err(StandaloneClientConnectionError::FailedConnection(vec![(
+        // `Client::new` already checked this too; it is repeated for direct callers.
+        super::validate_read_only(&connection_request).map_err(|message| {
+            StandaloneClientConnectionError::FailedConnection(vec![(
                 None,
-                RedisError::from((
-                    redis::ErrorKind::InvalidClientConfig,
-                    "read-only mode is not compatible with AZAffinity strategies",
-                )),
-            )]));
-        }
-
-        // Validate read_only mode is not combined with DISCOVER_ALL
-        if connection_request.read_only
-            && connection_request.node_discovery_mode == NodeDiscoveryMode::DiscoverAll
-        {
-            return Err(StandaloneClientConnectionError::FailedConnection(vec![(
-                None,
-                RedisError::from((
-                    redis::ErrorKind::InvalidClientConfig,
-                    "read-only mode is not compatible with DISCOVER_ALL node discovery mode",
-                )),
-            )]));
-        }
+                RedisError::from((redis::ErrorKind::InvalidClientConfig, message)),
+            )])
+        })?;
 
         let valkey_connection_info =
             get_valkey_connection_info(&connection_request, iam_token_manager).await;

@@ -296,6 +296,26 @@ pub(crate) fn validate_unix_socket_addresses(request: &ConnectionRequest) -> Res
         .try_for_each(|address| validate_unix_socket_address(address, tls))
 }
 
+/// Validate a standalone request's read-only mode, which can't be combined with an AZ
+/// affinity read strategy or with DISCOVER_ALL node discovery.
+pub(crate) fn validate_read_only(request: &ConnectionRequest) -> Result<(), &'static str> {
+    if !request.read_only {
+        return Ok(());
+    }
+    if matches!(
+        request.read_from,
+        Some(ReadFrom::AZAffinity(_))
+            | Some(ReadFrom::AZAffinityReplicasAndPrimary(_))
+            | Some(ReadFrom::AZAffinityAllNodes(_))
+    ) {
+        return Err("read-only mode is not compatible with AZAffinity strategies");
+    }
+    if request.node_discovery_mode == NodeDiscoveryMode::DiscoverAll {
+        return Err("read-only mode is not compatible with DISCOVER_ALL node discovery mode");
+    }
+    Ok(())
+}
+
 /// Get Valkey connection info with IAM token integration
 ///
 /// If IAM config + token manager exist, use the IAM token as the password; otherwise use the provided password.
@@ -1587,7 +1607,8 @@ impl Client {
         let iam_manager_ref = self.iam_token_manager.as_ref();
         if config.cluster_mode_enabled {
             let tls_material = ClusterTlsMaterial::load(&config).await?;
-            let (client, cert_material_manager, cert_material) = create_cluster_client(
+            let sharded_subscriptions = has_sharded_subscriptions(&config);
+            let (mut client, cert_material_manager, cert_material) = create_cluster_client(
                 config,
                 tls_material,
                 push_sender,
@@ -1596,6 +1617,12 @@ impl Client {
                 None,
             )
             .await?;
+            if sharded_subscriptions && !engine_supports_sharded_subscriptions(&mut client).await? {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    SHARDED_SUBSCRIPTIONS_NEED_7_0,
+                )));
+            }
             let wrapper = ClientWrapper::Cluster {
                 client,
                 _cert_material_manager: cert_material_manager,
@@ -1612,9 +1639,6 @@ impl Client {
             // TODO #7653: Return a connection error, not a request error.
             .map_err(|e| {
                 let kind = match &e {
-                    StandaloneClientConnectionError::NoAddressesProvided => {
-                        ErrorKind::InvalidClientConfig
-                    }
                     StandaloneClientConnectionError::FailedConnection(errs)
                         if errs
                             .iter()
@@ -3638,6 +3662,53 @@ impl ClusterTlsMaterial {
     }
 }
 
+/// The error for sharded subscriptions on an engine older than 7.0.
+const SHARDED_SUBSCRIPTIONS_NEED_7_0: &str =
+    "Sharded subscriptions provided, but the engine version is < 7.0";
+
+/// Whether the request subscribes to sharded channels.
+fn has_sharded_subscriptions(request: &ConnectionRequest) -> bool {
+    request
+        .pubsub_subscriptions
+        .as_ref()
+        .is_some_and(|subscriptions| {
+            subscriptions.contains_key(&redis::PubSubSubscriptionKind::Sharded)
+        })
+}
+
+/// Whether the cluster's engine serves sharded subscriptions, which need 7.0 or later.
+///
+/// Callers that subscribe to sharded channels check this before they use a new cluster
+/// client. Creating the client can succeed even if the engine does not support sharded
+/// pubsub: the initial connections may exclude the target node for sharded subscriptions,
+/// and the resubscription tasks then fail when `setup_connection()` cannot establish a
+/// connection to the node. Skipping the subscriptions in `setup_connection()` instead would
+/// leave the application unaware that they were not applied, so client creation fails.
+async fn engine_supports_sharded_subscriptions(
+    con: &mut redis::cluster_async::ClusterConnection<GlideConnection>,
+) -> RedisResult<bool> {
+    let info_res = con
+        .route_command(
+            redis::cmd("INFO").arg("SERVER"),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        )
+        .await?;
+    let info_dict: InfoDict = FromRedisValue::from_redis_value(&info_res)?;
+    match info_dict.get::<String>("redis_version") {
+        Some(version) => match (Versioning::new(version), Versioning::new("7.0")) {
+            (Some(server_ver), Some(min_ver)) => Ok(server_ver >= min_ver),
+            _ => Err(RedisError::from((
+                ErrorKind::ResponseError,
+                "Failed to parse engine version",
+            ))),
+        },
+        _ => Err(RedisError::from((
+            ErrorKind::ResponseError,
+            "Could not determine engine version from INFO result",
+        ))),
+    }
+}
+
 #[allow(clippy::type_complexity)]
 async fn create_cluster_client(
     request: ConnectionRequest,
@@ -3778,7 +3849,7 @@ async fn create_cluster_client(
     let cert_params_provider: Option<Arc<dyn redis::CertParamsProvider>> =
         cert_material_handle.map(|handle| Arc::new(handle) as Arc<dyn redis::CertParamsProvider>);
 
-    let mut con = client
+    let con = client
         .get_generic_async_connection(
             push_sender,
             Some(pubsub_synchronizer),
@@ -3787,51 +3858,6 @@ async fn create_cluster_client(
         )
         .await?;
 
-    // This validation ensures that sharded subscriptions are not applied to Redis engines older than version 7.0,
-    // preventing scenarios where the client becomes inoperable or, worse, unaware that sharded pubsub messages are not being received.
-    // The issue arises because `client.get_async_connection()` might succeed even if the engine does not support sharded pubsub.
-    // For example, initial connections may exclude the target node for sharded subscriptions, allowing the creation to succeed,
-    // but subsequent resubscription tasks will fail when `setup_connection()` cannot establish a connection to the node.
-    //
-    // One approach to handle this would be to check the engine version inside `setup_connection()` and skip applying sharded subscriptions.
-    // However, this approach would leave the application unaware that the subscriptions were not applied, requiring the user to analyze logs to identify the issue.
-    // Instead, we explicitly check the engine version here and fail the connection creation if it is incompatible with sharded subscriptions.
-
-    if let Some(pubsub_subscriptions) = &request.pubsub_subscriptions
-        && pubsub_subscriptions.contains_key(&redis::PubSubSubscriptionKind::Sharded)
-    {
-        let info_res = con
-            .route_command(
-                redis::cmd("INFO").arg("SERVER"),
-                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-            )
-            .await?;
-        let info_dict: InfoDict = FromRedisValue::from_redis_value(&info_res)?;
-        match info_dict.get::<String>("redis_version") {
-            Some(version) => match (Versioning::new(version), Versioning::new("7.0")) {
-                (Some(server_ver), Some(min_ver)) => {
-                    if server_ver < min_ver {
-                        return Err(RedisError::from((
-                            ErrorKind::InvalidClientConfig,
-                            "Sharded subscriptions provided, but the engine version is < 7.0",
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(RedisError::from((
-                        ErrorKind::ResponseError,
-                        "Failed to parse engine version",
-                    )));
-                }
-            },
-            _ => {
-                return Err(RedisError::from((
-                    ErrorKind::ResponseError,
-                    "Could not determine engine version from INFO result",
-                )));
-            }
-        }
-    }
     Ok((con, cert_material_manager, inherited_cert_material))
 }
 
@@ -4129,6 +4155,15 @@ impl Client {
             None => RetryStrategy::default(),
         };
         validate_unix_socket_addresses(&request).map_err(ConnectionError::Configuration)?;
+        if request.addresses.is_empty() {
+            return Err(ConnectionError::Configuration(
+                "No addresses provided".to_string(),
+            ));
+        }
+        if !request.cluster_mode_enabled {
+            validate_read_only(&request)
+                .map_err(|message| ConnectionError::Configuration(message.to_string()))?;
+        }
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
         // error.
@@ -4338,7 +4373,8 @@ impl Client {
                 let tls_material = ClusterTlsMaterial::load(&request)
                     .await
                     .map_err(invalid_tls_material)?;
-                let (client, cert_material_manager, cert_material) = create_cluster_client(
+                let sharded_subscriptions = has_sharded_subscriptions(&request);
+                let (mut client, cert_material_manager, cert_material) = create_cluster_client(
                     request,
                     tls_material,
                     push_sender,
@@ -4348,6 +4384,15 @@ impl Client {
                 )
                 .await
                 .map_err(ConnectionError::Cluster)?;
+                if sharded_subscriptions
+                    && !engine_supports_sharded_subscriptions(&mut client)
+                        .await
+                        .map_err(ConnectionError::Cluster)?
+                {
+                    return Err(ConnectionError::Configuration(
+                        SHARDED_SUBSCRIPTIONS_NEED_7_0.to_string(),
+                    ));
+                }
                 let _ = cert_material_cell.set(cert_material);
                 ClientWrapper::Cluster {
                     client,
@@ -6125,6 +6170,76 @@ mod tests {
         // Every binding raises its configuration class for this error.
         assert!(error.is_configuration(), "{error:?}");
         assert!(error.to_string().contains("do not match"), "{error}");
+    }
+
+    /// Settings that can never work fail creation as configuration errors, before the
+    /// lazy branch, so lazy clients fail at creation too.
+    #[rstest::rstest]
+    #[case::no_addresses(
+        false,
+        false,
+        None,
+        crate::client::NodeDiscoveryMode::Standard,
+        "No addresses provided"
+    )]
+    #[case::cluster_no_addresses(
+        true,
+        false,
+        None,
+        crate::client::NodeDiscoveryMode::Standard,
+        "No addresses provided"
+    )]
+    #[case::read_only_az_affinity(
+        false,
+        true,
+        Some(ReadFrom::AZAffinity("us-east-1a".to_string())),
+        crate::client::NodeDiscoveryMode::Standard,
+        "read-only mode is not compatible with AZAffinity strategies"
+    )]
+    #[case::read_only_discover_all(
+        false,
+        true,
+        None,
+        crate::client::NodeDiscoveryMode::DiscoverAll,
+        "read-only mode is not compatible with DISCOVER_ALL node discovery mode"
+    )]
+    #[tokio::test]
+    async fn test_new_rejects_static_configuration_errors(
+        #[case] cluster_mode_enabled: bool,
+        #[case] read_only: bool,
+        #[case] read_from: Option<ReadFrom>,
+        #[case] node_discovery_mode: crate::client::NodeDiscoveryMode,
+        #[case] expected: &str,
+        #[values(false, true)] lazy_connect: bool,
+    ) {
+        let addresses = if read_only {
+            vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }]
+        } else {
+            vec![]
+        };
+        let request = ConnectionRequest {
+            addresses,
+            cluster_mode_enabled,
+            read_only,
+            read_from,
+            node_discovery_mode,
+            lazy_connect,
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("expected a configuration error"),
+            Err(error) => error,
+        };
+        assert!(error.is_configuration(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("configuration error: {expected}")
+        );
     }
 
     #[test]

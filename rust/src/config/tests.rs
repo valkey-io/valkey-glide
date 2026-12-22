@@ -691,18 +691,6 @@ async fn invalid_tls_config_is_a_configuration_error() {
     }
 }
 
-/// Standalone only: a lazy cluster client already returned `Configuration` here.
-#[tokio::test]
-async fn lazy_standalone_without_addresses_rejected_on_first_command() {
-    use crate::{AsyncTypedCommands, GlideClient, GlideError};
-
-    let client = GlideClient::connect(GlideClientConfiguration::new(vec![]).lazy_connect(true))
-        .await
-        .expect("lazy connect succeeds");
-    let res = client.get("k").await;
-    assert!(matches!(res, Err(GlideError::Configuration(_))), "{res:?}");
-}
-
 // ---- cluster_mode_enabled -------------------------------------------
 
 #[test]

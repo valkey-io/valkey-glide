@@ -103,7 +103,6 @@ impl GlideError {
             {
                 GlideError::Configuration(err.to_string())
             }
-            CE::Standalone(SCE::NoAddressesProvided) => GlideError::Configuration(err.to_string()),
             other => GlideError::Connection(other.to_string()),
         }
     }
@@ -293,14 +292,6 @@ mod tests {
             ),
         ])));
         assert!(matches!(g, GlideError::Configuration(_)));
-    }
-
-    #[test]
-    fn connection_standalone_no_addresses_maps_to_configuration() {
-        use glide_core::client::StandaloneClientConnectionError as SCE;
-        let g = GlideError::from_connection_error(CE::Standalone(SCE::NoAddressesProvided));
-        assert!(matches!(g, GlideError::Configuration(_)));
-        assert_eq!(g.class_name(), "ConfigurationError");
     }
 
     // ---- class_name() / message() for every variant --------------------
