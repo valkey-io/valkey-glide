@@ -39,7 +39,9 @@ from tests.constants import (
     IAM_TEST_REGION_US_EAST_1,
     IAM_USERNAME,
 )
-from tests.utils.utils import create_sync_client_config
+from tests.utils.utils import (
+    create_sync_client_config,
+)
 from tests.utils.utils import get_standalone_address as _get_standalone_address
 from tests.utils.utils import (
     require_cluster_addresses,
