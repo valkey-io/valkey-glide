@@ -327,20 +327,22 @@ def test_sync_connect_in_background_fails_fast_until_connected(refused_port: int
             connect_in_background=True,
         )
     )
+
+    def connected() -> bool:
+        try:
+            return client.ping() == b"PONG"
+        except ConnectionError:
+            return False
+
     try:
         with pytest.raises(ConnectionError, match="Not connected yet"):
             client.get("key")
         server = ValkeyCluster(
             tls=False, cluster_mode=False, replica_count=0, ports=[refused_port]
         )
-
-        def connected() -> bool:
-            try:
-                return client.ping() == b"PONG"
-            except ConnectionError:
-                return False
-
-        sync_wait_for(connected, "the client did not connect to the started server")
-        del server
+        try:
+            sync_wait_for(connected, "the client did not connect to the started server")
+        finally:
+            del server
     finally:
         client.close()
