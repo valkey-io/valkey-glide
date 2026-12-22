@@ -812,10 +812,10 @@ def create_cluster(
     )
     try:
         output, err = p.communicate(timeout=CLUSTER_CREATE_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         p.kill()
-        p.communicate()
-        raise
+        output, err = p.communicate()
+        raise Exception(f"Failed to create cluster: timed out after {CLUSTER_CREATE_TIMEOUT_SECONDS}s:\n{output}{err}") from e
     if err or "[OK] All 16384 slots covered." not in output:
         raise Exception(f"Failed to create cluster: {err if err else output}")
 
