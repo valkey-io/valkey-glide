@@ -17,6 +17,7 @@ use glide::{
 };
 use glide::{GraphCommands, GraphQueryOptions, GraphValue};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 fn endpoints(variable: &str) -> Vec<(String, u16)> {
@@ -48,16 +49,80 @@ async fn cluster(protocol: ProtocolVersion) -> GlideClusterClient {
     GlideClusterClient::connect(config).await.expect("connect")
 }
 
+/// A graph name no other test uses: the tests of one behaviour run in
+/// parallel on the same servers.
 fn graph_name(test: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("rust-graph-{test}-{nanos}")
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("rust-graph-{test}-{nanos}-{n}")
 }
 
-async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
-    let graph = graph_name("query");
+/// Deletes a graph a test created. The FalkorDB servers outlive the tests,
+/// so each test removes its graphs.
+async fn delete<C: CustomCommand>(client: &C, graph: impl AsRef<[u8]>) {
+    client
+        .custom_command(&[b"GRAPH.DELETE".as_slice(), graph.as_ref()])
+        .await
+        .unwrap();
+}
+
+/// Creates a graph with two `:P` nodes, `v: 1` and `v: 2`.
+async fn two_nodes<C: GraphCommands>(client: &C, graph: &str) {
+    client
+        .graph_query(
+            graph,
+            "CREATE (:P {v: 1}), (:P {v: 2})",
+            GraphQueryOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// One test per behaviour, run on standalone and cluster with RESP2 and
+/// RESP3, as `common::matrix_test!` does. That macro can't be reused: it
+/// starts ephemeral Valkey servers, and these tests need FalkorDB's.
+macro_rules! graph_test {
+    ($name:ident, $client:ident, $body:block) => {
+        mod $name {
+            use super::*;
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn standalone_resp2() {
+                let $client = standalone(ProtocolVersion::RESP2).await;
+                $body
+            }
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn standalone_resp3() {
+                let $client = standalone(ProtocolVersion::RESP3).await;
+                $body
+            }
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn cluster_resp2() {
+                let $client = cluster(ProtocolVersion::RESP2).await;
+                $body
+            }
+
+            #[tokio::test]
+            #[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
+            async fn cluster_resp3() {
+                let $client = cluster(ProtocolVersion::RESP3).await;
+                $body
+            }
+        }
+    };
+}
+
+graph_test!(query_returns_values_and_statistics, client, {
+    let graph = graph_name("values");
     let res = client
         .graph_query(
             graph.as_str(),
@@ -85,7 +150,12 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         row.get::<HashMap<String, f64>>("m").unwrap(),
         HashMap::from([("k".to_string(), 2.5)])
     );
+    delete(&client, &graph).await;
+});
 
+graph_test!(ro_query_reads_the_graph, client, {
+    let graph = graph_name("ro");
+    two_nodes(&client, &graph).await;
     let res = client
         .graph_ro_query(
             graph.as_str(),
@@ -96,8 +166,13 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         .unwrap();
     let values: Vec<i64> = res.rows().map(|r| r.get("v").unwrap()).collect();
     assert_eq!(values, [1, 2]);
+    delete(&client, &graph).await;
+});
 
-    // RO_QUERY rejects a write; the server's error passes through.
+graph_test!(ro_query_passes_the_server_error_for_a_write, client, {
+    // The graph exists, so the error is the read-only one, not "empty key".
+    let graph = graph_name("ro-write");
+    two_nodes(&client, &graph).await;
     let err = client
         .graph_ro_query(graph.as_str(), "CREATE ()", GraphQueryOptions::default())
         .await
@@ -106,8 +181,14 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         matches!(&err, GlideError::Request(m) if m.contains("read-only")),
         "{err:?}"
     );
+    delete(&client, &graph).await;
+});
 
-    // A node can't be decoded yet: an error giving the cell's position.
+graph_test!(a_node_fails_with_its_cell_position, client, {
+    // A node can't be decoded yet: core's error gives the cell's position
+    // and says that the query ran.
+    let graph = graph_name("node");
+    two_nodes(&client, &graph).await;
     let err = client
         .graph_ro_query(
             graph.as_str(),
@@ -117,11 +198,17 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, GlideError::Request(m) if m.contains("row 1, column 1") && m.contains("node")),
+        matches!(&err, GlideError::Request(m)
+            if m.contains("ran on the server") && m.contains("row 1, column 1") && m.contains("node")),
         "{err:?}"
     );
+    delete(&client, &graph).await;
+});
 
+graph_test!(a_raw_custom_command_keeps_the_raw_reply, client, {
     // A raw custom command isn't a typed call: no --compact, a raw reply.
+    let graph = graph_name("raw");
+    two_nodes(&client, &graph).await;
     let raw = client
         .custom_command(&["GRAPH.RO_QUERY", graph.as_str(), "RETURN 1 AS one"])
         .await
@@ -133,15 +220,14 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
         parts[0],
         ValkeyValue::Array(vec![ValkeyValue::BulkString(b"one".to_vec().into())])
     );
+    delete(&client, &graph).await;
+});
 
-    client
-        .custom_command(&["GRAPH.DELETE", graph.as_str()])
-        .await
-        .unwrap();
-
+graph_test!(binary_and_hash_tagged_graph_names_are_keys, client, {
     // Graph names are keys: a binary name and a hash-tagged name work, and an
     // empty result keeps its columns. No NUL byte: FalkorDB cuts a graph name
     // at its first NUL, so the graph would be stored under a shorter key.
+    let graph = graph_name("names");
     let tagged = format!("{{{graph}}}-tagged");
     let mut binary = format!("{graph}-bin-").into_bytes();
     binary.extend_from_slice(&[0xff, 0xfe, 0x80]);
@@ -161,25 +247,6 @@ async fn check_query<C: GraphCommands + CustomCommand>(client: &C) {
             .unwrap();
         assert_eq!(res.columns(), ["x"]);
         assert!(res.is_empty());
-        client
-            .custom_command(&[b"GRAPH.DELETE".to_vec(), name])
-            .await
-            .unwrap();
+        delete(&client, &name).await;
     }
-}
-
-#[tokio::test]
-#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
-async fn graph_query_standalone() {
-    for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
-        check_query(&standalone(protocol).await).await;
-    }
-}
-
-#[tokio::test]
-#[ignore = "needs FalkorDB servers: run utils/start-falkordb-docker.sh, then source its endpoints file"]
-async fn graph_query_cluster() {
-    for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
-        check_query(&cluster(protocol).await).await;
-    }
-}
+});
