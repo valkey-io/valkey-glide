@@ -421,8 +421,9 @@ mod zero_copy {
     /// calls because the codec only consumes buffer bytes once a frame
     /// completes. `too_deep` records that the frame nests an aggregate deeper
     /// than [`MAX_RECURSE_DEPTH`]: the scan still finds where the frame ends
-    /// (it does not recurse), so only that frame fails. Past
-    /// [`MAX_SKIPPED_DEPTH`] the scan fails the connection instead.
+    /// (it does not recurse) and returns it as [`Scanned::TooDeep`], so only
+    /// that frame fails. Past [`MAX_SKIPPED_DEPTH`] the scan fails the
+    /// connection instead.
     pub(super) struct ScanState {
         pos: usize,
         stack: Vec<usize>,
@@ -454,31 +455,37 @@ mod zero_copy {
         pub(super) fn stack_capacity(&self) -> usize {
             self.stack.capacity()
         }
+    }
 
-        /// Whether the frame scanned so far nests deeper than
-        /// [`MAX_RECURSE_DEPTH`].
-        pub(super) fn too_deep(&self) -> bool {
-            self.too_deep
-        }
+    /// A complete top-level frame found by [`scan_resume`], spanning `0..end`
+    /// of the buffer.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Scanned {
+        /// A frame [`parse_value`] builds a [`Value`] from.
+        Complete(usize),
+        /// A frame that nests an aggregate deeper than [`MAX_RECURSE_DEPTH`]:
+        /// the codec drops it and fails only its reply.
+        TooDeep(usize),
     }
 
     /// Continue scanning one top-level RESP value where the previous call
     /// left off.
-    /// `Ok(Some(end))` — a complete value spans `0..end` of `buf`.
+    /// `Ok(Some(scanned))` — a complete value spans `0..end` of `buf`, and
+    /// [`Scanned`] says whether the codec can parse it.
     /// `Ok(None)` — need more data (state saved; call again with more bytes).
     /// `Err` — malformed input, or a frame nested too deep to skip
     /// (connection-fatal, state irrelevant).
     ///
     /// Nesting deeper than [`MAX_RECURSE_DEPTH`] is not an error here: the
-    /// framing is still sound, so the scan marks the frame
-    /// ([`ScanState::too_deep`]) and goes on to find its end. It is an error
+    /// framing is still sound, so the scan goes on to find the frame's end and
+    /// returns it as [`Scanned::TooDeep`]. It is an error
     /// (connection-fatal) past [`MAX_SKIPPED_DEPTH`], and at once for a frame
     /// that starts as a RESP3 push or attribute. Whether a push answers a
     /// request (a subscribe confirmation does, a message doesn't) depends on its
     /// kind, which sits inside the frame the codec won't parse; so only failing
     /// the connection keeps replies matched to their requests. An attribute can
     /// wrap a push.
-    pub(super) fn scan_resume(buf: &[u8], st: &mut ScanState) -> RedisResult<Option<usize>> {
+    pub(super) fn scan_resume(buf: &[u8], st: &mut ScanState) -> RedisResult<Option<Scanned>> {
         loop {
             // Close out completed aggregates.
             while let Some(&top) = st.stack.last() {
@@ -490,7 +497,11 @@ mod zero_copy {
             }
             let depth = st.stack.len();
             let Some(remaining) = st.stack.last_mut() else {
-                return Ok(Some(st.pos));
+                return Ok(Some(if st.too_deep {
+                    Scanned::TooDeep(st.pos)
+                } else {
+                    Scanned::Complete(st.pos)
+                }));
             };
 
             let pos = st.pos;
@@ -872,13 +883,13 @@ mod aio_support {
                         Ok(None)
                     }
                 }
-                Ok(Some(end)) => {
-                    let too_deep = self.scan.too_deep();
+                Ok(Some(super::zero_copy::Scanned::TooDeep(end))) => {
                     self.scan.reset();
-                    if too_deep {
-                        bytes.advance(end);
-                        return Ok(Some(Err(too_deep_reply_error())));
-                    }
+                    bytes.advance(end);
+                    Ok(Some(Err(too_deep_reply_error())))
+                }
+                Ok(Some(super::zero_copy::Scanned::Complete(end))) => {
+                    self.scan.reset();
                     // Frames above `ZERO_COPY_MAX_FRAME` are copied out of the
                     // read buffer into a recycled pooled buffer (see
                     // `buf_pool`); bulk-string payloads are then sliced out of
@@ -2054,6 +2065,40 @@ mod tests {
                 assert!(bytes.is_empty(), "{case}");
             }
         }
+    }
+
+    /// `scan_resume` returns which kind of frame it found, and a frame marked
+    /// too deep in an earlier, partial call stays too deep when it completes.
+    /// `reset` starts the next frame unmarked.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn test_scan_resume_reports_complete_or_too_deep() {
+        use super::zero_copy::{scan_resume, ScanState, Scanned};
+        let fits = complete_nested(b'*', MAX_RECURSE_DEPTH);
+        let too_deep = complete_nested(b'*', MAX_RECURSE_DEPTH + 1);
+        let mut st = ScanState::default();
+        assert_eq!(
+            scan_resume(&fits, &mut st).unwrap(),
+            Some(Scanned::Complete(fits.len()))
+        );
+        st.reset();
+        assert_eq!(
+            scan_resume(&too_deep, &mut st).unwrap(),
+            Some(Scanned::TooDeep(too_deep.len()))
+        );
+        st.reset();
+        // Stop just past the too-deep header, then resume with the rest.
+        let split = (MAX_RECURSE_DEPTH + 1) * 4;
+        assert_eq!(scan_resume(&too_deep[..split], &mut st).unwrap(), None);
+        assert_eq!(
+            scan_resume(&too_deep, &mut st).unwrap(),
+            Some(Scanned::TooDeep(too_deep.len()))
+        );
+        st.reset();
+        assert_eq!(
+            scan_resume(&fits, &mut st).unwrap(),
+            Some(Scanned::Complete(fits.len()))
+        );
     }
 
     /// The scan and `parse_value` agree on what is too deep: an aggregate
