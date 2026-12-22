@@ -880,9 +880,10 @@ func (config *ClientConfiguration) GetSubscription() *StandaloneSubscriptionConf
 // used.
 type ClusterClientConfiguration struct {
 	baseClientConfiguration
-	subscriptionConfig        *ClusterSubscriptionConfig
-	recoveryRequestsQueueSize *uint32
-	searchCoordinator         bool
+	subscriptionConfig           *ClusterSubscriptionConfig
+	recoveryRequestsQueueSize    *uint32
+	searchCoordinator            bool
+	disableManagementConnections bool
 	AdvancedClusterClientConfiguration
 }
 
@@ -960,6 +961,8 @@ func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequ
 		request.SearchCoordinator = config.searchCoordinator
 	}
 
+	request.DisableManagementConnections = config.disableManagementConnections
+
 	return request, nil
 }
 
@@ -1005,6 +1008,25 @@ func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *Clu
 // return only the documents of the shard they reach.
 func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinator bool) *ClusterClientConfiguration {
 	config.searchCoordinator = searchCoordinator
+	return config
+}
+
+// WithDisableManagementConnections configures whether the client keeps one connection per node instead of two. By
+// default each node also gets a management connection that carries only topology queries. When disabled, the topology
+// queries share the node's connection with commands: they wait behind in-flight commands and are bounded by the
+// connection timeout, so a blocking command on that connection delays one topology check instead of stopping them.
+// While a blocking command is in flight, each attempt of a slot refresh can wait up to twice the connection timeout
+// (three times when the topology is refreshed from the initial nodes): once for the topology query behind the blocking
+// command and once for that node's health check. A refresh makes up to 4 attempts, with about 3 seconds of backoff
+// between them in total, and each attempt picks its nodes again, so an attempt that picks another blocked node can wait
+// as long again. While the nodes the checks pick stay blocked, successive checks can find no topology.
+// A raw MULTI sent as a custom command is refused with an error: a topology query could be queued in the open
+// transaction. Use an atomic batch (transaction) instead.
+// Defaults to false.
+func (config *ClusterClientConfiguration) WithDisableManagementConnections(
+	disable bool,
+) *ClusterClientConfiguration {
+	config.disableManagementConnections = disable
 	return config
 }
 
