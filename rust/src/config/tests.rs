@@ -577,8 +577,8 @@ async fn inflight_requests_limit_zero_rejected_at_connect() {
 
 /// Every case fails before any network I/O, so no server is needed.
 #[tokio::test]
-async fn invalid_tls_config_rejected_at_connect() {
-    use crate::{GlideClient, GlideClusterClient, GlideError, TlsConfig};
+async fn invalid_tls_config_is_a_configuration_error() {
+    use crate::{AsyncTypedCommands, GlideClient, GlideClusterClient, GlideError, TlsConfig};
 
     // PEM blocks whose bodies decode but are not a valid certificate or key.
     const PEM_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
@@ -664,12 +664,21 @@ async fn invalid_tls_config_rejected_at_connect() {
             cfg = cfg.client_identity(cert, key);
             c_cfg = c_cfg.client_identity(cert, key);
         }
+        // A lazy client reports the same error from its first command.
+        let lazy = GlideClient::connect(cfg.clone().lazy_connect(true))
+            .await
+            .expect("lazy connect succeeds");
+        let c_lazy = GlideClusterClient::connect(c_cfg.clone().lazy_connect(true))
+            .await
+            .expect("lazy connect succeeds");
         let results = [
             ("standalone", GlideClient::connect(cfg).await.map(drop)),
             (
                 "cluster",
                 GlideClusterClient::connect(c_cfg).await.map(drop),
             ),
+            ("lazy standalone", lazy.get("k").await.map(drop)),
+            ("lazy cluster", c_lazy.get("k").await.map(drop)),
         ];
         for (mode, res) in results {
             match res {
@@ -682,27 +691,16 @@ async fn invalid_tls_config_rejected_at_connect() {
     }
 }
 
-/// Standalone only: a lazy cluster client already returned `Configuration` for both cases.
+/// Standalone only: a lazy cluster client already returned `Configuration` here.
 #[tokio::test]
-async fn lazy_standalone_invalid_config_rejected_on_first_command() {
+async fn lazy_standalone_without_addresses_rejected_on_first_command() {
     use crate::{AsyncTypedCommands, GlideClient, GlideError};
 
-    for (name, cfg) in [
-        (
-            "empty CA",
-            GlideClientConfiguration::with_address("127.0.0.1", 6379).tls_ca_cert(vec![]),
-        ),
-        ("no addresses", GlideClientConfiguration::new(vec![])),
-    ] {
-        let client = GlideClient::connect(cfg.lazy_connect(true))
-            .await
-            .expect("lazy connect succeeds");
-        let res = client.get("k").await;
-        assert!(
-            matches!(res, Err(GlideError::Configuration(_))),
-            "{name}: {res:?}"
-        );
-    }
+    let client = GlideClient::connect(GlideClientConfiguration::new(vec![]).lazy_connect(true))
+        .await
+        .expect("lazy connect succeeds");
+    let res = client.get("k").await;
+    assert!(matches!(res, Err(GlideError::Configuration(_))), "{res:?}");
 }
 
 // ---- cluster_mode_enabled -------------------------------------------

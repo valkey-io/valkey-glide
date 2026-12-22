@@ -259,6 +259,13 @@ mod tests {
     }
 
     #[test]
+    fn connection_cluster_invalid_config_maps_to_configuration() {
+        let redis_err = RedisError::from((ErrorKind::InvalidClientConfig, "mixed passwords"));
+        let g = GlideError::from_connection_error(CE::Cluster(redis_err));
+        assert!(matches!(g, GlideError::Configuration(_)));
+    }
+
+    #[test]
     fn connection_standalone_failed_connection_maps_to_connection() {
         use glide_core::client::StandaloneClientConnectionError as SCE;
         let redis_err = RedisError::from((ErrorKind::IoError, "refused"));
