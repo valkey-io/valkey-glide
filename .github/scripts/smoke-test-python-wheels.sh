@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Installs the just-built async and sync wheels into fresh venvs and imports them.
 # Usage: smoke-test-python-wheels.sh <python> <release version> <async wheels dir> <sync wheels dir>
-# <python> needs a wheel for its own version in both dirs, so pip installs the local wheel
-# instead of a published one.
+# <python> needs a wheel for its own version in both dirs; the script fails if it has none.
 set -euo pipefail
 PYTHON=$1
 RELEASE_VERSION=$2
@@ -20,14 +19,24 @@ bootstrap_pip() {
   "$1" /tmp/get-pip-versioned.py
 }
 
+# --no-index makes the first install take the local wheel or fail, never a published one from
+# PyPI (a re-run of a released version would otherwise pass without it); the second adds the
+# dependencies.
+install_local() {
+  local pip=$1
+  shift
+  "$pip" install --no-index --no-deps "$@"
+  "$pip" install "$@"
+}
+
 rm -rf /tmp/smoke-async /tmp/smoke-sync
 "$PYTHON" -m venv --without-pip /tmp/smoke-async
 bootstrap_pip /tmp/smoke-async/bin/python
-/tmp/smoke-async/bin/pip install --find-links "$ASYNC_WHEELS" "valkey-glide==${RELEASE_VERSION}"
+install_local /tmp/smoke-async/bin/pip --find-links "$ASYNC_WHEELS" "valkey-glide==${RELEASE_VERSION}"
 /tmp/smoke-async/bin/python -c "from glide import GlideClient; print('Async smoke test passed')"
 
 "$PYTHON" -m venv --without-pip /tmp/smoke-sync
 bootstrap_pip /tmp/smoke-sync/bin/python
-/tmp/smoke-sync/bin/pip install --find-links "$SYNC_WHEELS" "valkey-glide-sync==${RELEASE_VERSION}"
+install_local /tmp/smoke-sync/bin/pip --find-links "$SYNC_WHEELS" "valkey-glide-sync==${RELEASE_VERSION}"
 /tmp/smoke-sync/bin/python -c "from glide_sync import GlideClient; print('Sync smoke test passed')"
 

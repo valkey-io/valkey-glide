@@ -556,6 +556,15 @@ jobs:
                   RELEASE_VERSION: ${{ needs.publish-binaries.outputs.release_version }}
                   WHEELS: ${{ runner.temp }}/wheels
               run: |
+                  # Each interpreter installs its own local wheel or fails, so one wheel per interpreter
+                  # means every built wheel is installed below.
+                  for kind in async sync; do
+                    built=$(find "$WHEELS/wheels-x86_64-apple-darwin-$kind" -name '*.whl' | wc -l)
+                    [[ "$built" -eq "$(wc -w <<< "$PYTHONS")" ]] || {
+                      echo "::error::$built $kind wheels built, but the job tests $PYTHONS"
+                      exit 1
+                    }
+                  done
                   for python in $PYTHONS; do
                     echo "::group::$python"
                     bash .github/scripts/smoke-test-python-wheels.sh "$(command -v "$python")" "$RELEASE_VERSION" \
