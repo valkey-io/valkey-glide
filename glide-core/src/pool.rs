@@ -138,8 +138,9 @@ pub struct PoolMutex(std::sync::Mutex<ClientPool>);
 
 pub type PoolGuard<'a> = std::sync::MutexGuard<'a, ClientPool>;
 
-/// Wait before the next client create after one fails. Each further failure
-/// doubles it, up to [`CREATE_BACKOFF_MAX`].
+/// Wait before the next client create after one fails. Each further failed
+/// step (a failure after the previous wait ended) doubles it, up to
+/// [`CREATE_BACKOFF_MAX`].
 const CREATE_BACKOFF_BASE: Duration = Duration::from_millis(100);
 /// Kept well under the 5 s default acquire timeout of every binding, so an
 /// acquire that starts at the longest wait still gets a create attempt.
