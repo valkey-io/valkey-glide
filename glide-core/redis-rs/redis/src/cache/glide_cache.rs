@@ -422,10 +422,10 @@ pub trait EvictionStrategy: Send + Sync + Debug {
     /// Evict one entry according to the policy. Returns the evicted entry.
     fn evict_one(&mut self) -> Option<CacheEntry>;
 
-    /// Remove every entry, returning them. The default evicts one at a time; a
+    /// Remove every entry, yielding each one. The default evicts one at a time; a
     /// policy whose `evict_one` is not O(1) overrides it.
-    fn drain(&mut self) -> Vec<CacheEntry> {
-        std::iter::from_fn(|| self.evict_one()).collect()
+    fn drain(&mut self) -> Box<dyn Iterator<Item = CacheEntry> + '_> {
+        Box::new(std::iter::from_fn(|| self.evict_one()))
     }
 
     /// Current number of entries.

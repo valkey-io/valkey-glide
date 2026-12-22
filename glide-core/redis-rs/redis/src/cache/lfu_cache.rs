@@ -179,9 +179,9 @@ impl EvictionStrategy for LfuStrategy {
 
     /// O(n): `evict_one` scans the lowest-frequency bucket, so evicting every entry
     /// one at a time would be quadratic.
-    fn drain(&mut self) -> Vec<CacheEntry> {
+    fn drain(&mut self) -> Box<dyn Iterator<Item = CacheEntry> + '_> {
         self.freq_buckets = FrequencyBuckets::new();
-        self.cache.drain().map(|(_, entry)| entry.base).collect()
+        Box::new(self.cache.drain().map(|(_, entry)| entry.base))
     }
 
     fn len(&self) -> usize {
