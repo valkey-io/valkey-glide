@@ -239,9 +239,9 @@ mod standalone_client_tests {
     }
 
     /// A killed node doesn't reconnect, and its connection leaves the telemetry
-    /// count once across the kill, the failed send's reconnect and the client's drop.
-    /// A-B: drops by 2 only without both the `counted` flag and `reconnect`'s early
-    /// return for a dropped node.
+    /// count once across the kill, a failed send and the client's drop.
+    /// A-B: drops by 2 only without both the `counted` flag and the `was_dropped`
+    /// check in `mark_as_dropped`.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
