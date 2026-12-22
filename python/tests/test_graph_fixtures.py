@@ -18,13 +18,27 @@ from glide_shared.exceptions import RequestError
 from glide_shared.request_type import RequestType
 
 FIXTURES = (
-    Path(__file__).resolve().parents[2]
-    / "glide-core"
-    / "tests"
-    / "graph_fixtures"
-    / "query_plain_values.json"
+    Path(__file__).resolve().parents[2] / "glide-core" / "tests" / "graph_fixtures"
 )
-CASES = json.loads(FIXTURES.read_text(encoding="utf-8"))
+
+
+def _load_fixtures() -> dict:
+    # Every fixture file, so one added for a new value type reaches this decoder
+    # without a change here.
+    files = sorted(FIXTURES.glob("*.json"))
+    assert files, f"no graph fixtures in {FIXTURES}"
+    merged: dict = {"cases": [], "tagged_errors": []}
+    for path in files:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for key in merged:
+            merged[key] += [
+                {**case, "name": f"{path.stem}/{case['name']}"}
+                for case in data.get(key, [])
+            ]
+    return merged
+
+
+CASES = _load_fixtures()
 
 
 def to_python(typed: Any) -> Any:
@@ -96,7 +110,7 @@ def test_graph_fixture_tagged_error(case):
 
 def test_graph_maps_keep_the_server_key_order():
     # RETURN {b: 1, a: 'c', ...}: the server and core keep insertion order.
-    (case,) = [c for c in CASES["cases"] if c["name"] == "collections"]
+    (case,) = [c for c in CASES["cases"] if c["name"].endswith("/collections")]
     m = _decode_query_reply(to_python(case["tagged"])).rows[0][2]
     assert list(m) == ["b", "a", "n"]
 
