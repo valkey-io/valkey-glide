@@ -3325,8 +3325,11 @@ func (client *ClusterClient) InvokeScriptWithRoute(
 		}
 		return models.CreateClusterMultiValue[any](data), nil
 	}
-
-	return models.CreateClusterSingleValue[any](response), nil
+	data, err := handleAnyResponse(response)
+	if err != nil {
+		return models.CreateEmptyClusterValue[any](), err
+	}
+	return models.CreateClusterSingleValue[any](data), nil
 }
 
 // Executes a Lua script on the server with cluster script options.
@@ -3377,8 +3380,11 @@ func (client *ClusterClient) InvokeScriptWithClusterOptions(
 		}
 		return models.CreateClusterMultiValue[any](data), nil
 	}
-
-	return models.CreateClusterSingleValue[any](response), nil
+	data, err := handleAnyResponse(response)
+	if err != nil {
+		return models.CreateEmptyClusterValue[any](), err
+	}
+	return models.CreateClusterSingleValue[any](data), nil
 }
 
 // Checks existence of scripts in the script cache by their SHA1 digest.
