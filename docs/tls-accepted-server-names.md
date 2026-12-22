@@ -147,8 +147,8 @@ that client's current style.
 
 Core and protocol:
 
-- Protobuf: `repeated string tls_accepted_server_names = 38;` in
-  `ConnectionRequest` (`connection_request.proto`, after `search_coordinator = 37`).
+- Protobuf: `repeated string tls_accepted_server_names = 39;` in
+  `ConnectionRequest` (`connection_request.proto`, after `connect_in_background = 38`).
   A list costs no more than a string on the wire. Starting with a single string
   and widening it later would be an API break in every client.
 - `glide-core`: `ConnectionRequest.tls_accepted_server_names: Vec<String>`
@@ -172,10 +172,10 @@ inputs with the same message:
 4. Names with `NoTls` fail with "TLS accepted server names provided but TLS is
    disabled", matching the existing certificate check.
 5. The checks run in `Client::new` (`client/mod.rs`), beside the retry
-   strategy check and `validate_unix_socket_addresses`, and before the
-   `request.lazy_connect` branch. A lazy client therefore fails at creation, not at its
-   first command. They return `ConnectionError::Configuration`, the type #7665
-   asks for.
+   strategy check and `validate_unix_socket_addresses`, and before the lazy
+   branch, which both `lazy_connect` and `connect_in_background` take. A lazy
+   client therefore fails at creation, not at its first command. They return
+   `ConnectionError::Configuration`, the type #7665 asks for.
 6. Clients that already validate TLS settings when the config is built (Java
    `validate()`) also reject names with insecure TLS there. Name syntax stays in
    the core, so there are not 8 parsers to keep in step.
