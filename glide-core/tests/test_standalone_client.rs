@@ -314,6 +314,7 @@ mod standalone_client_tests {
     /// A-B: without the `kill()` on a discarded node, 27 to 166 of the 1000 sockets
     /// stayed open.
     #[rstest]
+    #[serial_test::serial]
     #[timeout(LONG_STANDALONE_TEST_TIMEOUT)]
     fn test_discover_all_closes_discarded_node(#[values(false, true)] seed_is_replica: bool) {
         use std::sync::{
