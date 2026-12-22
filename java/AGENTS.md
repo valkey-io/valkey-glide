@@ -48,7 +48,7 @@ This is the Java client binding for Valkey GLIDE, providing both standalone and 
 
 ### Environment
 
-- **Every `./gradlew` invocation in this directory kills servers machine-wide when the build finishes.** `integTest/build.gradle`'s `gradle.buildFinished` hook runs `pkill -f valkey-server` and `pkill -f redis-server` (via WSL on Windows) — even for unrelated tasks like `./gradlew tasks` — unless `GLIDE_DOCKER_SERVERS=true` is set. On a shared machine or in parallel sessions this kills test servers you did not start. Also, `:integTest:test`/`pubsubTest` stop every `cluster*` folder under `utils/clusters/` and start fresh ones before running.
+- `:integTest:test`/`pubsubTest` stop every `cluster*` folder under `utils/clusters/` and start fresh ones before running. When such a build finishes, `integTest/build.gradle`'s `gradle.buildFinished` hook stops the servers it started, unless `GLIDE_DOCKER_SERVERS=true` is set. A build that starts no servers stops none.
 - `protoc` 29.x on `PATH` — `protobuf-java` is pinned to 4.29.6, and a newer protoc (e.g. 36.x) generates incompatible code; the build's own version check does not reject it, so you'll get a `com.google.protobuf.GeneratedFile`-not-found error instead of a clear version mismatch.
 - After changing `PATH`/`JAVA_HOME`, run `./gradlew --stop` — Gradle daemons cache the environment they started with.
 
@@ -92,7 +92,7 @@ This is the Java client binding for Valkey GLIDE, providing both standalone and 
 
 ### Test Servers
 
-Integration tests (`:integTest:test`, `:integTest:pubsubTest`, `make java-test`) **auto-start** standalone + cluster servers via `utils/cluster_manager.py` and stop them afterward — you don't start anything manually for a normal run. **But note the machine-wide `pkill` build-finish hook under "Environment" above** — it stops *all* valkey/redis-server processes, not just ones this build started. The `-Dcluster-endpoints=`/`-Dstandalone-endpoints=` options below are only for pointing at a server you started yourself; see the root [../AGENTS.md](../AGENTS.md) "Test Servers" section. A `valkey-server`/`redis-server` on `PATH` is required either way.
+Integration tests (`:integTest:test`, `:integTest:pubsubTest`, `make java-test`) **auto-start** standalone + cluster servers via `utils/cluster_manager.py` and stop them afterward — you don't start anything manually for a normal run. The `-Dcluster-endpoints=`/`-Dstandalone-endpoints=` options below are only for pointing at a server you started yourself; see the root [../AGENTS.md](../AGENTS.md) "Test Servers" section. A `valkey-server`/`redis-server` on `PATH` is required either way.
 
 ### Test Execution Options
 ```bash
