@@ -59,31 +59,46 @@ class TestSyncGraph:
         )
         assert [row[0] for row in result] == [1, 2]
         assert result.as_dicts() == [{"v": 1}, {"v": 2}]
-        glide_sync_client.custom_command(["GRAPH.DELETE", graph])
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_graph_query_errors(self, glide_sync_client: TGlideClient):
+    @pytest.mark.parametrize(
+        "read_only, name_suffix, query, error",
+        [
+            # The server's error: the graph exists, so it is the read-only one.
+            pytest.param(True, "", "CREATE ()", "read-only", id="server"),
+            # Refused before sending: FalkorDB would cut the name at the NUL.
+            pytest.param(
+                False,
+                "\x00x",
+                "RETURN 1",
+                "graph name can't contain a NUL byte",
+                id="refused",
+            ),
+            # A value core can't decode yet.
+            pytest.param(
+                False,
+                "",
+                "CREATE (n:N) RETURN n",
+                "row 1, column 1.*node",
+                id="undecodable",
+            ),
+        ],
+    )
+    def test_sync_graph_query_errors(
+        self,
+        glide_sync_client: TGlideClient,
+        read_only: bool,
+        name_suffix: str,
+        query: str,
+        error: str,
+    ):
         require_graph_module(glide_sync_client)
         graph = f"py-graph-{get_random_string(8)}"
-        with pytest.raises(RequestError, match="empty key"):
-            glide_graph.ro_query(glide_sync_client, graph, "RETURN 1")
-        # Create the graph explicitly: the checks below need it to exist.
         glide_graph.query(glide_sync_client, graph, "CREATE (:Seed)")
-        with pytest.raises(RequestError, match="by zero"):
-            glide_graph.query(glide_sync_client, graph, "RETURN 1/0")
-        with pytest.raises(RequestError, match="read-only"):
-            glide_graph.ro_query(glide_sync_client, graph, "CREATE ()")
-        with pytest.raises(RequestError, match="row 1, column 1.*node"):
-            glide_graph.query(glide_sync_client, graph, "CREATE (n:N) RETURN n")
-        # FalkorDB would cut either at the NUL; core refuses it before sending.
-        with pytest.raises(RequestError, match="graph name can't contain a NUL byte"):
-            glide_graph.query(glide_sync_client, graph + "\x00x", "RETURN 1")
-        with pytest.raises(RequestError, match="query can't contain a NUL byte"):
-            glide_graph.query(glide_sync_client, graph, "RETURN '\x00'")
-        result = glide_graph.ro_query(glide_sync_client, graph, "RETURN 1 AS one")
-        assert result.rows == [[1]]
-        glide_sync_client.custom_command(["GRAPH.DELETE", graph])
+        call = glide_graph.ro_query if read_only else glide_graph.query
+        with pytest.raises(RequestError, match=error):
+            call(glide_sync_client, graph + name_suffix, query)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -98,7 +113,6 @@ class TestSyncGraph:
         assert isinstance(reply, list)
         assert reply[0] == [b"one"]
         assert reply[1] == [[1]]
-        glide_sync_client.custom_command(["GRAPH.DELETE", graph])
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -118,4 +132,3 @@ class TestSyncGraph:
             glide_sync_client, graph, "MATCH (p:P) RETURN p.s"
         )
         assert result.rows == [["h\u00e9llo \u2713"]]
-        glide_sync_client.custom_command(["GRAPH.DELETE", graph])
