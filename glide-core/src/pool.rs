@@ -179,8 +179,8 @@ pub struct ClientPool {
     create_failures: u32,
     /// `should_create` refuses until this instant, after a failed create.
     create_retry_at: Option<Instant>,
-    /// `total_count` when the last failed create gave its slot back. While a
-    /// backoff is pending, `should_create` starts a create only up to it, so
+    /// `total_count` when the last failed create gave its slot back, less the
+    /// clients discarded since. While a backoff is pending, `should_create` starts a create only up to it, so
     /// one retry runs at a time however many acquires wait.
     create_retry_base: u32,
 }
@@ -425,7 +425,9 @@ impl ClientPool {
     /// holds for that id. Also clears both core registries, so callers need not.
     pub fn discard_client(&mut self, client_id: u64) {
         self.total_count = self.total_count.saturating_sub(1);
-        self.create_retry_base = self.create_retry_base.min(self.total_count);
+        // Every client that exists during a backoff was counted in the base:
+        // seating a new one ends the backoff.
+        self.create_retry_base = self.create_retry_base.saturating_sub(1);
         self.discarded_ids.push(client_id);
         unregister_pool_client(client_id);
         unregister_blocking_flag(client_id);
@@ -2667,18 +2669,26 @@ mod client_pool_marking_tests {
         );
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Discard {
+        None,
+        BeforeTheRetry,
+        WhileTheRetryRuns,
+    }
+
     /// When a backoff ends, one create may start, and waiting acquires start no
-    /// more until it fails or seats a client, also when a client was discarded
-    /// in the meantime.
+    /// more until it fails or seats a client, also when a live client is
+    /// discarded before or during that retry.
     #[rstest::rstest]
-    #[case::no_discard(false)]
-    #[case::after_a_discard(true)]
-    fn one_retry_runs_at_a_time_after_a_backoff(#[case] discard: bool) {
+    #[case::no_discard(Discard::None)]
+    #[case::discard_before_the_retry(Discard::BeforeTheRetry)]
+    #[case::discard_while_the_retry_runs(Discard::WhileTheRetryRuns)]
+    fn one_retry_runs_at_a_time_after_a_backoff(#[case] discard: Discard) {
         let mut pool = warmup_pool(8, 0);
-        // One live client and one create that fails.
-        pool.total_count += 2;
+        // Two live clients and one create that fails.
+        pool.total_count += 3;
         pool.release_reservation();
-        if discard {
+        if matches!(discard, Discard::BeforeTheRetry) {
             pool.discard_client(u64::MAX - 7259);
         }
         pool.create_retry_at = Some(Instant::now());
@@ -2688,6 +2698,9 @@ mod client_pool_marking_tests {
         );
 
         pool.total_count += 1;
+        if matches!(discard, Discard::WhileTheRetryRuns) {
+            pool.discard_client(u64::MAX - 7259);
+        }
 
         assert!(
             !pool.should_create(),
