@@ -887,7 +887,7 @@ impl Value {
         }
         // Replies rarely hold an error, so look for one by borrowing and return the
         // value untouched when it has none.
-        match self.find_error() {
+        match self.find_error_inline() {
             Some(err) => Err(err.clone().into()),
             None => Ok(self),
         }
@@ -898,7 +898,7 @@ impl Value {
         match self {
             Value::ServerError(err) => Some(err),
             Value::Array(v) | Value::Set(v) | Value::Push { data: v, .. } => {
-                v.iter().find_map(Value::find_error)
+                v.iter().find_map(Value::find_error_inline)
             }
             Value::Map(map) => Self::find_error_in_pairs(map),
             Value::Attribute { data, attributes } => data
@@ -916,16 +916,39 @@ impl Value {
         }
     }
 
+    /// Same as `find_error`, but answers for a scalar inline, so a scan over scalars
+    /// makes no call per element.
+    #[inline(always)]
+    fn find_error_inline(&self) -> Option<&ServerError> {
+        match self {
+            Value::ServerError(_)
+            | Value::Array(_)
+            | Value::Set(_)
+            | Value::Push { .. }
+            | Value::Map(_)
+            | Value::Attribute { .. } => self.find_error(),
+            Value::BigNumber(_)
+            | Value::Boolean(_)
+            | Value::BulkString(_)
+            | Value::Double(_)
+            | Value::Int(_)
+            | Value::Nil
+            | Value::Okay
+            | Value::SimpleString(_)
+            | Value::VerbatimString { .. } => None,
+        }
+    }
+
     /// Returns the first `ServerError` in a list of pairs, checking each key before its value.
     fn find_error_in_pairs(pairs: &[(Self, Self)]) -> Option<&ServerError> {
         pairs
             .iter()
-            .find_map(|(k, v)| k.find_error().or_else(|| v.find_error()))
+            .find_map(|(k, v)| k.find_error_inline().or_else(|| v.find_error_inline()))
     }
 
     /// Extract an error from vec of Values
     pub fn extract_error_vec(vec: Vec<Self>) -> RedisResult<Vec<Self>> {
-        match vec.iter().find_map(Value::find_error) {
+        match vec.iter().find_map(Value::find_error_inline) {
             Some(err) => Err(err.clone().into()),
             None => Ok(vec),
         }
