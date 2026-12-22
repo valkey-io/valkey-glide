@@ -38,6 +38,7 @@ def test_build_ext_reads_cargo_outputs_from_cargo_target_dir(
     if build_target is None:
         monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
     else:
+        # A cross build: cargo nests the outputs under the target triple.
         monkeypatch.setenv("CARGO_BUILD_TARGET", build_target)
         target = target / build_target
     monkeypatch.setenv("RELEASE_MODE", "1")
