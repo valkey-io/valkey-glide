@@ -13,9 +13,9 @@ use redis::{
     RedisResult, RetryStrategy,
 };
 use std::fmt;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -123,6 +123,9 @@ struct ConnectionBackend {
     connection_info: RwLock<redis::Client>,
     /// Once this flag is set, the internal connection needs no longer try to reconnect to the server, because all the outer clients were dropped.
     client_dropped_flagged: AtomicBool,
+    /// Notified by [`ReconnectingConnection::kill`], so a reconnect probing its new
+    /// connection closes it instead of waiting for the probe's reply.
+    kill_notify: Notify,
     /// Optional handle to the IAM token cache for refreshing the password before reconnection.
     iam_token_handle: Option<IAMTokenHandle>,
     /// Optional handle to the reloaded mTLS certificate cache for refreshing the
@@ -142,17 +145,22 @@ enum ConnectionState {
 
 struct InnerReconnectingConnection {
     state: Mutex<ConnectionState>,
-    /// Lock-free mirror of `state` for the command path: `Some(conn)` exactly while
-    /// `state` is `Connected(conn)`. Every write to `state` updates this in the same
-    /// critical section (`InnerReconnectingConnection::new` and the two
-    /// transitions in `reconnect`), so a load after a transition sees it. A reader
-    /// that loaded the connection just before `reconnect` keeps using that `Arc`
-    /// for its one send, the same window as the per-command clone this replaces
-    /// (the send fails on the dead connection and is reported as before). It lets
+    /// Lock-free mirror of `state` for the command path: `Some(conn)` only while
+    /// `state` is `Connected(conn)`; `kill` empties it and leaves `state` `Connected`.
+    /// Written in the same critical section as `state` (`InnerReconnectingConnection::new`,
+    /// the two transitions in `reconnect`, and `kill`), so a load after a transition
+    /// sees it. A reader that loaded the connection just before `reconnect` keeps
+    /// using that `Arc` for its one send, the same window as the per-command clone
+    /// this replaces (the send fails on the dead connection and is reported as
+    /// before). It lets
     /// [`ReconnectingConnection::get_shared_connection`] skip the
     /// `ManualResetEvent` wait, the `state` mutex and the `GlideConnection` clone
     /// on every command.
     live: ArcSwapOption<GlideConnection>,
+    /// Connections a reconnect took out of `live`. A send waiting on one holds its
+    /// `Arc`, so it stays open until the reply; `kill` closes any still alive.
+    /// Locked only while holding `state`.
+    replaced: Mutex<Vec<Weak<GlideConnection>>>,
     backend: ConnectionBackend,
 }
 
@@ -169,6 +177,7 @@ impl InnerReconnectingConnection {
         Self {
             state: Mutex::new(state),
             live,
+            replaced: Mutex::new(Vec::new()),
             backend,
         }
     }
@@ -442,6 +451,7 @@ impl ReconnectingConnection {
             connection_info: RwLock::new(connection_info),
             connection_available_signal: ManualResetEvent::new(true),
             client_dropped_flagged: AtomicBool::new(false),
+            kill_notify: Notify::new(),
             iam_token_handle,
             cert_material_handle,
         };
@@ -475,13 +485,38 @@ impl ReconnectingConnection {
     }
 
     pub(super) fn mark_as_dropped(&self) {
-        // Update the telemetry for each connection that is dropped. A dropped connection
-        // will not be re-connected, so update the telemetry here
-        Telemetry::decr_total_connections(1);
-        self.inner
+        let was_dropped = self
+            .inner
             .backend
             .client_dropped_flagged
-            .store(true, Ordering::Relaxed)
+            .swap(true, Ordering::Relaxed);
+        if !was_dropped {
+            // Update the telemetry for each connection that is dropped. A dropped connection
+            // will not be re-connected, so update the telemetry here
+            Telemetry::decr_total_connections(1);
+        }
+    }
+
+    /// Marks the connection dropped and closes its socket now, without waiting for
+    /// replies in flight, so the server drops a command blocked on it.
+    pub(super) fn kill(&self) {
+        self.mark_as_dropped();
+        {
+            let guard = self.inner.state.lock().unwrap();
+            // Sends read `live` without the lock; clear it so a cache hit can't bypass the kill.
+            self.inner.live.store(None);
+            if let ConnectionState::Connected(connection) = &*guard {
+                connection.kill();
+            }
+            for old in self.inner.replaced.lock().unwrap().drain(..) {
+                if let Some(old) = old.upgrade() {
+                    old.kill();
+                }
+            }
+        }
+        self.inner.backend.kill_notify.notify_waiters();
+        // Wake sends waiting for a reconnect that will not happen, so they fail.
+        self.inner.backend.connection_available_signal.set();
     }
 
     pub(super) async fn try_get_connection(&self) -> Option<GlideConnection> {
@@ -493,20 +528,39 @@ impl ReconnectingConnection {
         }
     }
 
+    /// The live connection, or `None` while (re)connecting or after `kill`.
+    pub(super) fn try_get_live(&self) -> Option<Arc<GlideConnection>> {
+        self.inner.live.load_full()
+    }
+
     /// Command-path accessor: the live connection behind an `Arc`, without
     /// cloning the `GlideConnection` or taking the `state` mutex. While
-    /// (re)connecting it falls back to [`Self::get_connection`]'s wait for the
-    /// connection-available signal, so waiting during a reconnect is unchanged.
+    /// (re)connecting it waits for the connection-available signal, the same
+    /// wait as [`Self::get_connection`].
     pub(super) async fn get_shared_connection(&self) -> Result<Arc<GlideConnection>, RedisError> {
-        if let Some(connection) = self.inner.live.load_full() {
-            return Ok(connection);
+        loop {
+            if let Some(live) = self.try_get_live() {
+                return Ok(live);
+            }
+            self.inner.backend.connection_available_signal.wait().await;
+            if self.is_dropped() {
+                return Err(RedisError::from((
+                    redis::ErrorKind::ClientClosed,
+                    "Client was closed while waiting for a connection",
+                )));
+            }
         }
-        self.get_connection().await.map(Arc::new)
     }
 
     pub(super) async fn get_connection(&self) -> Result<GlideConnection, RedisError> {
         loop {
             self.inner.backend.connection_available_signal.wait().await;
+            if self.is_dropped() {
+                return Err(RedisError::from((
+                    redis::ErrorKind::ClientClosed,
+                    "Client was closed while waiting for a connection",
+                )));
+            }
             if let Some(connection) = self.try_get_connection().await {
                 return Ok(connection);
             }
@@ -517,6 +571,23 @@ impl ReconnectingConnection {
     ///
     /// This function spawns a task to perform the reconnection in the background
     pub(super) fn reconnect(&self, reason: ReconnectReason) {
+        self.start_reconnect(reason, None);
+    }
+
+    /// [`Self::reconnect`], unless `failed` (the `Arc` the caller sent on) was already replaced.
+    pub(super) fn reconnect_if_current(
+        &self,
+        reason: ReconnectReason,
+        failed: &Arc<GlideConnection>,
+    ) {
+        self.start_reconnect(reason, Some(failed));
+    }
+
+    fn start_reconnect(&self, reason: ReconnectReason, failed: Option<&Arc<GlideConnection>>) {
+        // Before the telemetry decrement: `mark_as_dropped` already made it.
+        if self.is_dropped() {
+            return;
+        }
         {
             let mut guard = self.inner.state.lock().unwrap();
             if matches!(*guard, ConnectionState::Reconnecting) {
@@ -524,14 +595,33 @@ impl ReconnectingConnection {
                 // exit early - if reconnection already started or failed, there's nothing else to do.
                 return;
             }
+            // A failure on a replaced connection says nothing about its replacement.
+            // The caller holds `failed`, so its address can't be reused meanwhile.
+            if let Some(failed) = failed
+                && !self
+                    .inner
+                    .live
+                    .load()
+                    .as_ref()
+                    .is_some_and(|live| Arc::ptr_eq(live, failed))
+            {
+                log_trace("reconnect", "connection already replaced");
+                return;
+            }
             self.inner.backend.connection_available_signal.reset();
             // Clear the lock-free mirror in the same critical section as the state.
-            self.inner.live.store(None);
+            // Not killed: the old connection may still be alive, so its sends finish.
+            if let Some(old) = self.inner.live.swap(None) {
+                let mut replaced = self.inner.replaced.lock().unwrap();
+                replaced.retain(|old| old.strong_count() > 0);
+                replaced.push(Arc::downgrade(&old));
+            }
             *guard = ConnectionState::Reconnecting;
         };
         log_debug("reconnect", "starting");
 
-        let connection_clone = self.clone();
+        let connection_options = self.connection_options.clone();
+        let connection_weak = Arc::downgrade(&self.inner);
 
         if reason.eq(&ReconnectReason::ConnectionDropped) {
             // Attempting to reconnect a connection that was dropped (for any reason) - update the telemetry by reducing
@@ -541,57 +631,34 @@ impl ReconnectingConnection {
 
         // The reconnect task is spawned instead of awaited here, so that the reconnect attempt will continue in the
         // background, regardless of whether the calling task is dropped or not.
+        // Weak: exit once every owner drops the connection, so a task alone never
+        // keeps an unowned connection redialling (#7809).
         task::spawn(async move {
-            let has_iam = connection_clone.inner.backend.iam_token_handle.is_some();
-            let has_cert_reload = connection_clone
-                .inner
-                .backend
-                .cert_material_handle
-                .is_some();
-
-            // TODO #7698: Re-read the stored client on every attempt so a password updated during a reconnect is used.
-            // For connections without dynamic credentials, clone the client once
-            // before the loop to preserve the original reconnection behavior
-            // (password/TLS material is fixed at reconnect start). For IAM or
-            // cert-reload connections, the client is cloned inside the loop so each
-            // retry picks up the freshest token / certificate written into the
-            // stored client below.
-            let static_client = if !has_iam && !has_cert_reload {
-                Some({
-                    let guard = connection_clone.inner.backend.get_backend_client();
-                    guard.clone()
-                })
-            } else {
-                None
-            };
-
-            let infinite_backoff_dur_iterator = connection_clone
-                .connection_options
+            let infinite_backoff_dur_iterator = connection_options
                 .connection_retry_strategy
                 .unwrap()
                 .get_infinite_backoff_dur_iterator();
             for sleep_duration in infinite_backoff_dur_iterator {
-                if connection_clone.is_dropped() {
-                    log_debug(
-                        "ReconnectingConnection",
-                        "reconnect stopped after client was dropped",
-                    );
-                    // Client was dropped, reconnection attempts can stop
+                let Some(conn) = connection_weak.upgrade() else {
+                    log_debug("reconnect", "reconnect stopped: connection no longer owned");
+                    return;
+                };
+
+                if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
+                    log_debug("reconnect", "reconnect stopped after client was dropped");
+                    // Client was dropped, reconnection attempts can stop. Wake the
+                    // sends waiting for this reconnect, so they fail.
+                    conn.backend.connection_available_signal.set();
                     return;
                 }
 
                 // If IAM authentication is configured, ensure the connection uses a
                 // valid token before attempting to reconnect.  If the cached token has
                 // expired, a fresh one is generated on demand via SigV4 signing.
-                if let Some(handle) = &connection_clone.inner.backend.iam_token_handle
+                if let Some(handle) = &conn.backend.iam_token_handle
                     && let Some(valid_token) = handle.get_valid_token_inner().await
                 {
-                    let mut client = connection_clone
-                        .inner
-                        .backend
-                        .connection_info
-                        .write()
-                        .expect(WRITE_LOCK_ERR);
+                    let mut client = conn.backend.connection_info.write().expect(WRITE_LOCK_ERR);
                     client.update_password(Some(valid_token));
                     log_debug(
                         "reconnect",
@@ -602,14 +669,9 @@ impl ReconnectingConnection {
                 // If mTLS certificate reload is configured, apply the freshest
                 // (last-known-good) client certificate/key before reconnecting so
                 // a rotated certificate is adopted on the next connection attempt.
-                if let Some(handle) = &connection_clone.inner.backend.cert_material_handle {
+                if let Some(handle) = &conn.backend.cert_material_handle {
                     let params = handle.current_params().await;
-                    let mut client = connection_clone
-                        .inner
-                        .backend
-                        .connection_info
-                        .write()
-                        .expect(WRITE_LOCK_ERR);
+                    let mut client = conn.backend.connection_info.write().expect(WRITE_LOCK_ERR);
                     client.update_tls_params(Some(params));
                     log_debug(
                         "reconnect",
@@ -617,49 +679,66 @@ impl ReconnectingConnection {
                     );
                 }
 
-                let client = if let Some(ref c) = static_client {
-                    c.clone()
-                } else {
-                    // IAM / cert-reload path: re-read from backend to pick up the
-                    // token and/or TLS params update applied above.
-                    let guard = connection_clone.inner.backend.get_backend_client();
-                    guard.clone()
-                };
+                // Re-read the stored client every attempt. The IAM token and certificate updates above
+                // write into it, and so can `update_connection_password` while the loop runs.
+                let client = conn.backend.get_backend_client().clone();
 
-                match get_multiplexed_connection(&client, &connection_clone.connection_options)
-                    .await
+                if let Ok(connection) =
+                    get_multiplexed_connection(&client, &connection_options).await
                 {
-                    Ok(connection) => {
-                        if connection
-                            .send_packed_command(&redis::cmd("PING"))
-                            .await
-                            .is_err()
-                        {
-                            tokio::time::sleep(sleep_duration).await;
-                            continue;
-                        }
-                        {
-                            let mut guard = connection_clone.inner.state.lock().unwrap();
-                            log_debug("reconnect", "completed successfully");
-                            connection_clone
-                                .inner
-                                .backend
-                                .connection_available_signal
-                                .set();
-                            // Publish to the lock-free mirror in the same critical
-                            // section as the state.
-                            connection_clone
-                                .inner
-                                .live
-                                .store(Some(Arc::new(connection.clone())));
-                            *guard = ConnectionState::Connected(connection);
-                        }
-
-                        Telemetry::incr_total_connections(1);
+                    // `notify_waiters` stores no permit: register before the
+                    // dropped check, so a kill during the dial or probe is seen.
+                    let killed = conn.backend.kill_notify.notified();
+                    tokio::pin!(killed);
+                    killed.as_mut().enable();
+                    if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
+                        connection.kill();
+                        conn.backend.connection_available_signal.set();
                         return;
                     }
-                    Err(_) => tokio::time::sleep(sleep_duration).await,
+                    let ping = redis::cmd("PING");
+                    let probe = tokio::select! {
+                        biased;
+                        _ = &mut killed => None,
+                        result = connection.send_packed_command(&ping) => Some(result),
+                    };
+                    match probe {
+                        Some(Err(_)) => connection.kill(),
+                        // `None` is killed mid-probe: the dropped check below closes it.
+                        None | Some(Ok(_)) => {
+                            {
+                                let mut guard = conn.state.lock().unwrap();
+                                // Under the lock `kill` takes after setting the flag, so a
+                                // kill that found `Reconnecting` is seen here.
+                                if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
+                                    drop(guard);
+                                    connection.kill();
+                                    conn.backend.connection_available_signal.set();
+                                    return;
+                                }
+                                log_debug("reconnect", "completed successfully");
+                                conn.backend.connection_available_signal.set();
+                                // Publish to the lock-free mirror in the same critical
+                                // section as the state.
+                                conn.live.store(Some(Arc::new(connection.clone())));
+                                *guard = ConnectionState::Connected(connection);
+                            }
+
+                            Telemetry::incr_total_connections(1);
+                            return;
+                        }
+                    }
                 }
+
+                // The attempt failed. Stop if nobody owns the connection anymore,
+                // otherwise wait out the backoff without holding a strong ref — the
+                // next upgrade is the ownership check.
+                drop(conn);
+                if connection_weak.strong_count() == 0 {
+                    log_debug("reconnect", "reconnect stopped: connection no longer owned");
+                    return;
+                }
+                tokio::time::sleep(sleep_duration).await;
             }
         });
     }
@@ -763,5 +842,121 @@ impl ReconnectingConnection {
     pub(crate) fn get_username(&self) -> Option<String> {
         let client = self.inner.backend.get_backend_client();
         client.get_connection_info().redis.username.clone()
+    }
+}
+
+#[cfg(test)]
+mod reconnect_ownership_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(100);
+
+    /// A listener that accepts TCP but never speaks RESP. A connect succeeds,
+    /// then the test closes the accepted socket, so the attempt fails fast on
+    /// EOF rather than waiting out the connection timeout. `#[tokio::test]` is
+    /// current-thread, so the reconnect task advances while the test awaits,
+    /// which leaves a window to drop the last owner mid-attempt.
+    fn unresponsive_listener() -> (TcpListener, NodeAddress) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener should bind");
+        listener
+            .set_nonblocking(true)
+            .expect("listener should go non-blocking");
+        let port = listener.local_addr().unwrap().port();
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+        (listener, address)
+    }
+
+    fn drain(listener: &TcpListener) -> usize {
+        let mut accepted = 0;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accepted += 1;
+                    drop(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return accepted,
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    }
+
+    async fn accept_within(listener: &TcpListener, deadline: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            if drain(listener) > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    async fn count_accepts_for(listener: &TcpListener, polls: usize) -> usize {
+        let mut accepted = 0;
+        for _ in 0..polls {
+            accepted += drain(listener);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        accepted
+    }
+
+    /// Exercises the loop body of the reconnect task: creation fails but the
+    /// connection is still owned, so the task upgrades and makes an attempt.
+    /// The owner then drops while that attempt is in flight; the attempt may
+    /// finish, but the loop must not redial (#7809). This pins the
+    /// per-iteration upgrade: the same exit is also reachable from the
+    /// post-attempt `strong_count` check, which is the fast path when the
+    /// attempt fails before the backoff sleep.
+    #[tokio::test]
+    async fn reconnect_loop_exits_when_last_owner_drops_during_an_attempt() {
+        let (listener, address) = unresponsive_listener();
+
+        let result = ReconnectingConnection::new(
+            &address,
+            RetryStrategy::new(1, 1, 1, Some(0)),
+            RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            None,
+            false,
+            ATTEMPT_TIMEOUT,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        let Err(boxed) = result else {
+            panic!("creation against a listener that never speaks RESP should fail");
+        };
+        let (connection, _error) = *boxed;
+
+        // Sockets from the creation attempts may still be queued.
+        let _ = drain(&listener);
+        // Two attempts: an owned connection must keep redialling after a failed attempt.
+        for _ in 0..2 {
+            assert!(
+                accept_within(&listener, Duration::from_secs(2)).await,
+                "the reconnect task should keep attempting while the connection is owned"
+            );
+        }
+
+        drop(connection);
+
+        // 100 polls at 5 ms each, about 5 x ATTEMPT_TIMEOUT.
+        let redials = count_accepts_for(&listener, 100).await;
+        assert_eq!(
+            redials, 0,
+            "the reconnect loop kept redialling after its last owner dropped"
+        );
     }
 }

@@ -1106,7 +1106,7 @@ func (client *Client) FunctionKill(ctx context.Context) (string, error) {
 	if err != nil {
 		return models.DefaultStringResponse, err
 	}
-	return handleStringResponse(result)
+	return handleOkResponse(result)
 }
 
 // Returns information about the function that's currently running and information about the

@@ -18,15 +18,15 @@ import time
 import uuid
 
 import pytest
-from glide_shared.config import GlideClientConfiguration, NodeAddress
+from glide_shared.config import GlideClientConfiguration
 from glide_sync.client_pool import ClientPool, PoolConfig
 
+from tests.utils.utils import get_standalone_address
 
-def get_config(request) -> GlideClientConfiguration:
-    host = request.config.getoption("--host", default="localhost")
-    port = int(request.config.getoption("--port", default="6379"))
+
+def get_config() -> GlideClientConfiguration:
     return GlideClientConfiguration(
-        addresses=[NodeAddress(host, port)],
+        addresses=[get_standalone_address()],
         request_timeout=30000,
     )
 
@@ -64,14 +64,10 @@ class TestFreeThreading:
         yield
 
     @pytest.fixture
-    def pool(self, request):
-        config = get_config(request)
-        try:
-            p = ClientPool.create(
-                config, PoolConfig(max_size=8, min_idle=4, acquire_timeout_s=30.0)
-            )
-        except Exception as e:
-            pytest.skip(f"Pool creation failed (server unreachable): {e}")
+    def pool(self):
+        p = ClientPool.create(
+            get_config(), PoolConfig(max_size=8, min_idle=4, acquire_timeout_s=30.0)
+        )
         # Poll until pool has warmed up
         deadline = time.monotonic() + 30
         while p.metrics().get("idle", 0) < 1 and time.monotonic() < deadline:
@@ -174,7 +170,7 @@ class TestFreeThreading:
             with pool.borrow() as client:
                 for i in range(ops_per_thread):
                     try:
-                        key = f"parser-{thread_id}-{i}"
+                        key = f"parser-{thread_id}-{i}-{uuid.uuid4().hex[:8]}"
                         client.set(key, str(i))
                         val = client.get(key)
                         actual = int(val) if val else -1

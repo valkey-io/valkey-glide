@@ -4,6 +4,10 @@ Thanks for contributing to Valkey GLIDE!
 Please make sure you are aware of our contributing guidelines [available
 here](https://github.com/valkey-io/valkey-glide/blob/main/CONTRIBUTING.md)
 
+The PR title becomes the release notes entry: use `type(scope): description`
+with a lowercase type. For a breaking change, add `!` after the type or scope.
+See SUBMITTING_PRS.md, "PR Titles and Release Notes".
+
 -->
 
 ### Summary
@@ -47,9 +51,7 @@ Before submitting the PR make sure the following are checked:
 
 - [ ] This Pull Request is related to one issue.
 - [ ] Commit message has a detailed description of what changed and why.
-- [ ] PR title follows `type(scope): description` with a lowercase type; it becomes the release notes entry.
 - [ ] Tests are added or updated.
-- [ ] CHANGELOG.md and documentation files are updated.
+- [ ] Documentation is updated, including the [valkey-glide-docs](https://github.com/valkey-io/valkey-glide-docs) repository if needed.
 - [ ] Destination branch is correct - main or release
 - [ ] Create merge commit if merging release branch into main, squash otherwise.
-- [ ] Make sure to update the documentation in the [valkey-glide-docs](https://github.com/valkey-io/valkey-glide-docs) repository if necessary
