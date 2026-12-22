@@ -4717,15 +4717,11 @@ pub(crate) mod shared_client_tests {
 
             drop(c2);
             // The client is disposed and its connections dropped in the background.
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while (Telemetry::total_clients() != 1 || Telemetry::total_connections() == 24)
-                && tokio::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            // Leave time for any later count-out to land.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            assert_eq!(Telemetry::total_clients(), 1);
+            retry(|| async {
+                (Telemetry::total_clients() == 1 && Telemetry::total_connections() != 24)
+                    .then_some(())
+            })
+            .await;
             assert_eq!(Telemetry::total_connections(), 12);
         });
     }
