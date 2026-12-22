@@ -11,13 +11,13 @@ import {
     Logger,
     ProtocolVersion,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     getCaCertificateData,
     getClientConfigurationOption,
 } from "./TestUtilities";
 
 const TIMEOUT = 50000;
-const CLUSTER_CREATION_TIMEOUT = 120000;
 const TLS_REQUEST_TIMEOUT = 10000;
 
 /**
@@ -59,7 +59,7 @@ describe("mTLS integration", () => {
         caCertData = getCaCertificateData();
         clientCert = readTlsFile("server.crt");
         clientKey = readTlsFile("server.key");
-    }, CLUSTER_CREATION_TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         try {
@@ -152,7 +152,7 @@ describe("mTLS integration (cluster)", () => {
         caCertData = getCaCertificateData();
         clientCert = readTlsFile("server.crt");
         clientKey = readTlsFile("server.key");
-    }, CLUSTER_CREATION_TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         try {

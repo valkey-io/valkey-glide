@@ -10,7 +10,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "@jest/globals";
 import { TestTLSConfig, ValkeyCluster } from "../../utils/TestUtils.js";
 import { GlideClient, GlideClusterClient, ProtocolVersion } from "../build-ts";
-import { HOSTNAME_NO_TLS, HOSTNAME_TLS } from "./Constants";
+import {
+    CLUSTER_START_TIMEOUT,
+    HOSTNAME_NO_TLS,
+    HOSTNAME_TLS,
+} from "./Constants";
 import {
     assertConnected,
     getCaCertificateData,
@@ -19,7 +23,6 @@ import {
 } from "./TestUtilities";
 
 const TIMEOUT = 50000;
-const CLUSTER_CREATION_TIMEOUT = 120000;
 const HOSTNAME_INVALID = "nonexistent.invalid";
 
 /**
@@ -116,7 +119,7 @@ async function createClusterClient(
             1,
             getServerVersion,
         );
-    }, CLUSTER_CREATION_TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         // Either server is undefined if its creation failed in beforeAll.
@@ -203,7 +206,7 @@ async function createClusterClient(
             true,
             tlsConfig,
         );
-    }, CLUSTER_CREATION_TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         // Either server is undefined if its creation failed in beforeAll.

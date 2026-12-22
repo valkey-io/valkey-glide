@@ -20,6 +20,7 @@ import {
 import { GlideClientConfiguration, GlideClusterClientConfiguration } from "..";
 import { connection_request } from "../build-ts/ProtobufMessage";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     getClientConfigurationOption,
     getServerVersion,
@@ -828,7 +829,7 @@ describe("IsolatedScope (cluster)", () => {
         }) as GlideClusterClientConfiguration;
 
         client = await GlideClusterClient.createClient(config);
-    }, 180_000); // Longer than cluster_manager.py's 120 s create limit.
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         client?.close();

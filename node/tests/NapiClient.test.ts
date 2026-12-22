@@ -30,6 +30,7 @@ import {
     Script,
     Transaction,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import { getServerVersion, parseEndpoints } from "./TestUtilities";
 
 const TIMEOUT = 40000;
@@ -62,7 +63,7 @@ describe("NAPI Client Integration Tests", () => {
                   getServerVersion,
               )
             : await ValkeyCluster.createCluster(true, 3, 1, getServerVersion);
-    }, TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         await standaloneCluster?.close();

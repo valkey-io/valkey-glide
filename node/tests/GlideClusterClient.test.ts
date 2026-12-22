@@ -47,6 +47,7 @@ import {
     convertRecordToGlideRecord,
 } from "../build-ts";
 import { runBaseTests } from "./SharedTests";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     assertClientTrackingInfo,
     assertConnected,
@@ -128,7 +129,7 @@ describe("GlideClusterClient", () => {
                 getServerVersion,
             );
         }
-    }, 180000); // Longer than cluster_manager.py's 120 s create limit.
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         await flushClient(client);

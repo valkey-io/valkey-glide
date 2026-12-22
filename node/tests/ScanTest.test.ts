@@ -15,6 +15,7 @@ import {
     ProtocolVersion,
     RequestError,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     flushAndCloseClient,
     getClientConfigurationOption,
@@ -42,7 +43,7 @@ describe("Scan GlideClusterClient", () => {
               )
             : // setting replicaCount to 1 to facilitate tests routed to replicas
               await ValkeyCluster.createCluster(true, 3, 1, getServerVersion);
-    }, 40000);
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         await flushAndCloseClient(true, cluster?.getAddresses(), client);
@@ -540,7 +541,7 @@ describe("Scan GlideClusterClient", () => {
                 await testCluster.close();
             }
         },
-        TIMEOUT,
+        CLUSTER_START_TIMEOUT,
     );
 
     it.each([

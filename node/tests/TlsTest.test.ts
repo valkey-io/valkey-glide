@@ -10,6 +10,7 @@ import {
     Logger,
     ProtocolVersion,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     flushAndCloseClient,
     getClientConfigurationOption,
@@ -17,7 +18,6 @@ import {
     parseEndpoints,
 } from "./TestUtilities";
 const TIMEOUT = 50000;
-const CLUSTER_CREATION_TIMEOUT = 120000; // Increased timeout for TLS cluster creation
 const TLS_OPTIONS = {
     advancedConfiguration: {
         tlsAdvancedConfiguration: { insecure: true },
@@ -56,7 +56,7 @@ describe("tls GlideClusterClient", () => {
             // Small delay to ensure cluster is fully ready after TLS setup
             await new Promise((resolve) => setTimeout(resolve, 1000));
         }
-    }, CLUSTER_CREATION_TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         await flushAndCloseClient(
@@ -140,7 +140,7 @@ describe("tls GlideClient", () => {
             // Small delay to ensure cluster is fully ready after TLS setup
             await new Promise((resolve) => setTimeout(resolve, 1000));
         }
-    }, CLUSTER_CREATION_TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         await flushAndCloseClient(

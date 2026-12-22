@@ -19,6 +19,7 @@ import {
     InfoOptions,
     RequestError,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     flushAndCloseClient,
     getClientConfigurationOption,
@@ -207,7 +208,7 @@ describe("OpenTelemetry GlideClusterClient", () => {
         };
         OpenTelemetry.init(openTelemetryConfig);
         await teardown_otel_test();
-    }, 40000);
+    }, CLUSTER_START_TIMEOUT);
 
     async function teardown_otel_test() {
         // Clean up OpenTelemetry files
@@ -954,7 +955,7 @@ describe("OpenTelemetry parent span context propagation", () => {
                   getServerVersion,
               )
             : await ValkeyCluster.createCluster(true, 3, 1, getServerVersion);
-    }, 40000);
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         OpenTelemetry.setParentSpanContextProvider(null);

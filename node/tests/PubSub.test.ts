@@ -24,6 +24,7 @@ import {
     PubSubMsg,
     TimeoutError,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     flushAndCloseClient,
     getRandomKey,
@@ -93,7 +94,7 @@ describe("PubSub", () => {
         ]);
         cmdCluster = _cmdCluster;
         cmeCluster = _cmeCluster;
-    }, 40000);
+    }, CLUSTER_START_TIMEOUT);
     afterEach(async () => {
         if (cmdCluster) {
             await flushAndCloseClient(false, cmdCluster.getAddresses());
