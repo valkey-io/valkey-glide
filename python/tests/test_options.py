@@ -49,6 +49,8 @@ from glide_shared.commands.stream import (
     TrimByMinId,
 )
 from glide_shared.constants import TEncodable
+from glide_shared.exceptions import RequestError
+from glide_shared.routes import SlotIdRoute, SlotType
 
 from tests.utils.ft_test_helpers import json_groupby_column
 from tests.utils.utils import is_single_response
@@ -914,3 +916,18 @@ class TestZeroValuedArgsAreForwarded:
             ["key"],
             ["key", "2"],
         ]
+
+
+class TestSlotIdRoute:
+    @pytest.mark.parametrize("slot_id", [0, 16383])
+    def test_accepts_slot_ids_in_range(self, slot_id: int):
+        assert SlotIdRoute(SlotType.PRIMARY, slot_id).slot_id == slot_id
+
+    @pytest.mark.parametrize("slot_id", [-1, 16384])
+    def test_rejects_out_of_range_slot_ids(self, slot_id: int):
+        with pytest.raises(
+            RequestError,
+            match=rf"^Invalid slot ID: {slot_id}\. Slot ID must be between 0 and 16383$",
+        ) as excinfo:
+            SlotIdRoute(SlotType.PRIMARY, slot_id)
+        assert excinfo.type is RequestError
