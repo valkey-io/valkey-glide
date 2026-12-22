@@ -283,8 +283,18 @@ mod tests {
             "resolved-node:6382",
         );
         for (strategy, other_connected, scan, expected) in [
-            (ReadFromReplicaStrategy::RoundRobin, true, false, vec![other]),
-            (ReadFromReplicaStrategy::RoundRobin, false, false, vec![replica_a]),
+            (
+                ReadFromReplicaStrategy::RoundRobin,
+                true,
+                false,
+                vec![other],
+            ),
+            (
+                ReadFromReplicaStrategy::RoundRobin,
+                false,
+                false,
+                vec![replica_a],
+            ),
             (
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
                 true,
