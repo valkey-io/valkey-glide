@@ -989,7 +989,8 @@ impl RoutingInfo {
     }
 
     /// Which nodes other than the owner of its slot may be sent `r` when the owner has no
-    /// connection. Every path that sends a command away from its slot's owner asks this.
+    /// connection. `get_connection` asks this before it sends a command to a random node, and a
+    /// non-atomic batch asks it before it sends a command to the node recorded for its slot.
     pub(crate) fn other_nodes<R>(r: &R) -> OtherNodes
     where
         R: Routable + ?Sized,
@@ -1217,8 +1218,10 @@ pub(crate) enum OtherNodes {
     /// Any node not sent READONLY. Other nodes redirect the command, but a replica of its slot
     /// that was sent READONLY answers it itself, with a cursor it did not issue: a key scan.
     NotReadonly,
-    /// No node: other nodes answer the command from their own data or config, such as CLUSTER
-    /// COUNTKEYSINSLOT, a script called with no keys, `SCAN`, or an RDMA transfer.
+    /// No node: other nodes answer the command from their own data or config, as for CLUSTER
+    /// COUNTKEYSINSLOT, a script called with no keys or `SCAN`. An RDMA transfer is here too,
+    /// because a replica that was sent READONLY answers it itself (see
+    /// [`RoutingInfo::is_key_routing_command`]).
     None,
 }
 
