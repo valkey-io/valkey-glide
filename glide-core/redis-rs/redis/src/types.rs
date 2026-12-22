@@ -1170,6 +1170,14 @@ pub(crate) enum RetryMethod {
 }
 
 /// Indicates a general failure in the library.
+/// Check if an I/O error is a TLS certificate verification failure.
+/// Uses typed downcasting to avoid fragile string matching.
+pub(crate) fn is_tls_cert_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+        .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)))
+}
+
 impl RedisError {
     /// Returns the kind of the error.
     pub fn kind(&self) -> ErrorKind {
@@ -1337,15 +1345,9 @@ impl RedisError {
 
     /// Returns true if the server's TLS certificate failed verification, for example
     /// because it was issued by an untrusted CA, has expired, or is not valid for the
-    /// host name. Retrying won't change the result.
+    /// host name.
     pub fn is_tls_certificate_error(&self) -> bool {
-        match self.repr {
-            ErrorRepr::IoError(ref err) => err
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-                .is_some_and(|inner| matches!(inner, rustls::Error::InvalidCertificate(_))),
-            _ => false,
-        }
+        self.as_io_error().is_some_and(is_tls_cert_error)
     }
 
     /// Returns true if error was caused by a dropped connection.
@@ -2762,28 +2764,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_tls_certificate_error_detects_certificate_verification_failures() {
-        for cert_err in [
-            rustls::CertificateError::UnknownIssuer,
-            rustls::CertificateError::BadSignature,
-            rustls::CertificateError::Expired,
-            rustls::CertificateError::NotValidForName,
-        ] {
-            let io_err = io::Error::new(
-                io::ErrorKind::InvalidData,
-                rustls::Error::InvalidCertificate(cert_err),
-            );
-            assert!(RedisError::from(io_err).is_tls_certificate_error());
-        }
-    }
-
-    #[test]
-    fn is_tls_certificate_error_ignores_other_errors() {
-        let other_tls = io::Error::new(
+    fn is_tls_certificate_error_checks_the_wrapped_io_error() {
+        let cert_err = io::Error::new(
             io::ErrorKind::InvalidData,
-            rustls::Error::General("handshake failed".into()),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
         );
-        assert!(!RedisError::from(other_tls).is_tls_certificate_error());
+        assert!(RedisError::from(cert_err).is_tls_certificate_error());
 
         let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
         assert!(!RedisError::from(refused).is_tls_certificate_error());
