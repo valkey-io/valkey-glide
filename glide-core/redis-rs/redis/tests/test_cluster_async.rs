@@ -7000,7 +7000,7 @@ mod cluster_async {
     /// Sends `command` through a two-primary mock cluster whose first request
     /// fails with `first_error`, and returns the result and the number of
     /// requests the mock received.
-    fn query_graph_after_one_error(
+    fn query_after_one_error(
         name: &'static str,
         command: redis::Cmd,
         first_error: fn() -> RedisResult<Value>,
@@ -7058,7 +7058,7 @@ mod cluster_async {
                 cmd("GRAPH.PROFILE").arg("foo").arg("CREATE ()").clone(),
             ),
         ] {
-            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            let (result, received) = query_after_one_error(name, command, ambiguous_io_error);
             // A second attempt could apply the write twice, so the error goes back
             // to the caller instead.
             assert!(result.unwrap_err().is_io_error(), "{name}");
@@ -7084,7 +7084,7 @@ mod cluster_async {
                     .clone(),
             ),
         ] {
-            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            let (result, received) = query_after_one_error(name, command, ambiguous_io_error);
             assert!(result.unwrap_err().is_io_error(), "{name}");
             assert_eq!(received, 2, "{name}");
         }
@@ -7121,8 +7121,7 @@ mod cluster_async {
                 cmd("FUNCTION").arg("RESTORE").arg("payload").clone(),
             ),
         ] {
-            let (result, received) =
-                query_graph_after_one_error(name, command, connection_not_found);
+            let (result, received) = query_after_one_error(name, command, connection_not_found);
             assert_eq!(
                 result.unwrap_err().kind(),
                 ErrorKind::ConnectionNotFoundForRoute,
@@ -7135,7 +7134,7 @@ mod cluster_async {
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_fan_out_is_sent_again_after_a_missing_connection() {
-        let (result, received) = query_graph_after_one_error(
+        let (result, received) = query_after_one_error(
             "test_async_cluster_fan_out_is_sent_again_after_a_missing_connection",
             cmd("FUNCTION").arg("FLUSH").clone(),
             connection_not_found,
@@ -7166,7 +7165,7 @@ mod cluster_async {
                 cmd("GRAPH.INFO").arg("foo").clone(),
             ),
         ] {
-            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            let (result, received) = query_after_one_error(name, command, ambiguous_io_error);
             assert_eq!(result, Ok(Value::Okay), "{name}");
             assert_eq!(received, 2, "{name}");
         }
@@ -7280,7 +7279,7 @@ mod cluster_async {
     #[serial_test::parallel(otel)]
     fn test_async_cluster_graph_write_is_retried_after_tryagain() {
         // The server refused it before running it.
-        let (result, received) = query_graph_after_one_error(
+        let (result, received) = query_after_one_error(
             "test_async_cluster_graph_write_is_retried_after_tryagain",
             cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
             || parse_redis_value(b"-TRYAGAIN mock\r\n"),
