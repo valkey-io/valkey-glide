@@ -286,10 +286,9 @@ pub(crate) struct Pipeline<SinkItem> {
     /// response reading, so a response-only signal would freeze. See
     /// [`Self::send_recv`].
     progress: Arc<AtomicU64>,
-    /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
-    abort_handle: AbortHandle,
-    /// Dropped with the last clone, which ends the driver (see [`Self::new_with_buffer_size`]).
-    _last_handle: Arc<oneshot::Sender<()>>,
+    /// Aborts the driver task that owns the socket (see [`Pipeline::kill`]). The sender drops
+    /// with the last clone, which ends the driver (see [`Self::new_with_buffer_size`]).
+    driver: Arc<(AbortHandle, oneshot::Sender<()>)>,
     /// Set once the server tracks keys for the client-side cache on this connection
     /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
     /// when the connection closes.
@@ -890,9 +889,8 @@ where
                 push_manager,
                 is_stream_closed,
                 progress,
-                abort_handle,
+                driver: Arc::new((abort_handle, last_handle)),
                 tracking_on,
-                _last_handle: Arc::new(last_handle),
             },
             f,
         )
@@ -1082,7 +1080,7 @@ where
     /// `FatalReceiveError`.
     pub fn kill(&self) {
         self.is_stream_closed.store(true, Ordering::Relaxed);
-        self.abort_handle.abort();
+        self.driver.0.abort();
     }
 
     /// Records that the server tracks keys for the client-side cache on this connection.
