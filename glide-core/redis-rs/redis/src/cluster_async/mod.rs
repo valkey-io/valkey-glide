@@ -6079,10 +6079,9 @@ where
         }
     }
 
-    // If every queried node failed, return a node's connection or timeout error instead of
-    // the "No topology views found" that calculate_topology reports when it gets no views,
-    // so callers can tell that the nodes failed rather than answered. See
-    // `failed_topology_query_error` for which error is picked.
+    // If every queried node failed, return an error that names a node and its error instead
+    // of the bare "No topology views found" that calculate_topology reports when it gets no
+    // views. See `failed_topology_query_error` for which error is picked.
     if let Some(err) = failed_topology_query_error(&topology_join_results) {
         return TopologyQueryResult {
             topology_result: Err(err),
@@ -6113,39 +6112,43 @@ where
 }
 
 /// The error for a topology query in which every queried node failed, or `None` if a node
-/// answered or no failure qualifies. The pick depends only on the order the nodes were
-/// queried in, not on which failed last:
+/// answered. The pick depends only on the order the nodes were queried in, not on which
+/// failed last:
 ///
 /// 1. The first error that needs a reconnect ([`RedisError::is_unrecoverable_error`]), such
 ///    as a refused or reset connection, other than an authentication failure. Callers
 ///    classify it as a disconnect.
 /// 2. Otherwise the first I/O timeout ([`RedisError::is_timeout`]). Callers classify it
 ///    as a timeout.
-/// 3. Otherwise `None`, and the caller reports "No topology views found" as before: a
-///    `ResponseError`, which callers classify as a generic request error. This covers
-///    error replies from the nodes and I/O errors that are retried at once, such as
-///    `io::ErrorKind::Other`.
+/// 3. Otherwise a `ResponseError`, which callers classify as a generic request error, with
+///    the first node's error in its detail. This covers error replies from the nodes and
+///    I/O errors that are retried at once, such as `io::ErrorKind::Other`.
 ///
-/// Authentication failures are left out because the slot refresh stops retrying on
-/// `AuthenticationFailed`, and with the old error it kept retrying. The slot refresh
-/// retries every error picked here, as it retried "No topology views found".
-fn failed_topology_query_error<A: AsRef<str>>(
-    results: &[(A, RedisResult<Value>)],
-) -> Option<RedisError> {
-    if results.is_empty() || results.iter().any(|(_, res)| res.is_ok()) {
+/// Authentication failures don't keep their kind because the slot refresh stops retrying on
+/// `AuthenticationFailed`. It retries every error returned here.
+fn failed_topology_query_error(results: &[(String, RedisResult<Value>)]) -> Option<RedisError> {
+    if results.iter().any(|(_, res)| res.is_ok()) {
         return None;
     }
     let first_matching = |matches: fn(&RedisError) -> bool| {
         results.iter().find_map(|(addr, res)| match res {
-            Err(err) if matches(err) => Some((addr.as_ref(), err)),
+            Err(err) if matches(err) => Some((addr.as_str(), err)),
             _ => None,
         })
     };
-    let (addr, err) = first_matching(|err| {
+    if let Some((addr, err)) = first_matching(|err| {
         err.is_unrecoverable_error() && err.kind() != ErrorKind::AuthenticationFailed
     })
-    .or_else(|| first_matching(RedisError::is_timeout))?;
-    Some(no_topology_views_error(addr, err))
+    .or_else(|| first_matching(RedisError::is_timeout))
+    {
+        return Some(no_topology_views_error(addr, err));
+    }
+    let (addr, err) = first_matching(|_| true)?;
+    Some(RedisError::from((
+        ErrorKind::ResponseError,
+        "No topology views found",
+        format!("{addr} failed: {err}"),
+    )))
 }
 
 /// Builds the error for node `addr`'s failed topology query. It keeps the node error's kind,
@@ -6194,12 +6197,6 @@ mod failed_topology_query_error_tests {
     }
 
     #[test]
-    fn no_error_without_results() {
-        let results: Vec<(String, RedisResult<Value>)> = vec![];
-        assert!(failed_topology_query_error(&results).is_none());
-    }
-
-    #[test]
     fn io_connection_error_stays_an_io_error() {
         let results = vec![failed("a:1", io_error(std::io::ErrorKind::ConnectionReset))];
         let err = failed_topology_query_error(&results).unwrap();
@@ -6228,9 +6225,14 @@ mod failed_topology_query_error_tests {
     }
 
     #[test]
-    fn authentication_failures_keep_the_old_error() {
+    fn authentication_failures_give_a_response_error() {
         let results = vec![failed("a:1", auth_failed()), failed("b:1", auth_failed())];
-        assert!(failed_topology_query_error(&results).is_none());
+        let err = failed_topology_query_error(&results).unwrap();
+        assert_eq!(err.kind(), ErrorKind::ResponseError);
+        assert_eq!(
+            err.to_string(),
+            "No topology views found - ResponseError: a:1 failed: auth- AuthenticationFailed"
+        );
     }
 
     #[test]
@@ -6245,7 +6247,7 @@ mod failed_topology_query_error_tests {
     }
 
     #[test]
-    fn io_errors_retried_at_once_and_error_replies_keep_the_old_error() {
+    fn io_errors_retried_at_once_and_error_replies_give_a_response_error() {
         let results = vec![
             failed("a:1", io_error(std::io::ErrorKind::Other)),
             failed(
@@ -6253,7 +6255,12 @@ mod failed_topology_query_error_tests {
                 RedisError::from((ErrorKind::ResponseError, "reply error")),
             ),
         ];
-        assert!(failed_topology_query_error(&results).is_none());
+        let err = failed_topology_query_error(&results).unwrap();
+        assert_eq!(err.kind(), ErrorKind::ResponseError);
+        assert_eq!(
+            err.to_string(),
+            "No topology views found - ResponseError: a:1 failed: mock"
+        );
     }
 
     #[test]
@@ -6273,7 +6280,7 @@ mod failed_topology_query_error_tests {
     }
 
     #[test]
-    fn timeout_is_picked_over_errors_that_keep_the_old_error() {
+    fn timeout_is_picked_over_errors_that_give_a_response_error() {
         let results = vec![
             failed("a:1", auth_failed()),
             failed("b:1", io_error(std::io::ErrorKind::Other)),

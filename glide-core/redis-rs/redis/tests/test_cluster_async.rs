@@ -4660,7 +4660,7 @@ mod cluster_async {
     }
 
     /// A topology query that fails with a reply from the server, not a connection error,
-    /// still reports "No topology views found".
+    /// is still a `ResponseError`, and its message names the node and its reply.
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_topology_query_reply_error_reports_no_views() {
@@ -4669,7 +4669,12 @@ mod cluster_async {
             RedisError::from((ErrorKind::ResponseError, "mock reply error"))
         });
         assert_eq!(err.kind(), ErrorKind::ResponseError, "{err}");
-        assert!(err.to_string().contains("No topology views found"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "No topology views found - ResponseError: {name}:6379 failed: mock reply error- ResponseError"
+            )
+        );
     }
 
     #[test]
