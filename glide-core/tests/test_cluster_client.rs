@@ -240,10 +240,12 @@ mod cluster_client_tests {
     }
 
     /// On an engine older than 7.0, sharded subscriptions fail client creation as a
-    /// configuration error.
+    /// configuration error, or a lazy client's first command with `InvalidClientConfig`.
     #[rstest]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
-    fn test_unsupported_sharded_pubsub_is_a_configuration_error() {
+    fn test_unsupported_sharded_pubsub_is_a_configuration_error(
+        #[values(false, true)] lazy_connect: bool,
+    ) {
         block_on_all(async {
             let mut test_basics = setup_cluster_with_replicas(
                 TestConfiguration {
@@ -267,6 +269,7 @@ mod cluster_client_tests {
             let mut connection_request = connection_request::ConnectionRequest::new();
             connection_request.addresses = addresses.iter().map(get_address_info).collect();
             connection_request.cluster_mode_enabled = true;
+            connection_request.lazy_connect = lazy_connect;
             let mut channel = PubSubChannelsOrPatterns::new();
             channel
                 .channels_or_patterns
@@ -276,11 +279,25 @@ mod cluster_client_tests {
             subs.channels_or_patterns_by_type.insert(2, channel);
             connection_request.pubsub_subscriptions = protobuf::MessageField::some(subs);
 
-            let error = match Client::new(connection_request.into(), None).await {
-                Ok(_) => panic!("sharded subscriptions need 7.0 or later"),
-                Err(error) => error,
-            };
-            assert!(error.is_configuration(), "{error:?}");
+            let result = Client::new(connection_request.into(), None).await;
+            if lazy_connect {
+                let mut client = result.expect("a lazy client connects on its first command");
+                let error = client
+                    .send_command(&mut redis::cmd("PING"), None)
+                    .await
+                    .expect_err("sharded subscriptions need 7.0 or later");
+                assert_eq!(
+                    error.kind(),
+                    redis::ErrorKind::InvalidClientConfig,
+                    "{error}"
+                );
+            } else {
+                let error = match result {
+                    Ok(_) => panic!("sharded subscriptions need 7.0 or later"),
+                    Err(error) => error,
+                };
+                assert!(error.is_configuration(), "{error:?}");
+            }
         });
     }
 
