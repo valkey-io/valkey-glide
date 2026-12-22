@@ -223,7 +223,8 @@ fn create_pool_client(
 /// - Go/Java: `ClientType { tag: AsyncClient, success_callback, failure_callback }`
 /// - Python async: `ClientType { tag: AsyncClient }` with pipe (no callbacks needed)
 ///
-/// Returns pool_id (positive) on success, -1 on invalid config, -2 on other errors.
+/// Returns pool_id (positive) on success, -1 on invalid config, -2 on other errors, -3 on
+/// an unsupported config.
 ///
 /// # Safety
 /// `connection_request_ptr` must point to `connection_request_len` valid bytes.
@@ -346,8 +347,9 @@ unsafe fn pool_create_impl(
             if r.credential_provider_key.is_some() {
                 glide_logger::log_error(
                     "pool",
-                    "Cannot create pool with a credential_provider_key. Custom IAM credential \
-                     providers are not supported for pools.",
+                    "The credential_provider_key protobuf field is not supported by pools; pass a \
+                     credential_provider callback to glide_pool_create_with_credential_provider \
+                     instead.",
                 );
                 return POOL_ERROR_UNSUPPORTED_CONFIG;
             }
