@@ -31,44 +31,25 @@ mod test_cluster_scan_async {
             )
             .await;
 
-        let timeout = Duration::from_secs(10);
-        let mut invalid = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            sleep(Duration::from_millis(500)).await;
-
-            let now = Instant::now();
-            if now.elapsed() > timeout {
-                return Err("Timeout while waiting for slots to be deleted");
-            }
-
             let slot_distribution =
                 cluster.get_slots_ranges_distribution(&cluster.get_cluster_nodes().await);
-            for (_, _, _, slot_ranges) in slot_distribution {
-                println!("slot_ranges: {slot_ranges:?}");
-                for slot_range in slot_ranges {
-                    let (slot_start, slot_end) = (slot_range[0], slot_range[1]);
-
-                    println!("slot_start: {slot_start}, slot_end: {slot_end}");
-                    if slot_start >= start && slot_start <= end {
-                        invalid = true;
-                        continue;
-                    }
-                    if slot_end >= start && slot_end <= end {
-                        invalid = true;
-                        continue;
-                    }
-                }
+            let deleted = slot_distribution
+                .iter()
+                .flat_map(|(_, _, _, slot_ranges)| slot_ranges)
+                .all(|slot_range| slot_range[1] < start || slot_range[0] > end);
+            if deleted {
+                return Ok(());
             }
-
-            if invalid {
-                continue;
+            if Instant::now() > deadline {
+                return Err("Timeout while waiting for slots to be deleted");
             }
-            return Ok(());
+            sleep(Duration::from_millis(100)).await;
         }
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn test_async_cluster_scan() {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
             3,
@@ -115,7 +96,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn test_async_cluster_scan_with_allow_non_covered_slots() {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
             3,
@@ -164,7 +144,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn test_async_cluster_scan_with_delslots() {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
             3,
@@ -214,7 +193,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial] // test cluster scan with slot migration in the middle
     async fn test_async_cluster_scan_with_migration() {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
             3,
@@ -295,7 +273,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial] // test cluster scan with node fail in the middle
     async fn test_async_cluster_scan_with_fail() {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
             3,
@@ -403,7 +380,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial] // Test cluster scan with killing all masters during scan
     async fn test_async_cluster_scan_with_all_masters_down() {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
             6,
@@ -558,7 +534,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     // Test cluster scan with killing all replicas during scan
     async fn test_async_cluster_scan_with_all_replicas_down() {
         let cluster = TestClusterContext::new_with_cluster_client_builder(
@@ -664,7 +639,6 @@ mod test_cluster_scan_async {
         assert_eq!(keys, expected_keys);
     }
     #[tokio::test]
-    #[serial_test::serial]
     // Test cluster scan with setting keys for each iteration
     async fn test_async_cluster_scan_set_in_the_middle() {
         let cluster = TestClusterContext::new(3, 0);
@@ -724,7 +698,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     // Test cluster scan with deleting keys for each iteration
     async fn test_async_cluster_scan_dell_in_the_middle() {
         let cluster = TestClusterContext::new(3, 0);
@@ -787,7 +760,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     // Testing cluster scan with Pattern option
     async fn test_async_cluster_scan_with_pattern() {
         let cluster = TestClusterContext::new(3, 0);
@@ -851,7 +823,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     // Testing cluster scan with TYPE option
     async fn test_async_cluster_scan_with_type() {
         let cluster = TestClusterContext::new(3, 0);
@@ -915,7 +886,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     // Testing cluster scan with COUNT option
     async fn test_async_cluster_scan_with_count() {
         let cluster = TestClusterContext::new(3, 0);
@@ -990,7 +960,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     // Testing cluster scan when connection fails in the middle and we get an error
     // then cluster up again and scanning can continue without any problem
     async fn test_async_cluster_scan_failover() {
@@ -1032,15 +1001,25 @@ mod test_cluster_scan_async {
                 break;
             }
             if count == 5 {
+                // The old connection keeps retrying these addresses, so the cluster must come back on them.
+                let ports = cluster.cluster.reserve_ports_for_restart();
                 drop(cluster);
-                let scan_response: RedisResult<(ScanStateRC, Vec<Value>)> = connection
-                    .cluster_scan(scan_state_rc.clone(), ClusterScanArgs::default())
-                    .await;
+                let scan_response: RedisResult<(ScanStateRC, Vec<Value>)> = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    connection.cluster_scan(scan_state_rc.clone(), ClusterScanArgs::default()),
+                )
+                .await
+                .expect("cluster_scan did not return after the cluster went down");
                 assert!(scan_response.is_err());
+                cluster = TestClusterContext::restart_on_ports(
+                    ports,
+                    0,
+                    |builder| builder.retries(1),
+                    false,
+                );
                 break;
             };
         }
-        cluster = TestClusterContext::new(3, 0);
         connection = cluster.async_connection(None).await;
         loop {
             let scan_response: RedisResult<(ScanStateRC, Vec<Value>)> = connection
@@ -1059,7 +1038,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     /// Test a case where a node is killed, key set into the cluster, and the client is still able to scan all keys
     async fn test_async_cluster_scan_uncovered_slots_of_missing_node() {
         // Create a cluster with 3 nodes
@@ -1145,7 +1123,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     /// Test scanning after killing a node and compare with "KEYS *" from remaining nodes
     async fn test_async_cluster_scan_after_node_killed() {
         // Create a cluster with 3 nodes
@@ -1197,11 +1174,30 @@ mod test_cluster_scan_async {
         let args = ClusterScanArgs::builder()
             .allow_non_covered_slots(true)
             .build();
+        // A page can still go to the killed node. With `retries(0)` it fails when the scan's
+        // topology check also queries the killed node, so retry it with the same cursor.
+        let mut failed_pages = 0;
         loop {
-            let (next_cursor, scan_keys): (ScanStateRC, Vec<Value>) = connection
-                .cluster_scan(scan_state_rc, args.clone())
+            let (next_cursor, scan_keys): (ScanStateRC, Vec<Value>) = match connection
+                .cluster_scan(scan_state_rc.clone(), args.clone())
                 .await
-                .unwrap();
+            {
+                Ok(page) => page,
+                Err(err)
+                    if failed_pages < 10
+                        && matches!(
+                            err.kind(),
+                            redis::ErrorKind::IoError
+                                | redis::ErrorKind::FatalSendError
+                                | redis::ErrorKind::ConnectionNotFoundForRoute
+                                | redis::ErrorKind::AllConnectionsUnavailable
+                        ) =>
+                {
+                    failed_pages += 1;
+                    continue;
+                }
+                Err(err) => panic!("cluster_scan failed: {err}"),
+            };
             scan_state_rc = next_cursor;
             let mut scan_keys = scan_keys
                 .into_iter()
@@ -1241,7 +1237,6 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     /// Test scanning with allow_non_covered_slots as false after killing a node
     async fn test_async_cluster_scan_uncovered_slots_fail() {
         // Create a cluster with 3 nodes

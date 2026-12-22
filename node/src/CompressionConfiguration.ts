@@ -23,11 +23,15 @@ const DEFAULT_MIN_COMPRESSION_SIZE = 64;
 /**
  * Configuration for automatic compression of values sent to the server.
  *
- * NOTE: This is an experimental feature. The API may change in future releases.
- *
  * When compression is enabled, values that meet the minimum size threshold
  * will be automatically compressed before being sent to the server and
  * decompressed when retrieved.
+ *
+ * For supported commands, see
+ * {@link https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs|compression_behavior()}.
+ *
+ * For incompatible commands, see
+ * {@link https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs|compression_incompatibility_reason()}.
  *
  * @example
  * ```typescript
@@ -50,7 +54,7 @@ const DEFAULT_MIN_COMPRESSION_SIZE = 64;
  */
 export interface CompressionConfiguration {
     /**
-     * Whether compression is enabled. Defaults to false.
+     * Whether compression is enabled. Required; set to `false` to turn compression off.
      */
     enabled: boolean;
     /**
@@ -60,7 +64,7 @@ export interface CompressionConfiguration {
     /**
      * The compression level. If not set, the backend's default level is used.
      * Valid ranges are backend-specific and validated by the Rust core.
-     * ZSTD default is 3, LZ4 default is 0.
+     * ZSTD: -131072 to 22 (default 3). LZ4: -128 to 12 (default 0).
      */
     compressionLevel?: number;
     /**

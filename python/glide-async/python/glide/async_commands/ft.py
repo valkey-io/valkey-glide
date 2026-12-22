@@ -1,9 +1,16 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 """
 module for `vector search` commands.
+
+Transactions: these commands are ordinary custom commands as far as GLIDE's batch/transaction
+machinery is concerned. Inside an atomic batch (``ClusterBatch`` with ``is_atomic=True``) on a
+Cluster client, every command in the batch -- including any FT.* command -- must map to the same
+slot, the same rule every other cluster command follows; there is no FT-specific exemption or
+special case.
 """
 
 from typing import List, Mapping, Optional, cast
+from uuid import uuid4
 
 from glide_shared.commands.server_modules.ft_options.ft_aggregate_options import (
     FtAggregateOptions,
@@ -11,10 +18,16 @@ from glide_shared.commands.server_modules.ft_options.ft_aggregate_options import
 from glide_shared.commands.server_modules.ft_options.ft_constants import (
     CommandNames,
     FtCreateKeywords,
+    FtCursorKeywords,
 )
 from glide_shared.commands.server_modules.ft_options.ft_create_options import (
     Field,
     FtCreateOptions,
+)
+from glide_shared.commands.server_modules.ft_options.ft_hybrid_options import (
+    FtHybridOptions,
+    FtHybridSearchArm,
+    FtHybridVsimArm,
 )
 from glide_shared.commands.server_modules.ft_options.ft_profile_options import (
     FtProfileOptions,
@@ -68,7 +81,7 @@ async def create(
         # withsuffixtrie/nosuffixtrie are mutually exclusive.
         >>> await ft.create(glide_client, "product_idx",
         ...     schema=[
-        ...         TextField("title", sortable=True, nostem=True, weight=2.0,
+        ...         TextField("title", sortable=True, nostem=True,
         ...                   withsuffixtrie=True),
         ...         NumericField("price", sortable=True),
         ...         TagField("category", sortable=True),
@@ -143,7 +156,13 @@ async def search(
     Args:
         client (TGlideClient): The client to execute the command.
         index_name (TEncodable): The index name to search into.
-        query (TEncodable): The text query to search.
+        query (TEncodable): The text query to search. A text/tag predicate can carry a trailing
+            ``=>{$weight: <value>}`` attribute to scale its contribution to the relevance score, for
+            example ``@title:hello=>{$weight: 2.0}`` (valkey-search 1.3.0). A KNN clause's prefiltering
+            strategy is set by ``HYBRID_POLICY BATCHES`` or ``ADHOC_BF`` inside the
+            ``[KNN k @field $vec ...]`` bracket. It requires a hybrid query (a real predicate combined
+            with the KNN clause, or ``INKEYS``); a bare ``*=>[KNN ...]`` is rejected. GLIDE passes the
+            query string through verbatim, so neither mechanism needs client-side support.
         options (Optional[FtSearchOptions]): The search options.
 
     Returns:
@@ -152,6 +171,9 @@ async def search(
             names and map of their attributes. When ``nocontent`` is set, the attribute maps will be empty.
         If count(option in `FtSearchOptions`) is set to true or limit(option in `FtSearchOptions`) is set to
             FtSearchLimit(0, 0), the command returns array with only one element - the count of the documents.
+        When ``withsortkeys`` is set, each attribute map is paired with its sort key, passed through exactly as
+            the server returns it (including its ``#``/``$`` type prefix, or ``None`` for a document missing the
+            sort field) with no client-side reinterpretation.
 
     Examples:
         For the following example to work the following must already exist:
@@ -197,6 +219,11 @@ async def aliasadd(
     """
     Adds an alias for an index. The new alias name can be used anywhere that an index name is required.
 
+    Note:
+        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
+        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
+        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
+
     Args:
         client (TGlideClient): The client to execute the command.
         alias (TEncodable): The alias to be added to an index.
@@ -217,6 +244,11 @@ async def aliasadd(
 async def aliasdel(client: TGlideClient, alias: TEncodable) -> TOK:
     """
     Deletes an existing alias for an index.
+
+    Note:
+        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
+        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
+        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -239,6 +271,11 @@ async def aliasupdate(
 ) -> TOK:
     """
     Updates an existing alias to point to a different physical index. This command only affects future references to the alias.
+
+    Note:
+        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
+        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
+        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -276,6 +313,11 @@ async def info(
 
     Returns:
         FtInfoResponse: Nested maps with info about the index. See example for more details.
+
+    Note:
+        `index_definition`'s `score_field` key (reporting `FtCreateOptions(score_field=...)`) requires
+        `search.emulate-release` 1.3.0 or later to appear at all. Below that level the pair is omitted,
+        even if the index was created with `score_field` set.
 
     Examples:
         An index with name 'myIndex', 1 text field and 1 vector field is already created for gettting the output of this
@@ -358,6 +400,11 @@ async def explain(
     """
     Parse a query and return information about how that query was parsed.
 
+    Note:
+        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
+        because the command is not registered. This function is kept in the public API for parity with
+        RediSearch clients, but any call raises a `RequestError`.
+
     Args:
         client (TGlideClient): The client to execute the command.
         index_name (TEncodable): The index name for which the query is written.
@@ -380,6 +427,11 @@ async def explaincli(
 ) -> List[TEncodable]:
     """
     Same as the FT.EXPLAIN command except that the results are displayed in a different format. More useful with cli.
+
+    Note:
+        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
+        because the command is not registered. This function is kept in the public API for parity with
+        RediSearch clients, but any call raises a `RequestError`.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -447,6 +499,12 @@ async def aggregate(
         # Aggregate with all query flags in one call:
         >>> await ft.aggregate(glide_client, "myIndex", "@score:[20 +inf]",
         ...     FtAggregateOptions(loadAll=True, verbatim=True, inorder=True, slop=1, dialect=2))
+
+        # Paged with WITHCURSOR:
+        >>> rows, cursor_id = await ft.aggregate(glide_client, "myIndex", "*",
+        ...     FtAggregateOptions(loadFields=["__key"], with_cursor=FtWithCursor(count=10)))
+        >>> while cursor_id != 0:
+        ...     rows, cursor_id = await ft.cursor_read(glide_client, "myIndex", cursor_id)
     """
     args: List[TEncodable] = [CommandNames.FT_AGGREGATE, index_name, query]
     if options:
@@ -454,11 +512,104 @@ async def aggregate(
     return cast(FtAggregateResponse, await client.custom_command(args))
 
 
+async def cursor_read(
+    client: TGlideClient,
+    index_name: TEncodable,
+    cursor_id: int,
+    count: Optional[int] = None,
+) -> FtAggregateResponse:
+    """
+    Reads the next page of results from a cursor opened by `ft.aggregate` (with
+    ``FtAggregateOptions(with_cursor=...)``) or `ft.hybrid` (with
+    ``FtHybridOptions(with_cursor=...)``).
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        index_name (TEncodable): The index name the cursor was opened against.
+        cursor_id (int): The cursor id, from the opening command's reply or a previous
+            `cursor_read` call. ``0`` means the cursor is already exhausted; calling this with
+            ``0`` is a caller error, not something this function special-cases.
+        count (Optional[int]): Overrides how many rows this page returns, instead of the count
+            the cursor was opened with.
+
+    Returns:
+        FtAggregateResponse: A two-element array of ``[rows, cursor_id]``, where ``rows`` is the
+            same per-document mapping shape `ft.aggregate`/`ft.hybrid` return, and ``cursor_id``
+            is ``0`` once the cursor is exhausted, or the id to pass to the next `cursor_read`
+            call otherwise.
+
+    Note:
+        Always reads from the PRIMARY of the index's slot, regardless of the client's
+        ``ReadFrom`` configuration -- see the cursor-affinity note on `aggregate`/`hybrid`. A
+        cursor opened by FT.HYBRID is read the same way as one opened by FT.AGGREGATE; the server
+        does not distinguish which command created it.
+
+    Examples:
+        >>> from glide import ft
+        >>> rows, cursor_id = await ft.aggregate(glide_client, "myIndex", "*",
+        ...     FtAggregateOptions(loadFields=["__key"], with_cursor=FtWithCursor(count=10)))
+        >>> while cursor_id != 0:
+        ...     rows, cursor_id = await ft.cursor_read(glide_client, "myIndex", cursor_id)
+
+    Since: Valkey 9.1.0 and Valkey Search 1.3.0.
+    """
+    args: List[TEncodable] = [
+        CommandNames.FT_CURSOR,
+        FtCursorKeywords.READ,
+        index_name,
+        str(cursor_id),
+    ]
+    if count is not None:
+        args.extend([FtCursorKeywords.COUNT, str(count)])
+    return cast(FtAggregateResponse, await client.custom_command(args))
+
+
+async def cursor_del(
+    client: TGlideClient, index_name: TEncodable, cursor_id: int
+) -> TOK:
+    """
+    Deletes an open cursor, discarding it before it would otherwise be exhausted or time out.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        index_name (TEncodable): The index name the cursor was opened against.
+        cursor_id (int): The cursor id to delete.
+
+    Returns:
+        TOK: A simple "OK" response.
+
+    Note:
+        Always reads from the PRIMARY of the index's slot, regardless of the client's
+        ``ReadFrom`` configuration -- see the cursor-affinity note on `aggregate`/`hybrid`.
+
+    Examples:
+        >>> from glide import ft
+        >>> rows, cursor_id = await ft.aggregate(glide_client, "myIndex", "*",
+        ...     FtAggregateOptions(loadFields=["__key"], with_cursor=FtWithCursor(count=1)))
+        >>> await ft.cursor_del(glide_client, "myIndex", cursor_id)
+            'OK'
+
+    Since: Valkey 9.1.0 and Valkey Search 1.3.0.
+    """
+    args: List[TEncodable] = [
+        CommandNames.FT_CURSOR,
+        FtCursorKeywords.DEL,
+        index_name,
+        str(cursor_id),
+    ]
+    return cast(TOK, await client.custom_command(args))
+
+
 async def profile(
     client: TGlideClient, index_name: TEncodable, options: FtProfileOptions
 ) -> FtProfileResponse:
     """
     Runs a search or aggregation query and collects performance profiling information.
+
+    Note:
+        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
+        because the command is not registered. This function is kept in the public API for parity with
+        RediSearch clients, but any call raises a `RequestError`.
 
     Args:
         client (TGlideClient): The client to execute the command.
@@ -511,6 +662,12 @@ async def profile(
 async def aliaslist(client: TGlideClient) -> Mapping[TEncodable, TEncodable]:
     """
     List the index aliases.
+
+    Note:
+        Not supported by valkey-search 1.3.0-rc1 and earlier. The server replies "unknown command"
+        (tracked upstream in https://github.com/valkey-io/valkey-search/pull/1184). This function is
+        kept in the public API for parity with RediSearch clients, but any call raises a `RequestError`.
+
     Args:
         client (TGlideClient): The client to execute the command.
     Returns:
@@ -522,3 +679,85 @@ async def aliaslist(client: TGlideClient) -> Mapping[TEncodable, TEncodable]:
     """
     args: List[TEncodable] = [CommandNames.FT_ALIASLIST]
     return cast(Mapping, await client.custom_command(args))
+
+
+async def hybrid(
+    client: TGlideClient,
+    index_name: TEncodable,
+    search_arm: FtHybridSearchArm,
+    vsim_arm: FtHybridVsimArm,
+    options: Optional[FtHybridOptions] = None,
+) -> FtAggregateResponse:
+    """
+    Combines a text/tag/numeric query (the SEARCH arm) with a vector similarity search (the VSIM
+    arm) in a single query, fusing both arms' results into one ranked reply.
+
+    Args:
+        client (TGlideClient): The client to execute the command.
+        index_name (TEncodable): The index name to query.
+        search_arm (FtHybridSearchArm): The text/tag/numeric query arm. See `FtHybridSearchArm`.
+        vsim_arm (FtHybridVsimArm): The vector similarity search arm. See `FtHybridVsimArm`.
+        options (Optional[FtHybridOptions]): The optional arguments for the FT.HYBRID command,
+            covering COMBINE, LOAD, FILTER/LIMIT/GROUPBY/SORTBY/APPLY clauses, WITHCURSOR,
+            LOCALONLY, TIMEOUT, PARAMS and DIALECT. See `FtHybridOptions`.
+
+    Returns:
+        FtAggregateResponse: An array containing a mapping of field name and associated value for
+            each matching document, after both arms' results have been fused and any clauses in
+            `options` applied. With no LOAD clause in `options` (the default), each mapping
+            contains just the document key and the fused score. When
+            ``options.with_cursor`` is set, the reply shape instead matches FT.AGGREGATE's own
+            WITHCURSOR shape: a two-element array of ``[rows, cursor_id]``, where ``rows`` is this
+            same `FtAggregateResponse` shape and ``cursor_id`` is passed to a subsequent
+            `glide.async_commands.ft.cursor_read`/`glide_sync.sync_commands.ft.cursor_read` call
+            to fetch the next page (``0`` once exhausted).
+
+    Note:
+        A paged (``with_cursor``) FT.HYBRID query, and every later FT.CURSOR READ/DEL against the
+        cursor it opens, always goes to the PRIMARY of the index's slot, regardless of the client's
+        ``ReadFrom`` configuration. A cursor is a node-local resource that is not forwarded between
+        nodes, so a read sent to a replica fails with "Cursor not found". A failover of the primary
+        that held the cursor loses it.
+
+    Examples:
+        For the following example to work, an index named "idx" must already exist, with a TEXT
+        field "title" and a VECTOR field "vec".
+
+        >>> from glide import ft
+        >>> await ft.hybrid(
+        ...     glide_client,
+        ...     "idx",
+        ...     FtHybridSearchArm("hello world"),
+        ...     FtHybridVsimArm("vec", query_vector_bytes, k=10),
+        ... )
+            [{b'__key': b'd1', b'__score': b'0.014925'}, {b'__key': b'd2', b'__score': b'0.009523'}]
+
+        # With RRF fusion, a LOAD clause and WITHCURSOR paging:
+        >>> await ft.hybrid(
+        ...     glide_client,
+        ...     "idx",
+        ...     FtHybridSearchArm("hello world", yield_score_as="ss"),
+        ...     FtHybridVsimArm("vec", query_vector_bytes, k=10, yield_score_as="vs"),
+        ...     options=FtHybridOptions(
+        ...         combine=FtHybridCombine.RRF(constant=60),
+        ...         load_fields=["title"],
+        ...         with_cursor=FtWithCursor(count=10),
+        ...     ),
+        ... )
+            [[{b'title': b'hello world'}], 14058138254]
+
+    Since: Valkey 9.1.0 and Valkey Search 1.3.0.
+    """
+    args: List[TEncodable] = [CommandNames.FT_HYBRID, index_name]
+    args.extend(search_arm.to_args())
+    generated_vsim_param: Optional[Mapping[TEncodable, TEncodable]] = None
+    if vsim_arm.is_param_reference():
+        args.extend(vsim_arm.to_args())
+    else:
+        generated_name = f"${uuid4().hex}"
+        generated_vsim_param = {generated_name[1:]: vsim_arm.vector}
+        args.extend(vsim_arm.to_args(generated_param_name=generated_name))
+    if options and options.combine:
+        args.extend(options.combine.to_args())
+    args.extend((options or FtHybridOptions()).to_args(generated_vsim_param))
+    return cast(FtAggregateResponse, await client.custom_command(args))
