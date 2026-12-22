@@ -9423,42 +9423,34 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[tokio::test]
-    async fn specific_node_routing_command_for_its_owner_only_waits_for_in_progress_refresh() {
+    async fn specific_node_routing_cursor_command_waits_for_in_progress_refresh() {
         use crate::cluster_routing::{Route, SlotAddr};
         use futures::FutureExt;
 
         let _guard = gated_test_guard().await;
         let address = "resolved-node:6381";
         let route = Route::new(0, SlotAddr::Master);
-        // None of these may go to a random node, but each waits for its owner like a key command.
-        // `SCAN` has no key, CLUSTER COUNTKEYSINSLOT is routed by its slot argument, and a script
-        // called with no keys is routed by the slot it was added with.
-        for args in [
-            &["HSCAN", "key", "0"][..],
-            &["SCAN", "key", "0"],
-            &["CLUSTER", "COUNTKEYSINSLOT", "0"],
-            &["EVALSHA", "sha", "0"],
-        ] {
-            let name = args[..2].join(" ");
+        // `SCAN` has no key, so it is not a key-routing command, but it waits all the same.
+        for name in ["HSCAN", "SCAN"] {
             let core = core_with_single_node_slot_map(address);
-            let mut command = crate::cmd::cmd(args[0]);
-            command.arg(&args[1..]);
-            let command = Arc::new(command);
+            let mut scan = crate::cmd::cmd(name);
+            scan.arg("key").arg("0");
+            let scan = Arc::new(scan);
             let lookup = |core: &Arc<InnerCore<RecordingConnection>>| {
                 Box::pin(ClusterConnInner::get_connection(
                     InternalSingleNodeRouting::SpecificNode(route),
                     core.clone(),
-                    Some(command.clone()),
+                    Some(scan.clone()),
                 ))
             };
 
-            // Without a refresh in progress, it fails instead of going to a random node.
+            // Without a refresh in progress, the scan fails instead of going to a random node.
             let Some(Err(err)) = lookup(&core).now_or_never() else {
                 panic!("{name}: expected no connection for the route");
             };
             assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{name}");
 
-            // With a refresh in progress, it waits for it.
+            // With a refresh in progress, the scan waits for it.
             insert_in_progress_refresh(&core, address, false);
             let mut pending = lookup(&core);
             assert!((&mut pending).now_or_never().is_none(), "{name}");
@@ -9467,6 +9459,38 @@ pub(super) mod refresh_task_resolution_tests {
                 pending.await.expect("connection found after refresh");
             assert_eq!(found_address, address, "{name}");
             assert_eq!(connection.port, 6381, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn specific_node_routing_command_no_other_node_may_get_waits_for_in_progress_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let address = "resolved-node:6381";
+        let route = Route::new(0, SlotAddr::Master);
+        // A command routed by its slot argument, or a script called with no keys and routed by
+        // the slot it was added with, never goes to a random node, but it waits for a reconnect
+        // to its owner that is in progress, like a key command.
+        for args in [
+            &["CLUSTER", "COUNTKEYSINSLOT", "0"][..],
+            &["EVALSHA", "sha", "0"],
+        ] {
+            let name = args[..2].join(" ");
+            let core = core_with_single_node_slot_map(address);
+            let mut command = crate::cmd::cmd(args[0]);
+            command.arg(&args[1..]);
+            insert_in_progress_refresh(&core, address, false);
+            let mut pending = Box::pin(ClusterConnInner::get_connection(
+                InternalSingleNodeRouting::SpecificNode(route),
+                core.clone(),
+                Some(Arc::new(command)),
+            ));
+            assert!((&mut pending).now_or_never().is_none(), "{name}");
+            complete_refresh(&core, address, 6381);
+            let (found_address, _) = pending.await.expect("connection found after refresh");
+            assert_eq!(found_address, address, "{name}");
         }
     }
 
