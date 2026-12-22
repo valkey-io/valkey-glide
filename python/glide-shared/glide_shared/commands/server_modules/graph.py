@@ -7,6 +7,7 @@ reply into a versioned tagged form, `[1, columns, rows, statistics]`, with each
 cell a `[tag, payload]` pair. This module turns that into Python values.
 """
 
+from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Union
 
 from glide_shared.constants import TEncodable
@@ -42,35 +43,31 @@ _COUNTERS = (
 )
 
 
+@dataclass(frozen=True)
 class _GraphRequest:
-    """Internal: a typed graph request. Built only by `query` and `ro_query`,
-    so a client's `_graph_command` sends nothing but a graph request. Not part
-    of the public API, and free to change."""
-
-    __slots__ = ("request_type", "args")
+    """Internal: a typed graph request, `GRAPH.QUERY` or `GRAPH.RO_QUERY` and
+    nothing else, so a client's `_graph_command` sends only a graph request.
+    Not part of the public API, and free to change."""
 
     request_type: int
     args: List[TEncodable]
 
-    def __init__(self) -> None:
-        raise TypeError("use _GraphRequest.query() or _GraphRequest.ro_query()")
-
-    @classmethod
-    def _new(cls, request_type: int, graph: TEncodable, query: str) -> "_GraphRequest":
-        request = object.__new__(cls)
-        request.request_type = request_type
-        request.args = [graph, query]
-        return request
+    def __post_init__(self) -> None:
+        if self.request_type not in (
+            RequestType.GraphQuery,
+            RequestType.GraphRoQuery,
+        ):
+            raise ValueError("not a graph request type")
 
     @classmethod
     def query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
         """`GRAPH.QUERY graph query`."""
-        return cls._new(RequestType.GraphQuery, graph, query)
+        return cls(RequestType.GraphQuery, [graph, query])
 
     @classmethod
     def ro_query(cls, graph: TEncodable, query: str) -> "_GraphRequest":
         """`GRAPH.RO_QUERY graph query`."""
-        return cls._new(RequestType.GraphRoQuery, graph, query)
+        return cls(RequestType.GraphRoQuery, [graph, query])
 
 
 class GraphStatistics:

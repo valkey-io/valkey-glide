@@ -2,6 +2,7 @@
 """Decodes glide-core's shared graph reply fixtures with the Python converter,
 so it can't drift from core's tagged form or from the other bindings."""
 
+import dataclasses
 import gc
 import json
 import math
@@ -249,8 +250,6 @@ def test_graph_statistics_have_their_documented_types():
 
 
 def test_graph_request_is_built_only_for_graph_queries():
-    with pytest.raises(TypeError):
-        _GraphRequest()
     query = _GraphRequest.query(b"g", "RETURN 1")
     assert (query.request_type, query.args) == (
         RequestType.GraphQuery,
@@ -258,6 +257,14 @@ def test_graph_request_is_built_only_for_graph_queries():
     )
     ro = _GraphRequest.ro_query("g", "RETURN 1")
     assert (ro.request_type, ro.args) == (RequestType.GraphRoQuery, ["g", "RETURN 1"])
+    with pytest.raises(ValueError, match="not a graph request type"):
+        _GraphRequest(RequestType.FlushAll, ["g", "RETURN 1"])
+    with pytest.raises(ValueError, match="not a graph request type"):
+        dataclasses.replace(query, request_type=RequestType.FlushAll)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        query.request_type = RequestType.FlushAll  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        query.args = ["g", "RETURN 2"]  # type: ignore[misc]
 
 
 def test_graph_format_version_must_be_the_integer_one():
