@@ -1166,11 +1166,11 @@ impl Client {
     /// server applied, for scope connections and the pool's release check. The
     /// client-side cache is keyed by key name only, so its entries hold values from
     /// the previous database: flush it, for every client that shares the cache.
-    /// `GlideCacheImpl::flush_all` also cancels in-flight fills, so a read that ran
+    /// `flush_all_server_assisted` also cancels in-flight fills, so a read that ran
     /// in the previous database can't put its value back.
     fn set_current_database(&self, db: u32) {
         if let Some(cache) = &self.client_side_cache {
-            cache.flush_all();
+            cache.flush_all_server_assisted();
         }
         self.shared.current_database.store(db, Ordering::Release);
     }
