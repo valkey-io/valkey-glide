@@ -281,6 +281,11 @@ pub(crate) mod shared_client_tests {
                 );
                 let err = deep.expect_err("a reply 101 levels deep must fail");
                 assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
+                assert!(
+                    err.to_string()
+                        .contains("the command ran on the server, but its reply nests"),
+                    "{err}"
+                );
                 // The counter, as it stood before or after this round's INCR.
                 assert!(matches!(get, Ok(Value::BulkString(_))), "{get:?}");
                 assert_eq!(counter(&mut client, &key).await, round, "sent once");

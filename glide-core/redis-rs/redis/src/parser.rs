@@ -967,7 +967,8 @@ mod aio_support {
     /// for it, as for any `ResponseError`.
     ///
     /// The command whose reply this replaces ran on the server; sending it
-    /// again runs it twice. Because the batch fails as a whole, the replies of
+    /// again runs it twice. The detail says so, since a caller sees only the
+    /// message. Because the batch fails as a whole, the replies of
     /// its other commands are dropped, so glide-core can't record a `SELECT`
     /// or `RESET` that ran earlier in it: the connection stays on that database
     /// while glide-core keeps the old one. glide-core records a failed batch's
@@ -977,7 +978,11 @@ mod aio_support {
         RedisError::from((
             ErrorKind::ResponseError,
             "Response nested too deeply",
-            format!("a reply nests aggregates more than {MAX_RECURSE_DEPTH} levels deep"),
+            format!(
+                "the command ran on the server, but its reply nests aggregates more than \
+                 {MAX_RECURSE_DEPTH} levels deep and was dropped (in a batch, the other \
+                 commands ran too); sending it again runs it again"
+            ),
         ))
     }
 
@@ -2007,6 +2012,16 @@ mod tests {
             assert!(
                 !err.is_unrecoverable_error(),
                 "aggregate {:?}: the error must not make the client reconnect",
+                agg as char
+            );
+            // A caller sees only the message, so it must say the command ran.
+            assert_eq!(
+                err.to_string(),
+                "Response nested too deeply - ResponseError: the command ran on the \
+                 server, but its reply nests aggregates more than 100 levels deep and was \
+                 dropped (in a batch, the other commands ran too); sending it again runs \
+                 it again",
+                "aggregate {:?}",
                 agg as char
             );
             assert_eq!(
