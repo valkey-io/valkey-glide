@@ -231,7 +231,6 @@ impl RefreshTaskStatus {
 // It holds:
 // - `handle`: A `JoinHandle<()>` for the asynchronous reconnection task running in the background.
 // - `status`: The current state of the refresh task.
-#[derive(Debug)]
 pub(crate) struct RefreshTaskState {
     // Unique identity for this refresh task generation.
     pub identity: Arc<()>,
@@ -241,6 +240,8 @@ pub(crate) struct RefreshTaskState {
     pub status: RefreshTaskStatus,
     // Whether the task holds the existing connection and may keep it if it passes a health check.
     pub may_keep_existing_conn: bool,
+    // Kills the connection the task holds, which is out of the map until the task ends.
+    pub held_conn_kill: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl RefreshTaskState {
@@ -257,6 +258,7 @@ impl RefreshTaskState {
             handle,
             status: RefreshTaskStatus::with_notifier(notifier),
             may_keep_existing_conn,
+            held_conn_kill: None,
         }
     }
 
@@ -619,19 +621,13 @@ where
                     self.round_robin_read_from_all_nodes_with_az_awareness(slot_map_value, az)
                 }
             },
-            // when the user strategy per command is replica_preffered
+            // Explicit replica routes stay in the replica rotation for every strategy:
+            // in-AZ replicas first for the AZ strategies, then any replica, and the
+            // primary only if no replica is connected.
             SlotAddr::ReplicaRequired => match &self.read_from_replica_strategy {
-                ReadFromReplicaStrategy::AZAffinity(az) => {
-                    self.round_robin_read_from_replica_with_az_awareness(slot_map_value, az)
-                }
-                ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(az) => self
-                    .round_robin_read_from_replica_with_az_awareness_replicas_and_primary(
-                        slot_map_value,
-                        az,
-                    ),
-                // Explicit replica routes stay in the replica rotation for this strategy:
-                // in-AZ replicas first, then any replica, primary only if no replica is connected.
-                ReadFromReplicaStrategy::AZAffinityAllNodes(az) => {
+                ReadFromReplicaStrategy::AZAffinity(az)
+                | ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(az)
+                | ReadFromReplicaStrategy::AZAffinityAllNodes(az) => {
                     self.round_robin_read_from_replica_with_az_awareness(slot_map_value, az)
                 }
                 _ => self.round_robin_read_from_replica(slot_map_value),
@@ -763,6 +759,37 @@ where
             let (node, address) = (item.key(), item.value());
             (node.clone(), address.user_connection.conn.clone())
         })
+    }
+
+    /// Connected nodes that currently have no management connection, as `(address, node)`. The
+    /// caller dials a management connection out of band and attaches it with
+    /// [`Self::attach_management_connection_if_absent`], leaving the user connection in place.
+    pub(crate) fn nodes_without_management_connection(
+        &self,
+    ) -> Vec<(String, ClusterNode<Connection>)> {
+        self.connection_map
+            .iter()
+            .filter(|item| item.value().management_connection.is_none())
+            .map(|item| (item.key().clone(), item.value().clone()))
+            .collect()
+    }
+
+    /// Attaches `management_connection` to the node at `address`, but only if it is still present
+    /// and still has no management connection, and reports whether it did. The update is atomic
+    /// against other connection-map writers, and the node's user connection is left untouched.
+    pub(crate) fn attach_management_connection_if_absent(
+        &self,
+        address: &str,
+        management_connection: ConnectionDetails<Connection>,
+    ) -> bool {
+        if let Some(mut node) = self.connection_map.get_mut(address) {
+            if node.management_connection.is_none() {
+                node.management_connection = Some(management_connection);
+                Telemetry::incr_total_connections(1);
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn all_primary_connections(
@@ -1621,6 +1648,41 @@ mod tests {
     }
 
     #[test]
+    fn get_replica_connection_for_replica_route_with_az_affinity_replicas_and_primary_when_only_the_primary_is_in_az(
+    ) {
+        let container: ConnectionsContainer<usize> = create_container_with_az_strategy(
+            false,
+            Some(ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(
+                "use-1a".to_string(),
+            )),
+        );
+        // Slot 2001: the primary is in the client's AZ, all three connected replicas are not.
+        for (node, az) in [
+            ("primary3", "use-1a"),
+            ("replica3-1", "use-1b"),
+            ("replica3-3", "use-1b"),
+        ] {
+            container
+                .connection_map
+                .get_mut(node)
+                .unwrap()
+                .user_connection
+                .az = Some(az.to_string());
+        }
+
+        let mut addresses: Vec<usize> = (0..6)
+            .map(|_| {
+                container
+                    .connection_for_route(&Route::new(2001, SlotAddr::ReplicaRequired))
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        addresses.sort();
+        assert_eq!(addresses, vec![31, 31, 32, 32, 33, 33]);
+    }
+
+    #[test]
     fn get_connection_for_az_affinity_all_nodes_route_round_robin() {
         // Create a container with AZAffinityAllNodes strategy
         let container: ConnectionsContainer<usize> = create_container_with_az_strategy(
@@ -2015,6 +2077,60 @@ mod tests {
             ClusterNode::new_only_with_user_conn(4),
         );
         assert_eq!(container.len(), 6);
+    }
+
+    #[test]
+    fn nodes_without_management_connection_lists_only_user_only_nodes() {
+        let container = create_container_with_strategy(ReadFromReplicaStrategy::RoundRobin, true);
+        container
+            .connection_map
+            .get_mut("primary2")
+            .unwrap()
+            .management_connection = None;
+
+        let nodes = container.nodes_without_management_connection();
+        assert_eq!(
+            nodes,
+            vec![("primary2".to_owned(), create_cluster_node(2, false, None))]
+        );
+    }
+
+    #[test]
+    fn attach_management_connection_if_absent_attaches_to_a_user_only_node() {
+        let container = create_container();
+
+        assert!(
+            container.attach_management_connection_if_absent("primary1", (99, None, None).into())
+        );
+        let node = container.connection_map.get("primary1").unwrap();
+        assert_eq!(node.management_connection.as_ref().unwrap().conn, 99);
+        assert_eq!(
+            node.user_connection.conn, 1,
+            "the user connection must be kept"
+        );
+    }
+
+    #[test]
+    fn attach_management_connection_if_absent_keeps_an_existing_management_connection() {
+        let container = create_container_with_strategy(ReadFromReplicaStrategy::RoundRobin, true);
+
+        assert!(
+            !container.attach_management_connection_if_absent("primary1", (99, None, None).into())
+        );
+        let node = container.connection_map.get("primary1").unwrap();
+        assert_eq!(node.management_connection.as_ref().unwrap().conn, 10);
+        assert_eq!(node.user_connection.conn, 1);
+    }
+
+    #[test]
+    fn attach_management_connection_if_absent_ignores_a_node_that_left() {
+        let container = create_container();
+        container.remove_node(&"primary1".into());
+
+        assert!(
+            !container.attach_management_connection_if_absent("primary1", (99, None, None).into())
+        );
+        assert!(container.connection_map.get("primary1").is_none());
     }
 
     #[test]

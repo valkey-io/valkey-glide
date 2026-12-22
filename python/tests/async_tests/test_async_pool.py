@@ -11,10 +11,13 @@ cluster deployments behave identically.
 
 import asyncio
 import gc
+import itertools
 import multiprocessing
 import os
 import queue
+import threading
 import uuid
+import weakref
 
 import anyio
 import pytest
@@ -29,9 +32,12 @@ from glide import (
     IamAuthConfig,
     NodeAddress,
     PoolConfig,
+    ReadFrom,
     ServerCredentials,
     ServiceType,
 )
+from glide import client_pool as client_pool_module
+from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.exceptions import ClosingError
 
 from tests.utils.utils import check_if_server_version_lt
@@ -102,6 +108,51 @@ def _pooled_id(pool, lease_id: int) -> int:
     return out[0]
 
 
+async def test_borrow_finalizer_can_run_while_cffi_is_locked(monkeypatch):
+    glide_ffi = _GlideFFI()
+    released = []
+
+    class LeaseLibrary:
+        def glide_pool_lease_client(self, _pool_id, _lease_id, pooled_id):
+            pooled_id[0] = 42
+            return 1
+
+        @property
+        def glide_pool_release_client_ref(self):
+            # Exercise CFFI's real lookup without freeing a fake native pointer.
+            getattr(glide_ffi.lib, "glide_pool_release_client_ref")
+            return released.append
+
+    monkeypatch.setattr(client_pool_module, "_bind_to_running_loop", lambda _: None)
+    monkeypatch.setattr(
+        client_pool_module, "_client_registry", weakref.WeakValueDictionary()
+    )
+    pool = object.__new__(AsyncClientPool)
+    pool._ffi = glide_ffi.ffi
+    pool._lib = LeaseLibrary()
+    pool._client_cache = {}
+    pool._cache_lock = threading.Lock()
+    pool._pool_id = 1
+    pool._is_cluster = False
+    pool._client_config = GlideClientConfiguration(addresses=[NodeAddress("127.0.0.1")])
+    pool._callback_ids = itertools.count()
+    pool._conn_req_bytes = b""
+    client = pool._get_or_create_client(1)
+    pool._client_cache.clear()
+
+    def collect_while_locked():
+        nonlocal client
+        with glide_ffi.ffi._lock:
+            del client
+            gc.collect()
+
+    collector = threading.Thread(target=collect_while_locked, daemon=True)
+    collector.start()
+    collector.join(5)
+    assert not collector.is_alive(), "the borrow finalizer waited on its CFFI lock"
+    assert released == [1]
+
+
 class TestAsyncClientPool:
     """Async pool lifecycle tests."""
 
@@ -138,6 +189,41 @@ class TestAsyncClientPool:
                 val = await client.get(key)
                 assert val == b"world"
                 await client.delete([key])
+        finally:
+            pool.close()
+
+    async def test_pool_borrowed_client_hscan_returns_every_entry(self):
+        """A cursor is only valid on the node that issued it, so PREFER_REPLICA must
+        not move a scan loop between the 2 replicas of a shard (#7893)."""
+        entries = 1000
+        config = GlideClusterClientConfiguration(
+            addresses=require_cluster_addresses(),
+            request_timeout=5000,
+            read_from=ReadFrom.PREFER_REPLICA,
+        )
+        pool = await AsyncClientPool.create(config, PoolConfig(max_size=2, min_idle=1))
+        await _wait_for_pool_ready(pool, 1)
+        key = _make_key(True, "hscan")
+        try:
+            async with pool.borrow() as client:
+                # WAIT goes to every primary and returns the minimum. With nothing to
+                # replicate, WAIT 0 0 returns the number of connected replicas.
+                if await client.custom_command(["WAIT", "0", "0"]) < 2:
+                    pytest.skip("needs 2 replicas per shard")
+                try:
+                    await client.hset(key, {f"f{i}": f"v{i}" for i in range(entries)})
+                    # Wait for the replicas, so the result depends on routing alone.
+                    assert await client.custom_command(["WAIT", "2", "5000"]) >= 2
+                    seen = set()
+                    cursor = b"0"
+                    for _ in range(entries):
+                        cursor, items = await client.hscan(key, cursor, count=10)
+                        seen.update(items[::2])
+                        if cursor == b"0":
+                            break
+                    assert seen == {f"f{i}".encode() for i in range(entries)}
+                finally:
+                    await client.delete([key])
         finally:
             pool.close()
 
