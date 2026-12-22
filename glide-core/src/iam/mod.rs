@@ -353,6 +353,9 @@ pub struct IAMTokenManager {
     /// "last seen generation" and detect a rotation without racing to clear a
     /// single shared flag.
     token_generation: Arc<AtomicU64>,
+    /// The first token fetch. A caller that gives up on it (a background connect
+    /// attempt that timed out) leaves it running, so it still fills the cache.
+    first_fetch: tokio::sync::Mutex<Option<JoinHandle<Result<(), GlideIAMError>>>>,
 }
 
 /// Custom Debug implementation for IAMTokenManager
@@ -443,18 +446,35 @@ impl IAMTokenManager {
             // generation" of 0 immediately observes a mismatch and picks up the
             // initial token, mirroring token_changed's "initially true" behavior.
             token_generation: Arc::new(AtomicU64::new(1)),
+            first_fetch: Default::default(),
         })
     }
 
-    /// Fetches the first token, unless the manager already has one.
+    /// Fetches the first token, unless the manager already has one. A caller that
+    /// finds the fetch running waits on it instead of starting another.
     pub(crate) async fn ensure_token(&self) -> Result<(), GlideIAMError> {
+        let mut fetch = self.first_fetch.lock().await;
         if !self.cached_token.read().await.is_empty() {
             return Ok(());
         }
-        let token = Self::generate_token_with_backoff(&self.iam_token_state).await?;
-        Self::set_cached_token_static(&self.cached_token, token).await;
-        *self.token_created_at.write().await = tokio::time::Instant::now();
-        Ok(())
+        // A fetch that finished without filling the cache failed while nobody waited,
+        // so its error is stale.
+        if fetch.as_ref().is_none_or(JoinHandle::is_finished) {
+            let state = self.iam_token_state.clone();
+            let cached_token = Arc::clone(&self.cached_token);
+            let token_created_at = Arc::clone(&self.token_created_at);
+            *fetch = Some(tokio::spawn(async move {
+                let token = Self::generate_token_with_backoff(&state).await?;
+                Self::set_cached_token_static(&cached_token, token).await;
+                *token_created_at.write().await = tokio::time::Instant::now();
+                Ok(())
+            }));
+        }
+        let joined = fetch.as_mut().expect("set above").await;
+        *fetch = None;
+        joined.map_err(|error| {
+            GlideIAMError::TokenGenerationError(format!("first token fetch panicked: {error}"))
+        })?
     }
 
     /// Start the background token refresh task
@@ -789,6 +809,9 @@ impl Drop for IAMTokenManager {
     fn drop(&mut self) {
         // Signal shutdown to the background task
         self.shutdown_notify.notify_one();
+        if let Some(fetch) = self.first_fetch.get_mut().take() {
+            fetch.abort();
+        }
 
         // Note: We can't await in Drop, so the task cleanup happens in stop_refresh_task()
         // or will be handled by the tokio runtime when the JoinHandle is dropped
@@ -1857,23 +1880,84 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2, "a stale result was reused");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dropping_the_manager_stops_its_first_token_fetch() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let manager = manager_without_token(Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        }));
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), manager.ensure_token()).await;
+        assert!(gave_up.is_err());
+        // The running fetch holds the cache until it ends.
+        let cache = Arc::downgrade(&manager.cached_token);
+        drop(manager);
+        wait_until("the fetch outlived its manager", async || {
+            cache.upgrade().is_none()
+        })
+        .await;
+        drop(release);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_first_token_fetch_that_failed_while_nobody_waited_is_not_reported() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let manager = manager_without_token(Arc::new(move || {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(200));
+                return Err(GlideIAMError::CredentialsError("provider down".to_string()));
+            }
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        }));
+        let gave_up = tokio::time::timeout(Duration::from_millis(50), manager.ensure_token()).await;
+        assert!(gave_up.is_err());
+        wait_until("the fetch never finished", async || {
+            manager
+                .first_fetch
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .is_finished()
+        })
+        .await;
+        manager.ensure_token().await.unwrap();
+    }
+
+    fn manager_without_token(provider: CredentialsProvider) -> IAMTokenManager {
+        IAMTokenManager::new_without_token(
+            "test-cluster".to_string(),
+            "test-user".to_string(),
+            "us-east-1".to_string(),
+            ServiceType::ElastiCache,
+            None,
+            Some(provider),
+        )
+        .unwrap()
+    }
+
     /// Polls until the call kept in the slot has finished.
     async fn wait_until_finished(call: &ProviderCall) {
+        wait_until("the call never finished", async || {
+            call.0
+                .lock()
+                .await
+                .running
+                .as_ref()
+                .unwrap()
+                .call
+                .is_finished()
+        })
+        .await;
+    }
+
+    /// Polls `done` for up to 5 s, failing with `failure`.
+    async fn wait_until(failure: &str, mut done: impl AsyncFnMut() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !call
-            .0
-            .lock()
-            .await
-            .running
-            .as_ref()
-            .unwrap()
-            .call
-            .is_finished()
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the call never finished"
-            );
+        while !done().await {
+            assert!(std::time::Instant::now() < deadline, "{failure}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }

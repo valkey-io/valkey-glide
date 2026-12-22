@@ -8253,33 +8253,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg(feature = "proto")]
-    async fn test_background_connect_waits_on_one_slow_iam_provider_call() {
-        // Each attempt gives up after 600 ms and the provider takes 2 s, so only
-        // attempts that wait on the first call can get the token.
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = calls.clone();
-        let provider: crate::iam::CredentialsProvider = Arc::new(move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(Duration::from_secs(2));
+    async fn test_background_connect_iam_token_fetch_outlives_its_attempt() {
+        // The attempt gives up after 2.5 s, the provider answers after 3 s and the next
+        // attempt comes a minute later, so only the first fetch can fill the cache.
+        let provider: crate::iam::CredentialsProvider = Arc::new(|| {
+            std::thread::sleep(Duration::from_secs(3));
             Ok(("key".to_string(), "secret".to_string(), None, None))
         });
         let request = ConnectionRequest {
-            connection_timeout: Some(100),
             connection_retry_strategy: Some(crate::client::types::ConnectionRetryStrategy {
                 exponent_base: 2,
-                factor: 10,
-                number_of_retries: 3,
+                factor: 30_000,
+                number_of_retries: 1,
                 jitter_percent: Some(0),
             }),
             ..iam_background_request(provider)
         };
         let client = Client::new(request, None).await.unwrap();
         wait_for_iam_token(&client).await;
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "an attempt called the provider again"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
