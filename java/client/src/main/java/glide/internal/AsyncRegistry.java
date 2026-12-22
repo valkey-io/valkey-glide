@@ -233,11 +233,8 @@ public final class AsyncRegistry {
         // Double-check shutdown flag after insertion to handle race with shutdown()
         // If shutdown started between our first check and the put(), clean up and fail
         if (isShutdown.get()) {
-            activeFutures.remove(correlationId);
+            removeAndFreeSlot(correlationId);
             registrationTimestamps.remove(correlationId);
-            if (maxInflightRequests > 0) {
-                decrementInflightCount(counterKey);
-            }
             future.completeExceptionally(
                     new ClosingException("Client is shutting down, cannot register new requests"));
             return 0L;
@@ -279,7 +276,7 @@ public final class AsyncRegistry {
                 timeoutScheduler.schedule(
                         () -> {
                             timeoutTasks.remove(correlationId);
-                            take(correlationId);
+                            removeAndFreeSlot(correlationId);
                             if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
                                 GlideNativeBridge.markTimedOut(correlationId);
                             }
@@ -297,7 +294,7 @@ public final class AsyncRegistry {
      *
      * @return the request, or null if another path already removed it
      */
-    private static Pending take(long correlationId) {
+    private static Pending removeAndFreeSlot(long correlationId) {
         Pending pending = activeFutures.remove(correlationId);
         if (pending != null && pending.holdsSlot) {
             decrementInflightCount(pending.counterKey);
@@ -306,15 +303,16 @@ public final class AsyncRegistry {
     }
 
     /**
-     * Set up cleanup handler for when the future completes (success, error, or timeout). Performs
-     * atomic cleanup to avoid races and leaks.
+     * Set up the cleanup stage that runs whenever the future completes: it drops the registration
+     * timestamp and cancels the timeout task, and frees the inflight slot of a future completed
+     * outside the registry's completion paths (for example cancelled by {@link #shutdown()}).
      */
     private static void setupCleanup(long correlationId, CompletableFuture<Object> future) {
         future.whenComplete(
                 (result, error) -> {
                     // Frees the slot of a future completed another way (for example cancelled);
                     // a no-op when a completion path already took the request.
-                    take(correlationId);
+                    removeAndFreeSlot(correlationId);
                     registrationTimestamps.remove(correlationId);
 
                     // Cancel the timeout task if it hasn't fired yet
@@ -347,7 +345,7 @@ public final class AsyncRegistry {
      * @return true if completed, false if already done
      */
     public static boolean completeCallback(long correlationId, Object result) {
-        Pending pending = take(correlationId);
+        Pending pending = removeAndFreeSlot(correlationId);
         // complete() returns false if already completed
         // This prevents IllegalStateException from completing twice
         return pending != null && pending.future.complete(result);
@@ -364,7 +362,7 @@ public final class AsyncRegistry {
      */
     public static boolean completeCallbackWithErrorCode(
             long correlationId, int errorTypeCode, String errorMessage) {
-        Pending pending = take(correlationId);
+        Pending pending = removeAndFreeSlot(correlationId);
         if (pending == null) {
             return false;
         }
