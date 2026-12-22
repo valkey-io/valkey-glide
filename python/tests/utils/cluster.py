@@ -59,6 +59,8 @@ class ValkeyCluster:
             self.init_from_existing_cluster(addresses)
         else:
             self.tls = tls
+            # Set before the start can fail, since `__del__` still runs then.
+            self.cluster_folder = ""
             args_list = [sys.executable, str(SCRIPT_FILE)]
             if tls:
                 args_list.append("--tls")
