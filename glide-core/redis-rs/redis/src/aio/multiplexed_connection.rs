@@ -19,7 +19,7 @@ use futures_util::{
     future::{AbortHandle, Abortable, Future, FutureExt},
     ready,
     sink::Sink,
-    stream::{self, Stream, StreamExt, TryStreamExt as _},
+    stream::{self, Stream, StreamExt},
 };
 use glide_logger::log_error;
 use pin_project_lite::pin_project;
@@ -186,9 +186,9 @@ pin_project! {
 
 impl<R, W> Stream for SplitSinkStream<R, W>
 where
-    R: Stream<Item = RedisResult<Value>>,
+    R: Stream,
 {
-    type Item = RedisResult<Value>;
+    type Item = R::Item;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Option<Self::Item>> {
         self.project().read.poll_next(cx)
@@ -218,25 +218,25 @@ where
     }
 }
 
+/// An item of a connection's read stream, with the codec's two error layers
+/// kept apart: an outer `Err` is a read or codec error and ends the stream,
+/// while an inner `Err` is a reply the codec returns as an error (a reply
+/// nested too deeply), which fails only its request.
+type ReadItem = RedisResult<RedisResult<Value>>;
+
 /// The codec a multiplexed connection reads and writes `stream` through:
 /// replies decoded by [`ValueCodec`], commands written by [`VectoredSink`].
-/// `and_then` flattens the codec's item, so a reply the codec returns as an
-/// error (`Ok(Some(Err(..)))`) reaches its request as an error reply, while a
-/// codec error (`Err(..)`) ends the stream. Tests build their connections with
-/// it too, so they decode exactly as production does.
+/// Tests build their connections with it too, so they decode exactly as
+/// production does.
 fn codec_over<C>(
     stream: C,
-) -> impl Sink<crate::cmd::SendBuf, Error = RedisError>
-       + Stream<Item = RedisResult<Value>>
-       + Send
-       + 'static
+) -> impl Sink<crate::cmd::SendBuf, Error = RedisError> + Stream<Item = ReadItem> + Send + 'static
 where
     C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
 {
     let (read_half, write_half) = ::tokio::io::split(stream);
     SplitSinkStream {
-        read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
-            .and_then(|msg| async move { msg }),
+        read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default()),
         write: VectoredSink::new(write_half),
     }
 }
@@ -388,7 +388,7 @@ pin_project! {
 
 impl<T> PipelineSink<T>
 where
-    T: Stream<Item = RedisResult<Value>> + 'static,
+    T: Stream<Item = ReadItem> + 'static,
 {
     fn new<SinkItem>(
         sink_stream: T,
@@ -400,7 +400,7 @@ where
         progress: Arc<AtomicU64>,
     ) -> Self
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
     {
         PipelineSink {
             sink_stream,
@@ -439,17 +439,20 @@ where
                     return Poll::Ready(Err(()));
                 }
             };
-            // A read error is fatal to the stream (server errors arrive as
-            // `Value::ServerError`, not `Err`), and `FramedRead` yields `None` on
-            // the next poll. Store before the error reaches a caller, as at EOF.
-            // The one exception is a reply nested past the parser's limit: the
-            // codec drops its frame and keeps reading, so the connection stays
-            // open and only that reply's request fails.
-            if let Err(err) = &item {
-                if !crate::parser::is_too_deep_reply_error(err) {
+            // A read error (the outer `Err`) is fatal to the stream (server
+            // errors arrive as `Value::ServerError`, not `Err`), and `FramedRead`
+            // yields `None` on the next poll. Store before the error reaches a
+            // caller, as at EOF. A reply the codec returns as an error (the inner
+            // `Err`, for a reply nested past the parser's limit) leaves the
+            // stream in sync: the connection stays open and only that reply's
+            // request fails.
+            let item = match item {
+                Ok(reply) => reply,
+                Err(read_error) => {
                     self.is_stream_closed.store(true, Ordering::Relaxed);
+                    Err(read_error)
                 }
-            }
+            };
             // A response (or push) arrived from the server: record liveness so
             // producers blocked on a full channel can tell "slow" from "dead".
             self.progress.fetch_add(1, Ordering::Relaxed);
@@ -670,7 +673,7 @@ where
 
 impl<SinkItem, T> Sink<PipelineMessage<SinkItem>> for PipelineSink<T>
 where
-    T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+    T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
 {
     type Error = ();
 
@@ -857,7 +860,7 @@ where
         cache: Option<Arc<dyn GlideCache>>,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -887,7 +890,7 @@ where
         buffer_size: usize,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -1623,6 +1626,13 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    /// Turns an item a test stream's channel carries into a read-stream item:
+    /// a reply is `Ok(Ok(..))`, and an `Err` is a read error, which ends the
+    /// stream, as from the codec.
+    fn as_read(item: Option<RedisResult<Value>>) -> Option<ReadItem> {
+        item.map(|reply| reply.map(Ok))
+    }
+
     /// A Sink+Stream where poll_ready/poll_flush return Pending when stall flag is set,
     /// simulating a dead TCP connection where the send buffer is full.
     struct StallingSink {
@@ -1632,9 +1642,9 @@ mod tests {
     }
 
     impl Stream for StallingSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1688,10 +1698,10 @@ mod tests {
     }
 
     impl Stream for ResponseSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.response_rx).poll_next(cx)
+            Pin::new(&mut self.response_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -2063,7 +2073,7 @@ mod tests {
     impl SentRequest {
         fn new<T, SinkItem>(sink_stream: T, input: SinkItem) -> (Pin<Box<PipelineSink<T>>>, Self)
         where
-            T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+            T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         {
             let is_stream_closed = Arc::new(AtomicBool::new(false));
             let mut sink = Box::pin(PipelineSink::new::<SinkItem>(
@@ -2991,9 +3001,9 @@ mod tests {
     }
 
     impl Stream for MockServerSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.get_mut().resp_rx.poll_recv(cx)
+            self.get_mut().resp_rx.poll_recv(cx).map(as_read)
         }
     }
 
@@ -3133,9 +3143,9 @@ mod tests {
     }
 
     impl Stream for DeadlockProneStream {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -3725,9 +3735,9 @@ mod tests {
     }
 
     impl Stream for ReadProgressSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.resp_rx).poll_next(cx)
+            Pin::new(&mut self.resp_rx).poll_next(cx).map(as_read)
         }
     }
 
