@@ -1305,8 +1305,8 @@ def process_command_line(pid: int) -> str:
 def kill_logged_server(node_folder: str):
     """SIGKILL a node that refused a graceful shutdown (for example, a test left
     `requirepass` set), using the pid it logged at startup. The pid is only
-    killed while its process title still names this node's port, so a reused
-    pid is left alone."""
+    killed while its process title is still this node's server title, so a
+    reused pid is left alone."""
     try:
         with open(f"{node_folder}/server.log") as f:
             pids = re.findall(r"pid=(\d+), just started", f.read())
@@ -1319,7 +1319,10 @@ def kill_logged_server(node_folder: str):
         return
     pid = int(pids[-1])
     port = os.path.basename(node_folder)
-    if not re.search(rf":{port}(\D|$)", process_command_line(pid)):
+    # The server titles itself "<valkey|redis>-server <host>:<port>", then " [cluster]" in
+    # cluster mode.
+    title = process_command_line(pid).strip()
+    if not re.match(rf"(valkey|redis)-server \S*:{port}( |$)", title):
         logging.warning(
             f"Pid {pid} from {node_folder} is not the server on port {port}; not killing it"
         )

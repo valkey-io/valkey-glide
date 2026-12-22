@@ -105,9 +105,23 @@ def test_running_node_that_ping_cannot_reach_is_killed(
     assert _wait_until_gone(server.pid)
 
 
-def test_logged_pid_of_another_process_is_not_killed(tmp_path, locked_server):
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["sleep", "60"],
+        # A client of the node names its port too.
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            "redis://127.0.0.1:{port}",
+        ],
+    ],
+    ids=["unrelated", "names_the_port"],
+)
+def test_logged_pid_of_another_process_is_not_killed(tmp_path, locked_server, command):
     server, node_folder = locked_server
-    other = subprocess.Popen(["sleep", "60"])
+    other = subprocess.Popen([arg.format(port=server.port) for arg in command])
     try:
         Path(node_folder, "server.log").write_text(
             "1:C * oO0OoO0OoO0Oo Valkey is starting oO0OoO0OoO0Oo\n"
