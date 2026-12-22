@@ -6091,10 +6091,7 @@ mod tests {
             Ok(_) => panic!("nothing listens on port 1"),
             Err(error) => error,
         };
-        assert!(
-            matches!(&error, ConnectionError::Cluster(e) if e.kind() != redis::ErrorKind::InvalidClientConfig),
-            "{error:?}"
-        );
+        assert!(!error.is_configuration(), "{error:?}");
     }
 
     // Static discovery reports success even when its node fails, so in that
