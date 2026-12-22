@@ -35,7 +35,7 @@ use crate::{
     client::GlideConnectionOptions,
     cluster,
     cluster::ReadyToDialAddress,
-    cluster_routing::{is_cursor_cmd, Routable, RoutingInfo, ShardUpdateResult},
+    cluster_routing::{is_cursor_cmd, OtherNodes, Routable, RoutingInfo, ShardUpdateResult},
     cluster_slotmap::SlotMap,
     cluster_topology::{
         calculate_topology, SlotRefreshState, TopologyHash,
@@ -4677,11 +4677,10 @@ where
                         )
                             .into()
                     };
+                    let other_nodes = cmd.as_deref().map(RoutingInfo::other_nodes);
                     // Cursor commands wait for a pending reconnect like key commands. `SCAN` has
                     // no key, but it still must not go to a random node.
-                    if cmd
-                        .as_deref()
-                        .is_some_and(|cmd| !RoutingInfo::is_redirected_by_other_nodes(cmd))
+                    if other_nodes == Some(OtherNodes::None)
                         && !routable_cmd.as_deref().is_some_and(is_cursor_cmd)
                     {
                         return Err(not_found());
@@ -4729,7 +4728,9 @@ where
 
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
-                    } else if routable_cmd.as_deref().is_some_and(is_cursor_cmd) {
+                    } else if other_nodes
+                        .is_some_and(|other_nodes| other_nodes != OtherNodes::Redirect)
+                    {
                         // A random node may be a READONLY replica, which would answer with a
                         // cursor it did not issue. Failing refreshes the slot map instead.
                         return Err(not_found());

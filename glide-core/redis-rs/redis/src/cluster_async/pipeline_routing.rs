@@ -7,7 +7,7 @@ use crate::cluster_routing::{
     command_for_multi_slot_indices, MultipleNodeRoutingInfo, Redirect, ResponsePolicy,
     SingleNodeRoutingInfo,
 };
-use crate::cluster_routing::{is_cursor_cmd, RoutingInfo};
+use crate::cluster_routing::{OtherNodes, RoutingInfo};
 use crate::cluster_slotmap::ReadFromReplicaStrategy;
 use crate::types::{RetryMethod, ServerError};
 use crate::Pipeline;
@@ -91,7 +91,8 @@ mod tests {
         // The batch's later command for "bar" must still follow the earlier one, or a read would
         // run on the new node before the write bounces there (#7950). A read reaches the primary
         // under `AlwaysFromPrimary`, where slot A has a replica, and under round-robin reads,
-        // where slot A has none.
+        // where slot A has none. A key scan reaches the primary too, and the node it follows is a
+        // primary or, under `AlwaysFromPrimary`, not sent READONLY, so it follows as well.
         let (owner_a, replica_a, owner_b, other) = (
             "resolved-node:6380",
             "resolved-node:6383",
@@ -104,11 +105,15 @@ mod tests {
             (ReadFromReplicaStrategy::RoundRobin, false),
             (ReadFromReplicaStrategy::RoundRobin, true),
         ] {
-            for (multi_key, read_first) in
-                [(false, false), (false, true), (true, false), (true, true)]
-            {
+            for (kind, read_first) in [
+                ("single-key", false),
+                ("single-key", true),
+                ("multi-key", false),
+                ("multi-key", true),
+                ("scan", false),
+            ] {
                 let case = format!(
-                    "{strategy:?}, owner_a_connected: {owner_a_connected}, multi_key: {multi_key}, \
+                    "{strategy:?}, owner_a_connected: {owner_a_connected}, {kind}, \
                      read_first: {read_first}"
                 );
                 let replicas_a = match strategy {
@@ -130,16 +135,19 @@ mod tests {
                 insert_in_progress_refresh(&core, owner_b, false);
 
                 // Slots: "bar" 5061, "foo" 12182, "x" 16287.
-                let (write, read) = if multi_key {
-                    (
+                let (write, read) = match kind {
+                    "multi-key" => (
                         crate::cmd("MSET").arg(&["bar", "1", "x", "1"]).clone(),
                         crate::cmd("MGET").arg(&["bar", "x"]).clone(),
-                    )
-                } else {
-                    (
+                    ),
+                    "scan" => (
+                        crate::cmd("HSET").arg(&["bar", "f", "1"]).clone(),
+                        crate::cmd("HSCAN").arg("bar").arg(0).clone(),
+                    ),
+                    _ => (
                         crate::cmd("SET").arg("bar").arg("1").clone(),
                         crate::cmd("GET").arg("bar").clone(),
-                    )
+                    ),
                 };
                 let (first, last) = if read_first {
                     (read, write)
@@ -264,23 +272,35 @@ mod tests {
         // answer the read itself while it redirects the write, and the read would miss the
         // write. Both go to another primary, which redirects them in order, or stay on the
         // replica when no primary is connected, rather than fail the batch. Without READONLY the
-        // replica redirects both, so they go to whichever node the batch fell back to. The random
-        // node is drawn anew for each mapping, so the batch is mapped many times.
+        // replica redirects both, so they go to whichever node the batch fell back to. A later key
+        // scan of "bar" follows the write the same way, except to the READONLY replica, which
+        // would answer it with a cursor it did not issue: with no primary connected, the scan
+        // fails. The random node is drawn anew for each mapping, so the batch is mapped many
+        // times.
         let (primary_a, replica_a, other) = (
             "resolved-node:6380",
             "resolved-node:6383",
             "resolved-node:6382",
         );
-        for (strategy, other_connected, expected) in [
-            (ReadFromReplicaStrategy::RoundRobin, true, vec![other]),
-            (ReadFromReplicaStrategy::RoundRobin, false, vec![replica_a]),
+        for (strategy, other_connected, scan, expected) in [
+            (ReadFromReplicaStrategy::RoundRobin, true, false, vec![other]),
+            (ReadFromReplicaStrategy::RoundRobin, false, false, vec![replica_a]),
             (
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                true,
+                false,
+                vec![other, replica_a],
+            ),
+            (ReadFromReplicaStrategy::RoundRobin, true, true, vec![other]),
+            (ReadFromReplicaStrategy::RoundRobin, false, true, vec![]),
+            (
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                true,
                 true,
                 vec![other, replica_a],
             ),
         ] {
-            let case = format!("{strategy:?}, other connected: {other_connected}");
+            let case = format!("{strategy:?}, other connected: {other_connected}, scan: {scan}");
             let core = core_with_slots(
                 vec![
                     Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
@@ -296,15 +316,23 @@ mod tests {
             // Slot: "bar" 5061.
             let mut pipeline = crate::pipe();
             pipeline.cmd("SET").arg("bar").arg("1");
-            pipeline.add_command_with_route(
-                crate::cmd("GET").arg("bar").clone(),
-                SingleNodeRoutingInfo::SpecificNode(Route::new(5061, SlotAddr::Master)),
-            );
+            if scan {
+                pipeline.cmd("HSCAN").arg("bar").arg(0);
+            } else {
+                pipeline.add_command_with_route(
+                    crate::cmd("GET").arg("bar").clone(),
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(5061, SlotAddr::Master)),
+                );
+            }
             let mut nodes = HashSet::new();
             for _ in 0..32 {
-                let (pipelines, _) = map_pipeline_to_nodes(&pipeline, core.clone(), None)
-                    .await
-                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
+                let mapping = map_pipeline_to_nodes(&pipeline, core.clone(), None).await;
+                if expected.is_empty() {
+                    let err = mapping.err().unwrap_or_else(|| panic!("{case}: mapped")).1;
+                    assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{case}");
+                    continue;
+                }
+                let (pipelines, _) = mapping.unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
                 let mapped: Vec<_> = pipelines.into_keys().collect();
                 assert_eq!(mapped.len(), 1, "{case}: the write and the read split");
                 nodes.extend(mapped);
@@ -439,9 +467,9 @@ mod tests {
     fn only_commands_every_other_node_redirects_follow_the_slot_node() {
         // A script called with a key reaches its primary by key, and every other node redirects
         // it with MOVED. Any node answers a script called with no keys from its own data, and a
-        // keyless search query under `search_coordinator` goes to a random slot, and a scan must
-        // reach the node that issued its cursor, so the batch must not send those to the node it
-        // recorded for the slot.
+        // keyless search query under `search_coordinator` goes to a random slot, so the batch must
+        // not send those to the node it recorded for the slot. Every node not sent READONLY
+        // redirects a key scan, so it follows too, to a node `may_send_to` allows.
         for (name, cmd, search_coordinator, follows) in [
             (
                 "FT.SEARCH",
@@ -465,7 +493,7 @@ mod tests {
                 "HSCAN",
                 crate::cmd("HSCAN").arg("bar").arg(0).clone(),
                 false,
-                false,
+                true,
             ),
         ] {
             assert_eq!(
@@ -804,7 +832,13 @@ impl BatchRouting<'_> {
         let node_by_slot = self.node_by_slot.insert(node_by_slot);
         if let Some((address, context)) = node_by_slot
             .get(&route.slot())
-            .filter(|_| follows)
+            .filter(|address| {
+                // Classifying the command routes it, so it runs before the lock is taken.
+                follows && {
+                    let other_nodes = RoutingInfo::other_nodes(&**cmd);
+                    core.conn_lock.read().may_send_to(other_nodes, address)
+                }
+            })
             .and_then(|address| pipeline_map.get_key_value(address))
         {
             return Ok((address.clone(), context.connection.clone()));
@@ -986,14 +1020,12 @@ where
     Ok(())
 }
 
-/// Whether the batch records and reuses the node of `cmd`'s slot: every other node redirects `cmd`
-/// with MOVED, it is not a keyless search query, which `search_coordinator` sends to any slot, and
-/// it is not a scan, which must not go to a random node because a cursor is valid only on the node
-/// that issued it.
+/// Whether the batch records and reuses the node of `cmd`'s slot: another node may be sent `cmd`,
+/// and it is not a keyless search query, which `search_coordinator` sends to any slot. Which
+/// recorded node `cmd` may follow is `ConnectionsContainer::may_send_to`'s call.
 fn follows_slot_node(cmd: &Cmd, search_coordinator: bool) -> bool {
-    RoutingInfo::is_redirected_by_other_nodes(cmd)
+    RoutingInfo::other_nodes(cmd) != OtherNodes::None
         && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
-        && !cmd.arg_idx(0).is_some_and(is_cursor_cmd)
 }
 
 /// Collects and sends pending requests for the given pipeline map, and waits for their responses.

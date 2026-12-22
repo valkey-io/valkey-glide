@@ -1,5 +1,5 @@
 use crate::cluster_async::ConnectionFuture;
-use crate::cluster_routing::{Route, ShardAddrs, SlotAddr};
+use crate::cluster_routing::{OtherNodes, Route, ShardAddrs, SlotAddr};
 use crate::cluster_slotmap::{ReadFromReplicaStrategy, SlotMap, SlotMapValue};
 use crate::cluster_topology::TopologyHash;
 use dashmap::DashMap;
@@ -662,6 +662,21 @@ where
                 .slot_map
                 .slot_value_for_route(route)
                 .map_or(true, |slot_value| slot_value.addrs.replicas().is_empty())
+    }
+
+    /// Whether `address`, which may not own a command's slot, may be sent a command whose
+    /// [`RoutingInfo::other_nodes`](crate::cluster_routing::RoutingInfo::other_nodes) is
+    /// `other_nodes`. Connections are sent READONLY only under a replica read strategy, and a
+    /// primary never answers for a slot it does not own.
+    pub(crate) fn may_send_to(&self, other_nodes: OtherNodes, address: &String) -> bool {
+        match other_nodes {
+            OtherNodes::Redirect => true,
+            OtherNodes::NotReadonly => {
+                self.read_from_replica_strategy == ReadFromReplicaStrategy::AlwaysFromPrimary
+                    || self.is_primary(address)
+            }
+            OtherNodes::None => false,
+        }
     }
 
     pub(crate) fn connection_for_route(

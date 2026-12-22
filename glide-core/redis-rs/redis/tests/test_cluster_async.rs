@@ -8675,12 +8675,11 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
-    fn test_async_cluster_dont_route_rdma_transfer_or_key_scan_in_a_batch_to_a_random_node() {
+    fn test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node() {
         // In a batch, a key command for a slot no node owns goes to a random node, and later
-        // commands for the slot follow it. An RDMA transfer or a key scan for that slot must still
-        // fail, as it does on its own, so nothing of the batch is sent.
-        let name =
-            "test_async_cluster_dont_route_rdma_transfer_or_key_scan_in_a_batch_to_a_random_node";
+        // commands for the slot follow it. An RDMA transfer for that slot must still fail, as it
+        // does on its own, so nothing of the batch is sent.
+        let name = "test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node";
         let sent = Arc::new(AtomicU32::new(0));
         let sent_clone = sent.clone();
         let mut slots = three_shards();
@@ -8696,25 +8695,13 @@ mod cluster_async {
             Err(Ok(Value::Nil))
         });
 
-        for args in [
-            &["BLOB.RDMA_GET", "foo", "1", "2", "3"][..],
-            &["HSCAN", "foo", "0"],
-            &["SSCAN", "foo", "0"],
-            &["ZSCAN", "foo", "0"],
-        ] {
-            let mut batch = redis::pipe();
-            batch.cmd("GET").arg("foo");
-            batch.cmd(args[0]).arg(&args[1..]);
-            let err = runtime
-                .block_on(batch.query_async::<_, Value>(&mut connection))
-                .unwrap_err();
-            assert_eq!(
-                err.kind(),
-                ErrorKind::ConnectionNotFoundForRoute,
-                "{}: {err:?}",
-                args[0]
-            );
-        }
+        let mut batch = redis::pipe();
+        batch.cmd("GET").arg("foo");
+        batch.cmd("BLOB.RDMA_GET").arg(&["foo", "1", "2", "3"]);
+        let err = runtime
+            .block_on(batch.query_async::<_, Value>(&mut connection))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{err:?}");
         assert_eq!(sent.load(Ordering::Relaxed), 0);
     }
 
