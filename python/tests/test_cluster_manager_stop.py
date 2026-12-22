@@ -20,7 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "utils"))
 
 import cluster_manager  # noqa: E402
-from cluster_manager import (  # type: ignore[import-not-found]  # noqa: E402
+from cluster_manager import (  # noqa: E402
     NodeCheck,
     check_node_startup,
     get_cli_command,
