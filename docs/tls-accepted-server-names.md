@@ -503,13 +503,16 @@ file.
 | Config cache built once: two connects with the same params, with platform and with custom roots | The same `Arc<ClientConfig>`, a deterministic guard for section 5.3 |
 | MonitorClient through the alias with names | Connects. Added with #7693 |
 
-Each client adds a unit test that the setting reaches the protobuf field (or
-the C struct or the JSON key), a config rejection test, and one standalone and
-one cluster connect through a name the certificate does not contain. That last
-one needs a `utils/cluster_manager.py` option to issue the server certificate
-for a chosen SAN. Today's certificate names `localhost`, both loopback IPs and
-the TLS test hostname (`OPENSSL_CONFIG_CONTENTS` in `cluster_manager.py`), so there is no name to dial
-that it leaves out.
+The core tests above cover every rejection and both modes, so each client tests
+only what it adds: a unit test that the setting reaches the protobuf field (or
+the C struct for C#, or the ProtoJSON for Ruby), a rejection test only where
+the client validates the setting itself (Java's `validate()`), and one connect,
+in one mode, through a name the certificate does not contain, which proves the
+whole path from the client's API to the verifier. That connect needs a
+`utils/cluster_manager.py` option to issue the server certificate for a chosen
+SAN. Today's certificate names `localhost`, both loopback IPs and the TLS test
+hostname (`OPENSSL_CONFIG_CONTENTS` in `cluster_manager.py`), so there is no
+name to dial that it leaves out.
 
 Manual, against AWS, kept as an `#[ignore]` harness that runs only when
 endpoints are passed in:
