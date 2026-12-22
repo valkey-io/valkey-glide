@@ -13545,10 +13545,7 @@ class TestScripts:
         valkey_cluster = (
             pytest.valkey_cluster if cluster_mode else pytest.standalone_cluster  # type: ignore
         )
-        # Use a unique key per invocation so concurrently running parametrized
-        # variants (and parallel test workers sharing the same server) cannot
-        # clobber each other's value between set and get.
-        key = get_random_string(20)
+        key = get_random_string(10)
 
         if cluster_mode:
             cluster_config = GlideClusterClientConfiguration(
