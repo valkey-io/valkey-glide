@@ -2901,6 +2901,19 @@ pub(crate) mod shared_client_tests {
                 ("SELECT", vec![b"0".to_vec()]),
             )
             .await;
+            {
+                let conn = glide_core::pool::get_scope_registry()
+                    .get(&scope.scope_id)
+                    .expect("scope entry present")
+                    .connection
+                    .clone();
+                let conn = conn.try_lock().expect("no command in flight");
+                assert_eq!(
+                    conn.state.selected_db, 5,
+                    "the refused SELECT 0 is not recorded"
+                );
+                assert!(conn.state.multi_active, "the transaction is marked open");
+            }
             assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
             let runtime = tokio::runtime::Handle::current();
             struct Unregister(u64);

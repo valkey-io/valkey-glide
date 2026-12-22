@@ -30,7 +30,7 @@
 //! [`execute_scope_command`]) so every queued command reaches the server and its
 //! own EXECABORT governs the transaction, as on the non-scoped path.
 
-use crate::client::{AuthGeneration, Client};
+use crate::client::{AuthGeneration, Client, ScopeReauth, queued_scope_reauth_error};
 use crate::errors::RequestErrorType;
 use crate::pool::{
     ScopeMutex, ScopedConnection, get_client_scope_pools, get_scope_registry, slot_for_key,
@@ -287,8 +287,44 @@ pub async fn execute_scope_command(
     // would attempt AUTH while the server is still in the old mode.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
-    let tracked_before_command = conn.state.before_command();
-    let pinned_slot_before_command = conn.pinned_slot;
+
+    // Re-authenticate after a credential rotation before recording the command,
+    // so a command refused here has recorded nothing. Skipped where AUTH can't
+    // run: an open transaction (queued, corrupting the EXEC reply) or RESP2
+    // subscribed mode (rejected outright). The bookmark stays unadvanced, so it
+    // retries after EXEC/DISCARD, or on the next borrow for subscribed mode.
+    if let Some(c) = client
+        && !(multi_active_before_command || subscribed_before_command)
+    {
+        let ScopedConnection {
+            connection,
+            last_auth_generation,
+            ..
+        } = &mut *conn;
+        match c
+            .reauth_scope_connection(connection, last_auth_generation)
+            .await
+        {
+            Ok(ScopeReauth::Current) => {}
+            // Queued in a transaction the state lost track of (a DISCARD the server
+            // rejected clears `multi_active` but leaves it open). Mark it open, so
+            // later commands defer the re-AUTH until EXEC or DISCARD instead of
+            // queuing more, and release sends DISCARD. When the command was the
+            // caller's own EXEC or DISCARD, the retry goes through.
+            Ok(ScopeReauth::Queued) => {
+                conn.state.multi_active = true;
+                return Err(queued_scope_reauth_error());
+            }
+            Err(error) => {
+                // A failed re-auth makes this connection unusable for every later
+                // command.
+                if error.kind() == redis::ErrorKind::AuthenticationFailed {
+                    conn.state.must_discard = true;
+                }
+                return Err(conn.command_error(error));
+            }
+        }
+    }
     update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
 
     // Cluster mode: validate slot consistency (skip in standalone — no slots).
@@ -351,7 +387,8 @@ pub async fn execute_scope_command(
         conn.state.blocking_in_flight = true;
     }
 
-    // Execute via Client (gets timeout, decompression, IAM refresh) or raw fallback
+    // Execute via Client (gets timeout, decompression) or raw fallback. The
+    // re-AUTH already ran above.
     let result = match client {
         Some(c) => {
             let ScopedConnection {
@@ -359,34 +396,11 @@ pub async fn execute_scope_command(
                 last_auth_generation,
                 ..
             } = &mut *conn;
-            c.send_command_on_connection(
-                &cmd,
-                connection,
-                last_auth_generation,
-                multi_active_before_command || subscribed_before_command,
-            )
-            .await
+            c.send_command_on_connection(&cmd, connection, last_auth_generation, true)
+                .await
         }
         None => conn.connection.send_packed_command(&cmd).await,
     };
-
-    // A failed re-auth makes this connection unusable for every later command.
-    if matches!(&result, Err(e) if e.kind() == redis::ErrorKind::AuthenticationFailed) {
-        conn.state.must_discard = true;
-    }
-    // A re-AUTH queued in a transaction the state lost track of (a DISCARD the
-    // server rejected clears `multi_active` but leaves it open). The command wasn't
-    // sent, so undo what it recorded: a SELECT, a subscription, CLIENT TRACKING or
-    // SETNAME, which release would otherwise skip resetting, and a first slot pin,
-    // which would fail a later key in another slot with CROSSSLOT. Then mark the
-    // transaction open, so later commands defer the re-AUTH until EXEC or DISCARD
-    // instead of queuing more, and release sends DISCARD. When the command was the
-    // caller's own EXEC or DISCARD, the retry goes through.
-    if matches!(&result, Err(e) if crate::client::is_queued_reauth(e)) {
-        conn.state.undo_command(tracked_before_command);
-        conn.pinned_slot = pinned_slot_before_command;
-        conn.state.multi_active = true;
-    }
 
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an
