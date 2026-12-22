@@ -2659,14 +2659,18 @@ mod client_pool_marking_tests {
     fn failures_during_one_wait_are_one_step() {
         let mut pool = warmup_pool(8, 0);
         pool.total_count += 6;
-        for _ in 0..6 {
+        pool.release_reservation();
+        let retry_at = pool.create_retry_at;
+
+        for _ in 0..5 {
             pool.release_reservation();
         }
-        let wait = pool.create_retry_at.expect("a backoff is pending") - Instant::now();
-        assert!(
-            wait <= Duration::from_millis(100),
-            "the next create waits {wait:?}"
+
+        assert_eq!(
+            pool.create_retry_at, retry_at,
+            "a later failure moved the wait"
         );
+        assert_eq!(pool.create_failures, 1, "a later failure added a step");
     }
 
     #[derive(Clone, Copy, Debug)]
