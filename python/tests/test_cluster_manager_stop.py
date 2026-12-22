@@ -19,6 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "utils"))
 
+import cluster_manager  # noqa: E402
 from cluster_manager import (  # type: ignore[import-not-found]  # noqa: E402
     NodeCheck,
     check_node_startup,
@@ -55,27 +56,45 @@ def _wait_until_gone(pid: int, timeout: float = 5) -> bool:
 
 
 @pytest.fixture
-def locked_server(tmp_path):
+def running_server(tmp_path):
     server, node_folder = start_server(
         "127.0.0.1", None, str(tmp_path), False, [], False
     )
     assert server.pid > 0
     # start_server returns once the pid is logged, before the node listens.
     assert check_node_startup(server, f"{node_folder}/server.log") is NodeCheck.READY
+    yield server, node_folder
+    if _running(server.pid):
+        os.kill(server.pid, signal.SIGKILL)
+
+
+@pytest.fixture
+def locked_server(running_server):
+    server, _ = running_server
     subprocess.run(
         [get_cli_command(), "-p", str(server.port)]
         + ["CONFIG", "SET", "requirepass", "secret"],
         check=True,
         capture_output=True,
     )
-    yield server, node_folder
-    if _running(server.pid):
-        os.kill(server.pid, signal.SIGKILL)
+    return running_server
 
 
 def test_node_that_refuses_shutdown_is_killed(tmp_path, locked_server):
     server, _ = locked_server
     stop_cluster("127.0.0.1", str(tmp_path), False, None, None, keep_folder=True)
+    assert _wait_until_gone(server.pid)
+
+
+def test_running_node_that_ping_cannot_reach_is_killed(
+    tmp_path, running_server, monkeypatch
+):
+    server, _ = running_server
+    # A TLS PING with no CA file fails at once while the plain node keeps running.
+    monkeypatch.setattr(
+        cluster_manager, "CA_CERTIFICATE_PATH", str(tmp_path / "no.crt")
+    )
+    stop_cluster("127.0.0.1", str(tmp_path), True, None, None, keep_folder=True)
     assert _wait_until_gone(server.pid)
 
 
