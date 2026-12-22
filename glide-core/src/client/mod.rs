@@ -8630,9 +8630,13 @@ mod tests {
 
     /// A creation that gives up closes every node it collected, including one whose first
     /// connect failed and whose redial waits on its PING probe, so that node's socket and
-    /// reconnect task do not outlive the creation.
+    /// reconnect task do not outlive the creation. Nodes are collected in address order, so
+    /// the redialling node is either collected already or still waiting behind the other one.
+    #[rstest::rstest]
     #[tokio::test]
-    async fn creation_that_gives_up_closes_a_redialling_node() {
+    async fn creation_that_gives_up_closes_a_redialling_node(
+        #[values(false, true)] redialled_first: bool,
+    ) {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::Notify;
@@ -8656,7 +8660,10 @@ mod tests {
         // The second refuses its first two connections, so its first connect fails, and its
         // redial reaches the third, which never answers the PING probe.
         let redialled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addresses = [addresses, vec![address(&redialled)]].concat();
+        let mut addresses = [addresses, vec![address(&redialled)]].concat();
+        if redialled_first {
+            addresses.reverse();
+        }
         let (probed, closed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let held = HeldReply {
             name: b"PING",
