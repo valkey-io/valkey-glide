@@ -239,9 +239,10 @@ around an inner verifier: a `WebPkiServerVerifier` over the custom roots, or
   `supported_verify_schemes` and `root_hint_subjects` delegate to the inner
   verifier unchanged.
 - `create_rustls_config` returns this config early when names are set and TLS
-  is secure. Otherwise the existing code would first build a platform verifier
-  through `with_platform_verifier()` (both branches of `create_rustls_config`) and the
-  wrapper would build a second one, loading the system root store twice.
+  is secure. Otherwise, with platform roots, the existing code would first
+  build a platform verifier through `with_platform_verifier()` (the two
+  platform-root arms of `create_rustls_config`) and the wrapper would build a
+  second one, loading the system root store twice.
 
 ### 5.3 One rustls config per `TlsConnParams`
 
