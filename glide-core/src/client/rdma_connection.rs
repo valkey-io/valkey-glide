@@ -217,6 +217,21 @@ mod with_rdma {
     }
 
     impl ConnectionLike for GlideConnection {
+        fn accepts_direct(&self) -> bool {
+            self.rdma.is_none() && self.inner.accepts_direct()
+        }
+
+        fn try_send_packed_direct(
+            &self,
+            cmd: &Cmd,
+            completion: redis::aio::DirectCompletion,
+        ) -> Result<(), redis::aio::DirectCompletion> {
+            if self.rdma.is_some() {
+                return Err(completion);
+            }
+            self.inner.try_send_packed_direct(cmd, completion)
+        }
+
         fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
             Box::pin(self.send_packed_command(cmd))
         }

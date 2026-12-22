@@ -538,6 +538,9 @@ public class ConnectionManager {
                 ClientLibraryNameResolver.resolve(
                         configuration.getLibName(), configuration.getClientInfoTag()));
         requestBuilder.setLazyConnect(configuration.isLazyConnect());
+        if (configuration.isDirectCompletion()) {
+            requestBuilder.setDirectCompletion(true);
+        }
 
         if (configuration.getDatabaseId() != null) {
             requestBuilder.setDatabaseId(configuration.getDatabaseId());

@@ -542,6 +542,7 @@ type ClientConfiguration struct {
 	// and will reject write commands. This is useful for connecting to replica-only deployments.
 	readOnly          bool
 	nodeDiscoveryMode NodeDiscoveryMode
+	directCompletion  bool
 }
 
 // NewClientConfiguration returns a [ClientConfiguration] with default configuration settings. For further
@@ -620,6 +621,10 @@ func (config *ClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequest, er
 			return nil, errors.New("read-only mode is not compatible with AZAffinity strategies")
 		}
 		request.ReadOnly = proto.Bool(config.readOnly)
+	}
+
+	if config.directCompletion {
+		request.DirectCompletion = config.directCompletion
 	}
 
 	if config.nodeDiscoveryMode != NodeDiscoveryModeStandard {
@@ -807,6 +812,18 @@ func (config *ClientConfiguration) WithReadOnly(readOnly bool) *ClientConfigurat
 	return config
 }
 
+// WithDirectCompletion configures whether the client sends a command that goes to the primary alone from the calling
+// goroutine straight to the primary's connection, and completes it on that connection's task, instead of through a task per
+// command. Commands keep their semantics (request timeout, reconnects, circuit breaker). The direct sends one goroutine
+// makes without waiting are written in the order it made them; that order holds among direct sends only, not against a
+// command that takes the usual path (one it does not apply to, one sent while the connection is being established, or one
+// sent while the connection already queues 4096 direct sends). Reads that the read-from strategy may send to a replica,
+// batches, scripts, blocking, pubsub and connection-state commands take the usual path. Defaults to false.
+func (config *ClientConfiguration) WithDirectCompletion(directCompletion bool) *ClientConfiguration {
+	config.directCompletion = directCompletion
+	return config
+}
+
 // WithClientSideCache sets the client-side cache configuration for the client.
 // When provided, the client will use local caching to reduce network round-trips
 // and server load for cacheable read commands.
@@ -883,6 +900,7 @@ type ClusterClientConfiguration struct {
 	subscriptionConfig        *ClusterSubscriptionConfig
 	recoveryRequestsQueueSize *uint32
 	searchCoordinator         bool
+	directCompletion          bool
 	AdvancedClusterClientConfiguration
 }
 
@@ -960,6 +978,10 @@ func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequ
 		request.SearchCoordinator = config.searchCoordinator
 	}
 
+	if config.directCompletion {
+		request.DirectCompletion = config.directCompletion
+	}
+
 	return request, nil
 }
 
@@ -1005,6 +1027,20 @@ func (config *ClusterClientConfiguration) WithLazyConnect(lazyConnect bool) *Clu
 // return only the documents of the shard they reach.
 func (config *ClusterClientConfiguration) WithSearchCoordinator(searchCoordinator bool) *ClusterClientConfiguration {
 	config.searchCoordinator = searchCoordinator
+	return config
+}
+
+// WithDirectCompletion configures whether the client sends a single-node command, or the per-node parts of a multi-slot
+// command such as a cross-slot MGET or DEL, from the calling goroutine straight to its node's connection, and completes it
+// on that connection's task, instead of through a task per command. Commands keep their semantics: the request timeout,
+// redirects, retries, reconnects and the circuit breaker behave as on the usual path. The direct sends one goroutine
+// makes without waiting are written in the order it made them; that order holds among direct sends only, not against a
+// command that takes the usual path (one it does not apply to, one sent while its node's connection is being
+// established, or one sent while that connection already queues 4096 direct sends). Commands it does not apply to
+// (batches, scripts, blocking, pubsub and connection-state commands, compression, partial results) take the usual path.
+// Defaults to false.
+func (config *ClusterClientConfiguration) WithDirectCompletion(directCompletion bool) *ClusterClientConfiguration {
+	config.directCompletion = directCompletion
 	return config
 }
 

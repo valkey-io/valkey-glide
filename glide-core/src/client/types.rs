@@ -68,6 +68,8 @@ pub struct ConnectionRequest {
     pub address_resolver: Option<Arc<dyn AddressResolver>>,
     pub client_circuit_breaker: Option<ClientCircuitBreakerConfig>,
     pub search_coordinator: bool,
+    /// See `Client::try_send_direct`. Cluster and standalone clients; off by default.
+    pub direct_completion: bool,
 }
 
 /// Default connection timeout used when not specified in the request.
@@ -666,6 +668,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             pubsub_reconciliation_interval_ms,
             read_only,
             search_coordinator: value.search_coordinator,
+            direct_completion: value.direct_completion,
             node_discovery_mode,
             // Address resolver is not set from protobuf - it's set programmatically
             address_resolver: None,

@@ -124,6 +124,30 @@ impl Client {
         todo!()
     }
 
+    /// Mock: direct completion is never on in Miri tests.
+    pub fn direct_completion(&self) -> bool {
+        false
+    }
+
+    /// Mock: declines every command, so the caller takes its usual path.
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
+    pub fn try_send_direct<H>(
+        &self,
+        cmd: Cmd,
+        routing: Option<RoutingInfo>,
+        _handle: H,
+        on_done: Box<dyn FnOnce(RedisResult<Value>) + Send>,
+    ) -> Result<
+        (),
+        (
+            Cmd,
+            Option<RoutingInfo>,
+            Box<dyn FnOnce(RedisResult<Value>) + Send>,
+        ),
+    > {
+        Err((cmd, routing, on_done))
+    }
+
     pub fn is_lazy(&self) -> bool {
         false
     }

@@ -114,8 +114,10 @@ fn send(client: &Client, request_type: RequestType, args: &[&str]) -> Result<(),
             0,
             0,
         );
-        assert!(!result.is_null());
-        let error = (*result).command_error;
+        let error = result
+            .as_ref()
+            .expect("command() returns a result for a SyncClient")
+            .command_error;
         let outcome = if error.is_null() {
             Ok(())
         } else {

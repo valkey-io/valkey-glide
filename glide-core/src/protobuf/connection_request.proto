@@ -189,6 +189,10 @@ message ConnectionRequest {
     bool search_coordinator = 37;
     // Connect in the background; commands fail at once until connected.
     bool connect_in_background = 38;
+    // Send a command that goes to one node (cluster: single-node and the parts of multi-slot
+    // commands; standalone: the primary) from the calling thread to its node's connection and
+    // complete it on that connection's task (no task per command). Off by default.
+    bool direct_completion = 41;
 }
 
 // Configuration for automatic reloading of the mTLS client certificate and key

@@ -58,6 +58,25 @@ pub trait ConnectionLike {
     /// reads the single response from it.
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value>;
 
+    /// Whether [`Self::try_send_packed_direct`] can take a plain single command on this
+    /// connection, so a caller can tell before sending anything that it would be refused.
+    #[doc(hidden)]
+    fn accepts_direct(&self) -> bool {
+        false
+    }
+
+    /// Sends `cmd` and has the connection run `completion` with its reply, without a task or a
+    /// oneshot per request, if this connection supports it; otherwise gives `completion` back.
+    #[doc(hidden)]
+    fn try_send_packed_direct(
+        &self,
+        cmd: &Cmd,
+        completion: DirectCompletion,
+    ) -> Result<(), DirectCompletion> {
+        let _ = cmd;
+        Err(completion)
+    }
+
     /// Sends multiple already encoded (packed) command into the TCP socket
     /// and reads `count` responses from it.  This is used to implement
     /// pipelining.
