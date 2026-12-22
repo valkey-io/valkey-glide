@@ -13603,11 +13603,7 @@ class TestSyncScripts:
             cluster_config = GlideClusterClientConfiguration(
                 addresses=valkey_cluster.nodes_addr,
                 advanced_config=AdvancedGlideClusterClientConfiguration(
-                    tcp_nodelay=tcp_nodelay,
-                    # Use a generous connection timeout so that slow connection
-                    # establishment under CI load does not flake with
-                    # "connection attempt timed out" (the default is ~250ms).
-                    connection_timeout=2000,
+                    tcp_nodelay=tcp_nodelay
                 ),
             )
             cluster_client = GlideClusterClient.create(cluster_config)
@@ -13624,11 +13620,7 @@ class TestSyncScripts:
             standalone_config = GlideClientConfiguration(
                 addresses=valkey_cluster.nodes_addr,
                 advanced_config=AdvancedGlideClientConfiguration(
-                    tcp_nodelay=tcp_nodelay,
-                    # Use a generous connection timeout so that slow connection
-                    # establishment under CI load does not flake with
-                    # "connection attempt timed out" (the default is ~250ms).
-                    connection_timeout=2000,
+                    tcp_nodelay=tcp_nodelay
                 ),
             )
             standalone_client = GlideClient.create(standalone_config)
