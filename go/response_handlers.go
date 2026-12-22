@@ -272,11 +272,16 @@ func isStringNode(node *C.struct_CommandResponse) bool {
 }
 
 // parseKey parses a map key or set element as a K. An array, map or set cannot be a Go map key.
+// A null is a nil key when K is an interface type (the untyped path), and an error otherwise.
 func parseKey[K comparable](node *C.struct_CommandResponse) (K, error) {
 	var key K
 	switch node.response_type {
-	case C.Null, C.Array, C.Map, C.Sets:
+	case C.Array, C.Map, C.Sets:
 		return key, fmt.Errorf("unsupported type of map key or set element: %s", responseTypeName(node.response_type))
+	case C.Null:
+		if any(key) == nil {
+			return key, nil
+		}
 	}
 	parsed, err := parseInterface(node)
 	if err != nil {

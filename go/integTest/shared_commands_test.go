@@ -12190,6 +12190,7 @@ func (suite *GlideTestSuite) TestInvokeScriptNonStringMapKeysAndSetElements() {
 	}{
 		{"map keeps key types", "return {map={[1]='a', b=2}}", map[any]any{int64(1): "a", "b": int64(2)}, ""},
 		{"set keeps element types", "return {set={[1]=true, x=true}}", map[any]struct{}{int64(1): {}, "x": {}}, ""},
+		{"null map key is a nil key", "return {map={[false]='a'}}", map[any]any{nil: "a"}, ""},
 		{"array map key is an error", "return {map={[{1}]='a'}}", nil, "unsupported type of map key or set element: Array"},
 	}
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
