@@ -342,7 +342,7 @@ def build_async_client(
         f"[INFO] Building async client with version={glide_version} in {'release' if release else 'debug'} mode..."
     )
 
-    # copying README.md is needed for it to be included in the sdist
+    # pyproject.toml names README.md as the readme, so maturin needs it for every build
     copy_readme_to_package(GLIDE_ASYNC_DIR)
     env = activate_venv(no_cache)
     env.update(

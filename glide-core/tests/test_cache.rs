@@ -1798,46 +1798,53 @@ pub(crate) mod test_cache {
         #[values(false, true)] use_cluster: bool,
     ) {
         block_on_all(async move {
-            let mut test_basics = setup_test_basics(
-                use_cluster,
-                TestConfiguration {
-                    shared_server: false,
-                    protocol: ProtocolVersion::RESP3,
-                    client_side_cache: Some(ClientSideCache {
-                        cache_id: "nil_invalidation_test".to_string().into(),
-                        max_cache_kb: 1024,
-                        entry_ttl_ms: 0,
-                        eviction_policy: None,
-                        enable_metrics: true,
-                        server_assisted: true,
-                        ..Default::default()
-                    }),
+            let cached_configuration = TestConfiguration {
+                shared_server: false,
+                protocol: ProtocolVersion::RESP3,
+                client_side_cache: Some(ClientSideCache {
+                    cache_id: format!("nil_invalidation_test_{use_cluster}").into(),
+                    max_cache_kb: 1024,
+                    entry_ttl_ms: 0,
+                    eviction_policy: None,
+                    enable_metrics: true,
+                    server_assisted: true,
                     ..Default::default()
-                },
-            )
-            .await;
+                }),
+                ..Default::default()
+            };
+
+            // Seed the key before the tracked client exists. Glide does not enable NOLOOP,
+            // and in BCAST mode any write to a tracked key (from any client) sends an
+            // invalidation to every tracking client. Writing first means no invalidation
+            // for the key can reach the tracked client. The cluster has no replicas, so
+            // no replica replays the write as a late invalidation. The tracked client is
+            // created directly because in standalone mode `setup_test_basics` also builds
+            // and drops an extra client on the same cache, and a dropped tracking
+            // connection flushes the cache.
+            let backing = if use_cluster {
+                BackingServer::Cluster(Some(RedisCluster::new(false, &None, Some(3), Some(0))))
+            } else {
+                BackingServer::Standalone(Some(RedisServer::new(standalone_server_type(false))))
+            };
+            let mut writer = create_client(&backing, TestConfiguration::default()).await;
 
             let key = generate_random_string(10);
-
             let mut set_cmd = redis::Cmd::new();
             set_cmd.arg("SET").arg(&key).arg("value");
-            test_basics
-                .client
-                .send_command(&mut set_cmd, None)
-                .await
-                .unwrap();
+            writer.send_command(&mut set_cmd, None).await.unwrap();
+
+            let mut cached_client = create_client(&backing, cached_configuration).await;
 
             // Populate cache
             let mut get_cmd = redis::Cmd::new();
             get_cmd.arg("GET").arg(&key);
-            test_basics
-                .client
+            cached_client
                 .send_command(&mut get_cmd, None)
                 .await
                 .unwrap();
 
             // Verify cache has the entry
-            let entry_count_before = test_basics.client.cache_entry_count().unwrap();
+            let entry_count_before = cached_client.cache_entry_count().unwrap();
             assert_eq!(
                 entry_count_before,
                 Value::Int(1),
@@ -1847,17 +1854,19 @@ pub(crate) mod test_cache {
             // FLUSHDB triggers a nil invalidation push in BCAST mode, flushing the entire cache
             let mut flushdb = redis::Cmd::new();
             flushdb.arg("FLUSHDB");
-            let _ = test_basics.client.send_command(&mut flushdb, None).await;
-
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cached_client
+                .send_command(&mut flushdb, None)
+                .await
+                .unwrap();
 
             // Cache should be empty after nil invalidation (triggered by FLUSHDB)
-            let entry_count_after = test_basics.client.cache_entry_count().unwrap();
-            assert_eq!(
-                entry_count_after,
-                Value::Int(0),
-                "cache should be empty after nil invalidation"
-            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while cached_client.cache_entry_count().unwrap() != Value::Int(0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cache should be empty after nil invalidation");
         });
     }
 
@@ -1901,6 +1910,88 @@ pub(crate) mod test_cache {
                 result.is_err(),
                 "server_assisted=true with RESP2 should fail at connection time"
             );
+        });
+    }
+
+    /// Test that a server rejecting `CLIENT TRACKING` fails client creation at once with
+    /// the server's reply, instead of retrying until `connection_timeout` runs out.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_server_assisted_tracking_rejected_fails_fast() {
+        block_on_all(async move {
+            let server = RedisServer::new(standalone_server_type(false));
+            let addr = server.get_client_addr();
+
+            let admin_client = redis::Client::open(redis::ConnectionInfo {
+                addr: addr.clone(),
+                redis: redis::RedisConnectionInfo::default(),
+            })
+            .unwrap();
+            let admin = retry(|| async {
+                admin_client
+                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                    .await
+                    .ok()
+            })
+            .await;
+            // A user that may run everything except CLIENT commands.
+            let mut acl = redis::cmd("ACL");
+            acl.arg("SETUSER")
+                .arg("notrack")
+                .arg("on")
+                .arg(">pw")
+                .arg("~*")
+                .arg("&*")
+                .arg("+@all")
+                .arg("-client");
+            admin.send_packed_command(&acl).await.unwrap();
+
+            let configuration = |server_assisted: bool| TestConfiguration {
+                shared_server: false,
+                connection_info: Some(redis::RedisConnectionInfo {
+                    username: Some("notrack".to_string()),
+                    password: Some("pw".to_string()),
+                    ..Default::default()
+                }),
+                client_side_cache: Some(ClientSideCache {
+                    cache_id: format!("tracking_rejected_{server_assisted}").into(),
+                    max_cache_kb: 64,
+                    entry_ttl_ms: 1000,
+                    server_assisted,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let connect = |server_assisted: bool| {
+                let mut request = create_connection_request(
+                    std::slice::from_ref(&addr),
+                    &configuration(server_assisted),
+                );
+                request.connection_timeout = 5_000;
+                glide_core::client::Client::new(request.into(), None)
+            };
+
+            // Control: the same user connects when the cache needs no tracking.
+            assert!(connect(false).await.is_ok());
+
+            let start = std::time::Instant::now();
+            let err = match connect(true).await {
+                Ok(_) => panic!("CLIENT TRACKING was rejected, client creation must fail"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(
+                message.contains("Failed to enable server-assisted client tracking"),
+                "{message}"
+            );
+            assert!(message.contains("NOPERM"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
         });
     }
 

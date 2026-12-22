@@ -2,9 +2,11 @@
 package glide.api.commands;
 
 import glide.api.models.ClusterValue;
+import glide.api.models.NodeResult;
 import glide.api.models.commands.FlushMode;
 import glide.api.models.commands.InfoOptions;
 import glide.api.models.commands.InfoOptions.Section;
+import glide.api.models.configuration.RequestRoutingConfiguration.MultiNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -103,110 +105,61 @@ public interface ServerManagementClusterCommands {
     CompletableFuture<ClusterValue<String>> info(Section[] sections, Route route);
 
     /**
-     * Gets information and statistics about the server from all primary nodes using the {@link
-     * Section#DEFAULT} option, keeping the replies of the nodes that answered when other nodes fail.
-     * Same as {@link #infoWithPartialResults(Section[])} with no sections.
+     * Gets information and statistics about the server from all primary nodes, as each node's reply
+     * or error. Each target node maps to its reply, or to its error if it fails or does not answer
+     * before the request timeout. If every connected node fails, you still get the map, with an error
+     * in every entry. The call itself fails when the client has no connection to any target node, or
+     * when the client is too busy to return the map within the request timeout plus a small margin.
+     * An error entry holds a GlideException subclass.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
-     * @return See {@link #infoWithPartialResults(Section[])}.
-     * @example
-     *     <pre>{@code
-     * ClusterValue<Object> payload = clusterClient.infoWithPartialResults().get();
-     * }</pre>
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
      */
-    CompletableFuture<ClusterValue<Object>> infoWithPartialResults();
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults();
 
     /**
-     * Gets information and statistics about the server using the {@link Section#DEFAULT} option,
-     * keeping the replies of the nodes that answered when other nodes fail. Same as {@link
-     * #infoWithPartialResults(Section[], Route)} with no sections.
+     * Gets information and statistics about the server from all primaries or all nodes, as each
+     * node's reply or error. Each target node maps to its reply, or to its error if it fails or does
+     * not answer before the request timeout. If every connected node fails, you still get the map,
+     * with an error in every entry. The call itself fails when the client has no connection to any
+     * target node, or when the client is too busy to return the map within the request timeout plus a
+     * small margin. An error entry holds a GlideException subclass.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
-     * @param route Specifies the routing configuration for the command. The client will route the
-     *     command to the nodes defined by <code>route</code>.
-     * @return See {@link #infoWithPartialResults(Section[], Route)}.
-     * @example
-     *     <pre>{@code
-     * ClusterValue<Object> payload = clusterClient.infoWithPartialResults(ALL_NODES).get();
-     * }</pre>
+     * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
      */
-    CompletableFuture<ClusterValue<Object>> infoWithPartialResults(Route route);
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(MultiNodeRoute route);
 
     /**
-     * Gets information and statistics about the server from all primary nodes, keeping the replies of
-     * the nodes that answered when other nodes fail.<br>
-     * Starting from server version 7, command supports multiple section arguments.<br>
-     * Unlike {@link #info(Section[])}, a node that fails does not fail the call: its entry holds the
-     * error for that node instead of its reply, even when every node fails.<br>
-     * A node that has not answered by the request timeout minus a margin of a tenth of it, kept
-     * between 2 ms and 100 ms (a quarter of it under 8 ms), holds a {@link
-     * glide.api.models.exceptions.TimeoutException}, and the call itself fails with a {@link
-     * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout
-     * plus the same margin. The call also fails when the client has no connection to any target node.
+     * Gets the requested sections from all primary nodes, as each node's reply or error. Each target
+     * node maps to its reply, or to its error if it fails or does not answer before the request
+     * timeout. If every connected node fails, you still get the map, with an error in every entry.
+     * The call itself fails when the client has no connection to any target node, or when the client
+     * is too busy to return the map within the request timeout plus a small margin. An error entry
+     * holds a GlideException subclass.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
-     * @param sections A list of {@link InfoOptions.Section} values specifying which sections of
-     *     information to retrieve. When the list is empty, the {@link InfoOptions.Section#DEFAULT}
-     *     option is assumed.
-     * @return A <code>Map{@literal <String, Object>}</code> with each primary address as the key. The
-     *     value is the node's reply as a <code>String</code>, or a {@link
-     *     glide.api.models.exceptions.TimeoutException} if the node did not answer in time, or a
-     *     {@link glide.api.models.exceptions.ConnectionException} if the client lost or has no
-     *     connection to it, or a {@link glide.api.models.exceptions.RequestException} for any other
-     *     failure. These three are sibling {@link glide.api.models.exceptions.GlideException}
-     *     subclasses, so test an entry with <code>instanceof GlideException</code> or <code>
-     *     !(value instanceof String)</code>: <code>instanceof RequestException</code> misses timeouts
-     *     and connection errors.
-     * @example
-     *     <pre>{@code
-     * ClusterValue<Object> payload = clusterClient.infoWithPartialResults(new Section[0]).get();
-     * for (Map.Entry<String, Object> entry : payload.getMultiValue().entrySet()) {
-     *     if (entry.getValue() instanceof GlideException) {
-     *         System.out.println(entry.getKey() + " failed: " + entry.getValue());
-     *     }
-     * }
-     * }</pre>
+     * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
      */
-    CompletableFuture<ClusterValue<Object>> infoWithPartialResults(Section[] sections);
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(Section[] sections);
 
     /**
-     * Gets information and statistics about the server, keeping the replies of the nodes that
-     * answered when other nodes fail.<br>
-     * Starting from server version 7, command supports multiple section arguments.<br>
-     * With a route to several nodes, unlike {@link #info(Section[], Route)}, a node that fails does
-     * not fail the call: its entry holds the error for that node instead of its reply, even when
-     * every node fails. A single-node route behaves like {@link #info(Section[], Route)}: it returns
-     * the node's reply, and a failure on that node fails the call.<br>
-     * A node that has not answered by the request timeout minus a margin of a tenth of it, kept
-     * between 2 ms and 100 ms (a quarter of it under 8 ms), holds a {@link
-     * glide.api.models.exceptions.TimeoutException}, and the call itself fails with a {@link
-     * glide.api.models.exceptions.TimeoutException} if it has not finished by the request timeout
-     * plus the same margin. The call also fails when the client has no connection to any target node.
+     * Gets the requested sections from all primaries or all nodes, as each node's reply or error.
+     * Each target node maps to its reply, or to its error if it fails or does not answer before the
+     * request timeout. If every connected node fails, you still get the map, with an error in every
+     * entry. The call itself fails when the client has no connection to any target node, or when the
+     * client is too busy to return the map within the request timeout plus a small margin. An error
+     * entry holds a GlideException subclass.
      *
      * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
-     * @param sections A list of {@link InfoOptions.Section} values specifying which sections of
-     *     information to retrieve. When the list is empty, the {@link InfoOptions.Section#DEFAULT}
-     *     option is assumed.
-     * @param route Specifies the routing configuration for the command. The client will route the
-     *     command to the nodes defined by <code>route</code>.
-     * @return A <code>String</code> with the information for the sections requested when <code>
-     *     route</code> is a single node. Otherwise a <code>Map{@literal <String, Object>}</code> with
-     *     each address as the key. The value is the node's reply as a <code>String</code>, or a
-     *     {@link glide.api.models.exceptions.TimeoutException} if the node did not answer in time, or
-     *     a {@link glide.api.models.exceptions.ConnectionException} if the client lost or has no
-     *     connection to it, or a {@link glide.api.models.exceptions.RequestException} for any other
-     *     failure. These three are sibling {@link glide.api.models.exceptions.GlideException}
-     *     subclasses, so test an entry with <code>instanceof GlideException</code> or <code>
-     *     !(value instanceof String)</code>: <code>instanceof RequestException</code> misses timeouts
-     *     and connection errors.
-     * @example
-     *     <pre>{@code
-     * ClusterValue<Object> payload =
-     *         clusterClient.infoWithPartialResults(new Section[] { Section.STATS }, ALL_NODES).get();
-     * payload.getMultiValue().forEach((address, reply) -> System.out.println(address + ": " + reply));
-     * }</pre>
+     * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
+     * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
      */
-    CompletableFuture<ClusterValue<Object>> infoWithPartialResults(Section[] sections, Route route);
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
+            Section[] sections, MultiNodeRoute route);
 
     /**
      * Rewrites the configuration file with the current configuration.<br>

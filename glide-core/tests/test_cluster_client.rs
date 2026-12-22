@@ -79,6 +79,119 @@ mod cluster_client_tests {
         });
     }
 
+    /// A pooled IAM client's re-AUTH goes to every node, but a transaction is
+    /// open on one: that node's QUEUED must fail the borrow instead of hiding
+    /// behind the other nodes' OK. The transaction is opened on each node in
+    /// turn, so whichever node's reply comes last, some round would hide it.
+    #[rstest]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_iam_reauth_queued_on_one_node_fails_the_borrow() {
+        block_on_all(async {
+            // IAM sends its token over TLS only.
+            let mut test_basics = setup_cluster_with_replicas(
+                TestConfiguration {
+                    shared_server: false,
+                    use_tls: true,
+                    ..Default::default()
+                },
+                1,
+                3,
+            )
+            .await;
+            let cluster = test_basics.cluster.as_ref().unwrap();
+            let addresses = cluster.get_server_addresses();
+            // An IAM user the server accepts with any token.
+            let mut acl = redis::cmd("ACL");
+            acl.arg("SETUSER")
+                .arg("iam-user")
+                .arg("on")
+                .arg("nopass")
+                .arg("~*")
+                .arg("&*")
+                .arg("+@all");
+            test_basics
+                .client
+                .send_command(
+                    &mut acl,
+                    Some(RoutingInfo::MultiNode((
+                        MultipleNodeRoutingInfo::AllNodes,
+                        None,
+                    ))),
+                )
+                .await
+                .unwrap();
+
+            let configuration = TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                use_tls: true,
+                request_timeout: Some(10000),
+                ..Default::default()
+            };
+            let mut request: glide_core::client::ConnectionRequest =
+                create_connection_request(&addresses, &configuration).into();
+            let provider: glide_core::iam::CredentialsProvider = std::sync::Arc::new(|| {
+                Ok((
+                    "test_access_key".to_string(),
+                    "test_secret_key".to_string(),
+                    None,
+                    None,
+                ))
+            });
+            request.authentication_info = Some(glide_core::client::AuthenticationInfo {
+                username: Some("iam-user".to_string()),
+                password: None,
+                iam_config: Some(glide_core::client::IamAuthenticationConfig {
+                    cluster_name: "test-cluster".to_string(),
+                    region: "us-east-1".to_string(),
+                    service_type: glide_core::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds: None,
+                    credentials_provider: Some(provider),
+                }),
+            });
+            let mut client = Client::new(request, None).await.unwrap();
+
+            for address in &addresses {
+                let (redis::ConnectionAddr::Tcp(host, port)
+                | redis::ConnectionAddr::TcpTls { host, port, .. }) = address
+                else {
+                    panic!("unexpected address {address:?}");
+                };
+                let route = || {
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                        host: host.clone(),
+                        port: *port,
+                    }))
+                };
+                // A transaction the client doesn't track: the rejected DISCARD
+                // clears the client's flag, but the server keeps it open.
+                client
+                    .send_command(&mut redis::cmd("MULTI"), route())
+                    .await
+                    .unwrap();
+                let mut discard = redis::cmd("DISCARD");
+                discard.arg("extra");
+                client
+                    .send_command(&mut discard, route())
+                    .await
+                    .unwrap_err();
+
+                client.refresh_iam_token().await.unwrap();
+                let err = client
+                    .prepare_for_borrow()
+                    .await
+                    .expect_err("the re-AUTH was queued on one node");
+                assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+                assert!(err.to_string().contains("queued"), "{err}");
+
+                // Close the transaction, dropping the queued AUTH.
+                client
+                    .send_command(&mut redis::cmd("DISCARD"), route())
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_send_routing_to_all_primaries() {
@@ -205,6 +318,73 @@ mod cluster_client_tests {
         });
     }
 
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_key_scans_return_every_entry_with_read_from_replica() {
+        // (scan, fill command, values per entry in a scan reply). 1000 entries is above
+        // the compact-encoding limit, so the cursors are hash-table positions.
+        const CASES: [(&str, &str, usize); 3] = [
+            ("HSCAN", "HSET", 2),
+            ("SSCAN", "SADD", 1),
+            ("ZSCAN", "ZADD", 2),
+        ];
+        const ENTRIES: usize = 1000;
+        block_on_all(async {
+            let mut test_basics = setup_cluster_with_replicas(
+                TestConfiguration {
+                    cluster_mode: ClusterMode::Enabled,
+                    shared_server: false,
+                    read_from: Some(ReadFrom::PreferReplica),
+                    ..Default::default()
+                },
+                2,
+                3,
+            )
+            .await;
+            let client = &mut test_basics.client;
+            for (scan, add, _) in CASES {
+                let mut fill = redis::cmd(add);
+                fill.arg(format!("{{scan}}:{scan}"));
+                for i in 0..ENTRIES {
+                    match add {
+                        "HSET" => fill.arg(format!("f{i}")).arg(format!("v{i}")),
+                        "ZADD" => fill.arg(i).arg(format!("m{i}")),
+                        _ => fill.arg(format!("m{i}")),
+                    };
+                }
+                client.send_command(&mut fill, None).await.unwrap();
+            }
+            // Both replicas must hold the data, or the result would depend on timing.
+            let primary = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(b"scan"),
+                SlotAddr::Master,
+            )));
+            let mut wait = redis::cmd("WAIT");
+            wait.arg(2).arg(5000);
+            let acked = client.send_command(&mut wait, Some(primary)).await.unwrap();
+            assert_eq!(acked, Value::Int(2));
+            for (scan, _, stride) in CASES {
+                let mut seen = std::collections::HashSet::new();
+                let mut cursor = "0".to_string();
+                for _ in 0..ENTRIES {
+                    let mut cmd = redis::cmd(scan);
+                    cmd.arg(format!("{{scan}}:{scan}"))
+                        .arg(&cursor)
+                        .arg("COUNT")
+                        .arg(10);
+                    let reply = client.send_command(&mut cmd, None).await.unwrap();
+                    let (next, items): (String, Vec<String>) =
+                        redis::from_owned_redis_value(reply).unwrap();
+                    seen.extend(items.into_iter().step_by(stride));
+                    cursor = next;
+                    if cursor == "0" {
+                        break;
+                    }
+                }
+                assert_eq!(seen.len(), ENTRIES, "{scan} returned an incomplete set");
+            }
+        });
+    }
     #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_send_routing_by_slot_to_replica_override_read_from_replica_configuration() {
@@ -417,9 +597,14 @@ mod cluster_client_tests {
             })
             .await;
 
+            // Client IDs are per node, so pin CLIENT INFO to a single node.
+            let client_info_route = Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(0, SlotAddr::Master)),
+            ));
+
             let client_info = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await
                 .unwrap();
             let client_info_str = match client_info {
@@ -437,7 +622,7 @@ mod cluster_client_tests {
 
             let res = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, client_info_route)
                 .await;
             match res {
                 Err(err) => {
@@ -1316,7 +1501,7 @@ mod cluster_client_tests {
             let err = result.expect_err("cluster_scan should fail while every primary is blocked");
             assert!(err.is_timeout(), "expected a timeout error, got: {err}");
             assert!(
-                elapsed < Duration::from_millis(REQUEST_TIMEOUT_MS as u64) * 4,
+                elapsed < std::time::Duration::from_millis(REQUEST_TIMEOUT_MS as u64) * 4,
                 "cluster_scan took {elapsed:?}, which is not bounded by the \
                  {REQUEST_TIMEOUT_MS}ms request timeout",
             );
@@ -1552,6 +1737,106 @@ mod cluster_client_tests {
                     count_named_connections(addr, &names).await
                 );
             }
+        });
+    }
+
+    async fn command_calls_by_role(client: &mut Client, command: &str) -> (usize, usize) {
+        let mut info = redis::cmd("INFO");
+        info.arg("COMMANDSTATS").arg("REPLICATION");
+        let response = client
+            .send_command(
+                &mut info,
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    None,
+                ))),
+            )
+            .await
+            .unwrap();
+        let nodes: HashMap<String, String> = redis::from_owned_redis_value(response).unwrap();
+        let prefix = format!("cmdstat_{}:calls=", command.to_ascii_lowercase());
+        let (mut primary, mut replica) = (0, 0);
+        for (node, details) in nodes {
+            let calls = details
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .map_or(0, |stats| {
+                    stats
+                        .split(',')
+                        .next()
+                        .unwrap()
+                        .parse::<usize>()
+                        .expect("invalid command call count")
+                });
+            match count_primary_or_replica(&details) {
+                (1, 0) => primary += calls,
+                (0, 1) => replica += calls,
+                _ => panic!("Unknown node role in INFO response from {node}"),
+            }
+        }
+        (primary, replica)
+    }
+
+    #[rstest]
+    #[case::httl("HTTL")]
+    #[case::hpttl("HPTTL")]
+    #[case::hexpiretime("HEXPIRETIME")]
+    #[case::hpexpiretime("HPEXPIRETIME")]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_hash_ttl_commands_routed_to_replica(#[case] cmd_name: &str) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                read_from: Some(ReadFrom::PreferReplica),
+                ..Default::default()
+            })
+            .await;
+
+            if !version_greater_or_equal(&mut test_basics.client, "9.0.0").await {
+                println!("Skipping: {cmd_name} requires Valkey 9.0+");
+                return;
+            }
+
+            let key = format!("hash_ttl_test_key_{}", generate_random_string(5));
+            let mut hset = redis::cmd("HSET");
+            hset.arg(&key).arg("f1").arg("v1");
+            test_basics
+                .client
+                .send_command(&mut hset, None)
+                .await
+                .unwrap();
+
+            let mut hexpire = redis::cmd("HEXPIRE");
+            hexpire.arg(&key).arg(3600).arg("FIELDS").arg(1).arg("f1");
+            test_basics
+                .client
+                .send_command(&mut hexpire, None)
+                .await
+                .unwrap();
+
+            let (prim_before, repl_before) =
+                command_calls_by_role(&mut test_basics.client, cmd_name).await;
+
+            let mut test_cmd = redis::cmd(cmd_name);
+            test_cmd.arg(&key).arg("FIELDS").arg(1).arg("f1");
+            test_basics
+                .client
+                .send_command(&mut test_cmd, None)
+                .await
+                .unwrap();
+
+            let (prim_after, repl_after) =
+                command_calls_by_role(&mut test_basics.client, cmd_name).await;
+
+            assert_eq!(
+                prim_after, prim_before,
+                "{cmd_name} should not be served by primary"
+            );
+            assert!(
+                repl_after > repl_before,
+                "{cmd_name} must be served by replica"
+            );
         });
     }
 }

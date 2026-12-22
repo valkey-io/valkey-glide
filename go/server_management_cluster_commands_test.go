@@ -4,6 +4,7 @@ package glide
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -57,26 +58,23 @@ func ExampleClusterClient_InfoWithOptions() {
 func ExampleClusterClient_InfoWithPartialResults() {
 	var client *ClusterClient = getExampleClusterClient() // example helper function
 
-	opts := options.ClusterInfoOptions{
-		InfoOptions: &options.InfoOptions{Sections: []constants.Section{constants.Cluster}},
-	}
+	opts := options.InfoOptions{Sections: []constants.Section{constants.Cluster}}
 
-	response, err := client.InfoWithPartialResults(context.Background(), opts)
+	response, err := client.InfoWithPartialResults(context.Background(), opts, nil)
 	if err != nil {
 		fmt.Println("Glide example failed with an error: ", err)
 	}
 
-	for address, reply := range response.MultiValue() {
-		switch reply := reply.(type) {
-		case *TimeoutError:
+	for address, node := range response {
+		var timeoutErr *TimeoutError
+		switch {
+		case errors.As(node.Err, &timeoutErr):
 			fmt.Println(address, "timed out")
-		case error:
-			fmt.Println(address, "failed:", reply)
-		case string:
-			if strings.Contains(reply, "cluster_enabled:1") {
-				fmt.Println("OK")
-				return
-			}
+		case node.Err != nil:
+			fmt.Println(address, "failed:", node.Err)
+		case strings.Contains(node.Reply, "cluster_enabled:1"):
+			fmt.Println("OK")
+			return
 		}
 	}
 

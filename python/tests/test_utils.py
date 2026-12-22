@@ -16,6 +16,7 @@ from tests.utils.utils import (
     DEFAULT_TEST_LOG_LEVEL,
     compare_maps,
     get_random_string,
+    get_standalone_address,
     require_cluster_addresses,
 )
 
@@ -234,3 +235,42 @@ class TestRequireClusterAddresses:
             assert isinstance(address, NodeAddress)
             assert address.host == node.host
             assert address.port == node.port
+
+
+class TestGetStandaloneAddress:
+    """get_standalone_address() returns the harness standalone server, skips
+    when the harness has only a cluster, and falls back to localhost without
+    conftest.
+    """
+
+    def test_returns_first_standalone_node(self, monkeypatch):
+        nodes = [
+            SimpleNamespace(host="::1", port=7100, unix_socket_path="/tmp/p.sock"),
+            SimpleNamespace(host="::1", port=7101, unix_socket_path=None),
+        ]
+        monkeypatch.setattr(
+            pytest,
+            "standalone_cluster",
+            SimpleNamespace(nodes_addr=nodes),
+            raising=False,
+        )
+
+        address = get_standalone_address()
+
+        assert (address.host, address.port) == ("::1", 7100)
+        assert address.unix_socket_path == "/tmp/p.sock"
+
+    def test_skips_when_only_cluster_is_set(self, monkeypatch):
+        monkeypatch.delattr(pytest, "standalone_cluster", raising=False)
+        monkeypatch.setattr(pytest, "valkey_cluster", object(), raising=False)
+        with pytest.raises(pytest.skip.Exception) as exc_info:
+            get_standalone_address()
+        assert "No standalone endpoints available" in str(exc_info.value)
+
+    def test_falls_back_to_localhost_without_conftest(self, monkeypatch):
+        monkeypatch.delattr(pytest, "standalone_cluster", raising=False)
+        monkeypatch.delattr(pytest, "valkey_cluster", raising=False)
+
+        address = get_standalone_address()
+
+        assert (address.host, address.port) == ("localhost", 6379)
