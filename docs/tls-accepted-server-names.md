@@ -11,7 +11,8 @@ verification left on. Tracking issue: #6706.
   and one new optional setting in each of the 8 clients.
 - Related: #2379 (SSH tunnel), #7707 (reject credentials sent to unverified
   servers), #7734 (seed re-resolution), #7693 (MonitorClient TLS), #7692 (TLS
-  errors reported as `timed out`), #7665 (configuration error type).
+  errors reported as `timed out`), #7665 (configuration error type), #8158
+  (topology refresh from a single seed).
 
 ---
 
@@ -578,8 +579,9 @@ of 6 or more nodes never refreshes its slot map:
 `calculate_topology_from_random_nodes` queries only the seed but measures
 agreement against the full query count (its `calculate_topology` call in
 `cluster_async/mod.rs`), so 1/6 falls below `MIN_AGREEMENT_RATE`
-(`calculate_topology` in `cluster_topology.rs`) on every check. CNAME users are the most likely to run with one alias as the only seed,
-so it gets its own issue and a fix ahead of this work.
+(`calculate_topology` in `cluster_topology.rs`) on every check. That bug is
+#8158. CNAME users are the most likely to run with one alias as the only seed,
+so it should be fixed ahead of this work.
 
 ## 11. Open questions
 
