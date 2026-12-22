@@ -61,9 +61,7 @@ jobs:
                   )' < .github/json_matrices/build-matrix.json | jq -c .)
                   echo "TESTS_PLATFORM_MATRIX=${TESTS_PLATFORM_MATRIX}" >> $GITHUB_OUTPUT
 
-                  # For building and publishing, replace "ephemeral" with "persistent" in RUNNER.
-                  # x86_64-apple-darwin builds on its CD_RUNNER (macos-15, arm64), as in npm-cd, and is
-                  # smoke tested on macos-15-intel in smoke-test-macos-x86_64. Only that entry uses CD_RUNNER.
+                  # For building and publishing, replace "ephemeral" with "persistent" in RUNNER
                   export PLATFORM_MATRIX=$(echo "${TESTS_PLATFORM_MATRIX}" | jq 'map(
                       .RUNNER = (
                           if (.RUNNER | type == "array") 
@@ -71,7 +69,6 @@ jobs:
                           else (if .RUNNER == "ephemeral" then "persistent" else .RUNNER end) 
                           end
                       )
-                      | if .TARGET == "x86_64-apple-darwin" then .RUNNER = .CD_RUNNER else . end
                   )' | jq -c .)
                   echo "PLATFORM_MATRIX=${PLATFORM_MATRIX}" >> $GITHUB_OUTPUT
 
@@ -96,7 +93,9 @@ jobs:
         needs: [start-self-hosted-runner, load-platform-matrix]
         if: github.repository_owner == 'valkey-io'
         name: Publish packages to PyPi
-        runs-on: ${{ matrix.build.RUNNER }}
+        # x86_64-apple-darwin builds on its CD_RUNNER (macos-15, arm64), as in npm-cd, and is smoke tested
+        # on macos-15-intel in smoke-test-macos-x86_64. The matrix itself stays as build-matrix.json has it.
+        runs-on: ${{ matrix.build.TARGET == 'x86_64-apple-darwin' && matrix.build.CD_RUNNER || matrix.build.RUNNER }}
         timeout-minutes: 240
         strategy:
             fail-fast: false
@@ -417,7 +416,7 @@ jobs:
                   retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}
 
     smoke-test-macos-x86_64:
-        # x86_64-apple-darwin builds on an arm64 runner (see load-platform-matrix): install and import
+        # x86_64-apple-darwin builds on an arm64 runner (see publish-binaries): install and import
         # every one of its wheels on Intel before anything is published.
         needs: publish-binaries
         name: Smoke test the x86_64 macOS wheels on Intel
