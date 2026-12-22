@@ -143,7 +143,7 @@ that client's current style.
 | Rust client | `.tls(TlsConfig::SecureTls).tls_ca_cert(pem)`, repeatable | `.tls_accepted_server_name(name)`, repeatable like `tls_ca_cert` (with a `with_` prefix if the #7702 rename lands first) | `rust/src/config/common.rs` (the `tls` and `tls_ca_cert` builder methods) and the lowering into `ConnectionRequest` |
 | C# | `WithTls()`, `WithInsecureTls()`, `WithTrustedCertificate(..)` | `WithAcceptedServerNames(params string[] names)` | `ConnectionConfiguration.cs`, plus the C struct in `FFI.structs.cs` and `ConnectionConfig` in `rust/src/ffi.rs` (C# does not use protobuf) |
 | PHP | `advanced_config['tls_config']` with keys `use_insecure_tls`, `root_certs`, ... | `'accepted_server_names' => [...]` | the `VALKEY_GLIDE_*` TLS key constants in `common.h`, `_build_advanced_tls_config` in `valkey_glide.c`, a protobuf-c repeated string |
-| Ruby | `ssl_params: { ca_file:, cert:, key:, root_certs: }` | `ssl_params: { accepted_server_names: [...] }` | the `ssl_params` handling in `Valkey#initialize` (`lib/valkey.rb`), then the JSON path in this repo: `is_known_connection_options_json_key` and `apply_json_options` in `ffi/src/lib.rs` |
+| Ruby | `ssl_params: { ca_file:, cert:, key:, root_certs: }` | `ssl_params: { accepted_server_names: [...] }` | the `ssl_params` handling in `Valkey#initialize` (`lib/valkey.rb`), sent as the proto field through `create_client_from_json` in this repo's `ffi`, which parses ProtoJSON of `ConnectionRequest` and needs no change for it |
 
 Core and protocol:
 
@@ -155,7 +155,12 @@ Core and protocol:
   (`client/types.rs`, next to `root_certs`, converted in `From<protobuf::ConnectionRequest>`).
 - redis-rs: `TlsConnParams::set_accepted_server_names(&[String]) ->
   RedisResult<()>`, public for direct redis-rs users.
-- Ruby JSON key: `tls_accepted_server_names`.
+- Ruby: no new `ffi` code. `create_client_from_json` accepts the field under
+  ProtoJSON's names, `tls_accepted_server_names` or `tlsAcceptedServerNames`.
+  Ruby still calls the deprecated `create_client_from_uri` today, whose
+  separate JSON-options parser (`is_known_connection_options_json_key` and
+  `apply_json_options` in `ffi/src/lib.rs`) is not extended, so Ruby moves to
+  `create_client_from_json` to get the setting.
 
 Validation rules. `glide-core` owns them, so all 8 clients reject the same
 inputs with the same message:
@@ -201,7 +206,7 @@ name proves only "a Serverless cache in this region".
 | Verifier | `create_rustls_config`, `connection.rs` | Builds the wrapped verifier when names are set (5.2) |
 | Connect | `tls_connect_with_cert_retry` and `connect_tcp_tls`, `aio/tokio.rs` | Uses the per-params cached config (5.3). `ServerName::try_from(hostname)` in `connect_tcp_tls` is untouched, so SNI is untouched |
 | MonitorClient | `MonitorClient::new`, `monitor_client.rs`, which sets `tls_params: None` | Inherits the names once #7693 passes the parent's params (5.6) |
-| Ruby JSON | `is_known_connection_options_json_key` and `apply_json_options`, `ffi/src/lib.rs` | Accept and parse the key |
+| Ruby | `create_client_from_json`, `ffi/src/lib.rs` | None. Its ProtoJSON parser reads the new proto field |
 
 Every production connection, in every client and mode, ends in
 `connect_tcp_tls`. The cluster connect layer (`get_connection_addr`
@@ -537,8 +542,8 @@ red:
    CHANGELOG entry.
 2. When that PR opens, I file one issue per remaining client (Node, Python, Go
    and the Rust client here; C#, PHP and Ruby in their own repos), as #6706
-   asked, so no client is left behind. Ruby also needs the JSON key in this
-   repo's `ffi`, which can ship in the core PR.
+   asked, so no client is left behind. Ruby gets the setting once it creates
+   clients through `create_client_from_json`, with no `ffi` change here.
 3. The C# repo gets notice before the core change merges. Its
    `create_connection_request` in `rust/src/ffi.rs` builds `glide_core::client::ConnectionRequest` as an
    exhaustive struct literal, so the next core bump stops compiling even if C#
