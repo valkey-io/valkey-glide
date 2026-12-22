@@ -22,6 +22,7 @@ func TestConvertScanResult(t *testing.T) {
 			models.ScanResult{Cursor: models.NewCursorFromString("0"), Data: []string{"a"}},
 			"",
 		},
+		{"one element", []any{"0"}, models.ScanResult{}, "unexpected length of scan reply: 1, expected: 2"},
 		{"integer cursor", []any{int64(0), []any{}}, models.ScanResult{}, "unexpected type of scan cursor: int64"},
 		{"integer element", []any{"0", []any{int64(1)}}, models.ScanResult{}, "unexpected type of array element: int64"},
 	}

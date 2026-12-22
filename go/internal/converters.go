@@ -488,8 +488,11 @@ func ConvertFunctionStatsResponse(data any) (any, error) {
 
 func ConvertScanResult(data any) (any, error) {
 	arr, ok := data.([]any)
-	if !ok || len(arr) != 2 {
-		return models.ScanResult{}, fmt.Errorf("unexpected scan reply: %v, expected: [cursor, elements]", data)
+	if !ok {
+		return models.ScanResult{}, fmt.Errorf("unexpected type of scan reply: %T, expected: []any", data)
+	}
+	if len(arr) != 2 {
+		return models.ScanResult{}, fmt.Errorf("unexpected length of scan reply: %d, expected: 2", len(arr))
 	}
 	cursor, ok := arr[0].(string)
 	if !ok {
