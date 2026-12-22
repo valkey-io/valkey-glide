@@ -6,11 +6,13 @@ on:
     pull_request:
         paths:
             - .github/actions/install-engine/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/json_matrices/**
             - .github/actions/build-python-wrapper/action.yml
             - .github/actions/create-test-matrices/action.yml
             - .github/workflows/pypi-cd.yml
+            - .github/scripts/changed-paths.sh
             - .github/actions/start-self-hosted-runner/action.yml
     push:
         tags:
@@ -294,15 +296,15 @@ jobs:
                     PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_arm64
 
                     echo "Downloading PyPy 3.11 for arm64"
-                    curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                    sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                    curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                    sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                   elif [[ "$ARCH" == "x86_64" ]]; then
                     PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_x86_64
 
                     echo "Downloading PyPy 3.11 for x86_64"
-                    curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                    sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                    curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                    sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
                   fi
 
                   echo "/opt/${PYPY_VERSION_3_11}/bin" >> "$GITHUB_PATH"
@@ -355,8 +357,8 @@ jobs:
                         PYPY_VERSION_3_11=pypy3.11-v7.3.19-linux64
 
                         echo "Downloading PyPy 3.11 for x86_64"
-                        curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                        tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                        curl -Lo "/tmp/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                        tar -xf "/tmp/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                         export PATH="/opt/${PYPY_VERSION_3_11}/bin:$PATH"
 
@@ -364,8 +366,8 @@ jobs:
                         PYPY_VERSION_3_11=pypy3.11-v7.3.19-aarch64
 
                         echo "Downloading PyPy 3.11 for aarch64"
-                        curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                        tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                        curl -Lo "/tmp/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                        tar -xf "/tmp/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                         export PATH="/opt/${PYPY_VERSION_3_11}/bin:$PATH"
                       else
@@ -477,12 +479,20 @@ jobs:
                   CIBW_ARCHS_LINUX: auto
                   CIBW_ARCHS_MACOS: auto
                   CIBW_ENABLE: ${{ steps.cibw_config.outputs.enable_flags }}
+                  # Replaces pyproject.toml's macOS before-build: keeps its Rust install, drops its
+                  # `brew install protobuf`. "Install protoc 3.20.0" already puts protoc first on PATH, and
+                  # on macos-15-intel Homebrew builds that formula from source (27 to 41 minutes).
+                  CIBW_BEFORE_BUILD_MACOS: "curl https://sh.rustup.rs -sSf | sh -s -- -y"
                   MACOSX_DEPLOYMENT_TARGET: "10.12"
                   # Build RDMA into every published wheel. Users opt in per client,
                   # and libfabric is only loaded when they do.
                   # This replaces [tool.cibuildwheel.environment] in pyproject.toml
                   # rather than adding to it, so RELEASE_MODE must be repeated here.
-                  CIBW_ENVIRONMENT: RELEASE_MODE=1 GLIDE_SYNC_RDMA=1
+                  # One cargo target dir for all interpreters of this run (setup.py reads it too):
+                  # libglide_ffi does not use the Python C API, so it builds once and later wheels only
+                  # rebuild _fast_response. Cargo still rebuilds on changed inputs, such as macOS
+                  # x86_64's per-interpreter MACOSX_DEPLOYMENT_TARGET.
+                  CIBW_ENVIRONMENT: RELEASE_MODE=1 GLIDE_SYNC_RDMA=1 CARGO_TARGET_DIR=/tmp/glide-sync-target
 
             - name: Smoke test wheels
               run: |
@@ -527,6 +537,56 @@ jobs:
                   assert GlideClient.rdma_available(), "the FFI library loaded with both wheels installed has no RDMA support"
                   print("Async and sync smoke test passed")
                   PYEOF
+
+            - name: Validate worktree changes from PyPI binary build
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  allowed_paths=(
+                    "ffi/.cargo/config.toml"
+                    "python/.gitignore"
+                    "python/glide-async/.cargo/config.toml"
+                    "python/glide-async/pyproject.toml"
+                    "python/glide-shared/pyproject.toml"
+                    "python/glide-sync/pyproject.toml"
+                    # Packaging exposes these generated files by editing python/.gitignore;
+                    # dev.py generates a pair for every glide-core/src/protobuf/*.proto.
+                    "python/glide-shared/glide_shared/protobuf/*_pb2.py"
+                    "python/glide-shared/glide_shared/protobuf/*_pb2.pyi"
+                    "python/glide-async/.gitignore"
+                    "python/glide-sync/.gitignore"
+                  )
+                  unexpected_paths=()
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+
+                  while IFS= read -r -d '' path; do
+                    allowed=false
+                    for allowed_path in "${allowed_paths[@]}"; do
+                      # Unquoted so the protobuf entries match as patterns.
+                      # shellcheck disable=SC2053
+                      if [[ "$path" == $allowed_path ]]; then
+                        allowed=true
+                        break
+                      fi
+                    done
+                    if [[ "$allowed" == false ]]; then
+                      unexpected_paths+=("$path")
+                    fi
+                  done < "$changed_paths_file"
+
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                    echo "::error::PyPI binary build changed paths outside its declared release scope"
+                    echo "::group::Worktree status (first 200 entries)"
+                    git status --short --untracked-files=all | sed -n '1,200p'
+                    echo "::endgroup::"
+                    echo "::group::Unexpected paths (first 200 entries)"
+                    printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                    echo "::endgroup::"
+                    exit 1
+                  fi
 
             ### UPLOAD WHEELS ###
 
@@ -608,6 +668,45 @@ jobs:
                   cp python/glide-async/wheels/*.whl python/glide-async/dist/
                   cp python/glide-async/sdist/*.tar.gz python/glide-async/dist/
 
+            - name: Validate worktree changes from async PyPI packaging
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  allowed_paths=(
+                    "python/glide-async/pyproject.toml"
+                    "python/glide-shared/pyproject.toml"
+                    "python/glide-sync/pyproject.toml"
+                  )
+                  unexpected_paths=()
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+
+                  while IFS= read -r -d '' path; do
+                    allowed=false
+                    for allowed_path in "${allowed_paths[@]}"; do
+                      if [[ "$path" == "$allowed_path" ]]; then
+                        allowed=true
+                        break
+                      fi
+                    done
+                    if [[ "$allowed" == false ]]; then
+                      unexpected_paths+=("$path")
+                    fi
+                  done < "$changed_paths_file"
+
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                    echo "::error::Async PyPI packaging changed paths outside its declared release scope"
+                    echo "::group::Worktree status (first 200 entries)"
+                    git status --short --untracked-files=all | sed -n '1,200p'
+                    echo "::endgroup::"
+                    echo "::group::Unexpected paths (first 200 entries)"
+                    printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                    echo "::endgroup::"
+                    exit 1
+                  fi
+
             - name: Async client - Publish binaries and source to PyPI
               # Trusted Publishing (OIDC) with PEP 740 attestations; requires the
               # top-level `id-token: write` permission and a GitHub-hosted runner.
@@ -685,6 +784,45 @@ jobs:
                   # add the wheels alongside it so a single directory is published.
                   cp python/glide-sync/wheels/*.whl python/glide-sync/dist/
 
+            - name: Validate worktree changes from sync PyPI packaging
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  allowed_paths=(
+                    "python/glide-async/pyproject.toml"
+                    "python/glide-shared/pyproject.toml"
+                    "python/glide-sync/pyproject.toml"
+                  )
+                  unexpected_paths=()
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+
+                  while IFS= read -r -d '' path; do
+                    allowed=false
+                    for allowed_path in "${allowed_paths[@]}"; do
+                      if [[ "$path" == "$allowed_path" ]]; then
+                        allowed=true
+                        break
+                      fi
+                    done
+                    if [[ "$allowed" == false ]]; then
+                      unexpected_paths+=("$path")
+                    fi
+                  done < "$changed_paths_file"
+
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                    echo "::error::Sync PyPI packaging changed paths outside its declared release scope"
+                    echo "::group::Worktree status (first 200 entries)"
+                    git status --short --untracked-files=all | sed -n '1,200p'
+                    echo "::endgroup::"
+                    echo "::group::Unexpected paths (first 200 entries)"
+                    printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                    echo "::endgroup::"
+                    exit 1
+                  fi
+
             - name: Sync client - Publish binaries and source to PyPI
               # Trusted Publishing (OIDC) with PEP 740 attestations; requires the
               # top-level `id-token: write` permission and a GitHub-hosted runner.
@@ -738,14 +876,14 @@ jobs:
                     if [[ "$ARCH" == "x86_64" ]]; then
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-linux64
                       echo "Downloading PyPy 3.11 for x86_64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                     elif [[ "$ARCH" == "aarch64" ]]; then
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-aarch64
                       echo "Downloading PyPy 3.11 for aarch64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
                     fi
 
                     sudo chmod -R a+rx "/opt/${PYPY_VERSION_3_11}/bin"
@@ -754,14 +892,14 @@ jobs:
                     if [[ "$ARCH" == "arm64" ]]; then
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_arm64
                       echo "Downloading PyPy 3.11 for arm64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                     else
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_x86_64
                       echo "Downloading PyPy 3.11 for x86_64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
                     fi
 
                     sudo chmod -R a+rx "/opt/${PYPY_VERSION_3_11}/bin"

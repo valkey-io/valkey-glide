@@ -4447,7 +4447,7 @@ func (client *baseClient) Exists(ctx context.Context, keys []string) (int64, err
 //
 // [valkey.io]: https://valkey.io/commands/expire/
 func (client *baseClient) Expire(ctx context.Context, key string, expireTime time.Duration) (bool, error) {
-	result, err := client.executeCommand(ctx, C.Expire, []string{key, utils.FloatToString(expireTime.Seconds())})
+	result, err := client.executeCommand(ctx, C.Expire, []string{key, utils.DurationToSecondsString(expireTime)})
 	if err != nil {
 		return models.DefaultBoolResponse, err
 	}
@@ -4489,7 +4489,7 @@ func (client *baseClient) ExpireWithOptions(
 	result, err := client.executeCommand(
 		ctx,
 		C.Expire,
-		[]string{key, utils.FloatToString(expireTime.Seconds()), expireConditionStr},
+		[]string{key, utils.DurationToSecondsString(expireTime), expireConditionStr},
 	)
 	if err != nil {
 		return models.DefaultBoolResponse, err
