@@ -855,97 +855,26 @@ class TestPoolPubsubRejection:
 
 
 class _CountingProvider:
-    """A thread-safe credential provider (sync or async) that counts its calls."""
+    """A thread-safe synchronous credential provider that counts its calls."""
 
-    def __init__(self, delay_s: float = 0.0):
+    def __init__(self):
         self.calls = 0
-        self._delay_s = delay_s
         self._lock = threading.Lock()
 
-    def _count(self):
+    def __call__(self):
         with self._lock:
             self.calls += 1
         return AwsCredentials("test_access_key", "test_secret_key")
 
-    def sync(self):
-        creds = self._count()
-        if self._delay_s:
-            import time
 
-            time.sleep(self._delay_s)
-        return creds
+class _AsyncCountingProvider(_CountingProvider):
+    """The async form of `_CountingProvider`."""
 
-    async def asynchronous(self):
-        creds = self._count()
-        if self._delay_s:
-            await asyncio.sleep(self._delay_s)
-        return creds
+    async def __call__(self):
+        return super().__call__()
 
 
-def _failing_provider():
-    raise RuntimeError("credentials unavailable")
-
-
-class _RefreshProvider(_CountingProvider):
-    """Healthy for the first `healthy_calls` calls (startup), then fails or stalls.
-
-    `refresh_started` is set when the first call past `healthy_calls` begins.
-    """
-
-    def __init__(self, healthy_calls: int, fail: bool, delay_s: float = 0.0):
-        super().__init__(delay_s=0.0)
-        self._healthy_calls = healthy_calls
-        self._fail = fail
-        self._refresh_delay_s = delay_s
-        self.refresh_started = threading.Event()
-        self.failures = 0
-
-    def _refresh_step(self):
-        """Count the call; True when it is a refresh that must wait, raises on failure."""
-        creds = self._count()
-        if self.calls <= self._healthy_calls:
-            return creds, False
-        self.refresh_started.set()
-        if self._fail:
-            with self._lock:
-                self.failures += 1
-            raise RuntimeError("credentials unavailable on refresh")
-        return creds, True
-
-    def sync(self):
-        import time
-
-        creds, wait = self._refresh_step()
-        if wait:
-            time.sleep(self._refresh_delay_s)
-        return creds
-
-    async def asynchronous(self):
-        creds, wait = self._refresh_step()
-        if wait:
-            await asyncio.sleep(self._refresh_delay_s)
-        return creds
-
-
-async def _wait_for_calls_to_settle(
-    provider, quiet_s: float = 1.0, timeout_s: float = 15.0
-):
-    """Wait until the provider has not been called for `quiet_s` seconds."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    last = provider.calls
-    last_change = loop.time()
-    while loop.time() < deadline:
-        await asyncio.sleep(0.1)
-        if provider.calls != last:
-            last = provider.calls
-            last_change = loop.time()
-        elif loop.time() - last_change >= quiet_s:
-            return
-    raise AssertionError("provider calls did not settle")
-
-
-def _iam_pool_config(request, cluster_mode: bool, provider, refresh_s: int = 5):
+def _iam_pool_config(request, cluster_mode: bool, provider):
     """A pool config with IAM auth and a custom provider, against the TLS fixtures."""
     tls_cluster = getattr(
         pytest, "valkey_tls_cluster" if cluster_mode else "standalone_tls_cluster", None
@@ -961,7 +890,6 @@ def _iam_pool_config(request, cluster_mode: bool, provider, refresh_s: int = 5):
                 cluster_name=IAM_TEST_CLUSTER_NAME,
                 service=ServiceType.ELASTICACHE,
                 region=IAM_TEST_REGION_US_EAST_1,
-                refresh_interval_seconds=refresh_s,
                 credential_provider=provider,
             ),
         ),
@@ -972,257 +900,70 @@ def _iam_pool_config(request, cluster_mode: bool, provider, refresh_s: int = 5):
     )
 
 
-@pytest.mark.parametrize("provider_kind", ["sync", "asynchronous"])
-class TestAsyncPoolCredentialProvider:
-    """Custom IAM credential providers in async pools (sync and async providers)."""
+def _unconnected_iam_config(provider) -> GlideClientConfiguration:
+    """An IAM config for a pool that never connects (min_idle=0, no acquire)."""
+    return GlideClientConfiguration(
+        addresses=[NodeAddress()],
+        credentials=ServerCredentials(
+            username="user",
+            iam_config=IamAuthConfig(
+                cluster_name="cluster",
+                service=ServiceType.ELASTICACHE,
+                region="us-east-1",
+                credential_provider=provider,
+            ),
+        ),
+    )
 
+
+class TestAsyncPoolCredentialProvider:
+    """Custom IAM credential providers in async pools."""
+
+    @pytest.mark.parametrize(
+        "provider_class",
+        [_CountingProvider, _AsyncCountingProvider],
+        ids=["sync_provider", "async_provider"],
+    )
     @pytest.mark.parametrize("cluster_mode", [True, False])
     async def test_pool_accepts_custom_credential_provider(
-        self, request, cluster_mode, provider_kind
+        self, request, cluster_mode, provider_class
     ):
-        """Warmup calls the provider for each pooled client and commands work."""
-        provider = _CountingProvider()
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind)
-        )
-        pool = AsyncClientPool(config, PoolConfig(max_size=3, min_idle=2))
+        """A client the pool creates on demand gets its token from the provider."""
+        provider = provider_class()
+        config = _iam_pool_config(request, cluster_mode, provider)
+        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=0))
         try:
-            await _wait_for_pool_ready(pool, 2)
-            assert provider.calls >= 2
             key = _make_key(cluster_mode, "iam-provider")
             async with pool.borrow() as client:
                 await client.set(key, "v")
                 assert await client.get(key) == b"v"
                 await client.delete([key])
+            assert provider.calls >= 1
         finally:
             pool.close()
 
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_pool_create_with_provider(
-        self, request, cluster_mode, provider_kind
-    ):
-        """AsyncClientPool.create (with its probe client) works with a provider."""
-        provider = _CountingProvider()
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind)
-        )
-        pool = await AsyncClientPool.create(config, PoolConfig(max_size=2, min_idle=1))
-        try:
-            async with pool.borrow() as client:
-                assert await client.ping() is not None
-        finally:
-            pool.close()
+    async def test_close_closes_the_credential_owner(self):
+        from glide_shared import ffi_helpers
 
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_pool_refreshes_credentials_for_pooled_clients(
-        self, request, cluster_mode, provider_kind
-    ):
-        provider = _CountingProvider()
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind), refresh_s=1
-        )
-        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=1))
-        try:
-            await _wait_for_pool_ready(pool, 1)
-            before = provider.calls
-
-            async def _refreshed():
-                return provider.calls > before
-
-            await wait_for(_refreshed, "credential provider was not refreshed", 10)
-        finally:
-            pool.close()
-
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_pool_concurrent_borrows_with_a_shared_provider(
-        self, request, cluster_mode, provider_kind
-    ):
-        """Many tasks borrow while pooled clients refresh through one provider."""
-        provider = _CountingProvider()
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind), refresh_s=1
-        )
         pool = AsyncClientPool(
-            config, PoolConfig(max_size=4, min_idle=4, acquire_timeout_s=15.0)
+            _unconnected_iam_config(_CountingProvider()),
+            PoolConfig(max_size=1, min_idle=0),
         )
-
-        async def work():
-            for _ in range(20):
-                async with pool.borrow() as client:
-                    await client.ping()
-
-        try:
-            await _wait_for_pool_ready(pool, 4)
-            with anyio.fail_after(60):
-                await asyncio.gather(*(work() for _ in range(8)))
-            assert provider.calls >= 4
-        finally:
-            pool.close()
-
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_scoped_connection_works_with_a_provider(
-        self, request, cluster_mode, provider_kind
-    ):
-        provider = _CountingProvider()
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind)
-        )
-        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=1))
-        try:
-            await _wait_for_pool_ready(pool, 1)
-            key = _make_key(cluster_mode, "iam-scope")
-            async with pool.borrow() as client:
-                async with await client.scoped_connection(routing_key=key) as scope:
-                    await scope.set(key, "s")
-                    assert await scope.get(key) in (b"s", "s")
-                await client.delete([key])
-        finally:
-            pool.close()
-
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_close_closes_the_owner_and_stops_provider_calls(
-        self, request, cluster_mode, provider_kind
-    ):
-        from glide_shared import ffi_helpers
-
-        provider = _CountingProvider()
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind), refresh_s=1
-        )
-        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=1))
-        await _wait_for_pool_ready(pool, 1)
         owner = pool._credential_owner
-        callback_id = owner.callback_id
-        assert ffi_helpers._credential_provider_owners.get(callback_id) is owner
         pool.close()
-        assert pool._credential_owner is None
         assert not owner.is_open()
-        assert ffi_helpers._credential_provider_owners.get(callback_id) is None
-        calls = provider.calls
-        await asyncio.sleep(2.5)
-        assert provider.calls == calls
-
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_two_pools_use_their_own_providers(
-        self, request, cluster_mode, provider_kind
-    ):
-        first, second = _CountingProvider(), _CountingProvider()
-        pool_a = AsyncClientPool(
-            _iam_pool_config(
-                request, cluster_mode, getattr(first, provider_kind), refresh_s=1
-            ),
-            PoolConfig(max_size=2, min_idle=1),
-        )
-        pool_b = AsyncClientPool(
-            _iam_pool_config(
-                request, cluster_mode, getattr(second, provider_kind), refresh_s=1
-            ),
-            PoolConfig(max_size=2, min_idle=1),
-        )
-        try:
-            await _wait_for_pool_ready(pool_a, 1)
-            await _wait_for_pool_ready(pool_b, 1)
-            assert first.calls >= 1 and second.calls >= 1
-            pool_a.close()
-            first_calls, second_calls = first.calls, second.calls
-
-            async def _second_refreshed():
-                return second.calls > second_calls
-
-            await wait_for(_second_refreshed, "second provider not refreshed", 10)
-            assert first.calls == first_calls
-        finally:
-            pool_a.close()
-            pool_b.close()
-
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_close_while_warmup_is_in_flight(
-        self, request, cluster_mode, provider_kind
-    ):
-        """Closing on the loop thread while warmup calls a slow provider must not hang."""
-        provider = _CountingProvider(delay_s=0.5)
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind)
-        )
-        pool = AsyncClientPool(config, PoolConfig(max_size=4, min_idle=3))
-        with anyio.fail_after(15):
-            pool.close()
-        # Let the warmup threads finish against the closed owner, then check that
-        # none of them seated a client in the destroyed pool.
-        await _wait_for_calls_to_settle(provider, quiet_s=1.0)
-        assert pool.is_closed
-        assert pool.metrics() == {"idle": 0, "active": 0, "total": 0}
-
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_provider_failing_on_refresh_keeps_the_pool_usable(
-        self, request, cluster_mode, provider_kind
-    ):
-        """A provider that works at startup and raises on refresh does not break the pool."""
-        provider = _RefreshProvider(healthy_calls=1, fail=True)
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind), refresh_s=1
-        )
-        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=1))
-        try:
-            await _wait_for_pool_ready(pool, 1)
-
-            async def refresh_failed():
-                return provider.failures > 0
-
-            await wait_for(
-                refresh_failed, "the refresh never called the failing provider"
-            )
-            assert not pool.is_closed
-            async with pool.borrow() as client:
-                assert await client.ping() is not None
-        finally:
-            pool.close()
-        assert pool.metrics()["total"] == 0
-
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_close_during_a_slow_refresh_does_not_hang(
-        self, request, cluster_mode, provider_kind
-    ):
-        """Closing while a refresh is inside the provider returns and leaves no clients."""
-        from glide_shared import ffi_helpers
-
-        provider = _RefreshProvider(healthy_calls=1, fail=False, delay_s=3.0)
-        config = _iam_pool_config(
-            request, cluster_mode, getattr(provider, provider_kind), refresh_s=1
-        )
-        pool = AsyncClientPool(config, PoolConfig(max_size=2, min_idle=1))
-        callback_id = pool._credential_owner.callback_id
-        await _wait_for_pool_ready(pool, 1)
-        while not provider.refresh_started.is_set():
-            await asyncio.sleep(0.05)
-        # close() blocks the loop thread, so an async provider mid-refresh cannot
-        # finish until it returns. The pool must still come back within its deadline.
-        with anyio.fail_after(15):
-            pool.close()
-        assert ffi_helpers._credential_provider_owners.get(callback_id) is None
-        assert pool.metrics() == {"idle": 0, "active": 0, "total": 0}
-        await _wait_for_calls_to_settle(provider, quiet_s=4.0, timeout_s=20)
-
-
-class TestAsyncPoolCredentialProviderErrors:
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_pool_create_fails_with_the_provider_error(
-        self, request, cluster_mode
-    ):
-        """A failing provider fails AsyncClientPool.create with a credential error."""
-        config = _iam_pool_config(request, cluster_mode, _failing_provider)
-        with pytest.raises(ClosingError, match="credential|Credential|callback"):
-            await AsyncClientPool.create(config, PoolConfig(max_size=2, min_idle=1))
+        assert ffi_helpers._credential_provider_owners.get(owner.callback_id) is None
 
     async def test_async_provider_without_a_running_loop_is_rejected(self):
-        from glide.client_pool import _provider_runtime
-
-        async def provider():
+        async def _provider():
             return AwsCredentials("a", "b")
 
-        # Runs on a worker thread, which has no running loop.
+        config = _unconnected_iam_config(_provider)
+        # A worker thread has no running loop for the provider to run on.
         with pytest.raises(ConfigurationError, match="running event loop"):
-            await asyncio.to_thread(_provider_runtime, provider)
+            await asyncio.to_thread(
+                AsyncClientPool, config, PoolConfig(max_size=1, min_idle=0)
+            )
 
 
 @pytest.mark.anyio

@@ -137,13 +137,7 @@ EXCLUDED_TESTS = {
         "dropped_client_gone",
         # Async clients refuse a scope in a forked child; sync clients rebuild theirs
         "test_scope_on_inherited_client_raises_in_child",
-        # Helper names only (exact-match set, not substrings): `_CountingProvider.sync`,
-        # `_CountingProvider.asynchronous` and the nested `provider` coroutines. The
-        # sync tests use their own helpers; the sync client has no async providers.
-        "asynchronous",
-        "provider",
-        "refresh_failed",
-        "sync",
+        # Only an async pool can need a running event loop for its provider.
         "test_async_provider_without_a_running_loop_is_rejected",
     ],
     "sync_only": [
