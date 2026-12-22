@@ -276,7 +276,7 @@ func parseKey[K comparable](node *C.struct_CommandResponse) (K, error) {
 	var key K
 	switch node.response_type {
 	case C.Null, C.Array, C.Map, C.Sets:
-		return key, fmt.Errorf("unsupported type of map key or set element: %s", responseTypeName(uint32(node.response_type)))
+		return key, fmt.Errorf("unsupported type of map key or set element: %s", responseTypeName(node.response_type))
 	}
 	parsed, err := parseInterface(node)
 	if err != nil {
@@ -286,7 +286,7 @@ func parseKey[K comparable](node *C.struct_CommandResponse) (K, error) {
 	if !ok {
 		return key, fmt.Errorf(
 			"unexpected type of map key or set element: %s, expected: %v",
-			responseTypeName(uint32(node.response_type)),
+			responseTypeName(node.response_type),
 			internal.GetType[K](),
 		)
 	}
