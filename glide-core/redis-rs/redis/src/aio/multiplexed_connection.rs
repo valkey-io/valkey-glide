@@ -286,8 +286,9 @@ pub(crate) struct Pipeline<SinkItem> {
     /// response reading, so a response-only signal would freeze. See
     /// [`Self::send_recv`].
     progress: Arc<AtomicU64>,
-    /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
-    abort_handle: AbortHandle,
+    /// Aborts the driver task that owns the socket (see [`Pipeline::kill`]). The sender drops
+    /// with the last clone, which ends the driver (see [`Self::new_with_buffer_size`]).
+    driver: Arc<(AbortHandle, oneshot::Sender<()>)>,
     /// Set once the server tracks keys for the client-side cache on this connection
     /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
     /// when the connection closes.
@@ -790,24 +791,13 @@ where
         }
     }
 
-    fn poll_close(
-        mut self: Pin<&mut Self>,
-        cx: &mut task::Context,
-    ) -> Poll<Result<(), Self::Error>> {
-        // No new requests will come in after the first call to `close` but we need to complete any
-        // in progress requests before closing
-        if !self.in_flight.is_empty() {
-            // `poll_flush` reads replies until the socket has nothing more to give, so it
-            // returns Pending right after the last owed reply arrives, and nothing wakes
-            // this task again. Only wait while replies are still owed.
-            if self.as_mut().poll_flush(cx)?.is_pending() && !self.in_flight.is_empty() {
-                return Poll::Pending;
-            }
-        }
-        let this = self.as_mut().project();
-        this.sink_stream.poll_close(cx).map_err(|err| {
-            self.send_result(Err(err));
-        })
+    fn poll_close(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), Self::Error>> {
+        // A caller borrows a `Pipeline` while it waits (see `send_recv`), so once the last one is
+        // dropped nobody waits for a reply. Close without reading the replies still owed, and
+        // without waiting to write the rest of the requests either, as a server that stopped
+        // reading would never take them.
+        let _ = self.project().sink_stream.poll_close(cx);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -881,9 +871,17 @@ where
             progress.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
-        let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
+        let (last_handle, last_handle_dropped) = oneshot::channel::<()>();
+        let forward = stream::poll_fn(move |cx| receiver.poll_recv(cx))
             .map(Ok)
             .forward(sink);
+        // `forward` stops reading the channel while a request waits for room in the socket, so it
+        // would not see the last handle drop if the server stopped reading. Nobody waits for a
+        // reply by then (see `poll_close`), so end the driver.
+        let f = async move {
+            futures_util::pin_mut!(forward);
+            let _ = futures_util::future::select(forward, last_handle_dropped).await;
+        };
         let f = Abortable::new(f, abort_registration).map(|_| ());
         (
             Pipeline {
@@ -891,7 +889,7 @@ where
                 push_manager,
                 is_stream_closed,
                 progress,
-                abort_handle,
+                driver: Arc::new((abort_handle, last_handle)),
                 tracking_on,
             },
             f,
@@ -1075,14 +1073,14 @@ where
 
     /// Tears the connection down immediately by aborting the driver task.
     ///
-    /// Dropping all `Pipeline` clones is not enough to close the socket: the driver's
-    /// `poll_close` waits for every in-flight request to be answered first, so a blocking
-    /// command (`XREADGROUP ... BLOCK`, `BLPOP`, ...) keeps the socket open until the server
-    /// replies. Aborting the driver drops the sink and the underlying stream, which closes
-    /// the socket and fails every pending request with a `FatalReceiveError`.
+    /// Dropping every `Pipeline` clone closes the socket, but a caller waiting for a reply keeps
+    /// a clone alive, so a blocking command (`XREADGROUP ... BLOCK`, `BLPOP`, ...) keeps the socket
+    /// open until the server replies. Aborting the driver drops the sink and the underlying
+    /// stream, which closes the socket and fails every pending request with a
+    /// `FatalReceiveError`.
     pub fn kill(&self) {
         self.is_stream_closed.store(true, Ordering::Relaxed);
-        self.abort_handle.abort();
+        self.driver.0.abort();
     }
 
     /// Records that the server tracks keys for the client-side cache on this connection.
@@ -3290,15 +3288,8 @@ mod tests {
         }
 
         // Teardown: abort the driver rather than awaiting a graceful shutdown.
-        // The 150ms timeout makes some sends abandon their request while their
-        // InFlight entries are still queued (their responses were starved by the
-        // `Forward` combinator under backpressure — see #6110). `PipelineSink::
-        // poll_close` drains those in-flight responses but then parks on the
-        // response stream; a real socket would unblock it with EOF on close, but
-        // the mock's response channel never reaches EOF, so awaiting the driver
-        // would hang. This test asserts only the classification of the sends
-        // already collected above, so graceful driver shutdown is neither needed
-        // nor available here.
+        // This test asserts only the classification of the sends already
+        // collected above, so graceful driver shutdown is not needed here.
         drop(pipeline);
         driver_handle.abort();
         server_handle.abort();
@@ -3354,39 +3345,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_driver_stops_when_last_owed_reply_arrives_after_close() {
-        // With every handle gone the driver waits for the replies it still owes. It must
-        // stop once the last one is read, while the server keeps the connection open.
-        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
-        let (mut response_tx, response_rx) = futures_mpsc::channel(1);
-        let sink = ResponseSink {
-            command_tx,
-            response_rx,
-        };
-        let (pipeline, driver) = Pipeline::new(sink, None, None);
-        let driver = tokio::spawn(driver);
-        let connection = MultiplexedConnection::builder(pipeline)
-            .build()
+    async fn test_driver_stops_when_last_handle_drops_with_an_abandoned_request() {
+        // A server that answers the handshake, then stops reading, like a hung node.
+        let listener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hang_tx, mut hang_rx) = oneshot::channel::<()>();
+        let (set_tx, set_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut requests = tokio_util::codec::FramedRead::new(read, ValueCodec::default());
+            loop {
+                tokio::select! {
+                    _ = &mut hang_rx => break,
+                    Some(Ok(_)) = requests.next() => {
+                        ::tokio::io::AsyncWriteExt::write_all(&mut write, b"+OK\r\n")
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            // `readable` can report readiness with nothing to read, so wait for a byte.
+            requests.get_mut().peek(&mut [0u8; 1]).await.unwrap();
+            let _ = set_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let info =
+            crate::IntoConnectionInfo::into_connection_info(format!("redis://{addr}")).unwrap();
+        let stream = ::tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (connection, driver) =
+            MultiplexedConnection::new(&info, stream, GlideConnectionOptions::default())
+                .await
+                .unwrap();
+        let driver = tokio::spawn(driver);
+        hang_tx.send(()).unwrap();
+        let pipeline = connection.pipeline.clone();
 
-        // The caller gives up before the reply arrives, like a timed-out request.
+        // The callers give up on a SET too large for the socket buffers, like timed-out or
+        // cancelled requests, and on a GET that waits in the driver for room in the socket, and
+        // drop the last handle. The SET's reply is owed and most of it is unsent.
         let request = tokio::spawn(async move {
-            let mut command = crate::cmd("GET");
-            command.arg("key");
+            let mut command = crate::cmd("SET");
+            command.arg("key").arg(vec![0u8; 64 << 20]);
             connection.send_packed_command(&command).await
         });
-        command_rx.recv().await.expect("command must be sent");
+        set_rx.await.expect("SET must reach the server");
+        let (output, reply) = oneshot::channel();
+        let sent = pipeline.sender.send(PipelineMessage {
+            input: crate::cmd::SendBuf::Contiguous(
+                crate::cmd("GET").arg("key").get_packed_command(),
+            ),
+            output,
+            pipeline_response_count: None,
+            is_transaction: false,
+            is_fenced: false,
+            asking: false,
+        });
+        assert!(sent.await.is_ok());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pipeline.sender.capacity() < pipeline.sender.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the driver must take the GET from the channel");
+        drop(reply);
         request.abort();
         let _ = request.await;
+        drop(pipeline);
 
-        response_tx
-            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
-            .unwrap();
         tokio::time::timeout(Duration::from_secs(1), driver)
             .await
-            .expect("the driver must stop once the last owed reply arrives")
+            .expect("the driver must stop once the last handle drops")
             .unwrap();
+        server.abort();
     }
 
     /// Runs `total` concurrent commands of `payload` bytes through a pipeline with
