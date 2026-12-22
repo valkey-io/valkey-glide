@@ -1586,8 +1586,10 @@ impl Client {
         config.connect_in_background = false;
         let iam_manager_ref = self.iam_token_manager.as_ref();
         if config.cluster_mode_enabled {
+            let tls_material = ClusterTlsMaterial::load(&config).await?;
             let (client, cert_material_manager, cert_material) = create_cluster_client(
                 config,
+                tls_material,
                 push_sender,
                 iam_manager_ref,
                 self.pubsub_synchronizer.clone(),
@@ -3541,9 +3543,105 @@ async fn build_cluster_cert_material_manager(
     Ok(Some(Arc::new(manager)))
 }
 
+/// A cluster client's TLS material, checked and parsed before it connects.
+struct ClusterTlsMaterial {
+    /// Re-reads the path-based client certificate and key, when they are configured.
+    manager: Option<Arc<crate::tls_reload::CertReloadManager>>,
+    /// The parameters the client connects with, or `None` without TLS material.
+    params: Option<redis::TlsConnParams>,
+    /// The byte-based material, which the cluster builder parses again.
+    certificates: Option<TlsCertificates>,
+}
+
+impl ClusterTlsMaterial {
+    /// Checks and parses the request's TLS material without connecting. Every
+    /// error has the kind [`ErrorKind::InvalidClientConfig`].
+    async fn load(request: &ConnectionRequest) -> RedisResult<Self> {
+        let tls_mode = request.tls_mode.unwrap_or_default();
+        let has_root_certs = !request.root_certs.is_empty();
+        let has_client_cert = !request.client_cert.is_empty();
+        let has_client_key = !request.client_key.is_empty();
+        let has_cert_path = request.client_cert_path.is_some();
+        let has_key_path = request.client_key_path.is_some();
+        validate_client_cert_config(has_client_cert, has_client_key, has_cert_path, has_key_path)?;
+
+        // Combine + validate the root certs first (fail fast on an empty entry) so the
+        // cert-reload manager, built next, never sees unvalidated root material.
+        let root_cert_bytes = combine_root_certs(&request.root_certs)?;
+
+        // Build the certificate reload manager when path-based mTLS is configured; it
+        // validates the initial material and, if reload is enabled, drives the
+        // background re-read task. The handle is wired into the cluster reconnect loop
+        // so rotated certificates are adopted on reconnect (see
+        // `refresh_cert_params_in_cluster_params`).
+        //
+        // With path-based material the cluster keeps insecure TLS, which never verifies the
+        // server, so the manager doesn't parse the CA, as in standalone mode.
+        let manager = build_cluster_cert_material_manager(
+            request,
+            root_cert_bytes
+                .clone()
+                .filter(|_| tls_mode != TlsMode::InsecureTls),
+        )
+        .await?;
+
+        // `params` seeds the initial nodes and (when present) is handed to the
+        // cluster builder directly. `certificates` carries the raw byte material for
+        // the byte-based case, which the builder re-parses at connect time. For the
+        // path-based case we intentionally leave `certificates` as `None` and pass
+        // the manager's already-validated params instead, so the builder does not
+        // re-read/re-parse the files (which would skip the key-match check and could
+        // observe a torn rotation).
+        let (params, certificates) = if let Some(manager) = &manager {
+            if tls_mode == TlsMode::NoTls {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "TLS certificates provided but TLS is disabled",
+                )));
+            }
+            // Path-based mTLS: reuse the manager's validated params as the single source
+            // of truth for the initial cluster connection.
+            (Some(manager.get_params().await), None)
+        } else if has_root_certs || has_client_cert || has_client_key {
+            // TODO #7707: Reject root certificates with `TlsMode::InsecureTls`, which ignores them.
+            if tls_mode == TlsMode::NoTls {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "TLS certificates provided but TLS is disabled",
+                )));
+            }
+
+            let client_tls = if has_client_cert && has_client_key {
+                Some(redis::ClientTlsConfig {
+                    client_cert: request.client_cert.clone(),
+                    client_key: request.client_key.clone(),
+                })
+            } else {
+                None
+            };
+
+            let tls_certs = TlsCertificates {
+                client_tls,
+                root_cert: root_cert_bytes,
+            };
+            let params = retrieve_tls_certificates(tls_certs.clone())?;
+            redis::validate_client_tls_params(&params)?;
+            (Some(params), Some(tls_certs))
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            manager,
+            params,
+            certificates,
+        })
+    }
+}
+
 #[allow(clippy::type_complexity)]
 async fn create_cluster_client(
     request: ConnectionRequest,
+    tls_material: ClusterTlsMaterial,
     push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
     iam_token_manager: Option<&Arc<crate::iam::IAMTokenManager>>,
     pubsub_synchronizer: Arc<dyn crate::pubsub::PubSubSynchronizer>,
@@ -3557,79 +3655,12 @@ async fn create_cluster_client(
 
     let valkey_connection_info = get_valkey_connection_info(&request, iam_token_manager).await;
 
-    let has_root_certs = !request.root_certs.is_empty();
-    let has_client_cert = !request.client_cert.is_empty();
-    let has_client_key = !request.client_key.is_empty();
-    let has_cert_path = request.client_cert_path.is_some();
-    let has_key_path = request.client_key_path.is_some();
-    validate_client_cert_config(has_client_cert, has_client_key, has_cert_path, has_key_path)?;
-
-    // Combine + validate the root certs first (fail fast on an empty entry) so the
-    // cert-reload manager, built next, never sees unvalidated root material.
-    let root_cert_bytes = combine_root_certs(&request.root_certs)?;
-
-    // Build the certificate reload manager when path-based mTLS is configured; it
-    // validates the initial material and, if reload is enabled, drives the
-    // background re-read task. The handle is wired into the cluster reconnect loop
-    // so rotated certificates are adopted on reconnect (see
-    // `refresh_cert_params_in_cluster_params`).
-    //
-    // With path-based material the cluster keeps insecure TLS, which never verifies the
-    // server, so the manager doesn't parse the CA, as in standalone mode.
-    let cert_material_manager = build_cluster_cert_material_manager(
-        &request,
-        root_cert_bytes
-            .clone()
-            .filter(|_| tls_mode != TlsMode::InsecureTls),
-    )
-    .await?;
+    let ClusterTlsMaterial {
+        manager: cert_material_manager,
+        params: tls_params,
+        certificates: tls_certificates,
+    } = tls_material;
     let cert_material_handle = cert_material_manager.as_ref().map(|m| m.get_handle());
-
-    // `tls_params` seeds the initial nodes and (when present) is handed to the
-    // cluster builder directly. `tls_certificates` carries the raw byte material for
-    // the byte-based case, which the builder re-parses at connect time. For the
-    // path-based case we intentionally leave `tls_certificates` as `None` and pass
-    // the manager's already-validated params instead, so the builder does not
-    // re-read/re-parse the files (which would skip the key-match check and could
-    // observe a torn rotation).
-    let (tls_params, tls_certificates) = if let Some(manager) = &cert_material_manager {
-        if tls_mode == TlsMode::NoTls {
-            return Err(RedisError::from((
-                ErrorKind::InvalidClientConfig,
-                "TLS certificates provided but TLS is disabled",
-            )));
-        }
-        // Path-based mTLS: reuse the manager's validated params as the single source
-        // of truth for the initial cluster connection.
-        (Some(manager.get_params().await), None)
-    } else if has_root_certs || has_client_cert || has_client_key {
-        // TODO #7707: Reject root certificates with `TlsMode::InsecureTls`, which ignores them.
-        if tls_mode == TlsMode::NoTls {
-            return Err(RedisError::from((
-                ErrorKind::InvalidClientConfig,
-                "TLS certificates provided but TLS is disabled",
-            )));
-        }
-
-        let client_tls = if has_client_cert && has_client_key {
-            Some(redis::ClientTlsConfig {
-                client_cert: request.client_cert.clone(),
-                client_key: request.client_key.clone(),
-            })
-        } else {
-            None
-        };
-
-        let tls_certs = TlsCertificates {
-            client_tls,
-            root_cert: root_cert_bytes,
-        };
-        let params = retrieve_tls_certificates(tls_certs.clone())?;
-        redis::validate_client_tls_params(&params)?;
-        (Some(params), Some(tls_certs))
-    } else {
-        (None, None)
-    };
     // Snapshot both halves before the locals are consumed by the builder below;
     // scoped connections inherit them from the parent `Client`.
     let inherited_cert_material = InheritedCertMaterial {
@@ -3878,6 +3909,12 @@ impl ConnectionError {
     pub fn is_configuration(&self) -> bool {
         matches!(self, ConnectionError::Configuration(_))
     }
+}
+
+/// TLS material that fails its checks makes every connection fail, so client creation
+/// reports it as a configuration error.
+fn invalid_tls_material(error: RedisError) -> ConnectionError {
+    ConnectionError::Configuration(error.to_string())
 }
 
 fn sanitized_request_string(request: &ConnectionRequest) -> String {
@@ -4298,8 +4335,12 @@ impl Client {
                     last_error: None,
                 }))
             } else if request.cluster_mode_enabled {
+                let tls_material = ClusterTlsMaterial::load(&request)
+                    .await
+                    .map_err(invalid_tls_material)?;
                 let (client, cert_material_manager, cert_material) = create_cluster_client(
                     request,
+                    tls_material,
                     push_sender,
                     iam_token_manager.as_ref(),
                     pubsub_synchronizer.clone(),
@@ -4313,8 +4354,12 @@ impl Client {
                     _cert_material_manager: cert_material_manager,
                 }
             } else {
+                let tls_material = standalone_client::TlsMaterial::load(&request)
+                    .await
+                    .map_err(invalid_tls_material)?;
                 let standalone = StandaloneClient::create_client_with_rdma(
                     request,
+                    tls_material,
                     push_sender,
                     iam_token_manager.as_ref(),
                     Some(pubsub_synchronizer.clone()),
@@ -6080,21 +6125,9 @@ mod tests {
             Ok(_) => panic!("a mismatched client certificate and key should fail client creation"),
             Err(error) => error,
         };
-        let kind = match &error {
-            ConnectionError::Cluster(e) => Some(e.kind()),
-            ConnectionError::Standalone(
-                super::StandaloneClientConnectionError::FailedConnection(errs),
-            ) => match errs.as_slice() {
-                [(None, e)] => Some(e.kind()),
-                _ => None,
-            },
-            _ => None,
-        };
-        assert_eq!(
-            kind,
-            Some(redis::ErrorKind::InvalidClientConfig),
-            "{error:?}"
-        );
+        // Every binding raises its configuration class for this error.
+        assert!(error.is_configuration(), "{error:?}");
+        assert!(error.to_string().contains("do not match"), "{error}");
     }
 
     #[test]
