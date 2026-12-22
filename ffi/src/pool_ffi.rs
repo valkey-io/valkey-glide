@@ -461,7 +461,7 @@ unsafe fn pool_create_impl(
                             is_blocking: flag.clone(),
                         };
                         // Slot already reserved above — do NOT increment total_count.
-                        pool.idle.push_back(entry);
+                        pool.seat_reserved(entry);
                         glide_core::pool::register_blocking_flag(client_id, flag);
                         // Store adapter mapping
                         get_pool_clients().insert(
@@ -573,7 +573,7 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
                         state: ClientState::Idle,
                         is_blocking: flag.clone(),
                     };
-                    pool.idle.push_back(entry);
+                    pool.seat_reserved(entry);
                     glide_core::pool::register_blocking_flag(client_id, flag);
                     get_pool_clients().insert(
                         client_id,
@@ -661,7 +661,7 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
                                 state: ClientState::Idle,
                                 is_blocking: flag.clone(),
                             };
-                            p.idle.push_back(entry);
+                            p.seat_reserved(entry);
                             glide_core::pool::register_blocking_flag(cid, flag);
                             get_pool_clients().insert(
                                 cid,
@@ -2114,5 +2114,27 @@ mod pool_credential_provider_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         glide_pool_destroy(pool_id as u64);
+    }
+
+    /// While an acquire waits, a failing provider is called again only after
+    /// the pool's create backoff, not as fast as each create fails.
+    #[test]
+    fn a_failing_provider_is_retried_with_backoff_during_one_acquire() {
+        let provider_id = PROVIDER_ID + 4;
+        let pool_id = create(&request(true, false, false), 0, provider_id);
+        assert!(pool_id > 0, "create returned {pool_id}");
+
+        assert!(glide_pool_acquire_blocking(pool_id as u64, 1000) < 0);
+        glide_pool_destroy(pool_id as u64);
+
+        let calls = SEEN_IDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&id| id == provider_id)
+            .count();
+        // Creates start at about 0, 100, 300 and 700 ms; with no backoff the
+        // waiting acquire called the provider over a thousand times.
+        assert!((1..=5).contains(&calls), "provider called {calls} times");
     }
 }

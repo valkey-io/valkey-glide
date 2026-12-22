@@ -137,6 +137,13 @@ pub struct PoolMutex(std::sync::Mutex<ClientPool>);
 
 pub type PoolGuard<'a> = std::sync::MutexGuard<'a, ClientPool>;
 
+/// Wait before the next client create after one fails. Each further failure
+/// doubles it, up to [`CREATE_BACKOFF_MAX`].
+const CREATE_BACKOFF_BASE: Duration = Duration::from_millis(100);
+/// Kept well under the 5 s default acquire timeout of every binding, so an
+/// acquire that starts at the longest wait still gets a create attempt.
+const CREATE_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
 impl PoolMutex {
     pub fn new(pool: ClientPool) -> Self {
         Self(std::sync::Mutex::new(pool))
@@ -167,6 +174,10 @@ pub struct ClientPool {
     /// names no lease and cannot release or reach the client's next borrow.
     leases: HashMap<u64, u64>,
     client_leases: HashMap<u64, u64>,
+    /// Creates that failed since a created client last joined the pool.
+    create_failures: u32,
+    /// `should_create` refuses until this instant, after a failed create.
+    create_retry_at: Option<Instant>,
 }
 
 /// Whether the serialized `ConnectionRequest` asks for RDMA. Bytes that do not
@@ -213,6 +224,8 @@ impl ClientPool {
             discarded_ids: Vec::new(),
             leases: HashMap::new(),
             client_leases: HashMap::new(),
+            create_failures: 0,
+            create_retry_at: None,
         })
     }
 
@@ -283,9 +296,14 @@ impl ClientPool {
         Some(entry)
     }
 
-    /// Whether background creation should be triggered (room below max_size).
+    /// Whether background creation should be triggered: room below max_size,
+    /// and no backoff pending from a failed create.
     pub fn should_create(&self) -> bool {
-        self.state == PoolState::Running && self.total_count < self.config.max_size
+        self.state == PoolState::Running
+            && self.total_count < self.config.max_size
+            && self
+                .create_retry_at
+                .is_none_or(|retry_at| Instant::now() >= retry_at)
     }
 
     /// Add a newly created client to the idle pool. Returns the assigned client_id.
@@ -306,6 +324,7 @@ impl ClientPool {
             state: ClientState::Idle,
             is_blocking: flag.clone(),
         };
+        self.reset_create_backoff();
         self.idle.push_back(entry);
         self.total_count += 1;
         get_blocking_flag_registry().insert(client_id, flag);
@@ -329,9 +348,22 @@ impl ClientPool {
             state: ClientState::Idle,
             is_blocking: flag.clone(),
         };
-        self.idle.push_back(entry);
+        self.seat_reserved(entry);
         get_blocking_flag_registry().insert(client_id, flag);
         client_id
+    }
+
+    /// Put a client the caller created on a reserved slot into the idle pool,
+    /// for a binding that builds the [`PooledClient`] itself. A created client
+    /// ends the create backoff.
+    pub fn seat_reserved(&mut self, entry: PooledClient) {
+        self.reset_create_backoff();
+        self.idle.push_back(entry);
+    }
+
+    fn reset_create_backoff(&mut self) {
+        self.create_failures = 0;
+        self.create_retry_at = None;
     }
 
     /// Reserve `n` slots against `max_size` up front, before any warmup connection
@@ -409,8 +441,19 @@ impl ClientPool {
 
     /// Give back a slot reserved by a binding that never became a client.
     /// No id exists, so there is nothing for a binding to reclaim.
+    ///
+    /// The create behind it failed, so [`should_create`](Self::should_create)
+    /// refuses until a backoff passes: 100 ms, doubling with each failure in a
+    /// row up to 2 s. Without it, a waiting acquire would start the next create
+    /// at once, and a create that fails at once (a failing credential
+    /// provider) would repeat for the whole acquire timeout.
     pub fn release_reservation(&mut self) {
         self.total_count = self.total_count.saturating_sub(1);
+        self.create_failures = self.create_failures.saturating_add(1);
+        let backoff = CREATE_BACKOFF_BASE
+            .saturating_mul(1u32 << (self.create_failures - 1).min(16))
+            .min(CREATE_BACKOFF_MAX);
+        self.create_retry_at = Some(Instant::now() + backoff);
         let (_, condvar) = &*self.release_notify;
         condvar.notify_one();
     }
@@ -2119,9 +2162,9 @@ mod connection_state_tests {
 
 #[cfg(test)]
 mod client_pool_marking_tests {
-    use super::{ClientPool, PoolConfig};
+    use super::{CREATE_BACKOFF_MAX, ClientPool, PoolConfig};
     use crate::client::Client as GlideClient;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A lazy (no-network) client for pool intake tests. `lazy_connect: true` means
     /// construction never touches the network.
@@ -2325,6 +2368,39 @@ mod client_pool_marking_tests {
             "after quiescing, total_count must settle at exactly max_size"
         );
         assert_eq!(pool.idle.len() as u32, max_size);
+    }
+
+    /// A created client ends the backoff that failed creates started, so the
+    /// next create can start at once.
+    #[tokio::test]
+    async fn seating_a_created_client_ends_the_create_backoff() {
+        let mut pool = warmup_pool(4, 0);
+        for _ in 0..2 {
+            pool.total_count += 1;
+            pool.release_reservation();
+        }
+        assert!(
+            !pool.should_create(),
+            "a failed create must start a backoff"
+        );
+
+        pool.total_count += 1;
+        pool.add_client_reserved(lazy_client().await);
+
+        assert!(pool.should_create(), "a seated client must end the backoff");
+    }
+
+    /// However many creates fail in a row, the next one waits at most 2 s, well
+    /// inside the 5 s default acquire timeout of every binding.
+    #[test]
+    fn the_create_backoff_is_capped() {
+        let mut pool = warmup_pool(4, 0);
+        for _ in 0..40 {
+            pool.total_count += 1;
+            pool.release_reservation();
+        }
+        let wait = pool.create_retry_at.expect("a backoff is pending") - Instant::now();
+        assert!(wait <= CREATE_BACKOFF_MAX, "the next create waits {wait:?}");
     }
 }
 
