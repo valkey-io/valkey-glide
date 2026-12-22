@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"time"
 	"unsafe"
@@ -724,6 +725,8 @@ func (client *ClusterClient) clusterScan(
 		cArgsPtr,
 		argLengthsPtr,
 	)
+	// args must stay reachable until the call above returns; see toCStrings.
+	runtime.KeepAlive(args)
 	client.mu.Unlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
