@@ -397,6 +397,20 @@ mod graph_query {
         send(client, typed(request, graph, query)).await
     }
 
+    /// `err` is the client's refusal of a typed call, made before sending it,
+    /// because a raw `MULTI` is open. The error for a query the server queued
+    /// also names the open `MULTI`; the title is what separates the two.
+    #[track_caller]
+    fn assert_refused_in_open_multi(err: &redis::RedisError) {
+        assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("Unsupported typed graph command")
+                && text.contains("while a raw MULTI is open"),
+            "{err}"
+        );
+    }
+
     /// The rows of a tagged reply.
     fn rows(reply: Value) -> Value {
         let Value::Array(mut parts) = reply else {
@@ -1041,10 +1055,7 @@ mod graph_query {
             let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
                 .await
                 .unwrap_err();
-            assert!(
-                err.to_string().contains("while a raw MULTI is open"),
-                "{err}"
-            );
+            assert_refused_in_open_multi(&err);
             assert_eq!(
                 send(&mut client, raw(&["DISCARD"])).await.unwrap(),
                 Value::Okay
@@ -1185,10 +1196,7 @@ mod graph_query {
             let err = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
                 .await
                 .unwrap_err();
-            assert!(
-                err.to_string().contains("while a raw MULTI is open"),
-                "{err}"
-            );
+            assert_refused_in_open_multi(&err);
             // The server had none open; a DISCARD clears the tracking.
             send(&mut client, raw(&["DISCARD"])).await.unwrap_err();
             let reply = run(&mut client, RequestType::GraphQuery, &graph, "RETURN 1")
@@ -1219,11 +1227,7 @@ mod graph_query {
             let err = run(&mut client, RequestType::GraphQuery, &graph, "CREATE (:A)")
                 .await
                 .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
-            assert!(
-                err.to_string().contains("while a raw MULTI is open"),
-                "{err}"
-            );
+            assert_refused_in_open_multi(&err);
             assert_eq!(
                 send(&mut client, raw(&["EXEC"])).await.unwrap(),
                 Value::Array(vec![]),
