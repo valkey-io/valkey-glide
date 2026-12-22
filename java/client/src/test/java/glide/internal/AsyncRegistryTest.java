@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import glide.api.GlideClient;
 import glide.api.models.exceptions.ClosingException;
@@ -285,6 +286,8 @@ public class AsyncRegistryTest {
                 "pooled client must not share the direct client's inflight counter");
     }
 
+    // ==================== Inflight Slot Release (issue #8316) ====================
+
     enum Completion {
         REPLY,
         ERROR,
@@ -293,15 +296,20 @@ public class AsyncRegistryTest {
 
     @ParameterizedTest
     @EnumSource(Completion.class)
-    void completion_freesInflightSlotBeforeCallerStagesRun(Completion completion) throws Exception {
+    void completion_freesInflightSlotOnceBeforeCallerStagesRun(Completion completion)
+            throws Exception {
         long key = 42L;
         CompletableFuture<Object> first = new CompletableFuture<>();
-        long id = AsyncRegistry.register(first, 1, key, completion == Completion.JAVA_TIMEOUT ? 1 : 0);
+        // JAVA_TIMEOUT is completed by the Java timeout task, which also calls the native
+        // GlideNativeBridge.markTimedOut; 200 ms leaves time to attach the stage below first.
+        long id =
+                AsyncRegistry.register(first, 1, key, completion == Completion.JAVA_TIMEOUT ? 200 : 0);
         // Chained after register(), like CommandManager's response handling: a sequential caller
         // sends its next command at the limit of 1 as soon as this one completes.
         CompletableFuture<Long> next =
                 first.handle(
                         (result, error) -> AsyncRegistry.register(new CompletableFuture<>(), 1, key, 0));
+        assumeFalse(first.isDone(), "the request completed before the caller's stage was attached");
 
         if (completion == Completion.REPLY) {
             AsyncRegistry.completeCallback(id, "OK");
@@ -310,6 +318,34 @@ public class AsyncRegistryTest {
         }
 
         assertTrue(next.get(10, TimeUnit.SECONDS) > 0);
+        // The chained request holds the only slot, so the first request's slot was freed once.
+        assertThrows(
+                RequestException.class, () -> AsyncRegistry.register(new CompletableFuture<>(), 1, key, 0));
+    }
+
+    @Test
+    void cancelledRequest_freesInflightSlot() {
+        // A future completed outside the registry's completion paths, as shutdown() does, frees
+        // its slot in the cleanup stage.
+        CompletableFuture<Object> first = new CompletableFuture<>();
+        AsyncRegistry.register(first, 1, 42L, 0);
+
+        first.cancel(true);
+
+        assertDoesNotThrow(() -> AsyncRegistry.register(new CompletableFuture<>(), 1, 42L, 0));
+    }
+
+    @Test
+    void unlimitedRequest_doesNotFreeTheSlotHeldOnItsKey() {
+        long key = 42L;
+        AsyncRegistry.register(new CompletableFuture<>(), 1, key, 0);
+        // A request without a Java-side limit on the same key, like a scope command on its client.
+        long id = AsyncRegistry.register(new CompletableFuture<>(), 0, key, 0);
+
+        AsyncRegistry.completeCallback(id, "OK");
+
+        assertThrows(
+                RequestException.class, () -> AsyncRegistry.register(new CompletableFuture<>(), 1, key, 0));
     }
 
     private static void assertClosingException(CompletableFuture<?> future, String expectedMessage) {
