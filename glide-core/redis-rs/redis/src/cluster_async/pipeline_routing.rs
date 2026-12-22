@@ -507,7 +507,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                follows_slot_node(&cmd, search_coordinator),
+                follows_slot_node(&cmd, RoutingInfo::other_nodes(&cmd), search_coordinator),
                 follows,
                 "{name}"
             );
@@ -837,18 +837,13 @@ impl BatchRouting<'_> {
         // A read that may go to a replica is not promised to see the batch's writes, and following
         // it would send a later write to that replica. A read of a slot with no replicas, or of a
         // slot the slot map does not list, never goes to a replica, so it follows.
-        let follows = follows_slot_node(cmd, self.search_coordinator)
+        let other_nodes = RoutingInfo::other_nodes(&**cmd);
+        let follows = follows_slot_node(cmd, other_nodes, self.search_coordinator)
             && core.conn_lock.read().route_reaches_primary(&route);
         let node_by_slot = self.node_by_slot.insert(node_by_slot);
         if let Some((address, context)) = node_by_slot
             .get(&route.slot())
-            .filter(|address| {
-                // Classifying the command routes it, so it runs before the lock is taken.
-                follows && {
-                    let other_nodes = RoutingInfo::other_nodes(&**cmd);
-                    core.conn_lock.read().may_send_to(other_nodes, address)
-                }
-            })
+            .filter(|address| follows && core.conn_lock.read().may_send_to(other_nodes, address))
             .and_then(|address| pipeline_map.get_key_value(address))
         {
             return Ok((address.clone(), context.connection.clone()));
@@ -900,7 +895,11 @@ impl BatchRouting<'_> {
                     .filter_map(
                         move |(cmd, (index, ..))| match self.command_routing(*index, cmd) {
                             SingleNode(SingleNodeRoutingInfo::SpecificNode(route))
-                                if follows_slot_node(cmd, self.search_coordinator) =>
+                                if follows_slot_node(
+                                    cmd,
+                                    RoutingInfo::other_nodes(cmd),
+                                    self.search_coordinator,
+                                ) =>
                             {
                                 Some((*index, route, address))
                             }
@@ -1030,11 +1029,11 @@ where
     Ok(())
 }
 
-/// Whether the batch records and reuses the node of `cmd`'s slot: another node may be sent `cmd`,
-/// and it is not a keyless search query, which `search_coordinator` sends to any slot. Which
+/// Whether the batch records and reuses the node of `cmd`'s slot, given `cmd`'s
+/// [`RoutingInfo::other_nodes`]: another node may be sent `cmd`, and it is not a keyless search query, which `search_coordinator` sends to any slot. Which
 /// recorded node `cmd` may follow is `ConnectionsContainer::may_send_to`'s call.
-fn follows_slot_node(cmd: &Cmd, search_coordinator: bool) -> bool {
-    RoutingInfo::other_nodes(cmd) != OtherNodes::None
+fn follows_slot_node(cmd: &Cmd, other_nodes: OtherNodes, search_coordinator: bool) -> bool {
+    other_nodes != OtherNodes::None
         && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
 }
 
