@@ -1,6 +1,11 @@
 [package]
 name = "miri-tests"
-version = "0.1.0"
+version = "0.0.0"
+authors = ["Valkey GLIDE Maintainers"]
+license = "Apache-2.0"
+publish = false
+
+# TODO #7175: Specify rust-version
 edition = "2024"
 
 [dependencies]
@@ -8,9 +13,7 @@ edition = "2024"
 # Mock crates for testing
 tokio = { path = "./mock-tokio", package = "mock-tokio" }
 glide-logger = { path = "./mock-glide-logger", package = "mock-glide-logger" }
-
-# TODO #6905: Update remaining GLIDE dependencies once renamed.
-redis = { path = "./mock-redis", package = "mock-redis" }
+redis = { path = "./mock-glide-core-engine", package = "mock-glide-core-engine" }
 glide-core = { path = "./mock-glide-core",  package = "mock-glide-core" }
 
 # External dependencies
@@ -18,6 +21,7 @@ bytes = "1"
 libc = "0.2"
 percent-encoding = "2"
 protobuf = { version = "3", features = [] }
+protobuf-json-mapping = "3"
 serde_json = "1.0"
 url = "2"
 uuid = { version = "1", features = ["v4", "fast-rng"] }
@@ -27,3 +31,5 @@ path = "../src/lib.rs"
 
 [features]
 pool-support = []
+rdma = []
+rdma-tcp-dev = ["rdma"]

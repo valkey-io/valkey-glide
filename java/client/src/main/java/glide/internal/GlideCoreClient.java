@@ -72,8 +72,6 @@ public class GlideCoreClient implements AutoCloseable {
 
     private static native void onNativeInit();
 
-    private static native void freeNativeBuffer(long id);
-
     private static final ConcurrentHashMap<Long, WeakReference<BaseClient>> clients =
             new ConcurrentHashMap<>();
 
@@ -103,20 +101,6 @@ public class GlideCoreClient implements AutoCloseable {
             BaseClient c = ref.get();
             if (c != null) c.__enqueuePubSubMessage(m);
         }
-    }
-
-    // Register cleanup action to free native memory when the given ByteBuffer is GC'd
-    static void registerNativeBufferCleaner(java.nio.ByteBuffer buffer, long id) {
-        if (buffer == null || id == 0) return;
-        PhantomReference<java.nio.ByteBuffer> ref = new PhantomReference<>(buffer, CLEANUP_QUEUE);
-        CLEANUP_ACTIONS.put(
-                ref,
-                () -> {
-                    try {
-                        freeNativeBuffer(id);
-                    } catch (Throwable ignored) {
-                    }
-                });
     }
 
     /** Handle for the native client resource. */
@@ -403,7 +387,12 @@ public class GlideCoreClient implements AutoCloseable {
         return future;
     }
 
-    /** Execute a single command asynchronously via JNI. */
+    /**
+     * Execute a single command asynchronously via JNI.
+     *
+     * @param allowPartialResults when true, a command sent to several nodes returns each node's reply
+     *     or error instead of failing on the first node error
+     */
     public CompletableFuture<Object> executeCommandAsync(
             int requestType,
             byte[][] args,
@@ -411,6 +400,7 @@ public class GlideCoreClient implements AutoCloseable {
             int routeType,
             String routeParam,
             boolean expectUtf8Response,
+            boolean allowPartialResults,
             long timeoutMs,
             long spanPtr) {
         try {
@@ -442,6 +432,7 @@ public class GlideCoreClient implements AutoCloseable {
                     routeType,
                     routeParam,
                     expectUtf8Response,
+                    allowPartialResults,
                     spanPtr);
 
             return future;
@@ -534,6 +525,15 @@ public class GlideCoreClient implements AutoCloseable {
     }
 
     // ==================== RESOURCE MANAGEMENT ====================
+
+    /**
+     * Stop using a pooled handle without closing it: the pool lends the native client to its next
+     * borrower, so later calls fail as on a closed client and garbage collection never closes it.
+     */
+    public void detachFromPool() {
+        nativeClientHandle.set(0);
+        nativeState.nativePtr = 0;
+    }
 
     /** Close the client and cleanup all resources */
     @Override

@@ -118,6 +118,16 @@ def avoid_duplicate(app, what, name, obj, skip, options):
         "client_addr",
         "command",
         "args",
+        # ValueComparison
+        "comparison_value",
+        # RdmaConfiguration
+        "provider",
+        "interface",
+        "device_memory",
+        # RdmaProvider.Tcp
+        "bind",
+        # RdmaSetChecksum.Known
+        "value",
     )
     # Check if the attribute name itself is in exclusions
     if name in exclusions:

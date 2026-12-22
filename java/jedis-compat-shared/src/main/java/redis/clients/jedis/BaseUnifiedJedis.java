@@ -179,6 +179,7 @@ public abstract class BaseUnifiedJedis extends AbstractUnifiedJedis {
             builder.sslSocketFactory(baseConfig.getSslSocketFactory());
             builder.sslParameters(baseConfig.getSslParameters());
             builder.hostnameVerifier(baseConfig.getHostnameVerifier());
+            builder.sslOptions(baseConfig.getSslOptions());
         }
 
         // Override with URI settings

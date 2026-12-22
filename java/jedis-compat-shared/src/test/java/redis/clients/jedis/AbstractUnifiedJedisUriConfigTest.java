@@ -2,10 +2,13 @@
 package redis.clients.jedis;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.lang.reflect.Method;
 import java.net.URI;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AbstractUnifiedJedisUriConfigTest {
 
@@ -31,6 +34,21 @@ class AbstractUnifiedJedisUriConfigTest {
         JedisClientConfig config =
                 invokeBuildConfigFromUri(URI.create("redis://:secret:colon@localhost/0"));
         assertEquals("secret:colon", config.getPassword());
+    }
+
+    /** Both buildConfigFromURI copies must keep the config's SslOptions. */
+    @ParameterizedTest
+    @ValueSource(classes = {AbstractUnifiedJedis.class, BaseUnifiedJedis.class})
+    void buildConfigFromUriKeepsSslOptions(Class<?> owner) throws Exception {
+        SslOptions sslOptions = SslOptions.builder().build();
+        JedisClientConfig base = DefaultJedisClientConfig.builder().sslOptions(sslOptions).build();
+        Method method =
+                owner.getDeclaredMethod("buildConfigFromURI", URI.class, JedisClientConfig.class);
+        method.setAccessible(true);
+        JedisClientConfig config =
+                (JedisClientConfig) method.invoke(null, URI.create("redis://localhost:6379"), base);
+
+        assertSame(sslOptions, config.getSslOptions());
     }
 
     private static JedisClientConfig invokeBuildConfigFromUri(URI uri) throws Exception {

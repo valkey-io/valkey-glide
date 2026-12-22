@@ -42,6 +42,7 @@ APPROVED_LICENSES = [
     "Unicode-DFS-2016",
     "Zlib",
     "BSD-3-Clause AND MIT",
+    "BSD-2-Clause AND BSD-3-Clause",
     "Apache-2.0 OR LGPL-2.1-or-later OR MIT",
     "Apache-2.0 AND ISC",
     "Apache-2.0 AND (Apache-2.0 OR MIT) AND MIT",
