@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn only_commands_every_other_node_redirects_follow_the_slot_node() {
+    fn only_commands_another_node_may_get_follow_the_slot_node() {
         // A script called with a key reaches its primary by key, and every other node redirects
         // it with MOVED. Any node answers a script called with no keys from its own data, and a
         // keyless search query under `search_coordinator` goes to a random slot, so the batch must
@@ -1030,8 +1030,9 @@ where
 }
 
 /// Whether the batch records and reuses the node of `cmd`'s slot, given `cmd`'s
-/// [`RoutingInfo::other_nodes`]: another node may be sent `cmd`, and it is not a keyless search query, which `search_coordinator` sends to any slot. Which
-/// recorded node `cmd` may follow is `ConnectionsContainer::may_send_to`'s call.
+/// [`RoutingInfo::other_nodes`]: another node may be sent `cmd`, and it is not a keyless search
+/// query, which `search_coordinator` sends to any slot. Which recorded node `cmd` may follow is
+/// `ConnectionsContainer::may_send_to`'s call.
 fn follows_slot_node(cmd: &Cmd, other_nodes: OtherNodes, search_coordinator: bool) -> bool {
     other_nodes != OtherNodes::None
         && !(search_coordinator && RoutingInfo::is_keyless_search_query(cmd))
