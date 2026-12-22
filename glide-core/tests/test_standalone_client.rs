@@ -272,7 +272,10 @@ mod standalone_client_tests {
         use std::sync::atomic::Ordering::SeqCst;
         use tokio::io::AsyncWriteExt;
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                // Loud, so running out of file descriptors doesn't look like a node
+                // the client never reached.
+                let (stream, _) = listener.accept().await.expect("mock node accept failed");
                 let (info, fail_next_hello, open) =
                     (info.clone(), fail_next_hello.clone(), open.clone());
                 tokio::spawn(async move {
@@ -388,6 +391,10 @@ mod standalone_client_tests {
                     !fail_next_hello.load(SeqCst),
                     "creation never tried the node it should discard"
                 );
+                // Closes the client's own sockets now rather than at its next
+                // connection check, so 1000 creations stay within the descriptor
+                // limit. The discarded node is not one of them.
+                client.kill();
                 drop(client);
             }
 
