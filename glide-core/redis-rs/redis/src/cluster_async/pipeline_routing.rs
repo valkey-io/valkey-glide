@@ -897,7 +897,7 @@ impl BatchRouting<'_> {
                             SingleNode(SingleNodeRoutingInfo::SpecificNode(route))
                                 if follows_slot_node(
                                     cmd,
-                                    RoutingInfo::other_nodes(cmd),
+                                    RoutingInfo::other_nodes(&**cmd),
                                     self.search_coordinator,
                                 ) =>
                             {
