@@ -197,8 +197,8 @@ from glide_shared import (
     load_client_key_from_file,
     load_root_certificates_from_file,
 )
-from glide_shared._glide_ffi import _GlideFFI as _FFI
 
+from ._ffi_instance import _ASYNC_FFI
 from .async_commands import (
     ft,
     glide_json,
@@ -213,7 +213,7 @@ from .opentelemetry import OpenTelemetry
 
 
 def get_min_compressed_size() -> int:
-    return _FFI().lib.get_min_compressed_size()
+    return _ASYNC_FFI.lib.get_min_compressed_size()
 
 
 _glide_module = sys.modules[__name__]

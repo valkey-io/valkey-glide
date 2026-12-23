@@ -40,9 +40,9 @@ try:
 except ImportError:
     HAS_TRIO = False
 
+from glide._ffi_instance import _ASYNC_FFI
 from glide._ffi_wrappers import ClusterScanCursor
 from glide_shared._fast_response import parse_response as _c_parse_response
-from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.commands.command_args import ObjectType
 from glide_shared.commands.core_options import PubSubMsg
 from glide_shared.config import (
@@ -60,7 +60,6 @@ from glide_shared.constants import (
 from glide_shared.exceptions import (
     ClosingError,
     ConfigurationError,
-    ConnectionError,
     RequestError,
     get_connection_error_class,
     get_request_error_class,
@@ -85,9 +84,6 @@ from .logger import Level as LogLevel
 from .logger import Logger as ClientLogger
 from .opentelemetry import OpenTelemetry
 
-_ASYNC_FFI = _GlideFFI()  # Async client's own FFI instance
-
-
 if sys.version_info >= (3, 11):
     from typing import Self
 else:
@@ -96,8 +92,8 @@ else:
 
 # Pre-allocated null-terminated span name for the EVALSHA (`_execute_script`)
 # path. Kept at module scope so we do not re-allocate a `char[]` per sampled
-# call. `_ASYNC_FFI.ffi` is a process-wide singleton so this buffer is safe to
-# share across clients.
+# call. Every async client uses `_ASYNC_FFI`, so this buffer is safe to share
+# across clients.
 _EVALSHA_SPAN_NAME = _ASYNC_FFI.ffi.new("char[]", b"EVALSHA")
 
 
@@ -1584,10 +1580,10 @@ class BaseClient(CoreCommands):
 
         Raises:
             TimeoutError: If no scope is available within the timeout.
-            ConnectionError: If the client is closed while waiting.
             RequestError: If the client's configuration cannot produce a
                 scoped connection.
-            ClosingError: If the client is already closed.
+            ClosingError: If the client is already closed or is closed while
+                waiting.
         """
         from .isolated_scope import AsyncIsolatedScope
 
@@ -1631,10 +1627,6 @@ class BaseClient(CoreCommands):
 
         try:
             scope_id = await fut
-        except ClosingError as e:
-            # close() fails every pending future before core's Disconnect
-            # frame can arrive; keep the documented class.
-            raise ConnectionError(str(e) or "Client closed while waiting") from e
         except BaseException:
             response._abandon()
             raise

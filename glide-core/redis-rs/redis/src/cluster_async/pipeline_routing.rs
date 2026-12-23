@@ -210,9 +210,13 @@ where
         // Only a non-atomic pipeline is mapped here. `ASKING` in the same write would cover only
         // its first command, so a route that requires it gets a standalone `ASKING`, as before.
         let asking = route.requires_asking();
-        let (addr, mut conn) = ClusterConnInner::get_connection(route, core, None)
-            .await
-            .map_err(|err| (OperationTarget::NotFound, err))?;
+        let (addr, mut conn) = ClusterConnInner::get_connection(
+            route,
+            core,
+            ClusterConnInner::<C>::cursor_cmd_in(pipeline),
+        )
+        .await
+        .map_err(|err| (OperationTarget::NotFound, err))?;
         if asking {
             let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
         }

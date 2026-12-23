@@ -19,6 +19,7 @@ on:
             - java/**
             - utils/cluster_manager.py
             - .github/workflows/java.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
@@ -43,6 +44,7 @@ on:
             - java/**
             - utils/cluster_manager.py
             - .github/workflows/java.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
@@ -190,17 +192,12 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
-              with:
-                  version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -265,6 +262,11 @@ jobs:
                   language-version: ${{ matrix.java }}
                   base-language-version: ${{ env.BASE_JAVA_VERSION }}
 
+            - name: Ensure Java build and tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java build, test, lint, and benchmark operations
+
             - name: Upload test & spotbugs reports
               if: always()
               continue-on-error: true
@@ -316,17 +318,12 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
-              with:
-                  version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -364,6 +361,11 @@ jobs:
                       fi
                   fi
 
+            - name: Ensure Java PubSub tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java PubSub tests
+
             - name: Upload test & spotbugs reports
               if: always()
               continue-on-error: true
@@ -390,16 +392,11 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ubuntu
                   target: aarch64-unknown-linux-gnu
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
-              with:
-                  version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Build and Publish valkey-glide
               working-directory: java
@@ -430,6 +427,11 @@ jobs:
                       exit 1
                   fi
 
+            - name: Ensure Java Lambda test leaves the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java Lambda build and Docker test
+
             - name: Cleanup Docker
               if: always()
               working-directory: java/e2e/lambda-test
@@ -451,20 +453,20 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ubuntu
                   target: x86_64-unknown-linux-gnu
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   language: java
 
-            - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
-              with:
-                  version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
-
             - name: Run Docker Test
               working-directory: java/e2e/dns-failover-test
               run: ./run-test.sh
+
+            - name: Ensure Java DNS failover test leaves the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java DNS failover build and Docker test
 
             - name: Cleanup Docker
               if: always()
@@ -538,6 +540,7 @@ jobs:
                     mkdir -p ~/.gradle
                     echo "org.gradle.java.installations.auto-download=false" >> ~/.gradle/gradle.properties
                   fi
+                  git config --global --add safe.directory "$GITHUB_WORKSPACE"
             # Replace `:` in the variable otherwise it can't be used in `upload-artifact`
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -546,17 +549,12 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   language: java
                   engine-version: ${{ matrix.engine.version }}
-
-            - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
-              with:
-                  version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
 
             # Ensure Rust is in PATH for container environments
             - name: Setup Rust Build
@@ -612,6 +610,11 @@ jobs:
                   fi
                   ./gradlew --stacktrace --build-cache --continue build -x javadoc
 
+            - name: Ensure Java container build leaves the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java container build and tests
+
             - name: Upload test & spotbugs reports
               if: always()
               continue-on-error: true
@@ -634,3 +637,7 @@ jobs:
                   cargo-toml-folder: java
                   github-token: ${{ secrets.GITHUB_TOKEN }}
               name: lint java rust
+
+            - name: test java rust
+              working-directory: ./java
+              run: cargo test --locked --lib

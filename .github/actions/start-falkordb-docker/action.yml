@@ -1,0 +1,34 @@
+name: Start FalkorDB Servers via Docker
+description: >
+    Start FalkorDB servers for the graph routing tests: a standalone primary
+    with one replica, and a 6-node cluster (3 primaries, 3 replicas). Every
+    node runs the image's own server binary, or valkey-image's when set, with
+    the image's FalkorDB module. Sets GRAPH_STANDALONE_ENDPOINTS and
+    GRAPH_CLUSTER_ENDPOINTS. Needs a Linux runner (--network host).
+
+inputs:
+    image:
+        description: >
+            FalkorDB Docker image. Pin it by version tag, so that a new release
+            cannot change what a PR is tested against. A tag pins the version,
+            not the image: it can be pushed again when the image is rebuilt.
+            Only a digest pins the exact image.
+        required: true
+    valkey-image:
+        description: >
+            Optional Valkey image whose valkey-server runs instead of the
+            FalkorDB image's own, with the same FalkorDB module. Pin it by
+            version tag, as for image.
+        required: false
+        default: ""
+
+runs:
+    using: composite
+    steps:
+        - name: Start FalkorDB servers via Docker
+          shell: bash
+          env:
+              IMAGE: ${{ inputs.image }}
+              VALKEY_IMAGE: ${{ inputs.valkey-image }}
+          run: |
+              "${GITHUB_ACTION_PATH}/../../../utils/start-falkordb-docker.sh"
