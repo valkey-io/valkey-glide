@@ -7,7 +7,7 @@ mod utilities;
 mod standalone_client_tests {
     use super::*;
     use crate::constants::{IP_ADDRESS_V4, IP_ADDRESS_V6};
-    use crate::utilities::mocks::{Mock, ServerMock, SetInfoResponse};
+    use crate::utilities::mocks::{Mock, ServerMock, SetInfoResponse, command_name};
     use glide_core::{
         client::{Client as GlideClient, ConnectionError, StandaloneClient},
         connection_request::{NodeDiscoveryMode, ProtocolVersion, ReadFrom},
@@ -238,27 +238,6 @@ mod standalone_client_tests {
         });
     }
 
-    /// The name of the next RESP command on `reader`, upper-cased, or `None` once
-    /// the connection closes.
-    async fn read_command_name(
-        reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-    ) -> Option<String> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-        let mut line = String::new();
-        reader.read_line(&mut line).await.ok().filter(|&n| n > 0)?;
-        let args: usize = line.trim_end().strip_prefix('*')?.parse().ok()?;
-        let mut name = None;
-        for _ in 0..args {
-            line.clear();
-            reader.read_line(&mut line).await.ok()?;
-            let len: usize = line.trim_end().strip_prefix('$')?.parse().ok()?;
-            let mut arg = vec![0; len + 2];
-            reader.read_exact(&mut arg).await.ok()?;
-            name.get_or_insert_with(|| String::from_utf8_lossy(&arg[..len]).to_uppercase());
-        }
-        name
-    }
-
     /// Serves a mock node that answers INFO with `info` and counts its open
     /// connections in `open`. While `fail_next_hello` is set, the next HELLO gets
     /// an auth error. With `hold_ping`, PING never gets an answer.
@@ -269,6 +248,7 @@ mod standalone_client_tests {
         hold_ping: bool,
         open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        use futures::StreamExt;
         use std::sync::atomic::Ordering::SeqCst;
         use tokio::io::AsyncWriteExt;
         tokio::spawn(async move {
@@ -283,17 +263,20 @@ mod standalone_client_tests {
                     // As a real server does; replies would otherwise wait on delayed ACKs.
                     stream.set_nodelay(true).unwrap();
                     let (read, mut write) = stream.into_split();
-                    let mut read = tokio::io::BufReader::new(read);
-                    while let Some(name) = read_command_name(&mut read).await {
-                        let reply = match name.as_str() {
-                            "HELLO" if fail_next_hello.swap(false, SeqCst) => {
+                    let mut commands =
+                        tokio_util::codec::FramedRead::new(read, redis::ValueCodec::default());
+                    while let Some(Ok(Ok(command))) = commands.next().await {
+                        let reply = match command_name(&command).as_deref() {
+                            Some("HELLO") if fail_next_hello.swap(false, SeqCst) => {
                                 "-WRONGPASS invalid username-password pair\r\n".to_string()
                             }
-                            "HELLO" => "%2\r\n$5\r\nproto\r\n:3\r\n$4\r\nrole\r\n$6\r\nmaster\r\n"
-                                .to_string(),
-                            "PING" if hold_ping => continue,
-                            "PING" => "+PONG\r\n".to_string(),
-                            "INFO" => format!("${}\r\n{info}\r\n", info.len()),
+                            Some("HELLO") => {
+                                "%2\r\n$5\r\nproto\r\n:3\r\n$4\r\nrole\r\n$6\r\nmaster\r\n"
+                                    .to_string()
+                            }
+                            Some("PING") if hold_ping => continue,
+                            Some("PING") => "+PONG\r\n".to_string(),
+                            Some("INFO") => format!("${}\r\n{info}\r\n", info.len()),
                             _ => "+OK\r\n".to_string(),
                         };
                         if write.write_all(reply.as_bytes()).await.is_err() {
@@ -314,8 +297,8 @@ mod standalone_client_tests {
     /// multi-thread runtime, so the test creates many clients. Seeding the primary
     /// discards the node in phase 2, from the seed's replica list; seeding a replica
     /// discards it in phase 3, from the discovered primary's.
-    /// A-B: without the `kill()` on a discarded node, 27 to 166 of the 1000 sockets
-    /// stayed open.
+    /// A-B: without the `kill()` on a discarded node, 45 to 314 of the 1000 sockets
+    /// stayed open in every run, on 2, 4 and 8 cores.
     #[rstest]
     #[serial_test::serial]
     #[timeout(LONG_STANDALONE_TEST_TIMEOUT)]
@@ -381,6 +364,15 @@ mod standalone_client_tests {
             let seed = redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), seed_port);
             let mut request = create_connection_request(&[seed], &Default::default());
             request.node_discovery_mode = NodeDiscoveryMode::DiscoverAll.into();
+            // Creation drops a discarded node microseconds after spawning its reconnect
+            // task, before a parked worker can wake up to run it. A task that keeps
+            // yielding until the runtime shuts down keeps a worker polling, so the
+            // reconnect task often takes hold of the node first, as on a busy client.
+            tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            });
             for _ in 0..CREATIONS {
                 fail_next_hello.store(true, SeqCst);
                 let client =
@@ -398,17 +390,12 @@ mod standalone_client_tests {
                 drop(client);
             }
 
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while discarded_open.load(SeqCst) > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
+            let discarded_open = &discarded_open;
+            retry_until_timeout(
+                move || async move { (discarded_open.load(SeqCst) == 0).then_some(()) },
+                std::time::Duration::from_secs(5),
+            )
             .await;
-            assert_eq!(
-                discarded_open.load(SeqCst),
-                0,
-                "sockets of discarded nodes still open"
-            );
         });
     }
 
