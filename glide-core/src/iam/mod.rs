@@ -716,8 +716,8 @@ mod tests {
             validate_custom_credentials(" \t ", "secret").expect_err("blank access key must fail");
         assert!(blank_access.to_string().contains("access_key_id"));
 
-        let blank_secret =
-            validate_custom_credentials("access", "\n ").expect_err("blank secret key must fail");
+        let blank_secret = validate_custom_credentials("access", "\n\u{3000}")
+            .expect_err("blank secret key must fail");
         assert!(blank_secret.to_string().contains("secret_access_key"));
     }
 

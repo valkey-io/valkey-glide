@@ -2056,11 +2056,6 @@ mod tests_ffi_credentials_provider {
         assert_eq!(rejection([at_limit, b"secret", b"t"]), None);
         rejects([b"", b"secret", b""], "blank access_key_id");
         rejects([b"access", b"", b""], "blank secret_access_key");
-        rejects([b" \t\n", b"secret", b""], "blank access_key_id");
-        rejects(
-            [b"access", "\u{3000}".as_bytes(), b""],
-            "blank secret_access_key",
-        );
         rejects([&[0xff], b"secret", b""], "Invalid UTF-8 in access_key_id");
         rejects(
             [b"access", &[0xff], b""],
