@@ -721,6 +721,44 @@ pub struct Client {
     otel_metadata: Arc<types::OTelMetadata>,
 }
 
+/// A command submitted for execution: borrowed when the caller keeps the
+/// [`Cmd`] after the call, owned when the caller hands it over.
+///
+/// A cluster client moves an owned command into the `Arc` that redis-rs routes,
+/// so the command is never copied. A borrowed command is sent as it is when the
+/// cluster fast path applies, and copied when the event loop routes it.
+enum CommandInput<'a> {
+    Borrowed(&'a mut Cmd),
+    Owned(Cmd),
+}
+
+impl<'a> CommandInput<'a> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut Cmd {
+        match self {
+            Self::Borrowed(cmd) => cmd,
+            Self::Owned(cmd) => cmd,
+        }
+    }
+
+    /// The command to send. With `share` (a cluster client), an owned command
+    /// moves into `shared`, the `Arc` that redis-rs then routes with no copy;
+    /// otherwise it moves into `storage`. A borrowed command stays the caller's.
+    #[inline]
+    fn into_sendable(
+        self,
+        share: bool,
+        shared: &'a OnceLock<Arc<Cmd>>,
+        storage: &'a mut Option<Cmd>,
+    ) -> &'a Cmd {
+        match self {
+            Self::Borrowed(cmd) => cmd,
+            Self::Owned(cmd) if share => shared.get_or_init(|| Arc::new(cmd)),
+            Self::Owned(cmd) => storage.insert(cmd),
+        }
+    }
+}
+
 impl std::ops::Deref for Client {
     type Target = ClientShared;
     #[inline]
@@ -1713,7 +1751,8 @@ impl Client {
     /// Internal command execution logic. Borrows the command for the request's
     /// lifetime (no per-command `Cmd` clone or `Arc`, except the cluster copy in
     /// `shared_cmd` when the event loop routes it); the returned future is still
-    /// `Send`.
+    /// `Send`. A cluster `cmd` that `shared_cmd` already holds is routed as that
+    /// `Arc`, with no copy.
     ///
     /// `self_clone` is needed only by the connection-state post-hooks (CLIENT
     /// SETNAME, SELECT, AUTH, HELLO, RESET; see [`needs_post_hook`]); the caller
@@ -1768,21 +1807,22 @@ impl Client {
                         })
                         .unwrap_or(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
                 };
-                match fan_out_deadline {
+                match (fan_out_deadline, shared_cmd.get()) {
                     // The fast path sends `cmd` itself; only the event loop gets a copy.
-                    None => {
+                    (None, None) => {
                         client
                             .route_command_with_event_loop_copy(cmd, final_routing, shared_cmd)
                             .await
                     }
-                    // redis-rs takes a fan-out's command as a shared `Arc`, whose
-                    // watchdog fields its per-node requests update.
-                    Some(deadline) => {
+                    // redis-rs takes a shared `Arc` of an owned command (in
+                    // `shared_cmd` already) or a fan-out's command, and its requests
+                    // update that `Arc`'s watchdog fields.
+                    (deadline, _) => {
                         client
                             .route_command_with_fan_out_deadline(
                                 shared_cmd.get_or_init(|| Arc::new(cmd.clone())).clone(),
                                 final_routing,
-                                Some(deadline),
+                                deadline,
                             )
                             .await
                     }
@@ -1855,22 +1895,45 @@ impl Client {
         cmd: &'a mut Cmd,
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + 'a {
-        async move {
-            self.admit(cmd).await?;
-            // A typed graph call: core completes the server command and decodes
-            // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
-            if cmd.is_typed_graph_call() {
-                return self
-                    .send_typed_graph_call(cmd, routing)
-                    .await
-                    .map(crate::graph::GraphReply::into_value);
-            }
-            // The uppercased command name, computed once (on the stack) and reused
-            // by every name-based check below instead of one `Routable::command()`
-            // allocation per check.
-            let cmd_name = CmdName::of(cmd);
-            self.send_command_ungated(cmd, cmd_name, routing).await
+        self.send_command_gated(CommandInput::Borrowed(cmd), routing)
+    }
+
+    /// Sends a command that the caller no longer needs. Behaves as
+    /// [`Self::send_command`], but a cluster client moves `cmd` into the request
+    /// instead of copying it when the cluster event loop routes it (a multi-node
+    /// or multi-slot command, or a single-node command that the caller-task fast
+    /// path does not send). Use [`Self::send_command`] for a command the caller
+    /// keeps.
+    // Not `async fn`, for the same `+ Send` guarantee as `send_command`.
+    #[allow(clippy::manual_async_fn)]
+    pub fn send_command_owned(
+        &mut self,
+        cmd: Cmd,
+        routing: Option<RoutingInfo>,
+    ) -> impl Future<Output = RedisResult<Value>> + Send + '_ {
+        self.send_command_gated(CommandInput::Owned(cmd), routing)
+    }
+
+    async fn send_command_gated(
+        &mut self,
+        mut command: CommandInput<'_>,
+        routing: Option<RoutingInfo>,
+    ) -> RedisResult<Value> {
+        let cmd = command.as_mut();
+        self.admit(cmd).await?;
+        // A typed graph call: core completes the server command and decodes
+        // the reply. One flag check; raw `GRAPH.*` commands aren't marked.
+        if cmd.is_typed_graph_call() {
+            return self
+                .send_typed_graph_call(cmd, routing)
+                .await
+                .map(crate::graph::GraphReply::into_value);
         }
+        // The uppercased command name, computed once (on the stack) and reused
+        // by every name-based check below instead of one `Routable::command()`
+        // allocation per check.
+        let cmd_name = CmdName::of(cmd);
+        self.send_command_ungated(command, cmd_name, routing).await
     }
 
     /// The checks every command passes before it is sent, shared by
@@ -1965,7 +2028,9 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
         let cmd_name = CmdName::of(cmd);
-        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        let reply = self
+            .send_command_ungated(CommandInput::Borrowed(cmd), cmd_name, routing)
+            .await?;
         // The callers' open-MULTI refusal reads client-side tracking, which can
         // miss an open transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
@@ -2006,7 +2071,8 @@ impl Client {
             .await?
             .reserve(self)?;
         let cmd_name = CmdName::of(cmd);
-        self.dispatch(permit, cmd, cmd_name, routing).await
+        self.dispatch(permit, CommandInput::Borrowed(cmd), cmd_name, routing)
+            .await
     }
 
     /// Ungated dispatch: everything `send_command` does after the borrow gate. The
@@ -2015,13 +2081,14 @@ impl Client {
     /// `RedisFuture`/`Box::pin` so it neither exports a gate-skipping entry point nor
     /// adds a second heap allocation on the hot path.
     ///
-    /// `cmd_name` must be `CmdName::of(cmd)`.
-    async fn send_command_ungated<'a>(
-        &'a mut self,
-        cmd: &'a mut Cmd,
+    /// `cmd_name` must be `CmdName::of` the command.
+    async fn send_command_ungated(
+        &mut self,
+        mut command: CommandInput<'_>,
         cmd_name: Option<CmdName>,
         routing: Option<RoutingInfo>,
     ) -> RedisResult<Value> {
+        let cmd = command.as_mut();
         // Track only once admitted: a command refused here never reached the
         // server, so it must not mark the client for reset or discard.
         let admission = Admission::check(self).await?;
@@ -2058,7 +2125,7 @@ impl Client {
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
-        let result = self.dispatch(permit, cmd, cmd_name, routing).await;
+        let result = self.dispatch(permit, command, cmd_name, routing).await;
         if let (Some(was_active), Err(err)) = (multi_was_active, &result)
             && err.is_server_reply()
         {
@@ -2074,14 +2141,15 @@ impl Client {
     /// the command, but never an RDMA transfer's. An error from here does not prove
     /// the command reached the server: the connection layer can fail before sending.
     ///
-    /// `cmd_name` must be `CmdName::of(cmd)`.
-    async fn dispatch<'a>(
-        &'a mut self,
+    /// `cmd_name` must be `CmdName::of` the command.
+    async fn dispatch(
+        &mut self,
         permit: DispatchPermit,
-        cmd: &'a mut Cmd,
+        mut command: CommandInput<'_>,
         cmd_name: Option<CmdName>,
         mut routing: Option<RoutingInfo>,
     ) -> RedisResult<Value> {
+        let cmd = command.as_mut();
         let (client, slot) = permit.into_parts();
         let name = name_bytes(&cmd_name);
         let request_timeout = get_request_timeout_named(cmd, name, self.request_timeout)?;
@@ -2158,7 +2226,17 @@ impl Client {
         cmd.watchdog_phase
             .store(redis::PHASE_QUEUED, Ordering::Release);
         cmd.watchdog_retry_count.store(0, Ordering::Relaxed);
-        let owned_cmd: &Cmd = cmd;
+        // The copy of a cluster command that redis-rs routes, so the timeout arm
+        // can read its watchdog fields. An owned cluster command moves in here
+        // up front and is routed with no copy; otherwise redis-rs stores the copy
+        // it makes, if it makes one.
+        let shared_cmd = OnceLock::new();
+        let mut owned_storage = None;
+        let owned_cmd = command.into_sendable(
+            matches!(client, ClientWrapper::Cluster { .. }),
+            &shared_cmd,
+            &mut owned_storage,
+        );
 
         // Partial results apply only to a cluster fan-out that redis-rs collects
         // per node; every other request keeps its timeout and accounting as is.
@@ -2167,9 +2245,9 @@ impl Client {
             RoutingInfo::SingleNode(_) => false,
         };
         let mut partial_results = false;
-        if cmd.allow_partial_results() && matches!(client, ClientWrapper::Cluster { .. }) {
+        if owned_cmd.allow_partial_results() && matches!(client, ClientWrapper::Cluster { .. }) {
             // A fan-out resolved here is passed on, so it is not resolved twice.
-            routing = routing.or_else(|| RoutingInfo::for_routable(cmd).filter(fans_out));
+            routing = routing.or_else(|| RoutingInfo::for_routable(owned_cmd).filter(fans_out));
             partial_results = routing.as_ref().is_some_and(fans_out);
         }
 
@@ -2196,9 +2274,6 @@ impl Client {
                     fan_out_deadline = Some(cmd_start + duration - margin);
                     watchdog_duration += margin;
                 }
-                // Read by the timeout arm in place of `owned_cmd` once it holds a copy.
-                let shared_cmd = OnceLock::new();
-
                 let timeout_rx = crate::timeout_watchdog::TimeoutWatchdog::global()
                     .register(watchdog_duration, cmd_start);
                 // Defer the expensive Debug-format of the route to the (rare)
@@ -2319,7 +2394,7 @@ impl Client {
                     cmd_name.as_ref().map(CmdName::as_bytes),
                     routing,
                     self.shared.search_coordinator,
-                    &OnceLock::new(),
+                    &shared_cmd,
                     None,
                     client,
                     compression_manager,
@@ -3341,7 +3416,7 @@ impl Client {
         // Ungated: this AUTH is itself the pool-borrow reconcile's dispatch, so it
         // must not re-enter the borrow gate.
         let cmd_name = CmdName::of(&cmd);
-        self.send_command_ungated(&mut cmd, cmd_name, Some(routing))
+        self.send_command_ungated(CommandInput::Owned(cmd), cmd_name, Some(routing))
             .await
     }
 
@@ -5465,10 +5540,55 @@ mod tests {
         ConnectionRequest, ConnectionRetryStrategy, NodeAddress, OTelMetadata, ReadFrom, TlsMode,
     };
     use crate::client::{
-        BLOCKING_CMD_TIMEOUT_EXTENSION, ClientShared, RequestTimeoutOption, TimeUnit,
+        BLOCKING_CMD_TIMEOUT_EXTENSION, ClientShared, CommandInput, RequestTimeoutOption, TimeUnit,
         get_request_timeout, is_blocking_command, is_blocking_command_name,
         partial_results_failure, partial_results_margin,
     };
+
+    #[test]
+    fn an_owned_command_for_a_cluster_client_moves_into_the_shared_arc() {
+        let mut cmd = redis::cmd("MGET");
+        cmd.arg("key");
+        let data_ptr = cmd.arg_idx(1).unwrap().as_ptr();
+        let shared = std::sync::OnceLock::new();
+        let mut storage = None;
+
+        let sent = CommandInput::Owned(cmd).into_sendable(true, &shared, &mut storage);
+
+        let shared = shared.get().expect("an owned cluster command is shared");
+        assert!(std::ptr::eq(sent, &**shared));
+        assert_eq!(sent.arg_idx(1).unwrap().as_ptr(), data_ptr);
+        assert!(storage.is_none());
+    }
+
+    #[test]
+    fn an_owned_command_for_a_standalone_client_moves_into_storage() {
+        let mut cmd = redis::cmd("MGET");
+        cmd.arg("key");
+        let data_ptr = cmd.arg_idx(1).unwrap().as_ptr();
+        let shared = std::sync::OnceLock::new();
+        let mut storage = None;
+
+        let sent = CommandInput::Owned(cmd).into_sendable(false, &shared, &mut storage);
+
+        assert_eq!(sent.arg_idx(1).unwrap().as_ptr(), data_ptr);
+        assert!(shared.get().is_none());
+    }
+
+    #[test]
+    fn a_borrowed_command_is_sent_as_the_callers_command() {
+        let mut cmd = redis::cmd("MGET");
+        cmd.arg("key");
+        let caller: *const redis::Cmd = &cmd;
+        let shared = std::sync::OnceLock::new();
+        let mut storage = None;
+
+        let sent = CommandInput::Borrowed(&mut cmd).into_sendable(true, &shared, &mut storage);
+
+        assert!(std::ptr::eq(sent, caller));
+        assert!(shared.get().is_none());
+        assert!(storage.is_none());
+    }
 
     use super::{
         AddressResolver, Client, ClientWrapper, ConnectionError, LazyClient, credentials,
@@ -8885,7 +9005,9 @@ mod tests {
         cmd.arg("key").arg("value");
         permit.attach_slot_to(&mut cmd);
         let name = super::CmdName::of(&cmd);
-        let reply = client.dispatch(permit, &mut cmd, name, None).await;
+        let reply = client
+            .dispatch(permit, CommandInput::Borrowed(&mut cmd), name, None)
+            .await;
         assert_eq!(reply, Ok(redis::Value::Okay));
         assert_eq!(client.available_inflight_count(), limit - 1);
         drop(cmd);
@@ -8942,8 +9064,57 @@ mod tests {
         let mut sent = redis::cmd("SET");
         sent.arg("key").arg("value");
         let sent_name = super::CmdName::of(&sent);
-        let reply = client.dispatch(permit, &mut sent, sent_name, None).await;
+        let reply = client
+            .dispatch(permit, CommandInput::Borrowed(&mut sent), sent_name, None)
+            .await;
         assert_eq!(reply, Ok(redis::Value::Okay));
+    }
+
+    /// An owned command takes the same gated path as a borrowed one: it is sent
+    /// while the breaker is closed and refused once it opens.
+    #[tokio::test]
+    async fn an_owned_command_is_sent_through_the_gated_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_as_a_primary(listener));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            // After one success, one error is half the window and opens the breaker.
+            client_circuit_breaker: Some(crate::client::types::ClientCircuitBreakerConfig {
+                window_size_ms: 10_000,
+                failure_rate_threshold: 0.5,
+                min_errors: 1,
+                open_timeout_ms: 60_000,
+                count_timeouts: false,
+                consecutive_successes: 1,
+            }),
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None).await.expect("connects");
+
+        let mut sent = redis::cmd("SET");
+        sent.arg("key").arg("value");
+        let reply = client.send_command_owned(sent, None).await;
+        assert_eq!(reply, Ok(redis::Value::Okay));
+
+        client
+            .circuit_breaker
+            .as_ref()
+            .expect("configured")
+            .on_result(true, Some("IoError"), 0);
+        assert!(!client.is_circuit_breaker_healthy(), "the breaker is open");
+
+        let mut refused = redis::cmd("SET");
+        refused.arg("key").arg("value");
+        let error = client
+            .send_command_owned(refused, None)
+            .await
+            .expect_err("an owned send checks the breaker");
+        assert_eq!(error.kind(), redis::ErrorKind::CircuitBreakerOpen);
     }
 
     /// A pubsub command the synchronizer answers locally never reaches the
