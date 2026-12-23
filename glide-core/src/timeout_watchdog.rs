@@ -960,8 +960,11 @@ impl TimeoutWatchdog {
         let mut deadlines: BTreeMap<Instant, Vec<DeadlineEntry>> = BTreeMap::new();
         // Registrations whose command had completed before the thread took them
         // from the channel, by the millisecond of their deadline. They still
-        // count until that deadline or the next cleanup, as they would have if
-        // the thread had taken them at once.
+        // count, as they would have if the thread had taken them at once, until
+        // the thread's first wake after that deadline or the next cleanup.
+        // Nothing wakes it at their deadline, so a read between wakes can count
+        // more than main did, but every timeout that fires is a wake, so its
+        // diagnostic reads the same count.
         let mut completed: BTreeMap<u64, usize> = BTreeMap::new();
         let mut last_cleanup = Instant::now();
         // Registrations no longer counted: fired, cleaned up, or completed and
@@ -1322,8 +1325,8 @@ mod tests {
     }
 
     /// A registration whose command completed before the thread took it from
-    /// the channel counts until its deadline, as if the thread had taken it at
-    /// once, and stops counting once that deadline has passed.
+    /// the channel still counts, as if the thread had taken it at once, and
+    /// stops counting at the thread's first wake after its deadline.
     #[test]
     fn completed_registration_counts_until_its_deadline() {
         let watchdog = start_with_cleanup(Duration::from_secs(3600));
