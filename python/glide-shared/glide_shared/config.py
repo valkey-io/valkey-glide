@@ -1462,7 +1462,9 @@ class BaseClientConfiguration:
             self.advanced_config._create_a_protobuf_conn_request(request)
         if self.lazy_connect is not None:
             request.lazy_connect = self.lazy_connect
-        request.connect_in_background = self.connect_in_background or False
+        request.connect_in_background = (
+            False if self.connect_in_background is None else self.connect_in_background
+        )
         if self.compression is not None:
             request.compression_config.CopyFrom(self.compression._to_protobuf())
         if self.rdma is not None:

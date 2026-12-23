@@ -1554,9 +1554,10 @@ def test_connect_in_background_in_protobuf_request(config_class, configured, exp
     assert request.connect_in_background is expected
 
 
-def test_connect_in_background_rejects_a_non_bool():
+@pytest.mark.parametrize("value", ["false", ""])
+def test_connect_in_background_rejects_a_string(value):
     config = GlideClientConfiguration(
-        [NodeAddress("127.0.0.1")], connect_in_background="false"  # type: ignore[arg-type]
+        [NodeAddress("127.0.0.1")], connect_in_background=value
     )
     with pytest.raises(TypeError):
         config._create_a_protobuf_conn_request()
