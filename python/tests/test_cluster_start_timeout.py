@@ -1,7 +1,8 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 """A ``cluster_manager.py start`` that runs out of time gets SIGINT, so it can
-stop its servers, and SIGKILL only if it is still running after that."""
+stop its servers, and SIGKILL only if it is still running after that. A start
+that fails leaves a ``ValkeyCluster`` that can still be deleted."""
 
 import time
 
@@ -47,3 +48,11 @@ def test_timed_out_start_that_ignores_sigint_is_killed(hanging_start):
         ValkeyCluster(tls=False, cluster_mode=True)
     # Without the kill, the fixture would wait out the script's 60s sleep.
     assert time.monotonic() - started < 30
+
+
+def test_failed_start_can_still_be_deleted(hanging_start):
+    hanging_start("sys.exit(1)")
+    failed = ValkeyCluster.__new__(ValkeyCluster)
+    with pytest.raises(Exception, match="Failed to create a cluster"):
+        failed.__init__(tls=False, cluster_mode=True)
+    failed.__del__()
