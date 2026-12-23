@@ -722,7 +722,6 @@ impl IAMTokenManager {
     /// Generate IAM authentication token using SigV4 signing (valid for 15 minutes)
     async fn generate_token_static(state: &IamTokenState) -> Result<String, GlideIAMError> {
         let service_name: &'static str = state.service_type.into();
-        let signing_time = SystemTime::now();
         let hostname = state.cluster_name.clone();
         let base_url = build_base_url(&hostname, &state.username);
 
@@ -752,6 +751,8 @@ impl IAMTokenManager {
         } else {
             get_signing_identity(&state.region, state.service_type).await?
         };
+        // Taken after the credentials arrive, so a slow provider does not shorten the token's life.
+        let signing_time = SystemTime::now();
         let identity_value = creds.into();
 
         let mut signing_settings = SigningSettings::default();
@@ -1947,6 +1948,25 @@ mod tests {
         drop(release);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_token_is_signed_after_its_credentials_arrive() {
+        let returned = Arc::new(std::sync::Mutex::new(SystemTime::UNIX_EPOCH));
+        let at = returned.clone();
+        let manager = manager_without_token(Arc::new(move || {
+            // Over a second, so a token signed before the call has an earlier X-Amz-Date.
+            std::thread::sleep(Duration::from_millis(1100));
+            *at.lock().unwrap() = SystemTime::now();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        }));
+        manager.ensure_token().await.unwrap();
+        let returned = *returned.lock().unwrap();
+        let returned = returned.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        assert!(
+            signed_at(&manager.get_token().await) >= returned.as_secs(),
+            "the token was signed before its credentials arrived"
+        );
+    }
+
     fn manager_without_token(provider: CredentialsProvider) -> IAMTokenManager {
         IAMTokenManager::new_without_token(
             "test-cluster".to_string(),
@@ -1981,5 +2001,18 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "{failure}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Seconds since the epoch of a token's `X-Amz-Date` (`YYYYMMDDTHHMMSSZ`).
+    fn signed_at(token: &str) -> u64 {
+        let date = token.split("X-Amz-Date=").nth(1).unwrap();
+        let n = |range: std::ops::Range<usize>| date[range].parse::<u64>().unwrap();
+        // Days since 1970-01-01, counting years from March so leap days come last.
+        let (y, m) = match n(4..6) {
+            m @ 1..=2 => (n(0..4) - 1, m + 9),
+            m => (n(0..4), m - 3),
+        };
+        let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + n(6..8) - 719_469;
+        days * 86_400 + n(9..11) * 3_600 + n(11..13) * 60 + n(13..15)
     }
 }
