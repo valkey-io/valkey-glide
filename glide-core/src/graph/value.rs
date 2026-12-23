@@ -52,9 +52,11 @@
 //! on everything else this section guarantees (the layout, each payload's
 //! type, one cell per column, every statistics key with its type) and checks
 //! none of it again. It decodes each known tag as core sends it. A reply
-//! that breaks a guarantee is a bug in core: the binding fails it with one
-//! malformed-reply error, raised where the reply is decoded, that holds no
-//! value. An unknown tag's error names its cell's row and column, from 1.
+//! that breaks a guarantee is a bug in core. When decoding it raises, the
+//! binding reports one malformed-reply error, raised where the reply is
+//! decoded, that holds no value; a reply that breaks a guarantee without
+//! raising can give wrong values. An unknown tag's error names its cell's
+//! row and column, from 1.
 //!
 //! A failed call never returns this form: a server error, a `ClientError`, or
 //! a `TypeError` for a reply that doesn't decode (the query has run by then)
