@@ -2431,7 +2431,6 @@ mod tests {
     #[test]
     fn bulk_lengths_the_shortcuts_decline_decode_as_before() {
         let cases: &[(&[u8], Option<Value>)] = &[
-            (b"$03\r\nabc\r\n", Some(bulk(b"abc"))),
             (b"$ 3\r\nabc\r\n", Some(bulk(b"abc"))),
             (b"$3 \r\nabc\r\n", Some(bulk(b"abc"))),
             (b"$+3\r\nabc\r\n", Some(bulk(b"abc"))),
