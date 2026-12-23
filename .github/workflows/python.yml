@@ -220,7 +220,8 @@ jobs:
                   os: ${{ matrix.host.OS }}
 
             - name: Shorten TCP TIME_WAIT on macOS
-              # The tests open more connections than macOS can recycle with its default 30 s TIME_WAIT.
+              # The compression tests open more connections than macOS can recycle with its default 30 s TIME_WAIT.
+              # TIME_WAIT lasts twice net.inet.tcp.msl, which is in milliseconds, so 1000 cuts it to 2 s.
               if: runner.os == 'macOS'
               run: sudo sysctl -w net.inet.tcp.msl=1000
 
@@ -391,7 +392,7 @@ jobs:
                   publish-wheels: ${{ env.PUBSUB_GROUP == 'async' && matrix.engine.version == fromJson(needs.get-matrices.outputs.engine-matrix-output)[0].version }}
 
             - name: Shorten TCP TIME_WAIT on macOS
-              # The tests open more connections than macOS can recycle with its default 30 s TIME_WAIT.
+              # Same 2 s TIME_WAIT as test-python, so every macOS Python test job runs with it.
               if: runner.os == 'macOS'
               run: sudo sysctl -w net.inet.tcp.msl=1000
 
