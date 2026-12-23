@@ -3929,7 +3929,8 @@ where
 }
 
 impl ConnectionError {
-    /// Whether the request was rejected by validation, before any connection was attempted.
+    /// Whether client creation rejected settings that can never work, found by a check
+    /// before connecting or, for sharded subscriptions, by the engine version check after it.
     ///
     /// Excludes `CompressionConfiguration`, whose reported type predates this check.
     pub fn is_configuration(&self) -> bool {
