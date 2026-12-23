@@ -719,10 +719,20 @@ impl Drop for Unparker {
 /// When the watchdog thread will next look at the channel, so `register` wakes
 /// it only for a deadline earlier than that.
 struct WakeState {
-    /// Nanoseconds after [`wake_base`] at which the thread wakes by itself;
-    /// `AWAKE` while it is running, `u64::MAX` while it sleeps with no deadline.
+    /// Nanoseconds after `base` at which the thread wakes by itself; `AWAKE`
+    /// while it is running, `u64::MAX` while it sleeps with no deadline.
     next_wake: AtomicU64,
     thread: std::sync::OnceLock<std::thread::Thread>,
+    /// Set when the watchdog is made. Per instance, not process-wide, so a
+    /// forked child's new watchdog never depends on state copied mid-update.
+    base: Instant,
+}
+
+impl WakeState {
+    fn nanos(&self, t: Instant) -> u64 {
+        // At least 1, so a deadline never reads as `AWAKE`.
+        (t.saturating_duration_since(self.base).as_nanos() as u64).max(1)
+    }
 }
 
 const AWAKE: u64 = 0;
@@ -732,16 +742,6 @@ const AWAKE: u64 = 0;
 /// long of registrations: that bounds the channel's memory, and the window of
 /// registrations `pending_count()` covers.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
-
-fn wake_base() -> Instant {
-    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *BASE.get_or_init(Instant::now)
-}
-
-fn nanos_after_base(t: Instant) -> u64 {
-    // At least 1, so a deadline never reads as `AWAKE`.
-    (t.saturating_duration_since(wake_base()).as_nanos() as u64).max(1)
-}
 
 /// Points to the slot that holds the global watchdog pointer. Read it
 /// through [`global_slot`]. Both are atomic pointers, so reads take no lock
@@ -896,6 +896,7 @@ impl TimeoutWatchdog {
         let wake = std::sync::Arc::new(WakeState {
             next_wake: AtomicU64::new(AWAKE),
             thread: std::sync::OnceLock::new(),
+            base: Instant::now(),
         });
         let _unparker = std::sync::Arc::new(Unparker(wake.clone()));
         (
@@ -935,7 +936,7 @@ impl TimeoutWatchdog {
         // Pairs with the fence in `run` before it rechecks the channel: either it
         // sees this entry, or this load sees when it will next wake.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if nanos_after_base(deadline) < self.wake.next_wake.load(Ordering::SeqCst)
+        if self.wake.nanos(deadline) < self.wake.next_wake.load(Ordering::SeqCst)
             && let Some(thread) = self.wake.thread.get()
         {
             thread.unpark();
@@ -1028,7 +1029,7 @@ impl TimeoutWatchdog {
                 .next()
                 .map(|d| (*d).min(last_cleanup + cleanup_interval));
             wake.next_wake
-                .store(next.map_or(u64::MAX, nanos_after_base), Ordering::SeqCst);
+                .store(next.map_or(u64::MAX, |d| wake.nanos(d)), Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
             match rx.try_recv() {
                 Ok(entry) => {
