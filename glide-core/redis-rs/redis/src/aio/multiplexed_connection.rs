@@ -250,11 +250,12 @@ where
 /// budget the task writes sooner but in smaller pieces, one write per few small
 /// replies. With a larger one it decodes a whole burst of small replies before
 /// it writes, and the server idles meanwhile. In a sweep on an 8-vCPU Xeon
-/// 8488C host, run with faster reply parsing and conversion applied as well,
-/// 20 µs was the best of 0 to 50 µs for small replies at 32 to 128 tasks: at
-/// 5 µs GET at 64 tasks was slower than not yielding at all, and at 50 µs most
-/// of the gain was gone. A faster CPU decodes a burst sooner and behaves like
-/// a larger budget; a slower one like a smaller budget.
+/// 8488C host, run with faster reply parsing, faster conversion and fewer
+/// timeout watchdog wakeups applied as well, 20 µs was the best of 0 to 50 µs
+/// for small replies at 32 to 128 tasks: at 5 µs GET at 64 tasks was slower
+/// than not yielding at all, and at 50 µs most of the gain was gone. A faster
+/// CPU decodes a burst sooner and behaves like a larger budget; a slower one
+/// like a smaller budget.
 const READ_BUDGET: Duration = Duration::from_micros(20);
 
 // Senders which the result of a single request are sent through
@@ -446,9 +447,10 @@ where
     /// `poll_read`, but with `yield_to_writes` it stops after a reply once it has
     /// spent [`READ_BUDGET`] reading while a request waits in the channel, so the
     /// writer sends that request before more replies are decoded. Only a sender
-    /// on another thread can queue a request while this loop runs, so on a
-    /// runtime with one worker thread, the default in most bindings, it never
-    /// stops early.
+    /// on another thread can queue a request while this loop runs, so it never
+    /// stops early when the callers are tasks on the same one-worker runtime,
+    /// the default in most bindings. A sync FFI client sends from the caller's
+    /// thread, so there it can stop early with one worker too.
     fn poll_read_inner(
         mut self: Pin<&mut Self>,
         cx: &mut task::Context,
