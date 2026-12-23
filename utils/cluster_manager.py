@@ -1133,7 +1133,9 @@ def stop_server(server: Server, cluster_folder: str, use_tls: bool, auth: str):
             # failure it may still run, so stop_cluster treats it as a node it could not stop.
             down_errors = ("Connection refused", "No such file or directory")
             if not any(e in ping.stderr for e in down_errors):
-                raise Exception(f"Could not tell if {server} is down: {ping.stderr.strip()}")
+                err_msg = f"Could not tell if {server} is down: {ping.stderr.strip()}"
+                logging.error(err_msg)
+                raise Exception(err_msg)
             logging.info(f"Server {server} is already down, skipping shutdown")
             return
     except subprocess.TimeoutExpired:
