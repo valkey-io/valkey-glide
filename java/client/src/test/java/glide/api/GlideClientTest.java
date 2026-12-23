@@ -1228,7 +1228,8 @@ public class GlideClientTest {
                 new GlideString[] {key, newValue, gs(keyword), comparisonValue, gs("EXAT"), gs("60")};
         CompletableFuture<String> correctSetResponse = new CompletableFuture<>();
         correctSetResponse.complete("OK");
-        when(commandManager.<String>submitNewCommand(eq(pSet), eq(correctConditionArguments), any()))
+        when(commandManager.<String>submitNewCommandWithResponseType(
+                        eq(pSet), eq(correctConditionArguments), any(), eq(true)))
                 .thenReturn(correctSetResponse);
 
         CompletableFuture<String> correctResponse = service.set(key, newValue, setOptions);
@@ -1277,7 +1278,8 @@ public class GlideClientTest {
 
         CompletableFuture<String> failedSetResponse = new CompletableFuture<>();
         failedSetResponse.complete(null);
-        when(commandManager.<String>submitNewCommand(eq(pSet), eq(wrongConditionArguments), any()))
+        when(commandManager.<String>submitNewCommandWithResponseType(
+                        eq(pSet), eq(wrongConditionArguments), any(), eq(true)))
                 .thenReturn(failedSetResponse);
 
         CompletableFuture<String> failedResponse = service.set(key, newValue, wrongConditionOptions);
