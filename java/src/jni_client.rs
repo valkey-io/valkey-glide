@@ -180,7 +180,9 @@ pub async fn create_glide_client(
     let client = GlideClient::new(connection_request, push_tx)
         .await
         .map_err(|e| {
-            log::error!("Failed to create glide-core client: {e}");
+            // The caller gets the error. Logging it here could leak credentials a
+            // server echoed back; `createClient` in lib.rs logs without it too.
+            log::error!("Failed to create glide-core client.");
             anyhow::anyhow!("Failed to create glide-core client: {e}")
         })?;
     Ok(client)
