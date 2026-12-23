@@ -958,8 +958,10 @@ impl TimeoutWatchdog {
         // from the channel, by deadline. They still count, as they would have if
         // the thread had taken them at once, until the thread's first wake after
         // that deadline or the next cleanup. Nothing wakes it at their deadline,
-        // so a read between wakes can count more than main did, but every
-        // timeout that fires is a wake, so its diagnostic reads the same count.
+        // so a read between wakes can count more than main did. Every timeout
+        // that fires is a wake, so its diagnostic reads what main's would, apart
+        // from completed registrations still in the channel whose deadline
+        // passed while the thread was waking.
         let mut completed: BTreeMap<Instant, usize> = BTreeMap::new();
         let mut last_cleanup = Instant::now();
         // Registrations no longer counted: fired, cleaned up, or completed and
