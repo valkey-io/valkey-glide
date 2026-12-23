@@ -1169,7 +1169,6 @@ pub(crate) enum RetryMethod {
     RefreshSlotsAndRetry,
 }
 
-/// Indicates a general failure in the library.
 /// Check if an I/O error is a TLS certificate verification failure.
 /// Uses typed downcasting to avoid fragile string matching.
 pub(crate) fn is_tls_cert_error(err: &io::Error) -> bool {
@@ -1178,6 +1177,7 @@ pub(crate) fn is_tls_cert_error(err: &io::Error) -> bool {
         .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)))
 }
 
+/// Indicates a general failure in the library.
 impl RedisError {
     /// Returns the kind of the error.
     pub fn kind(&self) -> ErrorKind {
