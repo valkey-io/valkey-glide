@@ -4164,6 +4164,17 @@ impl Client {
             validate_read_only(&request)
                 .map_err(|message| ConnectionError::Configuration(message.to_string()))?;
         }
+        // The connection setup repeats this check for direct callers of redis-rs.
+        if request.protocol.unwrap_or_default() == redis::ProtocolVersion::RESP2
+            && request
+                .client_side_cache
+                .as_ref()
+                .is_some_and(|cache| cache.server_assisted)
+        {
+            return Err(ConnectionError::Configuration(
+                "server_assisted_cache requires RESP3 protocol".to_string(),
+            ));
+        }
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
         // error.
@@ -6239,6 +6250,45 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!("configuration error: {expected}")
+        );
+    }
+
+    /// A server-assisted client-side cache needs RESP3, so with RESP2 creation fails as a
+    /// configuration error before connecting, lazy or not.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_new_rejects_server_assisted_cache_with_resp2(
+        #[values(false, true)] cluster_mode_enabled: bool,
+        #[values(false, true)] lazy_connect: bool,
+    ) {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled,
+            lazy_connect,
+            protocol: Some(redis::ProtocolVersion::RESP2),
+            client_side_cache: Some(crate::client::types::ClientSideCache {
+                cache_id: "server_assisted_resp2".to_string(),
+                max_cache_kb: 1024,
+                entry_ttl_ms: 0,
+                eviction_policy: None,
+                enable_metrics: false,
+                server_assisted: true,
+            }),
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("a server-assisted cache with RESP2 should fail creation"),
+            Err(error) => error,
+        };
+        assert!(error.is_configuration(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "configuration error: server_assisted_cache requires RESP3 protocol"
         );
     }
 
