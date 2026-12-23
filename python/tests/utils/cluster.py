@@ -13,10 +13,11 @@ SCRIPT_FILE = (
 )
 
 # `cluster_manager.py start` bounds each of its steps (10s per node startup
-# check, 40s for `--cluster create`, up to 81s per node for the topology wait)
-# and, when one fails, reports which and stops its servers. 180s lets those
-# bounds fire first. With the cleanup below it still fits in the 300s
-# pytest-timeout (`pytest.ini`), which the session fixture's cluster starts share.
+# check, 40s for `--cluster create`, about 81s per node for the topology wait
+# while the nodes answer) and, when one fails, reports which and stops its
+# servers. 180s lets those bounds fire first. With the cleanup below it still
+# fits in the 300s pytest-timeout (`pytest.ini`), which the session fixture's
+# cluster starts share.
 CLUSTER_START_TIMEOUT_SECONDS = 180
 # How long cluster_manager.py gets after SIGINT to stop the servers it started.
 CLUSTER_START_CLEANUP_TIMEOUT_SECONDS = 30
