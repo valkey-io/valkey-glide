@@ -1209,15 +1209,8 @@ pub(crate) struct ClusterConnInner<C> {
 
 impl<C> Dispose for ClusterConnInner<C> {
     fn dispose(mut self) {
-        if let Some(conn_lock) = self.inner.conn_lock.try_read() {
-            // Each node may contain user and *maybe* a management connection
-            let mut count = 0usize;
-            for node in conn_lock.connection_map() {
-                count = node.connections_count();
-            }
-            Telemetry::decr_total_connections(count);
-        }
-
+        // The connections leave total_connections when the ConnectionsContainer holding them
+        // drops, so they are not counted out here.
         if let Some(handle) = self.periodic_checks_handler {
             #[cfg(feature = "tokio-comp")]
             handle.abort()
