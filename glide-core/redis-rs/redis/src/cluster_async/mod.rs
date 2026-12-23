@@ -1338,6 +1338,17 @@ impl<C> InternalSingleNodeRouting<C> {
             }
         )
     }
+
+    /// The slot the request was first routed by, through any redirects since.
+    fn routed_slot(&self) -> Option<u16> {
+        match self {
+            InternalSingleNodeRouting::SpecificNode(route) => Some(route.slot()),
+            InternalSingleNodeRouting::Redirect {
+                previous_routing, ..
+            } => previous_routing.routed_slot(),
+            _ => None,
+        }
+    }
 }
 
 impl<C> From<SingleNodeRoutingInfo> for InternalSingleNodeRouting<C> {
@@ -1417,6 +1428,21 @@ impl<C> CmdArg<C> {
                 crate::cmd::PHASE_QUEUED,
                 std::sync::atomic::Ordering::Release,
             );
+        }
+    }
+
+    /// The slot this request was routed by, if it was routed by one.
+    fn routed_slot(&self) -> Option<u16> {
+        match self {
+            CmdArg::Cmd {
+                routing: InternalRoutingInfo::SingleNode(routing),
+                ..
+            }
+            | CmdArg::Pipeline {
+                route: Some(routing),
+                ..
+            } => routing.routed_slot(),
+            _ => None,
         }
     }
 }
@@ -1543,6 +1569,26 @@ impl RedirectNode {
             address: address.to_string(),
             slot,
         })
+    }
+
+    /// Whether this `MOVED` redirect may update the slot map, for a request routed by
+    /// `routed_slot`. A node is asked about the slot of the request it received, so a `MOVED`
+    /// that names another slot says nothing reliable about that slot's owner.
+    pub(crate) fn names_routed_slot(&self, routed_slot: Option<u16>) -> bool {
+        match routed_slot {
+            Some(routed_slot) if routed_slot != self.slot => {
+                log_warn_rate_limited!(
+                    "moved_error",
+                    10,
+                    format!(
+                        "Not updating the slot map: MOVED names slot {} ({}), but the request was routed by slot {}",
+                        self.slot, self.address, routed_slot
+                    )
+                );
+                false
+            }
+            _ => true,
+        }
     }
 }
 
@@ -2175,7 +2221,9 @@ where
                             _ => Next::RefreshSlots {
                                 request: None,
                                 sleep_duration: None,
-                                moved_redirect,
+                                moved_redirect: moved_redirect.filter(|redirect| {
+                                    redirect.names_routed_slot(request.info.cmd.routed_slot())
+                                }),
                             }
                             .into(),
                         }
@@ -2322,10 +2370,12 @@ where
                                 .as_ref()
                                 .map(|redirect| Redirect::Moved(redirect.address.clone())),
                         );
+                        let routed_slot = request.info.cmd.routed_slot();
                         Next::RefreshSlots {
                             request: Some(request),
                             sleep_duration: None,
-                            moved_redirect: resolved_redirect_node,
+                            moved_redirect: resolved_redirect_node
+                                .filter(|redirect| redirect.names_routed_slot(routed_slot)),
                         }
                         .into()
                     }
@@ -3208,6 +3258,23 @@ where
         }
         log_debug_lazy!("cluster", "trigger_refresh_connection_tasks: Done");
         notifiers
+    }
+
+    /// Starts a throttled slot refresh in the background, unless one is already running or the
+    /// client is closed. The caller does not wait for it.
+    pub(crate) fn request_background_slot_refresh(core: &Core<C>) {
+        let mut connections = core.conn_lock.write();
+        if !connections.closed
+            && connections
+                .background_refresh
+                .as_ref()
+                .map_or(true, JoinHandle::is_finished)
+        {
+            connections.background_refresh = Some(Self::spawn_refresh_slots_task(
+                core.clone(),
+                &RefreshPolicy::Throttable,
+            ));
+        }
     }
 
     fn spawn_refresh_slots_task(
@@ -4325,18 +4392,7 @@ where
             if matches!(collected, Ok((_, true))) {
                 // The node may have failed over, so ask for a throttled slot
                 // refresh in the background. The command is not retried.
-                let mut connections = core.conn_lock.write();
-                if !connections.closed
-                    && connections
-                        .background_refresh
-                        .as_ref()
-                        .map_or(true, JoinHandle::is_finished)
-                {
-                    connections.background_refresh = Some(Self::spawn_refresh_slots_task(
-                        core.clone(),
-                        &RefreshPolicy::Throttable,
-                    ));
-                }
+                Self::request_background_slot_refresh(&core);
             }
             collected.map(|(value, _)| value)
         } else {

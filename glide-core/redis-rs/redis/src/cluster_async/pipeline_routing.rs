@@ -1167,15 +1167,24 @@ where
         .await?;
     }
 
+    let refresh_slots =
+        matches!(retry_method, RetryMethod::MovedRedirect) && !normal_redirect_entries.is_empty();
+
     // Handle normal redirects
     for (indices, address, mut error, resolved_moved_redirect) in normal_redirect_entries {
         // Convert the ServerError to a RedisError and try to extract redirect info.
         let redis_error: RedisError = error.clone().into();
         let (index, inner_index) = indices;
+        let original_cmd = get_original_cmd(pipeline, index, inner_index, Some(response_policies));
 
         // Handle MOVED redirect by updating the topology
         if matches!(retry_method, RetryMethod::MovedRedirect) {
+            let routed_slot = original_cmd
+                .as_ref()
+                .ok()
+                .and_then(|cmd| routed_slot(pipeline, index, cmd));
             let update_result = match resolved_moved_redirect.as_ref() {
+                Some(redirect) if !redirect.names_routed_slot(routed_slot) => Ok(()),
                 Some(redirect) => pipeline_handle_moved_redirect(core.clone(), redirect).await,
                 None => Err(ServerError::ExtensionError {
                     code: "ParsingError".to_string(),
@@ -1214,7 +1223,7 @@ where
             };
 
             // Retrieve the original command and attempt to get a new connection.
-            match get_original_cmd(pipeline, index, inner_index, Some(response_policies)) {
+            match original_cmd {
                 Ok(cmd) => {
                     match ClusterConnInner::get_connection(routing, core.clone(), Some(cmd.clone()))
                         .await
@@ -1256,7 +1265,25 @@ where
             address,
         )?;
     }
+    // A MOVED updates one slot; refresh the rest of the slot map in the background, as a
+    // single command's MOVED does.
+    if refresh_slots {
+        ClusterConnInner::request_background_slot_refresh(&core);
+    }
     Ok(())
+}
+
+/// The slot a batch command was routed by, if it was routed by one: its own route, or the
+/// route of its keys. `cmd` is the command as sent, a multi-slot command's part for one slot.
+fn routed_slot(pipeline: &Pipeline, index: usize, cmd: &Cmd) -> Option<u16> {
+    let routing = match pipeline.command_route(index) {
+        Some(route) => RoutingInfo::SingleNode(route.clone()),
+        None => RoutingInfo::for_routable(cmd)?,
+    };
+    match routing {
+        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) => Some(route.slot()),
+        _ => None,
+    }
 }
 
 /// Handles a MOVED redirection error by updating the cluster topology.

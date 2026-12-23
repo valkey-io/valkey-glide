@@ -4616,6 +4616,133 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_moved_naming_another_slot_keeps_that_slots_owner() {
+        // B answers `GET a` (slot 15495) with a MOVED that names slot 3300 (key `b`, owned by A)
+        // and 6381, a node outside the cluster. The client follows it for `GET a`, but `GET b`
+        // must still go to A, after a batch and after a single command. The default refresh
+        // throttle skips the slot refresh that a single command's MOVED asks for.
+        for batch in [true, false] {
+            let name = if batch {
+                "test_async_cluster_moved_naming_another_slot_batch"
+            } else {
+                "test_async_cluster_moved_naming_another_slot_single"
+            };
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = MockEnv::new(name, move |cmd: &[u8], port| {
+                respond_startup_with_config(name, cmd, None, false)?;
+                if cmd == b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n" && port == 6380 {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 3300 {name}:6381\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::BulkString(port.to_string().into_bytes().into())))
+            });
+            let get_b = runtime.block_on(async move {
+                if batch {
+                    let mut pipeline = redis::pipe();
+                    pipeline.get("a");
+                    let values = connection
+                        .route_pipeline(&pipeline, 0, 1, None, None)
+                        .await
+                        .unwrap();
+                    assert_eq!(values, vec![Value::BulkString(b"6381".to_vec().into())]);
+                } else {
+                    let value: String = cmd("GET")
+                        .arg("a")
+                        .query_async(&mut connection)
+                        .await
+                        .unwrap();
+                    assert_eq!(value, "6381");
+                }
+                cmd("GET")
+                    .arg("b")
+                    .query_async::<_, String>(&mut connection)
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(get_b, "6379", "batch: {batch}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_moved_in_batch_refreshes_slots() {
+        // Slots 0-8191 move from A (6379) to B (6380). A batch that gets a MOVED for one of them
+        // must refresh the slot map, so batches for the other moved slots go straight to B, as
+        // they do after a single command's MOVED.
+        let name = "test_async_cluster_moved_in_batch_refreshes_slots";
+        let migrated = Arc::new(AtomicBool::new(false));
+        let moved_replies = Arc::new(atomic::AtomicUsize::new(0));
+        let (migrated_handler, moved_handler) = (migrated.clone(), moved_replies.clone());
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .slots_refresh_rate_limit(Duration::from_secs(0), 0),
+            name,
+            move |cmd: &[u8], port| {
+                let migrated = migrated_handler.load(Ordering::SeqCst);
+                let topology = migrated.then(|| {
+                    vec![MockSlotRange {
+                        primary_port: 6380,
+                        replica_ports: vec![],
+                        slot_range: (0..16383),
+                    }]
+                });
+                respond_startup_with_config(name, cmd, topology, false)?;
+                let key = cmd.strip_prefix(b"*2\r\n$3\r\nGET\r\n").expect("GET");
+                let key = &key[key.iter().position(|b| *b == b'\n').unwrap() + 1..key.len() - 2];
+                let slot = get_slot(key);
+                if migrated && port == 6379 && slot <= 8191 {
+                    moved_handler.fetch_add(1, Ordering::SeqCst);
+                    return Err(parse_redis_value(
+                        format!("-MOVED {slot} {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::Nil))
+            },
+        );
+        migrated.store(true, Ordering::SeqCst);
+        // One key per slot in 0-8191.
+        let mut slots_seen = std::collections::HashSet::new();
+        let mut keys = (0..).map(|i| format!("key{i}")).filter(|key| {
+            let slot = get_slot(key.as_bytes());
+            slot <= 8191 && slots_seen.insert(slot)
+        });
+        runtime.block_on(async move {
+            // Each batch reads a slot no earlier batch read, so only a refreshed slot map, not
+            // the MOVED for that slot, can send it straight to B.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let before = moved_replies.load(Ordering::SeqCst);
+                let mut pipeline = redis::pipe();
+                pipeline.get(keys.next().unwrap());
+                connection
+                    .route_pipeline(&pipeline, 0, 1, None, None)
+                    .await
+                    .unwrap();
+                if moved_replies.load(Ordering::SeqCst) == before {
+                    assert!(before > 0, "the first batch should get a MOVED");
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "batches for moved slots still get MOVED after {before} MOVED replies"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_reconnect_even_with_zero_retries() {
         let name = "test_async_cluster_reconnect_even_with_zero_retries";
 
