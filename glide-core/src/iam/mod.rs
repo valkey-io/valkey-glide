@@ -518,7 +518,8 @@ impl IAMTokenManager {
         let mut interval_timer = interval(refresh_interval);
         interval_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-        // Skip the first tick since we already have an initial token
+        // Skip the first tick: the first token comes from `ensure_token`, and the first
+        // refresh runs one interval later.
         interval_timer.tick().await;
 
         loop {
