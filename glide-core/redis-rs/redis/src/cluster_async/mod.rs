@@ -2240,8 +2240,8 @@ where
                         // If the error is ConnectionNotFoundForRoute, trigger a slot refresh
                         // to discover potential topology changes (e.g., failover).
                         if err.kind() == ErrorKind::ConnectionNotFoundForRoute {
-                            // The nodes that answered already ran the command, so send it to
-                            // every node again only if running it twice does no harm.
+                            // The other nodes got the command and may already have run it, so
+                            // send it to every node again only if running it twice does no harm.
                             if request.info.cmd.resend_unsafe() {
                                 this.core.close_fast_path();
                                 self.respond(Err(err));
