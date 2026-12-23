@@ -4076,7 +4076,7 @@ where
         new_primary: Arc<String>,
     ) -> RedisResult<()> {
         // No slot exists past SLOT_SIZE - 1, and the slot map and cluster SCAN assume none
-        // does, so leave the map to the slot refresh this MOVED triggers.
+        // does, so leave the map unchanged.
         if slot >= crate::cluster_topology::SLOT_SIZE {
             log_warn_rate_limited!(
                 "moved_error",
