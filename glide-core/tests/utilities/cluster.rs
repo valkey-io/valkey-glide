@@ -558,6 +558,7 @@ pub struct ClusterNodeInfo {
     pub port: u16,
     pub is_primary: bool,
     pub primary_id: Option<String>,
+    pub config_epoch: u64,
     pub slot_ranges: Vec<(u16, u16)>,
 }
 
@@ -574,10 +575,18 @@ impl ClusterTopology {
     pub async fn try_from_connection(
         connection: &mut ClusterConnection<GlideConnection>,
     ) -> Result<Self, redis::RedisError> {
+        Self::try_from_node(connection, SingleNodeRoutingInfo::Random).await
+    }
+
+    /// Get the topology as one node sees it.
+    async fn try_from_node(
+        connection: &mut ClusterConnection<GlideConnection>,
+        node: SingleNodeRoutingInfo,
+    ) -> Result<Self, redis::RedisError> {
         let nodes_output = connection
             .route_command(
                 redis::cmd("CLUSTER").arg("NODES"),
-                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                RoutingInfo::SingleNode(node),
             )
             .await?;
 
@@ -626,6 +635,7 @@ impl ClusterTopology {
                 } else {
                     None
                 };
+                let config_epoch: u64 = parts[6].parse().ok()?;
 
                 let slot_ranges: Vec<(u16, u16)> = parts[8..]
                     .iter()
@@ -651,6 +661,7 @@ impl ClusterTopology {
                     port,
                     is_primary,
                     primary_id,
+                    config_epoch,
                     slot_ranges,
                 })
             })
@@ -691,40 +702,86 @@ impl ClusterTopology {
     }
 }
 
-/// Migrate a slot from one node to another using CLUSTER SETSLOT commands.
+/// Move a slot from `from` to `to` with CLUSTER SETSLOT, then wait until every node agrees.
+///
+/// The slot is marked IMPORTING on the target and assigned there first, as in the Valkey
+/// slot-migration procedure, so the target bumps its config epoch above the old owner's and
+/// broadcasts it. Without that, a heartbeat the old owner sent before it gave the slot up can
+/// carry a higher epoch and win the slot back on some node for good. The function returns only
+/// once every node reports the target as owner and the same config epochs, so the next
+/// migration's bump starts from an epoch every node knows.
 pub async fn migrate_slot(
     connection: &mut ClusterConnection<GlideConnection>,
     slot: u16,
-    to_node_id: &str,
+    from: &ClusterNodeInfo,
+    to: &ClusterNodeInfo,
     all_node_addresses: &[(String, u16)],
 ) {
+    let by_address = |host: &str, port: u16| SingleNodeRoutingInfo::ByAddress {
+        host: host.to_string(),
+        port,
+    };
+    let mut importing = redis::cmd("CLUSTER");
+    importing
+        .arg("SETSLOT")
+        .arg(slot)
+        .arg("IMPORTING")
+        .arg(&from.node_id);
+    let mut assign = redis::cmd("CLUSTER");
+    assign.arg("SETSLOT").arg(slot).arg("NODE").arg(&to.node_id);
+    for cmd in [&importing, &assign] {
+        connection
+            .route_command(cmd, RoutingInfo::SingleNode(by_address(&to.host, to.port)))
+            .await
+            .unwrap_or_else(|e| panic!("CLUSTER SETSLOT {slot} on the target failed: {e}"));
+    }
+
     for (host, port) in all_node_addresses {
-        let mut cmd = redis::cmd("CLUSTER");
-        cmd.arg("SETSLOT").arg(slot).arg("NODE").arg(to_node_id);
-
-        let routing = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-            host: host.clone(),
-            port: *port,
-        });
-
-        match connection.route_command(&cmd, routing).await {
-            Ok(_) => {
-                glide_logger::log_debug(
-                    "migrate_slot",
-                    format!(
-                        "CLUSTER SETSLOT {} NODE {} on {}:{} succeeded",
-                        slot, to_node_id, host, port
-                    ),
-                );
-            }
-            Err(e) => {
-                glide_logger::log_warn(
-                    "migrate_slot",
-                    format!("CLUSTER SETSLOT on {}:{} failed: {:?}", host, port, e),
-                );
-            }
+        if *host == to.host && *port == to.port {
+            continue;
+        }
+        let routing = RoutingInfo::SingleNode(by_address(host, *port));
+        if let Err(e) = connection.route_command(&assign, routing).await {
+            glide_logger::log_warn(
+                "migrate_slot",
+                format!("CLUSTER SETSLOT on {}:{} failed: {:?}", host, port, e),
+            );
         }
     }
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        let mut views = Vec::with_capacity(all_node_addresses.len());
+        for (host, port) in all_node_addresses {
+            let view = ClusterTopology::try_from_node(connection, by_address(host, *port))
+                .await
+                .ok()
+                .map(|topology| {
+                    let owner = topology.find_slot_owner(slot).map(|n| n.node_id.clone());
+                    let mut epochs: Vec<_> = topology
+                        .primary_nodes
+                        .iter()
+                        .map(|n| (n.node_id.clone(), n.config_epoch))
+                        .collect();
+                    epochs.sort();
+                    (owner, epochs)
+                });
+            views.push(view);
+        }
+        let agreed = views.iter().all(|view| {
+            view.as_ref()
+                .is_some_and(|(owner, _)| owner.as_deref() == Some(to.node_id.as_str()))
+                && *view == views[0]
+        });
+        if agreed {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "nodes did not agree that {} owns slot {slot} after the migration",
+        to.node_id
+    );
 }
 
 /// Migrate a channel's slot to a different node than its current owner.
@@ -764,7 +821,8 @@ pub async fn migrate_channel_to_different_node(
     migrate_slot(
         connection,
         slot,
-        &target.node_id,
+        owner,
+        target,
         &topology.all_node_addresses,
     )
     .await;
