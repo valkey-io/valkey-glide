@@ -4697,7 +4697,7 @@ impl Client {
 
     /// True when `e` is the server's "DISCARD without MULTI" reply (no transaction
     /// open) — the one DISCARD error `reset_connection_state` tolerates.
-    pub(crate) fn is_discard_without_multi(e: &RedisError) -> bool {
+    fn is_discard_without_multi(e: &RedisError) -> bool {
         e.detail()
             .map(|d| d.contains("DISCARD without MULTI"))
             .unwrap_or(false)

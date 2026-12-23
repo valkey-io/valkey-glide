@@ -1083,17 +1083,11 @@ pub enum ScopeSubscription {
 #[allow(clippy::collapsible_if)]
 pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[&[u8]]) {
     match cmd.to_uppercase().as_str() {
+        // Recorded before the command is sent: one the server refuses costs only a
+        // cleanup command on release. What ends a WATCH or MULTI (UNWATCH, DISCARD,
+        // EXEC) is settled from the reply (`update_state_for_reply`).
         "WATCH" => state.watch_active = true,
-        "UNWATCH" => state.watch_active = false,
         "MULTI" => state.multi_active = true,
-        // Inside a MULTI, any EXEC the server receives ends the transaction and its
-        // WATCH, even one it rejects. A plain EXEC with no MULTI is refused and the
-        // WATCH stays, so it stays recorded. DISCARD is settled from its reply
-        // (`update_state_for_reply`).
-        "EXEC" if state.multi_active => {
-            state.watch_active = false;
-            state.multi_active = false;
-        }
         "SELECT" => {
             if let Some(b) = args.first() {
                 if let Ok(s) = std::str::from_utf8(b) {
@@ -1127,25 +1121,41 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
 }
 
 /// Update ConnectionState from the reply to a command already passed to
-/// [`update_state_for_command`]. A DISCARD the server accepts ends the transaction
-/// and its WATCH. "DISCARD without MULTI" ends nothing but shows no transaction is
-/// open, so only the WATCH stays recorded. Any other refusal (an argument, an ACL
-/// denial), or no reply at all, leaves both recorded, so release still sends
-/// DISCARD or UNWATCH.
+/// [`update_state_for_command`], recording only what the server ended:
+/// - UNWATCH answered `+OK` ends the WATCH.
+/// - DISCARD answered `+OK` ends the MULTI and the WATCH.
+/// - EXEC answered with a reply or EXECABORT ends both: inside a MULTI the server
+///   ends the transaction on every EXEC it receives, even one it refuses.
+/// - DISCARD or EXEC answered "without MULTI" shows no MULTI is open; the WATCH
+///   stays.
+///
+/// Any other refusal (an argument, an ACL denial), or no reply at all (a timeout, or
+/// a command dropped before it was sent), keeps the state recorded, so release
+/// still sends DISCARD or UNWATCH.
 pub fn update_state_for_reply(
     state: &mut ConnectionState,
     cmd: &str,
     reply: &redis::RedisResult<redis::Value>,
 ) {
-    if !cmd.eq_ignore_ascii_case("DISCARD") {
-        return;
-    }
+    let is = |name: &str| cmd.eq_ignore_ascii_case(name);
     match reply {
-        Ok(redis::Value::Okay) => {
+        Ok(redis::Value::Okay) if is("UNWATCH") => state.watch_active = false,
+        Ok(redis::Value::Okay) if is("DISCARD") => {
             state.watch_active = false;
             state.multi_active = false;
         }
-        Err(e) if crate::client::Client::is_discard_without_multi(e) => {
+        Ok(value) if is("EXEC") && !matches!(value, redis::Value::ServerError(_)) => {
+            state.watch_active = false;
+            state.multi_active = false;
+        }
+        Err(e) if is("EXEC") && e.kind() == redis::ErrorKind::ExecAbortError => {
+            state.watch_active = false;
+            state.multi_active = false;
+        }
+        Err(e)
+            if (is("EXEC") || is("DISCARD"))
+                && e.detail().is_some_and(|d| d.ends_with("without MULTI")) =>
+        {
             state.multi_active = false;
         }
         _ => {}
@@ -2183,23 +2193,26 @@ mod connection_state_tests {
     }
 
     /// The transaction flags end only where the server ended the transaction or
-    /// WATCH: DISCARD from its reply, EXEC before dispatch when a MULTI is tracked.
+    /// WATCH, as its reply to UNWATCH, DISCARD or EXEC shows.
     #[test]
     fn transaction_flags_follow_what_the_server_accepted() {
         let reply = |wire: &str| {
             redis::parse_redis_value(wire.as_bytes()).and_then(redis::Value::extract_error)
         };
         let timed_out = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        let arity = |cmd: &str| {
+            reply(&format!(
+                "-ERR wrong number of arguments for '{cmd}' command\r\n"
+            ))
+        };
         // (command, reply, (watch, multi) before, (watch, multi) after)
-        let discards: [(&str, redis::RedisResult<redis::Value>, _, _); 6] = [
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 16] = [
+            ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
+            ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
+            ("UNWATCH", timed_out(), (true, false), (true, false)),
             ("DISCARD", reply("+OK\r\n"), (true, true), (false, false)),
             ("discard", reply("+OK\r\n"), (true, true), (false, false)),
-            (
-                "DISCARD",
-                reply("-ERR wrong number of arguments for 'discard' command\r\n"),
-                (true, true),
-                (true, true),
-            ),
+            ("DISCARD", arity("discard"), (true, true), (true, true)),
             (
                 "DISCARD",
                 reply("-NOPERM User u has no permissions to run the 'discard' command\r\n"),
@@ -2213,8 +2226,30 @@ mod connection_state_tests {
                 (true, false),
             ),
             ("DISCARD", timed_out(), (true, true), (true, true)),
+            ("EXEC", reply("*1\r\n+OK\r\n"), (true, true), (false, false)),
+            ("exec", reply("*-1\r\n"), (true, true), (false, false)),
+            (
+                "EXEC",
+                reply("-EXECABORT Transaction discarded because of previous errors.\r\n"),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR EXEC without MULTI\r\n"),
+                (true, true),
+                (true, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR EXEC without MULTI\r\n"),
+                (true, false),
+                (true, false),
+            ),
+            ("EXEC", timed_out(), (true, true), (true, true)),
+            ("PING", reply("+OK\r\n"), (true, true), (true, true)),
         ];
-        for (cmd, result, (watch, multi), after) in discards {
+        for (cmd, result, (watch, multi), after) in cases {
             let mut state = ConnectionState {
                 watch_active: watch,
                 multi_active: multi,
@@ -2226,20 +2261,6 @@ mod connection_state_tests {
                 (state.watch_active, state.multi_active),
                 after,
                 "{cmd} answered {result:?}"
-            );
-        }
-
-        for (multi, after) in [(true, (false, false)), (false, (true, false))] {
-            let mut state = ConnectionState {
-                watch_active: true,
-                multi_active: multi,
-                ..Default::default()
-            };
-            super::update_state_for_command(&mut state, "EXEC", &[]);
-            assert_eq!(
-                (state.watch_active, state.multi_active),
-                after,
-                "EXEC with multi_active={multi}"
             );
         }
     }

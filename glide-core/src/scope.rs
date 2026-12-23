@@ -282,9 +282,9 @@ pub async fn execute_scope_command(
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    // Captured before the update below changes multi_active on MULTI or EXEC, so the
-    // re-AUTH and the cluster slot check see whether a transaction was open when
-    // this command was sent.
+    // Captured before the update below sets multi_active on MULTI, so the re-AUTH
+    // and the cluster slot check see whether a transaction was open when this
+    // command was sent.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
 

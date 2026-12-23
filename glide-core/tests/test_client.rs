@@ -3531,32 +3531,68 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// A DISCARD the server refuses ends nothing: `DISCARD extra` leaves the MULTI
-    /// open, and with no MULTI it leaves the WATCH armed. So does a plain EXEC with no
-    /// MULTI. Release cleans up whatever is left, so the next borrow is outside any
-    /// transaction and a write to the key doesn't abort its EXEC. The last case is
-    /// the control: a refused EXEC inside a MULTI still ends it, so release has
-    /// nothing to clean (it passes without the fix too).
+    /// A scope on its own standalone server.
+    #[cfg(feature = "proto")]
+    async fn standalone_scope() -> (ScopeHandle, Vec<u8>, TestBasics) {
+        let config = TestConfiguration {
+            shared_server: false,
+            ..Default::default()
+        };
+        let test_basics = setup_test_basics(false, config.clone()).await;
+        let bytes = scope_request_bytes(&test_basics.server, &config);
+        let scope = ScopeHandle::setup(test_basics.client.clone(), bytes.clone(), 0).await;
+        (scope, bytes, test_basics)
+    }
+
+    /// Release `scope`, borrow its connection again, and check that the new borrow is
+    /// outside any transaction and watches nothing: a write to `k` doesn't abort its
+    /// EXEC.
+    #[cfg(feature = "proto")]
+    async fn assert_released_connection_is_clean(scope: &ScopeHandle, bytes: &[u8]) {
+        let (next, _unregister) = release_and_reborrow(scope, bytes).await;
+        assert_eq!(
+            glide_core::scope::send_scope_command(next, "PING", &mut [], &scope.client).await,
+            Ok(Value::SimpleString("PONG".to_string())),
+            "the next borrow is outside the transaction"
+        );
+        assert_eq!(
+            glide_core::scope::send_scope_command(next, "MULTI", &mut [], &scope.client).await,
+            Ok(Value::Okay)
+        );
+        let mut parent = scope.client.clone();
+        parent
+            .send_command(redis::cmd("SET").arg("k").arg("v"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            glide_core::scope::send_scope_command(next, "EXEC", &mut [], &scope.client).await,
+            Ok(Value::Array(vec![])),
+            "the next borrow watches nothing"
+        );
+        glide_core::scope::release_scope(next, scope.client_id, &tokio::runtime::Handle::current());
+    }
+
+    /// A DISCARD, EXEC or UNWATCH the server refuses ends nothing: `DISCARD extra`
+    /// leaves the MULTI open, and with no MULTI open (also after a refused MULTI) a
+    /// refused DISCARD, EXEC or UNWATCH leaves the WATCH armed. Release cleans up
+    /// whatever is left. The last case is the control: an EXEC refused inside a MULTI
+    /// still ends it, so release has nothing to clean (it passes without the fix too).
     #[cfg(feature = "proto")]
     #[rstest]
-    #[case::discard_with_an_argument("MULTI", "DISCARD extra")]
-    #[case::discard_without_multi("WATCH k", "DISCARD")]
-    #[case::exec_without_multi("WATCH k", "EXEC")]
-    #[case::exec_with_an_argument("MULTI", "EXEC extra")]
+    #[case::discard_with_an_argument("MULTI", &["DISCARD extra"])]
+    #[case::discard_without_multi("WATCH k", &["DISCARD"])]
+    #[case::exec_without_multi("WATCH k", &["EXEC"])]
+    #[case::exec_after_a_refused_multi("WATCH k", &["MULTI extra", "EXEC"])]
+    #[case::unwatch_with_an_argument("WATCH k", &["UNWATCH extra"])]
+    #[case::exec_with_an_argument("MULTI", &["EXEC extra"])]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_scope_released_after_a_refused_discard_or_exec_is_clean(
+    fn test_scope_released_after_a_refused_transaction_command_is_clean(
         #[case] opened: &str,
-        #[case] refused: &str,
+        #[case] refused: &[&str],
     ) {
         block_on_all(async move {
-            let config = TestConfiguration {
-                shared_server: false,
-                ..Default::default()
-            };
-            let test_basics = setup_test_basics(false, config.clone()).await;
-            let bytes = scope_request_bytes(&test_basics.server, &config);
-            let scope = ScopeHandle::setup(test_basics.client.clone(), bytes.clone(), 0).await;
+            let (scope, bytes, _test_basics) = standalone_scope().await;
             let words = |line: &str| -> (String, Vec<Vec<u8>>) {
                 let mut words = line.split(' ');
                 let name = words.next().unwrap().to_string();
@@ -3564,34 +3600,36 @@ pub(crate) mod shared_client_tests {
             };
             let (name, mut args) = words(opened);
             assert_eq!(scope.send(&name, &mut args).await, Ok(Value::Okay));
-            let (name, mut args) = words(refused);
-            scope
-                .send(&name, &mut args)
-                .await
-                .expect_err("the server refuses it");
+            for line in refused {
+                let (name, mut args) = words(line);
+                scope
+                    .send(&name, &mut args)
+                    .await
+                    .expect_err("the server refuses it");
+            }
+            assert_released_connection_is_clean(&scope, &bytes).await;
+        });
+    }
 
-            let runtime = tokio::runtime::Handle::current();
-            let (next, _unregister) = release_and_reborrow(&scope, &bytes).await;
-            assert_eq!(
-                glide_core::scope::send_scope_command(next, "PING", &mut [], &scope.client).await,
-                Ok(Value::SimpleString("PONG".to_string())),
-                "the next borrow is outside the transaction"
+    /// An EXEC dropped before it reaches the server (a timeout or cancellation while
+    /// it waits to be written) ends nothing, so release still sends DISCARD.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_released_after_a_dropped_exec_is_clean() {
+        block_on_all(async move {
+            let (scope, bytes, _test_basics) = standalone_scope().await;
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            // One poll queues EXEC for the connection's writer task. This runtime has
+            // one thread, so the writer runs only after the test yields, and by then
+            // it skips the dropped request instead of writing it.
+            let exec = futures::FutureExt::now_or_never(scope.send("EXEC", &mut []));
+            assert!(
+                exec.is_none(),
+                "EXEC was answered on its first poll: {exec:?}"
             );
-            assert_eq!(
-                glide_core::scope::send_scope_command(next, "MULTI", &mut [], &scope.client).await,
-                Ok(Value::Okay)
-            );
-            let mut parent = scope.client.clone();
-            parent
-                .send_command(redis::cmd("SET").arg("k").arg("v"), None)
-                .await
-                .unwrap();
-            assert_eq!(
-                glide_core::scope::send_scope_command(next, "EXEC", &mut [], &scope.client).await,
-                Ok(Value::Array(vec![])),
-                "the next borrow watches nothing"
-            );
-            glide_core::scope::release_scope(next, scope.client_id, &runtime);
+            assert_released_connection_is_clean(&scope, &bytes).await;
         });
     }
 
