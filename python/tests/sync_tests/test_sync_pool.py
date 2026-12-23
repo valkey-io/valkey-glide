@@ -47,6 +47,7 @@ from tests.utils.utils import get_standalone_address as _get_standalone_address
 from tests.utils.utils import (
     require_cluster_addresses,
     sync_check_if_server_version_lt,
+    sync_wait_for,
 )
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -761,9 +762,11 @@ def _iam_pool_config(request, cluster_mode: bool, provider):
 
 
 def _unconnected_iam_config(provider) -> GlideClientConfiguration:
-    """An IAM config for a pool that never connects (min_idle=0, no acquire)."""
+    """An IAM config for a pool that never connects. It uses TLS, as IAM
+    requires, so a client create still calls the provider."""
     return GlideClientConfiguration(
         addresses=[NodeAddress()],
+        use_tls=True,
         credentials=ServerCredentials(
             username="user",
             iam_config=IamAuthConfig(
@@ -819,6 +822,36 @@ class TestPoolCredentialProvider:
         pool.close()
         assert not owner.is_open()
         assert ffi_helpers._credential_provider_owners.get(owner.callback_id) is None
+
+    def test_close_from_the_provider_is_rejected(self):
+        """A provider that closes its own pool gets an error; the pool stays open."""
+        errors = []
+        pools = []
+        pool_ready = threading.Event()
+
+        def provider():
+            pool_ready.wait(10)
+            try:
+                pools[0].close()
+            except RuntimeError as error:
+                errors.append(str(error))
+                raise
+            return AwsCredentials("test_access_key", "test_secret_key")
+
+        pool = ClientPool(
+            _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
+        )
+        pools.append(pool)
+        pool_ready.set()
+        try:
+            sync_wait_for(lambda: bool(errors), "close() never failed in the provider")
+            assert errors == [
+                "Cannot close a pool from its own credential provider callback"
+            ]
+            with pytest.raises(TimeoutError):
+                pool.acquire(timeout=0)
+        finally:
+            pool.close()
 
 
 class TestPoolRdmaRejection:
