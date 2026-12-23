@@ -881,20 +881,29 @@ impl Value {
     ///
     /// This function is useful for extracting errors from values that may contain errors.
     pub fn extract_error(self) -> RedisResult<Self> {
+        // A top-level error has nothing to search, so move it out instead of cloning it.
+        if let Value::ServerError(err) = self {
+            return Err(err.into());
+        }
+        // Replies rarely hold an error, so look for one by borrowing and return the
+        // value untouched when it has none.
+        match self.find_error_inline() {
+            Some(err) => Err(err.clone().into()),
+            None => Ok(self),
+        }
+    }
+
+    /// Returns the first `ServerError` in this value or in any value nested in it.
+    fn find_error(&self) -> Option<&ServerError> {
         match self {
-            Self::Array(val) => Ok(Self::Array(Self::extract_error_vec(val)?)),
-            Self::Map(map) => Ok(Self::Map(Self::extract_error_map(map)?)),
-            Self::Attribute { data, attributes } => {
-                let data = Box::new((*data).extract_error()?);
-                let attributes = Self::extract_error_map(attributes)?;
-                Ok(Value::Attribute { data, attributes })
+            Value::ServerError(err) => Some(err),
+            Value::Array(v) | Value::Set(v) | Value::Push { data: v, .. } => {
+                v.iter().find_map(Value::find_error_inline)
             }
-            Self::Set(set) => Ok(Self::Set(Self::extract_error_vec(set)?)),
-            Self::Push { kind, data } => Ok(Self::Push {
-                kind,
-                data: Self::extract_error_vec(data)?,
-            }),
-            Value::ServerError(err) => Err(err.into()),
+            Value::Map(map) => Self::find_error_in_pairs(map),
+            Value::Attribute { data, attributes } => data
+                .find_error()
+                .or_else(|| Self::find_error_in_pairs(attributes)),
             Value::BigNumber(_)
             | Value::Boolean(_)
             | Value::BulkString(_)
@@ -903,23 +912,46 @@ impl Value {
             | Value::Nil
             | Value::Okay
             | Value::SimpleString(_)
-            | Value::VerbatimString { .. } => Ok(self),
+            | Value::VerbatimString { .. } => None,
         }
+    }
+
+    /// Same as `find_error`, but answers for a scalar inline, so a scan over scalars
+    /// makes no call per element.
+    #[inline(always)]
+    fn find_error_inline(&self) -> Option<&ServerError> {
+        match self {
+            Value::ServerError(_)
+            | Value::Array(_)
+            | Value::Set(_)
+            | Value::Push { .. }
+            | Value::Map(_)
+            | Value::Attribute { .. } => self.find_error(),
+            Value::BigNumber(_)
+            | Value::Boolean(_)
+            | Value::BulkString(_)
+            | Value::Double(_)
+            | Value::Int(_)
+            | Value::Nil
+            | Value::Okay
+            | Value::SimpleString(_)
+            | Value::VerbatimString { .. } => None,
+        }
+    }
+
+    /// Returns the first `ServerError` in a list of pairs, checking each key before its value.
+    fn find_error_in_pairs(pairs: &[(Self, Self)]) -> Option<&ServerError> {
+        pairs
+            .iter()
+            .find_map(|(k, v)| k.find_error_inline().or_else(|| v.find_error_inline()))
     }
 
     /// Extract an error from vec of Values
     pub fn extract_error_vec(vec: Vec<Self>) -> RedisResult<Vec<Self>> {
-        vec.into_iter()
-            .map(Self::extract_error)
-            .collect::<RedisResult<Vec<_>>>()
-    }
-
-    fn extract_error_map(map: Vec<(Self, Self)>) -> RedisResult<Vec<(Self, Self)>> {
-        let mut vec = Vec::with_capacity(map.len());
-        for (key, value) in map.into_iter() {
-            vec.push((key.extract_error()?, value.extract_error()?));
+        match vec.iter().find_map(Value::find_error_inline) {
+            Some(err) => Err(err.clone().into()),
+            None => Ok(vec),
         }
-        Ok(vec)
     }
 }
 
