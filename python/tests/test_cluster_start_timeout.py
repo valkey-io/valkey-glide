@@ -11,10 +11,10 @@ import pytest
 from tests.utils import cluster
 from tests.utils.cluster import ValkeyCluster
 
-# Stands in for a `cluster_manager.py start` that hangs.
+# Stands in for `cluster_manager.py start`: runs `setup`, then hangs.
 HANGING_START = """
 import signal, sys, time
-{on_sigint}
+{setup}
 time.sleep(60)
 """
 
@@ -24,9 +24,9 @@ def hanging_start(tmp_path, monkeypatch):
     monkeypatch.setattr(cluster, "CLUSTER_START_TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(cluster, "CLUSTER_START_CLEANUP_TIMEOUT_SECONDS", 1)
 
-    def use(on_sigint: str) -> None:
+    def use(setup: str) -> None:
         script = tmp_path / "cluster_manager.py"
-        script.write_text(HANGING_START.format(on_sigint=on_sigint))
+        script.write_text(HANGING_START.format(setup=setup))
         monkeypatch.setattr(cluster, "SCRIPT_FILE", script)
 
     return use
