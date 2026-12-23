@@ -1356,7 +1356,12 @@ def stop_cluster(
             except Exception:
                 # The socket is the only way to reach a socket node that is still running.
                 all_stopped = False
-                kill_logged_server(it.path)
+                if socket_path:
+                    logging.warning(
+                        f"Could not stop the socket node on port {port}; leaving {socket_path} for a later stop"
+                    )
+                else:
+                    kill_logged_server(it.path)
                 preserve_socket_record |= socket_path is not None
                 continue
             # The server removes its socket on shutdown, but not when it was killed.

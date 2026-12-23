@@ -136,6 +136,22 @@ def test_logged_pid_of_another_process_is_not_killed(tmp_path, locked_server, co
         other.wait()
 
 
+def test_socket_node_it_could_not_stop_is_left_for_a_later_stop(
+    tmp_path, monkeypatch, caplog
+):
+    node_folder = tmp_path / "51234"
+    node_folder.mkdir()
+    (node_folder / "unix_socket").write_text(str(tmp_path / "node.sock"))
+
+    def refuse(*args):
+        raise Exception("shutdown refused")
+
+    monkeypatch.setattr(cluster_manager, "stop_server", refuse)
+    monkeypatch.setattr(cluster_manager, "init_logger", lambda logfile: None)
+    stop_cluster("127.0.0.1", str(tmp_path), False, None, None, keep_folder=True)
+    assert f"leaving {tmp_path / 'node.sock'} for a later stop" in caplog.text
+
+
 def test_folder_without_logged_pid_warns(tmp_path, caplog):
     node_folder = tmp_path / "6379"
     node_folder.mkdir()
