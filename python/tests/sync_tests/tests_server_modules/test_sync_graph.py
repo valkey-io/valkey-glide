@@ -35,7 +35,9 @@ def require_graph_module(client: TGlideClient) -> None:
 class TestSyncGraph:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_graph_query_plain_values(self, glide_sync_client: TGlideClient):
+    def test_sync_graph_query_returns_values_and_statistics(
+        self, glide_sync_client: TGlideClient
+    ):
         require_graph_module(glide_sync_client)
         graph = f"py-graph-{get_random_string(8)}"
         result = glide_graph.query(
@@ -54,9 +56,16 @@ class TestSyncGraph:
         assert result.statistics.labels_added == 1
         assert any(line.startswith("Nodes created") for line in result.statistics.lines)
 
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_graph_ro_query_reads_the_graph(self, glide_sync_client: TGlideClient):
+        require_graph_module(glide_sync_client)
+        graph = f"py-graph-{get_random_string(8)}"
+        glide_graph.query(glide_sync_client, graph, "CREATE (:P {v: 1}), (:P {v: 2})")
         result = glide_graph.ro_query(
             glide_sync_client, graph, "MATCH (p:P) RETURN p.v AS v ORDER BY v"
         )
+        assert result.rows == [[1], [2]]
         assert [row[0] for row in result] == [1, 2]
         assert result.as_dicts() == [{"v": 1}, {"v": 2}]
 
