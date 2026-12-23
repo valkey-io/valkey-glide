@@ -491,7 +491,12 @@ where
             self.progress.fetch_add(1, Ordering::Relaxed);
             self.as_mut().send_result(item);
             if let Some(started) = started {
-                if self.queued.load(Ordering::Relaxed) > 0 && started.elapsed() >= READ_BUDGET {
+                // After a read error the stream is closed and ends on the next
+                // read, so the requests still in the channel are never written.
+                if self.queued.load(Ordering::Relaxed) > 0
+                    && started.elapsed() >= READ_BUDGET
+                    && !self.is_stream_closed.load(Ordering::Relaxed)
+                {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -3656,6 +3661,9 @@ mod tests {
         /// Polled once while the first reply is read, so a request is queued
         /// in the channel while the read loop runs.
         on_first_read: Option<PendingSend>,
+        /// The first read fails with a read error, and the stream ends after it,
+        /// as `FramedRead` does.
+        fail_first_read: bool,
     }
 
     /// A server that answers the first `burst` requests together, once all of
@@ -3670,6 +3678,9 @@ mod tests {
         type Item = ReadItem;
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             let mut state = self.state.lock().unwrap();
+            if state.fail_first_read && state.reads == 1 {
+                return Poll::Ready(None);
+            }
             if state.unread == 0 {
                 state.reader = Some(cx.waker().clone());
                 return Poll::Pending;
@@ -3682,6 +3693,10 @@ mod tests {
             if read == 1 {
                 if let Some(send) = state.on_first_read.as_mut() {
                     assert!(send.as_mut().poll(&mut noop_context()).is_pending());
+                }
+                if state.fail_first_read {
+                    let error = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+                    return Poll::Ready(Some(Err(error.into())));
                 }
             }
             Poll::Ready(Some(Ok(Ok(Value::Okay))))
@@ -3718,12 +3733,14 @@ mod tests {
         }
     }
 
-    /// A request queued while replies are being read is written once the read
-    /// loop has spent its budget, before the rest of the replies the socket
-    /// already holds are read.
-    #[tokio::test]
-    async fn test_request_queued_during_reads_is_written_before_the_reads_finish() {
-        let state = Arc::new(std::sync::Mutex::new(BurstState::default()));
+    /// Sends four requests that a [`BurstStream`] answers in one burst, and
+    /// queues a fifth through `send_recv` while the first reply is read.
+    /// Returns the five results in the order the requests were sent, the
+    /// pipeline, and what the stream saw.
+    async fn queue_a_request_during_the_first_read(
+        state: BurstState,
+    ) -> (Vec<RedisResult<Value>>, Pipeline<Vec<u8>>, Vec<Io>) {
+        let state = Arc::new(std::sync::Mutex::new(state));
         let sink = BurstStream {
             state: state.clone(),
             burst: 4,
@@ -3747,13 +3764,28 @@ mod tests {
         let first_four: Vec<_> = (0..4).map(|_| tokio::spawn(send(&pipeline))).collect();
         tokio::spawn(driver);
 
+        let mut results = Vec::new();
         for request in first_four {
-            assert_eq!(request.await.unwrap().unwrap(), Value::Okay);
+            results.push(request.await.unwrap());
         }
         let fifth = state.lock().unwrap().on_first_read.take().unwrap();
-        assert_eq!(fifth.await.unwrap(), Value::Okay);
+        results.push(fifth.await);
+        let log = std::mem::take(&mut state.lock().unwrap().log);
+        (results, pipeline, log)
+    }
+
+    /// A request queued while replies are being read is written once the read
+    /// loop has spent its budget, before the rest of the replies the socket
+    /// already holds are read.
+    #[tokio::test]
+    async fn test_request_queued_during_reads_is_written_before_the_reads_finish() {
+        let (results, pipeline, log) =
+            queue_a_request_during_the_first_read(BurstState::default()).await;
+        for result in results {
+            assert_eq!(result.unwrap(), Value::Okay);
+        }
         assert_eq!(
-            state.lock().unwrap().log,
+            log,
             [
                 Io::Write(1),
                 Io::Write(2),
@@ -3771,6 +3803,27 @@ mod tests {
             pipeline.queued.load(Ordering::Relaxed),
             0,
             "every request the sink took from the channel is counted out"
+        );
+    }
+
+    /// A request queued while replies are being read is never written once a
+    /// read error has ended the connection.
+    #[tokio::test]
+    async fn test_request_queued_during_reads_is_not_written_after_a_read_error() {
+        let (_, _, log) = queue_a_request_during_the_first_read(BurstState {
+            fail_first_read: true,
+            ..BurstState::default()
+        })
+        .await;
+        assert_eq!(
+            log,
+            [
+                Io::Write(1),
+                Io::Write(2),
+                Io::Write(3),
+                Io::Write(4),
+                Io::Read(1),
+            ]
         );
     }
 
