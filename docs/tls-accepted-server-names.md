@@ -499,8 +499,8 @@ file.
 | Scenario | Expected |
 |---|---|
 | Standalone through the alias with no names, a wrong name, the right name | Mismatch, mismatch, PONG |
-| Wrong CA with the right name, standalone and cluster | Chain error |
-| Names add and never replace: the certificate names the dialed host and the only configured name is wrong | Connects, standalone and cluster |
+| Wrong CA with the right name, standalone | Chain error |
+| Names add and never replace: the certificate names the dialed host and the only configured name is wrong, standalone | Connects |
 | IP-literal, trailing-dot and uppercase names | Match |
 | Cluster seed through the alias, with nodes announced by IP, by hostname, and with an empty endpoint | All primaries answer. Without names, mismatch |
 | mTLS with byte certificates and names | Connects |
