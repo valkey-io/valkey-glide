@@ -10829,7 +10829,8 @@ mod cluster_async {
                     let polled = futures::poll!(&mut get);
                     assert!(polled.is_pending());
                     // The request now waits for the event loop, which holds it until the refresh
-                    // ends: for the watchdog it is Queued again, as an event-loop request is.
+                    // ends: the caller's command is Queued again, as it is for a request the event
+                    // loop routes on a clone.
                     assert_eq!(
                         get_cmd.watchdog_phase.load(Ordering::Acquire),
                         redis::PHASE_QUEUED,
@@ -12819,6 +12820,193 @@ mod cluster_async {
             refreshes, 0,
             "the guard's error must not be retried: observed {refreshes} \
              post-startup CLUSTER SLOTS refresh(es)",
+        );
+    }
+
+    /// A failed attempt reads as queued only while the command waits for its
+    /// retry: a failure that is not retried stays sent, for the timeout watchdog.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_watchdog_phase_after_a_failed_attempt() {
+        let name = "test_async_cluster_watchdog_phase_after_a_failed_attempt";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(3)
+                .min_retry_wait(60_000),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                if contains_slice(received_cmd, b"not-retried") {
+                    Err(parse_redis_value(b"-ERR mock\r\n"))
+                } else {
+                    Err(parse_redis_value(b"-TRYAGAIN mock\r\n"))
+                }
+            },
+        );
+        let shared_cmd = |key: &str| {
+            let mut cmd = cmd("GET");
+            cmd.arg(key);
+            Arc::new(cmd)
+        };
+        let routing = || RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+
+        let not_retried = shared_cmd("not-retried");
+        runtime
+            .block_on(connection.route_command_with_fan_out_deadline(
+                not_retried.clone(),
+                routing(),
+                None,
+            ))
+            .expect_err("the mock fails the command");
+        assert_eq!(not_retried.watchdog_retry_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            not_retried.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT
+        );
+
+        let retried = shared_cmd("retried");
+        let phase_while_waiting = runtime.block_on(async {
+            let request =
+                connection.route_command_with_fan_out_deadline(retried.clone(), routing(), None);
+            let probe = async {
+                while retried.watchdog_retry_count.load(Ordering::Acquire) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                retried.watchdog_phase.load(Ordering::Acquire)
+            };
+            tokio::select! {
+                result = request => panic!("the retry must still be waiting, got {result:?}"),
+                phase = probe => phase,
+            }
+        });
+        assert_eq!(phase_while_waiting, redis::PHASE_QUEUED);
+    }
+
+    /// A lock that already holds a copy keeps it, and the event loop still routes
+    /// the command it was given.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command() {
+        let name = "test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |received_cmd: &[u8], _port| {
+            respond_startup(name, received_cmd)?;
+            if contains_slice(received_cmd, b"new-key") {
+                Err(Ok(Value::BulkString(b"new".to_vec().into())))
+            } else {
+                Err(Ok(Value::BulkString(b"old".to_vec().into())))
+            }
+        });
+        let lock = OnceLock::new();
+        let mut old = cmd("GET");
+        old.arg("old-key");
+        let _ = lock.set(Arc::new(old));
+        let mut new = cmd("GET");
+        new.arg("new-key");
+
+        let value = runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &new,
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                &lock,
+            ))
+            .unwrap();
+        assert_eq!(value, Value::BulkString(b"new".to_vec().into()));
+    }
+
+    /// The command the event loop holds reads as sent only when it carries a fast-path attempt.
+    /// A timed-out fast-path attempt is not retried, and the command then reads as sent, as it
+    /// does when the event loop sends the attempt: the copy that
+    /// `route_command_with_event_loop_copy` makes, and the caller's `Arc` that
+    /// `route_command_with_fan_out_deadline` hands over. The watchdog reads this phase when a
+    /// timeout races the connection's response timer. A command the event loop routes with no
+    /// fast-path attempt reads as queued until it is sent.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt() {
+        let name =
+            "test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                Err(Err(
+                    std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+                ))
+            },
+        );
+        let get = || {
+            let mut get = cmd("GET");
+            get.arg("key");
+            get
+        };
+        let fast_path_route = || {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                get_slot(b"key"),
+                SlotAddr::Master,
+            )))
+        };
+
+        let lock = OnceLock::new();
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &get(),
+                fast_path_route(),
+                &lock,
+            ))
+            .expect_err("the mock times out the command");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT,
+            "the event loop's copy"
+        );
+
+        let shared = Arc::new(get());
+        runtime
+            .block_on(connection.route_command_with_fan_out_deadline(
+                shared.clone(),
+                fast_path_route(),
+                None,
+            ))
+            .expect_err("the mock times out the command");
+        assert_eq!(
+            shared.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT,
+            "the caller's shared command"
+        );
+
+        // Last, because the failed lookup starts a slot refresh. The fast path never takes a
+        // `ByAddress` route, and this node is not in the connection map, so the event loop finds
+        // no connection to send the command on.
+        let unknown_node = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: "unknown-node".to_string(),
+            port: 6379,
+        });
+        let lock = OnceLock::new();
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(&get(), unknown_node, &lock))
+            .expect_err("the client has no connection to the node");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_QUEUED,
+            "a copy with no fast-path attempt"
         );
     }
 

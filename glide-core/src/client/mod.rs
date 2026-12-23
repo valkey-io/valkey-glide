@@ -17,7 +17,10 @@ use futures::FutureExt;
 use glide_logger::{log_debug, log_error, log_info, log_warn, log_warn_rate_limited};
 use once_cell::sync::OnceCell;
 use redis::aio::ConnectionLike;
-use redis::cache::{get_or_create_cache, glide_cache::GlideCache};
+use redis::cache::{
+    get_or_create_cache,
+    glide_cache::{CachedKeyType, GlideCache},
+};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{
     MultipleNodeRoutingInfo, ResponsePolicy, Routable, Route, RoutingInfo, SingleNodeRoutingInfo,
@@ -518,6 +521,9 @@ pub struct ClientShared {
     pubsub_synchronizer: Arc<dyn PubSubSynchronizer>,
     // Optional client-side cache
     client_side_cache: Option<Arc<dyn GlideCache>>,
+    // Whether the cache is server-assisted (CLIENT TRACKING). Its invalidation pushes race a
+    // read from `peek_cached_string`, so that peek declines.
+    server_assisted_cache: bool,
     // Per-client latency tracker for timeout diagnostics
     latency_tracker: Arc<crate::timeout_watchdog::LatencyTracker>,
     // Optional Client-wide circuit breaker
@@ -567,7 +573,8 @@ pub struct ClientShared {
     // client don't each re-AUTH; see `prepare_for_borrow` for the full protocol.
     iam_reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     // Whether a raw MULTI is open on the live connection (set by MULTI, cleared by
-    // EXEC/DISCARD in the dispatch path). `prepare_for_borrow` defers the re-AUTH
+    // EXEC/DISCARD in the dispatch path; also set by `prepare_for_borrow` when its
+    // re-AUTH is queued). `prepare_for_borrow` defers the re-AUTH
     // while it's set. Mirrors the open-transaction half of the scope path's
     // `defer_reauth`; the scope path also defers RESP2 subscribed mode, which is out
     // of contract for a pooled client (see `reset_connection_state`).
@@ -810,6 +817,34 @@ fn record_timeout_error() {
             format!("Failed to record timeout error: {e}"),
         );
     }
+}
+
+/// Detail of the error returned, on the scope and pooled paths, when a rotation
+/// re-AUTH is answered QUEUED. The known cause is a DISCARD the server refused:
+/// the refusal flags the transaction, so EXEC answers EXECABORT and the queued
+/// AUTH never runs.
+const QUEUED_REAUTH_DETAIL: &str = "if EXEC commits, its reply includes the AUTH's; the first command after EXEC or DISCARD re-authenticates";
+
+/// The error for a command on a scope connection whose rotation re-AUTH was
+/// answered QUEUED: the command was not sent.
+pub(crate) fn queued_scope_reauth_error() -> RedisError {
+    RedisError::from((
+        ErrorKind::ClientError,
+        "scope re-authentication was queued in an open transaction; the command was not sent",
+        QUEUED_REAUTH_DETAIL.to_string(),
+    ))
+}
+
+/// How a scope connection's rotation re-AUTH ended, when the server answered it
+/// without an error.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScopeReauth {
+    /// The connection is on the current credential: it needed no AUTH, or the
+    /// AUTH ran and the bookmark advanced.
+    Current,
+    /// The AUTH was answered QUEUED: a transaction the caller lost track of is
+    /// open, so the AUTH hasn't run and the bookmark stays.
+    Queued,
 }
 
 /// Counts `result` in `glide.timeout_errors` if it failed by timing out.
@@ -1689,8 +1724,9 @@ impl Client {
     }
 
     /// Internal command execution logic. Borrows the command for the request's
-    /// lifetime (no per-command `Cmd` clone or `Arc`, except the partial-results
-    /// copy in `fan_out`); the returned future is still `Send`.
+    /// lifetime (no per-command `Cmd` clone or `Arc`, except the cluster copy in
+    /// `shared_cmd` when the event loop routes it); the returned future is still
+    /// `Send`.
     ///
     /// `self_clone` is needed only by the connection-state post-hooks (CLIENT
     /// SETNAME, SELECT, AUTH, HELLO, RESET; see [`needs_post_hook`]); the caller
@@ -1698,8 +1734,9 @@ impl Client {
     /// `cmd_name` is `Routable::command()` of `cmd` (`None` iff `cmd` has no
     /// arguments), computed once by the caller. `search_coordinator` is the
     /// client's flag, passed by value because `self_clone` is `None` for most
-    /// commands. `fan_out` is set only for a partial-results fan-out: a shared
-    /// copy of `cmd` for redis-rs, and the fan-out deadline.
+    /// commands. `shared_cmd` receives the copy of a cluster `cmd` that redis-rs
+    /// routes, if it makes one, so the caller can read that copy's watchdog fields.
+    /// `fan_out_deadline` is set only for a partial-results fan-out.
     #[allow(clippy::too_many_arguments)]
     async fn execute_command_owned(
         self_clone: Option<Client>,
@@ -1707,7 +1744,8 @@ impl Client {
         cmd_name: Option<&[u8]>,
         routing: Option<RoutingInfo>,
         search_coordinator: bool,
-        fan_out: Option<(Arc<Cmd>, Instant)>,
+        shared_cmd: &OnceLock<Arc<Cmd>>,
+        fan_out_deadline: Option<Instant>,
         client: ClientWrapper,
         compression_manager: Option<Arc<CompressionManager>>,
     ) -> RedisResult<Value> {
@@ -1743,12 +1781,19 @@ impl Client {
                         })
                         .unwrap_or(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
                 };
-                match fan_out {
-                    None => client.route_command(cmd, final_routing).await,
-                    Some((shared_cmd, deadline)) => {
+                match fan_out_deadline {
+                    // The fast path sends `cmd` itself; only the event loop gets a copy.
+                    None => {
+                        client
+                            .route_command_with_event_loop_copy(cmd, final_routing, shared_cmd)
+                            .await
+                    }
+                    // redis-rs takes a fan-out's command as a shared `Arc`, whose
+                    // watchdog fields its per-node requests update.
+                    Some(deadline) => {
                         client
                             .route_command_with_fan_out_deadline(
-                                shared_cmd,
+                                shared_cmd.get_or_init(|| Arc::new(cmd.clone())).clone(),
                                 final_routing,
                                 Some(deadline),
                             )
@@ -2119,8 +2164,8 @@ impl Client {
         cmd.set_is_blocking(is_blocking_cmd);
         // No per-command `Cmd` clone (its `data` and `args` Vecs were two
         // allocations, plus a tracker refcount bump): the request borrows the
-        // caller's `Cmd` for its whole lifetime (a partial-results fan-out makes
-        // one shared copy below). The clone used to reset the watchdog
+        // caller's `Cmd` for its whole lifetime (a cluster command makes one shared
+        // copy only when the event loop routes it). The clone used to reset the watchdog
         // diagnostics fields; reset them here instead, so a reused `Cmd` starts
         // each send as Queued with zero retries.
         cmd.watchdog_phase
@@ -2141,8 +2186,8 @@ impl Client {
             partial_results = routing.as_ref().is_some_and(fans_out);
         }
 
-        // Captured by the timeout path for watchdog-informed CB decisions.
-        let mut timeout_cause: Option<crate::timeout_watchdog::TimeoutCause> = None;
+        // The watchdog's diagnosis of a timeout, for the circuit breaker's error counts.
+        let mut timeout_kind: Option<&'static str> = None;
 
         let result = match request_timeout {
             Some(duration) => {
@@ -2158,18 +2203,14 @@ impl Client {
                 let cmd_start = Instant::now();
 
                 let mut watchdog_duration = duration;
-                let mut fan_out = None;
+                let mut fan_out_deadline = None;
                 if partial_results {
                     let margin = partial_results_margin(duration);
-                    // redis-rs takes a fan-out's command as a shared `Arc`, whose
-                    // watchdog fields its per-node requests update.
-                    fan_out = Some((Arc::new(owned_cmd.clone()), cmd_start + duration - margin));
+                    fan_out_deadline = Some(cmd_start + duration - margin);
                     watchdog_duration += margin;
                 }
-                // The execute future borrows the command, so the timeout arm can
-                // still read its watchdog fields; no `Arc::new(Cmd)` per command. For
-                // a partial-results fan-out it reads the shared copy instead.
-                let diag_cmd: &Cmd = fan_out.as_ref().map_or(owned_cmd, |(shared, _)| &**shared);
+                // Read by the timeout arm in place of `owned_cmd` once it holds a copy.
+                let shared_cmd = OnceLock::new();
 
                 let timeout_rx = crate::timeout_watchdog::TimeoutWatchdog::global()
                     .register(watchdog_duration, cmd_start);
@@ -2185,7 +2226,8 @@ impl Client {
                     cmd_name.as_ref().map(CmdName::as_bytes),
                     routing,
                     self.shared.search_coordinator,
-                    fan_out.clone(),
+                    &shared_cmd,
+                    fan_out_deadline,
                     client,
                     compression_manager,
                 );
@@ -2212,6 +2254,7 @@ impl Client {
                             Ok(()) => {
                                 // Build diagnostic event on the consumer side (rare timeout path)
                                 let actual_elapsed = cmd_start.elapsed();
+                                let diag_cmd: &Cmd = shared_cmd.get().map_or(owned_cmd, |shared| &**shared);
                                 let (phase, node, retry_count, command) = {
                                     let p = diag_cmd.watchdog_phase.load(Ordering::Acquire);
                                     let n: String = routing_for_diag
@@ -2252,7 +2295,6 @@ impl Client {
                                         node: node.clone(),
                                     }
                                 };
-                                timeout_cause = Some(cause.clone());
                                 let event = crate::timeout_watchdog::TimeoutEvent {
                                     cause,
                                     command,
@@ -2269,6 +2311,7 @@ impl Client {
                                     retry_count,
                                 };
 
+                                timeout_kind = Some(event.kind());
                                 log_warn_rate_limited!(
                                     "timeout_watchdog",
                                     2,
@@ -2283,17 +2326,18 @@ impl Client {
                 result
             }
             None => {
-                let execute = Self::execute_command_owned(
+                Self::execute_command_owned(
                     self_clone,
                     owned_cmd,
                     cmd_name.as_ref().map(CmdName::as_bytes),
                     routing,
                     self.shared.search_coordinator,
+                    &OnceLock::new(),
                     None,
                     client,
                     compression_manager,
-                );
-                execute.await
+                )
+                .await
             }
         };
         self.track_blocking_failure(|| is_blocking_cmd, &result);
@@ -2334,17 +2378,7 @@ impl Client {
                     };
                     if counts {
                         let kind_str = if e.is_timeout() {
-                            match &timeout_cause {
-                                Some(crate::timeout_watchdog::TimeoutCause::SystemOverload {
-                                    ..
-                                }) => "TimeoutSystemOverload",
-                                Some(
-                                    crate::timeout_watchdog::TimeoutCause::ClientBackpressure {
-                                        ..
-                                    },
-                                ) => "TimeoutClientBackpressure",
-                                _ => "TimeoutServerUnresponsive",
-                            }
+                            timeout_kind.unwrap_or("TimeoutServerUnresponsive")
                         } else {
                             match e.kind() {
                                 ErrorKind::FatalSendError => "FatalSendError",
@@ -2376,6 +2410,12 @@ impl Client {
     /// Rotation detection here uses `last_auth_generation` (owned by the caller)
     /// instead of the shared `token_changed` flag — see `IAMTokenManager::token_generation`.
     ///
+    /// A re-AUTH the server answers QUEUED fails the command without sending it
+    /// and leaves the bookmark: a transaction the caller lost track of is open on
+    /// the connection. A caller that records commands runs
+    /// `reauth_scope_connection` itself first and passes
+    /// `defer_reauth = true`, so a refused command is never recorded.
+    ///
     /// Note: OTel spans and inflight tracking are not applied here because scoped
     /// connections operate outside the multiplexer's pipeline. OTel support for
     /// scopes is tracked as a follow-up enhancement.
@@ -2388,45 +2428,18 @@ impl Client {
     ) -> RedisResult<Value> {
         // This path skips the graph hook, so a typed graph call can't go here.
         crate::graph::refuse_typed(cmd, crate::graph::UnsupportedPlace::ScopedConnection)?;
-        // Re-authenticate when the credential rotated (generation advanced since
-        // this connection last applied one). `defer_reauth` skips it where AUTH
-        // can't run — an open transaction (queued, corrupting the EXEC reply) or
-        // RESP2 subscribed mode (rejected outright). The bookmark stays
-        // unadvanced, so it retries after EXEC/DISCARD, or on the next borrow for
-        // subscribed mode (subscriptions clear only on release).
-        if !defer_reauth {
-            if let Some(iam_manager) = &self.iam_token_manager {
-                let current_generation =
-                    AuthGeneration::from_source(iam_manager.token_generation());
-                if current_generation != *last_auth_generation {
-                    let current_token = iam_manager.get_token().await;
-                    if current_token.is_empty() {
-                        return Err(RedisError::from((
-                            ErrorKind::ClientError,
-                            "IAM token not available",
-                        )));
-                    }
-                    let auth_cmd = redis::cmd("AUTH")
-                        .arg(iam_manager.username())
-                        .arg(current_token.as_str())
-                        .to_owned();
-                    self.reauth_connection(connection, &auth_cmd, "IAM").await?;
-                    *last_auth_generation = current_generation;
-                }
-            } else {
-                let handle = self.credentials();
-                let current_generation = handle.generation();
-                if current_generation != *last_auth_generation {
-                    // A removed password (`update_connection_password(None)`) has
-                    // nothing to AUTH with; the bookmark still advances so the
-                    // compare is not repeated on every command.
-                    if let Some(auth_cmd) = handle.current().auth_command() {
-                        self.reauth_connection(connection, &auth_cmd, "password")
-                            .await?;
-                    }
-                    *last_auth_generation = current_generation;
-                }
-            }
+        // `defer_reauth` skips the re-AUTH where AUTH can't run: an open
+        // transaction (queued, corrupting the EXEC reply) or RESP2 subscribed mode
+        // (rejected outright). The bookmark stays unadvanced, so it retries after
+        // EXEC/DISCARD, or on the next borrow for subscribed mode (subscriptions
+        // clear only on release).
+        if !defer_reauth
+            && self
+                .reauth_scope_connection(connection, last_auth_generation)
+                .await?
+                == ScopeReauth::Queued
+        {
+            return Err(queued_scope_reauth_error());
         }
 
         // Compression on write: compress command args if compression is enabled
@@ -2484,23 +2497,81 @@ impl Client {
         convert_to_expected_type(processed_value, expected_type)
     }
 
-    /// Send a rotation re-AUTH on a scope connection. Both failure modes come back
-    /// as `AuthenticationFailed` so the caller discards the connection; the server
-    /// never produces this kind itself, so it can't be confused with a command's
-    /// own auth error.
+    /// Re-authenticate a scope connection when the credential rotated (generation
+    /// advanced since this connection last applied one), and advance
+    /// `last_auth_generation` once the AUTH ran.
+    ///
+    /// The caller runs this only where AUTH can run: not inside a transaction it
+    /// knows is open, nor in RESP2 subscribed mode.
+    pub(crate) async fn reauth_scope_connection(
+        &self,
+        connection: &mut redis::aio::MultiplexedConnection,
+        last_auth_generation: &mut AuthGeneration,
+    ) -> RedisResult<ScopeReauth> {
+        if let Some(iam_manager) = &self.iam_token_manager {
+            let current_generation = AuthGeneration::from_source(iam_manager.token_generation());
+            if current_generation != *last_auth_generation {
+                let current_token = iam_manager.get_token().await;
+                if current_token.is_empty() {
+                    return Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "IAM token not available",
+                    )));
+                }
+                let auth_cmd = redis::cmd("AUTH")
+                    .arg(iam_manager.username())
+                    .arg(current_token.as_str())
+                    .to_owned();
+                if self.reauth_connection(connection, &auth_cmd, "IAM").await?
+                    == ScopeReauth::Queued
+                {
+                    return Ok(ScopeReauth::Queued);
+                }
+                *last_auth_generation = current_generation;
+            }
+        } else {
+            let handle = self.credentials();
+            let current_generation = handle.generation();
+            if current_generation != *last_auth_generation {
+                // A removed password (`update_connection_password(None)`) has
+                // nothing to AUTH with; the bookmark still advances so the
+                // compare is not repeated on every command.
+                if let Some(auth_cmd) = handle.current().auth_command()
+                    && self
+                        .reauth_connection(connection, &auth_cmd, "password")
+                        .await?
+                        == ScopeReauth::Queued
+                {
+                    return Ok(ScopeReauth::Queued);
+                }
+                *last_auth_generation = current_generation;
+            }
+        }
+        Ok(ScopeReauth::Current)
+    }
+
+    /// Send a rotation re-AUTH on a scope connection. An error reply or a timeout
+    /// comes back as `AuthenticationFailed` so the caller discards the connection;
+    /// the server never produces this kind itself, so it can't be confused with a
+    /// command's own auth error.
+    ///
+    /// An AUTH answered QUEUED, in a transaction the scope doesn't know is open,
+    /// hasn't run: it comes back as [`ScopeReauth::Queued`], so the caller's
+    /// bookmark stays and the connection, which is still sound, is kept.
     async fn reauth_connection(
         &self,
         connection: &mut redis::aio::MultiplexedConnection,
         auth_cmd: &Cmd,
         what: &str,
-    ) -> RedisResult<()> {
+    ) -> RedisResult<ScopeReauth> {
         match tokio::time::timeout(
             self.request_timeout,
             connection.send_packed_command(auth_cmd),
         )
         .await
         {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(Value::SimpleString(status))) if status == "QUEUED" => Ok(ScopeReauth::Queued),
+            Ok(Ok(_)) => Ok(ScopeReauth::Current),
             Ok(Err(e)) => Err(RedisError::from((
                 ErrorKind::AuthenticationFailed,
                 "re-authentication failed",
@@ -2599,6 +2670,38 @@ impl Client {
             .try_read()
             .map(|client| matches!(&*client, ClientWrapper::Lazy(_)))
             .unwrap_or(true)
+    }
+
+    /// Returns the cached value for `GET key`, or `None` to send the command as usual (which
+    /// counts the miss and fills the cache). A hit uses no connection, so it is served whatever
+    /// the in-flight limit, the circuit breaker or the connection state.
+    /// Declines for a server-assisted cache (an invalidation push can race the read, so it could
+    /// return a value another client already overwrote), while compression is on (the cache holds
+    /// compressed bytes), while the client is lazy, pooled or discarded, and while a raw MULTI is
+    /// open.
+    /// Call [`Self::record_cache_hit`] once the value is served.
+    pub fn peek_cached_string(&self, key: &[u8]) -> Option<bytes::Bytes> {
+        let cache = self.client_side_cache.as_ref()?;
+        if self.server_assisted_cache
+            || self.is_compression_enabled()
+            || self.is_pool_managed.load(Ordering::Acquire)
+            || self.pool_discarded.load(Ordering::Acquire)
+            || self.multi_active.load(Ordering::Acquire)
+            || self.is_lazy()
+        {
+            return None;
+        }
+        match cache.get(key, CachedKeyType::String)? {
+            Value::BulkString(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Counts a hit for a value returned by [`Self::peek_cached_string`].
+    pub fn record_cache_hit(&self) {
+        if let Some(cache) = &self.client_side_cache {
+            cache.increment_hit();
+        }
     }
 
     /// Returns the cache hit rate (hits / total requests).
@@ -3180,7 +3283,9 @@ impl Client {
                     // (and clears token_changed) while the reconnect password was never
                     // updated — so the next reconnect would use the stale password.
                     result?;
-                    let authenticated = self.send_immediate_auth(password).await?;
+                    let authenticated = self
+                        .send_immediate_auth(password, ResponsePolicy::AllSucceeded)
+                        .await?;
                     if let Some(stored) = stored {
                         stored.accepted();
                     }
@@ -3213,7 +3318,12 @@ impl Client {
     }
 
     /// Send AUTH command using IAM token (preferred) or the provided password
-    async fn send_immediate_auth(&mut self, password: Option<String>) -> RedisResult<Value> {
+    /// Send AUTH to every node; `response_policy` combines their replies.
+    async fn send_immediate_auth(
+        &mut self,
+        password: Option<String>,
+        response_policy: ResponsePolicy,
+    ) -> RedisResult<Value> {
         // Determine the password to use for authentication
         let pass = if let Some(ref password) = password {
             if password.is_empty() {
@@ -3231,10 +3341,8 @@ impl Client {
             )));
         };
 
-        let routing = RoutingInfo::MultiNode((
-            MultipleNodeRoutingInfo::AllNodes,
-            Some(ResponsePolicy::AllSucceeded),
-        ));
+        let routing =
+            RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, Some(response_policy)));
 
         let username = self.get_username().await.ok().flatten();
 
@@ -4125,6 +4233,10 @@ impl Client {
                 config.enable_metrics,
             )
         });
+        let server_assisted_cache = request
+            .client_side_cache
+            .as_ref()
+            .is_some_and(|config| config.server_assisted);
 
         tokio::time::timeout(client_creation_timeout, async move {
             // Create shared, thread-safe wrapper for the internal client that starts as lazy
@@ -4180,6 +4292,7 @@ impl Client {
                     compression_manager: compression_manager.clone(),
                     pubsub_synchronizer: pubsub_synchronizer.clone(),
                     client_side_cache,
+                    server_assisted_cache,
                     #[cfg(feature = "rdma")]
                     rdma_fabric: rdma_fabric.clone(),
                     #[cfg(feature = "rdma")]
@@ -4883,6 +4996,16 @@ impl Client {
     /// order. `values` are the raw replies, one per command (a transaction's are
     /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
     /// later command error does not hide state changes the server already applied.
+    ///
+    /// A batch that fails as a whole (a timeout, or a reply nested deeper than the
+    /// parser's limit) has no replies to read, so a `SELECT`, `RESET`, `AUTH`,
+    /// `HELLO` or `CLIENT SETNAME` the server applied is not recorded (#8380). The
+    /// connection then keeps the new state while replica reads, scoped connections
+    /// and reconnects use the recorded one. A pooled client's release repairs only
+    /// the database (`db_maybe_dirty`) and discards a client that sent `RESET`
+    /// (`unresettable`); an unrecorded `AUTH`, `HELLO` or `CLIENT SETNAME` stays
+    /// on it too. For a too-deep reply, redis-rs has already dropped the batch's
+    /// other replies.
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
@@ -4977,6 +5100,17 @@ impl Client {
         matches!(reply, Value::Map(_) | Value::Array(_))
     }
 
+    /// Whether any node answered QUEUED, in a reply from `ResponsePolicy::Special`:
+    /// a map of node address to reply (a single reply is checked as is).
+    fn queued_on_any_node(reply: &Value) -> bool {
+        let queued =
+            |value: &Value| matches!(value, Value::SimpleString(status) if status == "QUEUED");
+        match reply {
+            Value::Map(replies) => replies.iter().any(|(_, value)| queued(value)),
+            other => queued(other),
+        }
+    }
+
     /// Reconcile per-borrow IAM authentication on the first command after a borrow.
     ///
     /// Borrow-side sibling of [`reset_connection_state`](Self::reset_connection_state),
@@ -4993,7 +5127,9 @@ impl Client {
     /// The gate is a zero-cost generation compare; the AUTH round-trip runs only
     /// when a rotation is pending. Non-IAM (password) clients are a no-op. An `Err`
     /// means the connection could not be re-authenticated and the command fails
-    /// rather than running on a stale-auth connection.
+    /// rather than running on a stale-auth connection. That includes a re-AUTH a
+    /// node answers QUEUED, in a transaction the client didn't know was open: it
+    /// hasn't run, and if EXEC commits, its reply includes the AUTH's.
     ///
     /// Concurrency: all clones share one `ClientShared`, and the FFI dispatches
     /// parallel commands on separate tasks, so several commands can enter here at
@@ -5034,9 +5170,12 @@ impl Client {
         let lock = self.iam_reconcile_lock.clone();
         let _reconcile_guard = lock.lock().await;
 
-        // A prior holder may have re-AUTHed while we waited; if so, nothing to do.
+        // A prior holder may have re-AUTHed while we waited, or found its AUTH
+        // queued in a transaction (below); either way, nothing to do now.
         let current_generation = iam_manager.token_generation();
-        if current_generation == self.last_iam_generation.load(Ordering::Acquire) {
+        if current_generation == self.last_iam_generation.load(Ordering::Acquire)
+            || self.multi_active.load(Ordering::Acquire)
+        {
             return Ok(());
         }
 
@@ -5060,7 +5199,10 @@ impl Client {
         // `AuthenticationFailed` maps to `RetryMethod::Reconnect`, which would
         // misreport them to bindings as a disconnect. Kept out of
         // `send_immediate_auth` so `UpdateConnectionPassword` keeps its own kinds.
-        self.send_immediate_auth(Some(current_token))
+        // Every node's reply, not the last one: a transaction is open on one node,
+        // and its QUEUED would hide behind the others' OK.
+        let reply = self
+            .send_immediate_auth(Some(current_token), ResponsePolicy::Special)
             .await
             .map_err(|e| match e.kind() {
                 ErrorKind::CircuitBreakerOpen | ErrorKind::ClientError => e,
@@ -5070,6 +5212,21 @@ impl Client {
                     e.to_string(),
                 )),
             })?;
+        // A transaction the client doesn't track (a DISCARD the server rejected
+        // clears `multi_active` but leaves it open) queues the AUTH instead of
+        // running it. Keep the bookmark, so the connection is re-authenticated
+        // later. Mark the transaction open, so borrows defer until EXEC or DISCARD
+        // instead of queuing more AUTHs into it, and seen, so the release reset
+        // sends DISCARD.
+        if Self::queued_on_any_node(&reply) {
+            self.multi_active.store(true, Ordering::Release);
+            self.multi_seen.store(true, Ordering::Release);
+            return Err(RedisError::from((
+                ErrorKind::ClientError,
+                "IAM borrow re-authentication was queued in an open transaction; the command was not sent",
+                QUEUED_REAUTH_DETAIL.to_string(),
+            )));
+        }
 
         if let Some(iam_manager) = &self.iam_token_manager {
             iam_manager.clear_token_changed();
@@ -5169,6 +5326,7 @@ impl Client {
                 compression_manager: None,
                 pubsub_synchronizer,
                 client_side_cache: None,
+                server_assisted_cache: false,
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
@@ -5258,6 +5416,7 @@ pub fn create_test_glide_client() -> Client {
             compression_manager: None,
             pubsub_synchronizer,
             client_side_cache: None,
+            server_assisted_cache: false,
             latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
             circuit_breaker: None,
             current_database: Arc::new(AtomicU32::new(0)),
@@ -6567,6 +6726,7 @@ mod tests {
                 compression_manager: None,
                 pubsub_synchronizer,
                 client_side_cache: None,
+                server_assisted_cache: false,
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
@@ -6839,6 +6999,177 @@ mod tests {
             client.shared.last_iam_generation.load(Ordering::Acquire),
             stale,
             "bookmark must not advance while the reconcile is deferred (no AUTH ran)"
+        );
+    }
+
+    /// A re-AUTH the server answers `QUEUED` sits in a transaction the client
+    /// doesn't track (a `DISCARD` the server rejected clears `multi_active` but
+    /// leaves the transaction open), so it hasn't run. The borrow fails with a
+    /// `ClientError` and keeps the bookmark, so the connection is re-authenticated
+    /// later; and it marks the transaction open, so later borrows defer instead of
+    /// queuing more AUTHs into it.
+    #[test]
+    fn prepare_for_borrow_refuses_a_queued_reauth() {
+        let rt = borrow_test_runtime();
+        let (mut client, stale) = rt.block_on(async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = primary.local_addr().unwrap().port();
+            tokio::spawn(serve_as_a_primary_queuing(primary, b"AUTH"));
+            client_with_stale_iam(&[port]).await
+        });
+        assert_queued_reauth_refused(&rt, &mut client, stale);
+    }
+
+    /// With replicas, AUTH goes to every node but a transaction is open on the
+    /// primary only: its QUEUED must not hide behind a replica's OK. The replica
+    /// connects last, so its reply is the last one, the one a standalone client
+    /// used to return.
+    #[test]
+    fn prepare_for_borrow_refuses_a_reauth_queued_on_the_primary() {
+        let rt = borrow_test_runtime();
+        let (mut client, stale) = rt.block_on(async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let replica = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let primary_port = primary.local_addr().unwrap().port();
+            let replica_port = replica.local_addr().unwrap().port();
+            tokio::spawn(serve_as_a_primary_queuing(primary, b"AUTH"));
+            tokio::spawn(serve_as_a_replica(replica, Duration::from_millis(100)));
+            client_with_stale_iam(&[replica_port, primary_port]).await
+        });
+        assert_queued_reauth_refused(&rt, &mut client, stale);
+    }
+
+    /// After a queued re-AUTH, the release reset sends DISCARD (dropping the
+    /// AUTH) and clears the open-transaction flag, and the bookmark stays stale,
+    /// so the next borrow re-authenticates.
+    #[test]
+    fn release_after_a_queued_reauth_discards_and_leaves_reauth_pending() {
+        use std::sync::atomic::Ordering;
+        let rt = borrow_test_runtime();
+        let (mut client, stale) = rt.block_on(async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = primary.local_addr().unwrap().port();
+            tokio::spawn(serve_as_a_primary_queuing(primary, b"AUTH"));
+            client_with_stale_iam(&[port]).await
+        });
+        assert_queued_reauth_refused(&rt, &mut client, stale);
+
+        rt.block_on(client.reset_connection_state(0))
+            .expect("the release reset succeeds");
+        assert!(
+            !client.shared.multi_active.load(Ordering::Acquire),
+            "the release reset closes the transaction"
+        );
+        assert_eq!(
+            client.shared.last_iam_generation.load(Ordering::Acquire),
+            stale,
+            "the next borrow still re-authenticates"
+        );
+    }
+
+    /// A borrow that waited on the reconcile lock while another's re-AUTH was
+    /// queued must not send a second AUTH into the same transaction.
+    #[test]
+    fn a_borrow_waiting_on_a_queued_reauth_sends_no_auth() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        let rt = borrow_test_runtime();
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (client, _) = rt.block_on(async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = primary.local_addr().unwrap().port();
+            tokio::spawn(serve_as_a_primary_with(
+                primary,
+                Some(HeldReply {
+                    name: b"AUTH",
+                    received: received.clone(),
+                    release: release.clone(),
+                }),
+                Some(b"AUTH"),
+            ));
+            client_with_stale_iam(&[port]).await
+        });
+        rt.block_on(async {
+            let mut first = client.clone();
+            let first = tokio::spawn(async move { first.prepare_for_borrow().await });
+            received.notified().await;
+            let mut second = client.clone();
+            let second = tokio::spawn(async move { second.prepare_for_borrow().await });
+            // Let the second borrow pass the open-transaction check and wait on
+            // the lock the first holds.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            release.notify_one();
+            assert!(first.await.unwrap().is_err(), "the first AUTH was queued");
+            let second = tokio::time::timeout(Duration::from_secs(2), second)
+                .await
+                .expect("a second AUTH would wait on the held reply forever");
+            assert!(second.unwrap().is_ok(), "the second borrow defers");
+        });
+    }
+
+    #[test]
+    fn queued_on_any_node_checks_every_node() {
+        use redis::Value;
+        let node = |reply: Value| (Value::BulkString(b"host:1".to_vec().into()), reply);
+        let queued = || Value::SimpleString("QUEUED".into());
+        assert!(Client::queued_on_any_node(&queued()));
+        assert!(!Client::queued_on_any_node(&Value::Okay));
+        assert!(Client::queued_on_any_node(&Value::Map(vec![
+            node(Value::Okay),
+            node(queued()),
+            node(Value::Okay),
+        ])));
+        assert!(!Client::queued_on_any_node(&Value::Map(vec![
+            node(Value::Okay),
+            node(Value::Okay),
+        ])));
+    }
+
+    /// A connected client on `ports` (standalone, the first listed as the seed)
+    /// whose IAM bookmark is one rotation behind.
+    async fn client_with_stale_iam(ports: &[u16]) -> (Client, u64) {
+        let request = ConnectionRequest {
+            addresses: ports
+                .iter()
+                .map(|&port| NodeAddress {
+                    host: "127.0.0.1".to_string(),
+                    port,
+                    unix_socket_path: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.expect("connects");
+        let manager = test_iam_manager().await;
+        let stale = manager.token_generation();
+        let client = attach_iam(client, manager.clone(), stale);
+        manager.refresh_token().await.unwrap(); // make the bookmark stale
+        (client, stale)
+    }
+
+    /// The re-AUTH fails with a `ClientError`, keeps the bookmark, and marks the
+    /// transaction open and seen.
+    fn assert_queued_reauth_refused(rt: &tokio::runtime::Runtime, client: &mut Client, stale: u64) {
+        use std::sync::atomic::Ordering;
+        let err = rt
+            .block_on(client.prepare_for_borrow())
+            .expect_err("a queued re-AUTH didn't run, so the borrow must fail");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError, "{err}");
+        assert!(err.to_string().contains("queued"), "{err}");
+        assert_eq!(
+            client.shared.last_iam_generation.load(Ordering::Acquire),
+            stale,
+            "a queued re-AUTH must not advance the bookmark"
+        );
+        assert!(
+            client.shared.multi_active.load(Ordering::Acquire),
+            "a QUEUED reply shows a transaction is open"
+        );
+        assert!(
+            client.shared.multi_seen.load(Ordering::Acquire),
+            "so the release reset sends DISCARD"
         );
     }
 
@@ -8246,6 +8577,42 @@ mod tests {
         listener: tokio::net::TcpListener,
         held: Option<HeldReply>,
     ) {
+        serve_as_a_primary_with(listener, held, None).await
+    }
+
+    /// [`serve_as_a_primary`], except that the command `queued` names gets
+    /// `QUEUED`, as it would inside a transaction the server has open.
+    async fn serve_as_a_primary_queuing(listener: tokio::net::TcpListener, queued: &'static [u8]) {
+        serve_as_a_primary_with(listener, None, Some(queued)).await
+    }
+
+    /// [`serve_as_a_primary`], except that `INFO` reports the replica role, after
+    /// `info_delay`.
+    async fn serve_as_a_replica(listener: tokio::net::TcpListener, info_delay: Duration) {
+        serve_as_a_node(listener, REPLICA_INFO, info_delay, None, None).await
+    }
+
+    const PRIMARY_INFO: &[u8] = b"$13\r\nrole:master\r\n\r\n";
+    const REPLICA_INFO: &[u8] = b"$12\r\nrole:slave\r\n\r\n";
+
+    /// [`serve_as_a_primary`], holding `held`'s reply and queuing `queued`.
+    async fn serve_as_a_primary_with(
+        listener: tokio::net::TcpListener,
+        held: Option<HeldReply>,
+        queued: Option<&'static [u8]>,
+    ) {
+        serve_as_a_node(listener, PRIMARY_INFO, Duration::ZERO, held, queued).await
+    }
+
+    /// Answer every command as a node whose `INFO` reply is `info`, sent after
+    /// `info_delay`; see [`serve_as_a_primary`].
+    async fn serve_as_a_node(
+        listener: tokio::net::TcpListener,
+        info: &'static [u8],
+        info_delay: Duration,
+        held: Option<HeldReply>,
+        queued: Option<&'static [u8]>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let held = held.map(std::sync::Arc::new);
         loop {
@@ -8265,9 +8632,13 @@ mod tests {
                             held.received.notify_one();
                             held.release.notified().await;
                         }
+                        if upper == b"INFO" {
+                            tokio::time::sleep(info_delay).await;
+                        }
                         let reply: &[u8] = match upper.as_slice() {
+                            name if Some(name) == queued => b"+QUEUED\r\n",
                             b"PING" => b"+PONG\r\n",
-                            b"INFO" => b"$13\r\nrole:master\r\n\r\n",
+                            b"INFO" => info,
                             _ => b"+OK\r\n",
                         };
                         if socket.write_all(reply).await.is_err() {

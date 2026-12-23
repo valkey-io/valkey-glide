@@ -1119,10 +1119,18 @@ impl StandaloneClient {
 
         // TODO - once Value::Error will be merged, these will need to be updated to handle this new value.
         match response_policy {
+            // Every node succeeded: return the primary's reply. A transaction is
+            // open on the primary only, so its QUEUED mustn't hide behind a
+            // replica's OK (the IAM borrow re-AUTH checks for it).
             Some(ResponsePolicy::AllSucceeded) => {
-                future::try_join_all(requests)
-                    .await
-                    .map(|mut results| results.pop().unwrap()) // unwrap is safe, since at least one function succeeded
+                let primary = self.inner.primary_index;
+                future::try_join_all(requests).await.map(|mut results| {
+                    if primary < results.len() {
+                        results.swap_remove(primary)
+                    } else {
+                        results.pop().unwrap() // unwrap is safe, since at least one function succeeded
+                    }
+                })
             }
             Some(ResponsePolicy::OneSucceeded) => future::select_ok(requests.map(Box::pin))
                 .await
