@@ -1086,7 +1086,11 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
         "WATCH" => state.watch_active = true,
         "UNWATCH" => state.watch_active = false,
         "MULTI" => state.multi_active = true,
-        "EXEC" | "DISCARD" => {
+        // Inside a MULTI, any EXEC the server receives ends the transaction and its
+        // WATCH, even one it rejects. A plain EXEC with no MULTI is refused and the
+        // WATCH stays, so it stays recorded. DISCARD is settled from its reply
+        // (`update_state_for_reply`).
+        "EXEC" if state.multi_active => {
             state.watch_active = false;
             state.multi_active = false;
         }
@@ -1117,6 +1121,32 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
                 };
                 state.subscriptions.push(s);
             }
+        }
+        _ => {}
+    }
+}
+
+/// Update ConnectionState from the reply to a command already passed to
+/// [`update_state_for_command`]. A DISCARD the server accepts ends the transaction
+/// and its WATCH. "DISCARD without MULTI" ends nothing but shows no transaction is
+/// open, so only the WATCH stays recorded. Any other refusal (an argument, an ACL
+/// denial), or no reply at all, leaves both recorded, so release still sends
+/// DISCARD or UNWATCH.
+pub fn update_state_for_reply(
+    state: &mut ConnectionState,
+    cmd: &str,
+    reply: &redis::RedisResult<redis::Value>,
+) {
+    if !cmd.eq_ignore_ascii_case("DISCARD") {
+        return;
+    }
+    match reply {
+        Ok(redis::Value::Okay) => {
+            state.watch_active = false;
+            state.multi_active = false;
+        }
+        Err(e) if crate::client::Client::is_discard_without_multi(e) => {
+            state.multi_active = false;
         }
         _ => {}
     }
@@ -2150,6 +2180,68 @@ mod connection_state_tests {
             selected.selected_db, 300,
             "SELECT tracking must not truncate"
         );
+    }
+
+    /// The transaction flags end only where the server ended the transaction or
+    /// WATCH: DISCARD from its reply, EXEC before dispatch when a MULTI is tracked.
+    #[test]
+    fn transaction_flags_follow_what_the_server_accepted() {
+        let reply = |wire: &str| {
+            redis::parse_redis_value(wire.as_bytes()).and_then(redis::Value::extract_error)
+        };
+        let timed_out = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        // (command, reply, (watch, multi) before, (watch, multi) after)
+        let discards: [(&str, redis::RedisResult<redis::Value>, _, _); 6] = [
+            ("DISCARD", reply("+OK\r\n"), (true, true), (false, false)),
+            ("discard", reply("+OK\r\n"), (true, true), (false, false)),
+            (
+                "DISCARD",
+                reply("-ERR wrong number of arguments for 'discard' command\r\n"),
+                (true, true),
+                (true, true),
+            ),
+            (
+                "DISCARD",
+                reply("-NOPERM User u has no permissions to run the 'discard' command\r\n"),
+                (false, true),
+                (false, true),
+            ),
+            (
+                "DISCARD",
+                reply("-ERR DISCARD without MULTI\r\n"),
+                (true, true),
+                (true, false),
+            ),
+            ("DISCARD", timed_out(), (true, true), (true, true)),
+        ];
+        for (cmd, result, (watch, multi), after) in discards {
+            let mut state = ConnectionState {
+                watch_active: watch,
+                multi_active: multi,
+                ..Default::default()
+            };
+            super::update_state_for_command(&mut state, cmd, &[]);
+            super::update_state_for_reply(&mut state, cmd, &result);
+            assert_eq!(
+                (state.watch_active, state.multi_active),
+                after,
+                "{cmd} answered {result:?}"
+            );
+        }
+
+        for (multi, after) in [(true, (false, false)), (false, (true, false))] {
+            let mut state = ConnectionState {
+                watch_active: true,
+                multi_active: multi,
+                ..Default::default()
+            };
+            super::update_state_for_command(&mut state, "EXEC", &[]);
+            assert_eq!(
+                (state.watch_active, state.multi_active),
+                after,
+                "EXEC with multi_active={multi}"
+            );
+        }
     }
 }
 

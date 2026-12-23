@@ -34,7 +34,7 @@ use crate::client::{AuthGeneration, Client, ScopeReauth, queued_scope_reauth_err
 use crate::errors::RequestErrorType;
 use crate::pool::{
     ScopeMutex, ScopedConnection, get_client_scope_pools, get_scope_registry, slot_for_key,
-    update_state_for_command,
+    update_state_for_command, update_state_for_reply,
 };
 use redis::{Cmd, RedisError, RedisResult, Value};
 
@@ -282,9 +282,9 @@ pub async fn execute_scope_command(
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    // Captured before the update below, which clears multi_active on the very
-    // command that closes the transaction (EXEC/DISCARD); the post-update state
-    // would attempt AUTH while the server is still in the old mode.
+    // Captured before the update below changes multi_active on MULTI or EXEC, so the
+    // re-AUTH and the cluster slot check see whether a transaction was open when
+    // this command was sent.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
 
@@ -306,11 +306,11 @@ pub async fn execute_scope_command(
             .await
         {
             Ok(ScopeReauth::Current) => {}
-            // Queued in a transaction the state lost track of (a DISCARD the server
-            // rejected clears `multi_active` but leaves it open). Mark it open, so
-            // later commands defer the re-AUTH until EXEC or DISCARD instead of
-            // queuing more, and release sends DISCARD. When the command was the
-            // caller's own EXEC or DISCARD, the retry goes through.
+            // Queued in a transaction the state lost track of (none known; kept as
+            // a safety net). Mark it open, so later commands defer the re-AUTH
+            // until EXEC or DISCARD instead of queuing more, and release sends
+            // DISCARD. When the command was the caller's own EXEC or DISCARD, the
+            // retry goes through.
             Ok(ScopeReauth::Queued) => {
                 conn.state.multi_active = true;
                 return Err(queued_scope_reauth_error());
@@ -401,6 +401,7 @@ pub async fn execute_scope_command(
         }
         None => conn.connection.send_packed_command(&cmd).await,
     };
+    update_state_for_reply(&mut conn.state, cmd_name, &result);
 
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an

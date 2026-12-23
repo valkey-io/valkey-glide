@@ -820,9 +820,9 @@ fn record_timeout_error() {
 }
 
 /// Detail of the error returned, on the scope and pooled paths, when a rotation
-/// re-AUTH is answered QUEUED. The known cause is a DISCARD the server refused:
-/// the refusal flags the transaction, so EXEC answers EXECABORT and the queued
-/// AUTH never runs.
+/// re-AUTH is answered QUEUED. On the pooled path the known cause is a DISCARD the
+/// server refused; the scope path knows of none. The refusal flags the
+/// transaction, so EXEC answers EXECABORT and the queued AUTH never runs.
 const QUEUED_REAUTH_DETAIL: &str = "if EXEC commits, its reply includes the AUTH's; the first command after EXEC or DISCARD re-authenticates";
 
 /// The error for a command on a scope connection whose rotation re-AUTH was
@@ -4697,7 +4697,7 @@ impl Client {
 
     /// True when `e` is the server's "DISCARD without MULTI" reply (no transaction
     /// open) — the one DISCARD error `reset_connection_state` tolerates.
-    fn is_discard_without_multi(e: &RedisError) -> bool {
+    pub(crate) fn is_discard_without_multi(e: &RedisError) -> bool {
         e.detail()
             .map(|d| d.contains("DISCARD without MULTI"))
             .unwrap_or(false)
