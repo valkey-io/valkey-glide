@@ -24,9 +24,10 @@ def setup_module(monkeypatch):
     return module
 
 
+@pytest.mark.parametrize("build_target", [None, "x86_64-apple-darwin"])
 @pytest.mark.parametrize("target_override", [None, "relative", "absolute"])
 def test_build_ext_reads_cargo_outputs_from_cargo_target_dir(
-    monkeypatch, tmp_path, setup_module, target_override
+    monkeypatch, tmp_path, setup_module, target_override, build_target
 ):
     if target_override is None:
         monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
@@ -34,6 +35,12 @@ def test_build_ext_reads_cargo_outputs_from_cargo_target_dir(
     else:
         target = tmp_path / "cache" if target_override == "absolute" else Path("cache")
         monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+    if build_target is None:
+        monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    else:
+        # A cross build: cargo nests the outputs under the target triple.
+        monkeypatch.setenv("CARGO_BUILD_TARGET", build_target)
+        target = target / build_target
     monkeypatch.setenv("RELEASE_MODE", "1")
     ffi_path = tmp_path / "ffi"
     monkeypatch.setitem(
