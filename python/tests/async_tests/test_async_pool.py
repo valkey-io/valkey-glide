@@ -282,6 +282,30 @@ class TestAsyncClientPool:
             pool.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
+    async def test_waiting_acquire_takes_a_release_at_once(self, cluster_mode):
+        """A release wakes an acquire waiting on an exhausted pool; it does not
+        wait out a polling back-off."""
+        config = _get_pool_client_config(cluster_mode)
+        pool = await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
+        await _wait_for_pool_ready(pool, 1)
+        try:
+            held = await pool.acquire()
+            waiting = asyncio.create_task(pool.acquire(timeout=10))
+            await asyncio.sleep(0)  # runs the acquire until it waits
+            assert not waiting.done()
+
+            pool.release(held)
+            # A few loop turns, far less than the back-off's 5 ms first wait.
+            for _ in range(10):
+                if waiting.done():
+                    break
+                await asyncio.sleep(0)
+            assert waiting.done(), "the waiting acquire did not wake on the release"
+            pool.release(waiting.result())
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
     async def test_pool_acquire_timeout_zero_fails_immediately(self, cluster_mode):
         """acquire(timeout=0) must fail immediately on an exhausted pool.
 

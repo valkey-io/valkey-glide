@@ -9,10 +9,12 @@ shared async pipe (same as normal GlideClient.create() clients).
 """
 
 import asyncio
+import collections
 import functools
 import itertools
 import os
 import threading
+import time
 import weakref
 from dataclasses import dataclass
 from typing import Optional
@@ -33,7 +35,33 @@ from .glide_client import (
     GlideClusterClient,
     _async_pipe_lock,
     _client_registry,
+    _get_new_future_instance,
 )
+
+
+def _wake(waiter) -> bool:
+    """Wake an acquire() waiting on any loop or thread. False if its loop is closed."""
+    if not isinstance(waiter, asyncio.Future):
+        waiter.set_result(None)  # _CompatFuture hops to its trio thread itself
+        return True
+    loop = waiter.get_loop()
+    try:
+        same_loop = asyncio.get_running_loop() is loop
+    except RuntimeError:
+        same_loop = False
+    if same_loop:
+        _set_if_pending(waiter)
+        return True
+    try:
+        loop.call_soon_threadsafe(_set_if_pending, waiter)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _set_if_pending(waiter: asyncio.Future) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
 
 
 def _release_adapter_ref(lib, adapter_ptr, create_pid: int) -> None:
@@ -73,6 +101,7 @@ class AsyncClientPool:
         "_conn_req_bytes",
         "_pool_id",
         "_cache_lock",
+        "_waiters",
         "_is_cluster",
         "_create_pid",
     )
@@ -144,7 +173,9 @@ class AsyncClientPool:
         # Request ids shared by every borrow, so a late reply to a released
         # borrow never matches a later borrow's request on the same connection.
         self._callback_ids = itertools.count(1)
+        # Also guards _waiters: acquire() calls waiting for a release, oldest first.
         self._cache_lock = threading.Lock()
+        self._waiters: collections.deque = collections.deque()
         self._is_cluster = isinstance(client_config, GlideClusterClientConfiguration)
 
         # Serialize connection request. Route through the shared helper so
@@ -226,28 +257,56 @@ class AsyncClientPool:
         timeout = (
             timeout if timeout is not None else self._pool_config.acquire_timeout_s
         )
-
-        import time
-
         deadline = time.monotonic() + timeout
-        backoff = 0.005  # Start at 5ms
+        # A release() wakes a waiter at once. The back-off only re-checks for a
+        # connection the pool returns on its own runtime (a reset that needs a
+        # server round trip, a new or reclaimed connection), which wakes no one.
+        backoff = 0.005
 
         while True:
-            client_id = self._lib.glide_pool_try_acquire(self._pool_id)
+            client_id = self._try_acquire()
             if client_id >= 0:
                 return client_id
-            if client_id == -2:
-                raise RuntimeError("Invalid pool_id — pool was destroyed")
-
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
                     f"Pool exhausted: could not acquire client within {timeout}s"
                 )
 
-            # Yield to event loop — allows pipe reader to process release responses
-            await anyio.sleep(min(backoff, remaining))
+            waiter = _get_new_future_instance()
+            with self._cache_lock:
+                self._waiters.append(waiter)
+            woken = False
+            try:
+                # A release between the try above and the append woke no one.
+                client_id = self._try_acquire()
+                if client_id >= 0:
+                    return client_id
+                with anyio.move_on_after(min(backoff, remaining)):
+                    await waiter
+                    woken = True
+            finally:
+                with self._cache_lock:
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        # A release picked this waiter; if it will not try again,
+                        # pass the wake on so that connection is not left unclaimed.
+                        if not woken:
+                            self._wake_one()
             backoff = min(backoff * 2, 0.05)  # Cap at 50ms
+
+    def _try_acquire(self) -> int:
+        client_id = self._lib.glide_pool_try_acquire(self._pool_id)
+        if client_id == -2:
+            raise RuntimeError("Invalid pool_id — pool was destroyed")
+        return client_id
+
+    def _wake_one(self) -> None:
+        """Wake the oldest waiting acquire(). Caller holds _cache_lock."""
+        while self._waiters:
+            if _wake(self._waiters.popleft()):
+                return
 
     def _release_borrow(self, client_id: int) -> None:
         if self._create_pid == os.getpid():
@@ -265,6 +324,7 @@ class AsyncClientPool:
             if client is not None:
                 _detach(client)
             self._lib.glide_pool_release(self._pool_id, client_id)
+            self._wake_one()
 
     def borrow(self, timeout: Optional[float] = None):
         """Async context manager."""

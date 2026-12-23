@@ -531,8 +531,9 @@ pub async fn release_client_async(pool_arc: Arc<PoolMutex>, client_id: u64) {
 
 /// Release by lease. Ends the lease before returning, so a later lookup or
 /// release of it finds nothing; the reset runs in the returned future.
-/// `None` for a lease whose borrow already ended, or whose client was discarded
-/// because a blocking command was in flight.
+/// `None` for a lease whose borrow already ended, whose client was discarded
+/// because a blocking command was in flight, or whose client had nothing to reset
+/// and is already back in idle.
 pub fn release_lease(
     pool_arc: Arc<PoolMutex>,
     lease_id: u64,
@@ -578,6 +579,13 @@ fn release_taken(
                 10,
                 "Pooled client released with a blocking command in flight — discarding connection"
             );
+            return None;
+        }
+        // A borrow that left no state to undo rejoins idle now, so a waiter or the
+        // next acquire finds it as soon as release returns.
+        if !entry.client.needs_connection_reset(configured_db) {
+            unregister_pool_client(entry.client_id);
+            pool.return_to_idle(entry);
             return None;
         }
         (entry, configured_db, timeout)
@@ -6216,9 +6224,10 @@ mod client_pool_tests {
     fn release_frees_the_slot_before_the_reset_runs() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _enter = rt.enter();
-        let pool_arc = Arc::new(PoolMutex::new(
-            ClientPool::new(test_pool_config(Duration::from_secs(5))).unwrap(),
-        ));
+        // Off the configured db, so release has a reset (SELECT) to run.
+        let mut config = test_pool_config(Duration::from_secs(5));
+        config.configured_database_id = 1;
+        let pool_arc = Arc::new(PoolMutex::new(ClientPool::new(config).unwrap()));
         let client_id = add_idle_client(
             &mut pool_arc.lock(),
             crate::client::create_test_glide_client(),
@@ -6239,6 +6248,24 @@ mod client_pool_tests {
         assert_eq!(pool.drain_discarded_ids(), vec![client_id]);
     }
 
+    /// A clean borrow is acquirable as soon as release returns, so a waiter or the
+    /// next acquire never waits on a reset that sends nothing. A-B: the client
+    /// stayed out of idle until the returned reset future ran.
+    #[test]
+    fn release_returns_a_clean_borrow_to_idle_at_once() {
+        let pool_arc = Arc::new(PoolMutex::new(
+            ClientPool::new(test_pool_config(Duration::from_secs(5))).unwrap(),
+        ));
+        let client_id = add_idle_client(
+            &mut pool_arc.lock(),
+            crate::client::create_test_glide_client(),
+        );
+        let lease = pool_arc.lock().try_acquire_lease() as u64;
+
+        assert!(release_lease(pool_arc.clone(), lease).is_none());
+        assert_eq!(pool_arc.lock().try_acquire(), client_id as i64);
+    }
+
     /// Each borrow gets its own lease, and a lease ends with its borrow: a
     /// repeated release, arriving after the client was lent again, must leave
     /// the new borrow alone.
@@ -6255,12 +6282,14 @@ mod client_pool_tests {
 
         let first = pool_arc.lock().try_acquire_lease() as u64;
         assert_eq!(pool_arc.lock().client_for_lease(first), Some(client_id));
-        let release = release_lease(pool_arc.clone(), first).expect("current lease");
+        let release = release_lease(pool_arc.clone(), first);
         assert!(
             pool_arc.lock().client_for_lease(first).is_none(),
-            "the lease must end before the reset runs"
+            "the lease must end before any reset runs"
         );
-        rt.block_on(release);
+        if let Some(release) = release {
+            rt.block_on(release);
+        }
         let second = pool_arc.lock().try_acquire_lease() as u64;
         assert_ne!(first, second);
 
