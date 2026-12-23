@@ -454,12 +454,14 @@ impl IAMTokenManager {
     /// finds the fetch running waits on it instead of starting another.
     pub(crate) async fn ensure_token(&self) -> Result<(), GlideIAMError> {
         let mut fetch = self.first_fetch.lock().await;
+        // Read before the cache: a fetch that succeeded filled it before it finished.
+        let finished = fetch.as_ref().is_none_or(JoinHandle::is_finished);
         if !self.cached_token.read().await.is_empty() {
             return Ok(());
         }
         // A fetch that finished without filling the cache failed while nobody waited,
         // so its error is stale.
-        if fetch.as_ref().is_none_or(JoinHandle::is_finished) {
+        if finished {
             let state = self.iam_token_state.clone();
             let cached_token = Arc::clone(&self.cached_token);
             let token_created_at = Arc::clone(&self.token_created_at);
