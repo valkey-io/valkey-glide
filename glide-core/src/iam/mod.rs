@@ -1849,7 +1849,10 @@ mod tests {
             let (call, provider) = (call.clone(), provider.clone());
             async move { call.run(&provider, timeout).await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_until("the first call never started", async || {
+            calls.load(Ordering::SeqCst) == 1
+        })
+        .await;
         call.run(&provider, timeout).await.unwrap();
         first.await.unwrap().unwrap();
         assert_eq!(
