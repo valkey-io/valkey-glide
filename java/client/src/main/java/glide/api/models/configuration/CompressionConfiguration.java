@@ -82,7 +82,8 @@ public class CompressionConfiguration {
 
     /**
      * Maximum allowed size in bytes for decompressed data. This limit prevents decompression bombs
-     * (maliciously crafted compressed data that expands to huge sizes). If {@code null}, the Rust
+     * (maliciously crafted compressed data that expands to huge sizes). It applies to each reply as
+     * a whole: all values of an MGET or batch reply count toward it. If {@code null}, the Rust
      * default (512MB) is used. Defaults to {@code null} (use Rust default).
      */
     @Builder.Default private final Long maxDecompressedSize = null;

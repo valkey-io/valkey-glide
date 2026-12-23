@@ -1721,6 +1721,42 @@ mod compression_tests {
     }
 
     #[test]
+    fn mget_reply_size_limit_covers_the_whole_reply() {
+        let manager = size_limited_manager();
+        let fits = "B".repeat(80).into_bytes();
+        // Each value fits the 100-byte limit; together they do not.
+        let error = process_response_for_decompression(
+            Value::Array(vec![
+                compressed(&manager, &fits),
+                compressed(&manager, &fits),
+            ]),
+            RequestType::MGet,
+            Some(&manager),
+        )
+        .expect_err("an MGET reply over the limit should fail");
+        assert_eq!(error.max_size, 100);
+        assert_eq!(error.decompressed_size, 160);
+    }
+
+    #[test]
+    fn batch_reply_size_limit_covers_the_whole_batch() {
+        let manager = size_limited_manager();
+        let fits = "B".repeat(80).into_bytes();
+        let batch = Value::Array(vec![
+            compressed(&manager, &fits),
+            compressed(&manager, &fits),
+        ]);
+
+        let Value::Array(values) =
+            decompress_batch_response(batch, &manager, false).expect("batch should not fail")
+        else {
+            panic!("expected array");
+        };
+        assert_eq!(values[0], Value::BulkString(fits.into()));
+        assert_size_limit_error_reply(&values[1]);
+    }
+
+    #[test]
     fn mget_reply_keeps_siblings_when_one_element_mimics_lz4_header() {
         let manager = zstd_manager();
         let original = "A".repeat(200).into_bytes();
