@@ -47,27 +47,23 @@ pub type CredentialsProvider = Arc<
         + Sync,
 >;
 
-type CustomCredentials = (
-    String,
-    String,
-    Option<String>,
-    Option<std::time::SystemTime>,
-);
-
-fn validate_custom_credentials(
-    credentials: CustomCredentials,
-) -> Result<CustomCredentials, GlideIAMError> {
-    if credentials.0.trim().is_empty() {
+/// Rejects a custom credentials provider result whose access key ID or secret access key is
+/// empty or only whitespace. The core applies this to every custom provider result.
+pub fn validate_custom_credentials(
+    access_key_id: &str,
+    secret_access_key: &str,
+) -> Result<(), GlideIAMError> {
+    if access_key_id.trim().is_empty() {
         return Err(GlideIAMError::CredentialsError(
             "Custom credentials provider returned a blank access_key_id".to_string(),
         ));
     }
-    if credentials.1.trim().is_empty() {
+    if secret_access_key.trim().is_empty() {
         return Err(GlideIAMError::CredentialsError(
             "Custom credentials provider returned a blank secret_access_key".to_string(),
         ));
     }
-    Ok(credentials)
+    Ok(())
 }
 
 /// Custom error type for IAM operations in Glide
@@ -610,8 +606,8 @@ impl IAMTokenManager {
             .map_err(|e| {
                 GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {e}"))
             })??;
-            let (access_key_id, secret_access_key, session_token, expires_at) =
-                validate_custom_credentials(credentials)?;
+            let (access_key_id, secret_access_key, session_token, expires_at) = credentials;
+            validate_custom_credentials(&access_key_id, &secret_access_key)?;
             aws_credential_types::Credentials::new(
                 access_key_id,
                 secret_access_key,
@@ -717,29 +713,17 @@ mod tests {
     #[test]
     fn custom_credentials_reject_blank_required_keys() {
         let blank_access =
-            validate_custom_credentials((" \t ".to_string(), "secret".to_string(), None, None))
-                .expect_err("blank access key must fail");
+            validate_custom_credentials(" \t ", "secret").expect_err("blank access key must fail");
         assert!(blank_access.to_string().contains("access_key_id"));
 
         let blank_secret =
-            validate_custom_credentials(("access".to_string(), "\n ".to_string(), None, None))
-                .expect_err("blank secret key must fail");
+            validate_custom_credentials("access", "\n ").expect_err("blank secret key must fail");
         assert!(blank_secret.to_string().contains("secret_access_key"));
     }
 
     #[test]
-    fn custom_credentials_preserve_original_strings() {
-        let credentials = (
-            " access ".to_string(),
-            " secret ".to_string(),
-            Some(" token ".to_string()),
-            None,
-        );
-
-        let validated =
-            validate_custom_credentials(credentials.clone()).expect("credentials should be valid");
-
-        assert_eq!(validated, credentials);
+    fn custom_credentials_accept_surrounding_whitespace() {
+        validate_custom_credentials(" access ", " secret ").expect("credentials should be valid");
     }
 
     // This ensures the file is deleted once before all tests

@@ -1207,16 +1207,7 @@ impl FFICredentialsProvider {
         };
         let access_key_id = decode(fields[0], "access_key_id")?;
         let secret_access_key = decode(fields[1], "secret_access_key")?;
-        if access_key_id.trim().is_empty() {
-            return Err(Self::credentials_error(
-                "Custom credentials provider returned an empty access_key_id",
-            ));
-        }
-        if secret_access_key.trim().is_empty() {
-            return Err(Self::credentials_error(
-                "Custom credentials provider returned an empty secret_access_key",
-            ));
-        }
+        glide_core::iam::validate_custom_credentials(access_key_id, secret_access_key)?;
         let session_token = if fields[2].is_empty() {
             None
         } else {
@@ -1998,7 +1989,7 @@ mod tests_ffi_credentials_provider {
 
             let error = call_scripted().expect_err("whitespace-only required field must fail");
 
-            assert!(error.to_string().contains("empty"));
+            assert!(error.to_string().contains("blank"));
         }
     }
 
@@ -2063,12 +2054,12 @@ mod tests_ffi_credentials_provider {
         assert_eq!(rejection([b"access", b"secret", b"token"]), None);
         let at_limit = &big[..limit - 7];
         assert_eq!(rejection([at_limit, b"secret", b"t"]), None);
-        rejects([b"", b"secret", b""], "empty access_key_id");
-        rejects([b"access", b"", b""], "empty secret_access_key");
-        rejects([b" \t\n", b"secret", b""], "empty access_key_id");
+        rejects([b"", b"secret", b""], "blank access_key_id");
+        rejects([b"access", b"", b""], "blank secret_access_key");
+        rejects([b" \t\n", b"secret", b""], "blank access_key_id");
         rejects(
             [b"access", "\u{3000}".as_bytes(), b""],
-            "empty secret_access_key",
+            "blank secret_access_key",
         );
         rejects([&[0xff], b"secret", b""], "Invalid UTF-8 in access_key_id");
         rejects(
