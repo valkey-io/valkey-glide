@@ -1152,9 +1152,7 @@ pub fn update_state_for_reply(
             state.watch_active = false;
             state.multi_active = false;
         }
-        // `code()` is set only for an error the server sent, never for a timeout, a
-        // dropped connection or a client-side refusal.
-        Err(e) if is("EXEC") && e.code().is_some() => {
+        Err(e) if is("EXEC") && e.is_server_reply() => {
             state.watch_active = false;
             state.multi_active = false;
         }
@@ -2206,7 +2204,7 @@ mod connection_state_tests {
             ))
         };
         // (command, reply, (watch, multi) before, (watch, multi) after)
-        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 18] = [
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 19] = [
             ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
             ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
             ("UNWATCH", timed_out(), (true, false), (true, false)),
@@ -2261,6 +2259,12 @@ mod connection_state_tests {
                 (false, false),
             ),
             ("EXEC", timed_out(), (true, true), (true, true)),
+            (
+                "EXEC",
+                Err((redis::ErrorKind::ResponseError, "refused locally").into()),
+                (true, true),
+                (true, true),
+            ),
             ("PING", reply("+OK\r\n"), (true, true), (true, true)),
         ];
         for (cmd, result, (watch, multi), after) in cases {
