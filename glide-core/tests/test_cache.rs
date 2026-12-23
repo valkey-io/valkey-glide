@@ -2140,16 +2140,7 @@ pub(crate) mod test_cache {
                 .send_command(redis::cmd("SET").arg(&key).arg("db0"), None)
                 .await
                 .unwrap();
-            client
-                .send_command(redis::cmd("SET").arg(&key).arg("db1"), None)
-                .await
-                .unwrap();
-            let mut get_cmd = redis::cmd("GET");
-            get_cmd.arg(&key);
-            assert_eq!(
-                client.send_command(&mut get_cmd, None).await.unwrap(),
-                Value::BulkString(b"db1".to_vec().into())
-            );
+            set_and_fill(&mut client, &key, "db1").await;
             assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
 
             match change {
@@ -2177,7 +2168,10 @@ pub(crate) mod test_cache {
             }
 
             assert_eq!(
-                client.send_command(&mut get_cmd, None).await.unwrap(),
+                client
+                    .send_command(redis::cmd("GET").arg(&key), None)
+                    .await
+                    .unwrap(),
                 Value::BulkString(b"db0".to_vec().into()),
                 "GET after {change} must read db 0, not the entry cached in db 1"
             );
