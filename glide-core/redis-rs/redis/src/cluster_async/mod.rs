@@ -10123,6 +10123,24 @@ pub(super) mod refresh_task_resolution_tests {
         assert!(matches!(connection.state, ConnectionState::PollComplete));
     }
 
+    /// A transaction's MOVED names the slot of its first keyed command, so that is the slot
+    /// the MOVED is checked against; a keyless transaction has none.
+    #[test]
+    fn transaction_key_slot_is_its_first_keyed_command_slot() {
+        let transaction =
+            |pipeline: &mut crate::Pipeline| CmdArg::<RecordingConnection>::Pipeline {
+                pipeline: Arc::new(pipeline.atomic().to_owned()),
+                offset: 0,
+                count: 1,
+                route: None,
+                sub_pipeline: false,
+                pipeline_retry_strategy: PipelineRetryStrategy::default(),
+            };
+        let keyed = transaction(crate::pipe().cmd("PING").cmd("SET").arg("a").arg("x"));
+        assert_eq!(keyed.key_slot(), Some(15495));
+        assert_eq!(transaction(crate::pipe().cmd("PING")).key_slot(), None);
+    }
+
     /// A request kept for a reconnect or a busy-loading retry reads queued for the
     /// timeout watchdog until its next attempt is sent, as one kept for a retry
     /// sleep or a slot refresh does.
