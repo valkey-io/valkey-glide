@@ -3856,6 +3856,169 @@ mod cluster_async {
         );
     }
 
+    /// Starts a mock cluster whose slots all move from 6379 to 6380, as in a failover, when the
+    /// first SCAN reaches 6379.
+    /// The first slot refresh attempt after that fails, so the refresh backs off for about half
+    /// a second while it holds the topology refresh lock. With `scan_fails_first`, that SCAN
+    /// fails and the scan's retry finds the failover; otherwise the scan finishes the node and
+    /// its check for a changed topology finds it. GET is answered by the new primary only.
+    /// Returns the env and a count of failed slot refresh attempts.
+    fn mock_failover_with_slow_scan_refresh(
+        name: &'static str,
+        scan_fails_first: bool,
+    ) -> (MockEnv, Arc<atomic::AtomicUsize>) {
+        let topology = move |primary_port| {
+            create_topology_from_config(
+                name,
+                vec![MockSlotRange {
+                    primary_port,
+                    replica_ports: vec![],
+                    slot_range: (0..16383),
+                }],
+            )
+        };
+        let failed_over = AtomicBool::new(false);
+        let refresh_failures = Arc::new(atomic::AtomicUsize::new(0));
+        let slots_replies = atomic::AtomicUsize::new(0);
+        let handler_refresh_failures = refresh_failures.clone();
+        let env = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]),
+            name,
+            move |cmd: &[u8], port| {
+                if contains_slice(cmd, b"PING")
+                    || contains_slice(cmd, b"SETNAME")
+                    || contains_slice(cmd, b"READONLY")
+                {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"INFO") {
+                    return Err(Ok(Value::BulkString(
+                        b"cluster_my_epoch:1\r\n".to_vec().into(),
+                    )));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    if !failed_over.load(Ordering::SeqCst) {
+                        return Err(Ok(topology(6379)));
+                    }
+                    // The first reply finds the failover, the second fails the refresh.
+                    if slots_replies.fetch_add(1, Ordering::SeqCst) == 1 {
+                        handler_refresh_failures.fetch_add(1, Ordering::SeqCst);
+                        return Err(parse_redis_value(b"-ERR refresh unavailable\r\n"));
+                    }
+                    return Err(Ok(topology(6380)));
+                }
+                if contains_slice(cmd, b"SCAN") {
+                    if !failed_over.swap(true, Ordering::SeqCst) && scan_fails_first {
+                        return Err(Err((
+                            ErrorKind::ConnectionNotFoundForRoute,
+                            "primary is down",
+                        )
+                            .into()));
+                    }
+                    return Err(Ok(Value::Array(vec![
+                        Value::BulkString(b"0".to_vec().into()),
+                        Value::Array(vec![]),
+                    ])));
+                }
+                if contains_slice(cmd, b"GET") {
+                    if port == 6380 {
+                        return Err(Ok(Value::BulkString(b"bar".to_vec().into())));
+                    }
+                    let moved = format!("-MOVED {} {name}:6380\r\n", get_slot(b"foo"));
+                    return Err(parse_redis_value(moved.as_bytes()));
+                }
+                panic!("unexpected command: {}", String::from_utf8_lossy(cmd));
+            },
+        );
+        (env, refresh_failures)
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_timeout_does_not_cancel_its_failover_refresh() {
+        let name = "test_async_cluster_scan_timeout_does_not_cancel_its_failover_refresh";
+        let (
+            MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            },
+            _,
+        ) = mock_failover_with_slow_scan_refresh(name, true);
+
+        runtime.block_on(async {
+            let timed_out = tokio::time::timeout(
+                Duration::from_millis(100),
+                connection
+                    .cluster_scan(redis::ScanStateRC::new(), redis::ClusterScanArgs::default()),
+            )
+            .await;
+            assert!(timed_out.is_err(), "the scan should still be refreshing");
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while connection.address_for_slot(0) != Some(format!("{name}:6380")) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the refresh was cancelled with the scan");
+        });
+    }
+
+    /// Sends a GET that the old primary redirects while the scan's refresh holds the topology
+    /// refresh lock. The redirect makes the connection refresh slots, and it stops polling its
+    /// in-flight requests until that refresh gets the lock.
+    fn scan_refresh_with_concurrent_redirected_get(name: &'static str, scan_fails_first: bool) {
+        let (
+            MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            },
+            refresh_failures,
+        ) = mock_failover_with_slow_scan_refresh(name, scan_fails_first);
+        let mut get_connection = connection.clone();
+
+        runtime.block_on(async {
+            let scan = connection
+                .cluster_scan(redis::ScanStateRC::new(), redis::ClusterScanArgs::default());
+            let get = async {
+                while refresh_failures.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                cmd("GET")
+                    .arg("foo")
+                    .query_async::<_, String>(&mut get_connection)
+                    .await
+            };
+            let (scan, get) = tokio::time::timeout(Duration::from_secs(5), future::join(scan, get))
+                .await
+                .expect("the client deadlocked");
+            scan.unwrap();
+            assert_eq!(get.unwrap(), "bar");
+        });
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_retry_refresh_does_not_deadlock_concurrent_commands() {
+        scan_refresh_with_concurrent_redirected_get(
+            "test_async_cluster_scan_retry_refresh_does_not_deadlock_concurrent_commands",
+            true,
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_node_end_refresh_does_not_deadlock_concurrent_commands() {
+        scan_refresh_with_concurrent_redirected_get(
+            "test_async_cluster_scan_node_end_refresh_does_not_deadlock_concurrent_commands",
+            false,
+        );
+    }
+
     /// Runs one `cluster_scan` against a mock cluster whose SCAN finds no connection
     /// `failures` times. With `move_slots`, each failure also moves every slot to the other
     /// node, so each refresh sends the scan somewhere new. With `epoch_reread_fails`, the
