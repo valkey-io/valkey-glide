@@ -263,26 +263,50 @@ int main(void) {{
     }}
     free_connection_response((ConnectionResponse *)failed);
 
-    const char *uri = "valkey://127.0.0.1:1";
-    const char *lazy = "{{\"lazy_connect\": true}}";
-    if (!expect_client(create_client_from_uri(uri, lazy, &client_type, pubsub, 0x45678, NULL))) {{
+    const char *json =
+        "{{\"addresses\":[{{\"host\":\"127.0.0.1\",\"port\":1}}],\"lazyConnect\":true}}";
+    if (!expect_client(create_client_from_json(
+            (const uint8_t *)json, strlen(json), &client_type, pubsub, resolver, 0x45678, NULL))) {{
         return 20;
     }}
 
-    const ConnectionResponse *uri_failed = create_client_from_uri(
-        uri, NULL, &client_type, NULL, 0x56789, provider);
-    if (uri_failed == NULL || uri_failed->conn_ptr != NULL
-            || uri_failed->connection_error_message == NULL) {{
+    const ConnectionResponse *json_failed = create_client_from_json(
+        (const uint8_t *)json, strlen(json), &client_type, NULL, NULL, 0x56789, provider);
+    if (json_failed == NULL || json_failed->conn_ptr != NULL
+            || json_failed->connection_error_message == NULL) {{
+        return 21;
+    }}
+    if (strstr(json_failed->connection_error_message, "no IAM configuration") == NULL) {{
         return 22;
     }}
-    if (strstr(uri_failed->connection_error_message, "no IAM configuration") == NULL) {{
+    if (json_failed->connection_error_type != ConnectionErrorType_Unspecified) {{
         return 23;
     }}
-    if (uri_failed->connection_error_type != ConnectionErrorType_Unspecified) {{
+    if (provider_calls != 0) {{
         return 24;
     }}
+    free_connection_response((ConnectionResponse *)json_failed);
+
+    const char *uri = "valkey://127.0.0.1:1";
+    const char *lazy = "{{\"lazy_connect\": true}}";
+    if (!expect_client(create_client_from_uri(uri, lazy, &client_type, pubsub, 0x6789A, NULL))) {{
+        return 30;
+    }}
+
+    const ConnectionResponse *uri_failed = create_client_from_uri(
+        uri, NULL, &client_type, NULL, 0x789AB, provider);
+    if (uri_failed == NULL || uri_failed->conn_ptr != NULL
+            || uri_failed->connection_error_message == NULL) {{
+        return 31;
+    }}
+    if (strstr(uri_failed->connection_error_message, "no IAM configuration") == NULL) {{
+        return 32;
+    }}
+    if (uri_failed->connection_error_type != ConnectionErrorType_Unspecified) {{
+        return 33;
+    }}
     if (provider_calls != 0) {{
-        return 25;
+        return 34;
     }}
     free_connection_response((ConnectionResponse *)uri_failed);
     return 0;
