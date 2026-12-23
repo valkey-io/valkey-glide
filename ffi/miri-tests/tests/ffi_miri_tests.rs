@@ -4,10 +4,12 @@
 #![allow(deprecated)]
 
 use glide_core::connection_request::{ConnectionRequest, NodeAddress, TlsMode};
+use glide_core::errors::RequestErrorType;
 use glide_core::request_type::RequestType;
 use miri_tests::{
-    ClientType, ConnectionResponse, PushKind, close_client, create_client, create_client_from_uri,
-    free_connection_response,
+    AddressResolverCallback, ClientType, CommandResponse, CommandResult, ConnectionResponse,
+    PushKind, ResponseType, close_client, command, create_client, create_client_from_uri,
+    free_command_response, free_command_result, free_connection_response,
 };
 use miri_tests::{Level, LogResult, free_log_result, glide_log, init};
 use miri_tests::{
@@ -16,8 +18,9 @@ use miri_tests::{
     drop_otel_span,
 };
 use protobuf::Message;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_ulong, c_void};
 use std::ptr;
+use std::sync::Mutex;
 
 fn create_connection_request(port: u16) -> Vec<u8> {
     let host = "localhost";
@@ -68,30 +71,157 @@ fn get_logger_error_message(log_result: &LogResult) -> Option<String> {
     }
 }
 
+/// A client made by `create_client`, closed and freed on drop.
+struct TestClient {
+    conn_ptr: *const c_void,
+    connection_response: *const ConnectionResponse,
+    client_type: *mut ClientType,
+}
+
+impl TestClient {
+    fn new(client_type: ClientType, address_resolver: AddressResolverCallback) -> Self {
+        let connection_request_bytes = create_connection_request(6378);
+        let client_type = Box::into_raw(Box::new(client_type));
+        unsafe {
+            let connection_response = create_client(
+                connection_request_bytes.as_ptr(),
+                connection_request_bytes.len(),
+                client_type,
+                Some(pubsub_callback),
+                address_resolver,
+                0usize,
+            );
+            TestClient {
+                conn_ptr: (*connection_response).conn_ptr,
+                connection_response,
+                client_type,
+            }
+        }
+    }
+
+    /// Sends `args` as a custom command, passing each argument's address as an
+    /// integer the way the bindings do, with address 0 for an empty argument as
+    /// the Go client sends it.
+    fn command(&self, request_id: usize, args: &[&[u8]]) -> *mut CommandResult {
+        let addresses: Vec<usize> = args
+            .iter()
+            .map(|arg| {
+                if arg.is_empty() {
+                    0
+                } else {
+                    arg.as_ptr() as usize
+                }
+            })
+            .collect();
+        let lengths: Vec<c_ulong> = args.iter().map(|arg| arg.len() as c_ulong).collect();
+        unsafe {
+            command(
+                self.conn_ptr,
+                request_id,
+                RequestType::CustomCommand,
+                args.len() as c_ulong,
+                addresses.as_ptr(),
+                lengths.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+            )
+        }
+    }
+}
+
+impl Drop for TestClient {
+    fn drop(&mut self) {
+        unsafe {
+            close_client(self.conn_ptr);
+            free_connection_response(self.connection_response as *mut ConnectionResponse);
+            drop(Box::from_raw(self.client_type));
+        }
+    }
+}
+
+/// The strings of an array reply.
+///
+/// # Safety
+///
+/// `response` must be a live array reply of string responses.
+unsafe fn array_strings(response: &CommandResponse) -> Vec<Vec<u8>> {
+    assert!(matches!(response.response_type, ResponseType::Array));
+    unsafe {
+        std::slice::from_raw_parts(response.array_value, response.array_value_len as usize)
+            .iter()
+            .map(|element| {
+                assert!(matches!(element.response_type, ResponseType::String));
+                std::slice::from_raw_parts(
+                    element.string_value as *const u8,
+                    element.string_value_len as usize,
+                )
+                .to_vec()
+            })
+            .collect()
+    }
+}
+
 /// Create_client
 
 #[test]
 fn create_client_test() {
-    let connection_request_bytes = create_connection_request(6378);
-    let connection_request_len = connection_request_bytes.len();
-    let connection_request_ptr = connection_request_bytes.as_ptr();
-    let client_type = Box::new(ClientType::SyncClient);
-    let client_type_ptr = Box::into_raw(client_type);
+    drop(TestClient::new(
+        ClientType::SyncClient,
+        Some(noop_address_resolver),
+    ));
+}
 
+/// A command's arguments cross the FFI boundary into the client and its reply
+/// comes back as an arena-allocated `CommandResult` (the mock echoes the args).
+#[test]
+fn command_round_trip_test() {
+    let client = TestClient::new(ClientType::SyncClient, None);
+    let args: [&[u8]; 3] = [b"key", b"", b"value"];
+
+    let result = client.command(0, &args);
     unsafe {
-        let connection_response_ptr = create_client(
-            connection_request_ptr,
-            connection_request_len,
-            client_type_ptr,
-            Some(pubsub_callback),
-            Some(noop_address_resolver),
-            0usize,
-        );
-        let conn_ptr = (*connection_response_ptr).conn_ptr;
-        close_client(conn_ptr);
-        free_connection_response(connection_response_ptr as *mut ConnectionResponse);
-        let _ = Box::from_raw(client_type_ptr);
+        assert!((*result).command_error.is_null());
+        assert_eq!(array_strings(&*(*result).response), args);
+        free_command_result(result);
     }
+}
+
+static ASYNC_REPLIES: Mutex<Vec<(usize, Vec<Vec<u8>>)>> = Mutex::new(Vec::new());
+
+/// Copies the reply's strings, then frees the reply.
+unsafe extern "C-unwind" fn record_reply(request_id: usize, response: *const CommandResponse) {
+    unsafe {
+        let strings = array_strings(&*response);
+        ASYNC_REPLIES.lock().unwrap().push((request_id, strings));
+        free_command_response(response as *mut CommandResponse);
+    }
+}
+
+unsafe extern "C-unwind" fn fail_on_error(
+    _request_id: usize,
+    _message: *const c_char,
+    _error_type: RequestErrorType,
+) {
+    panic!("command failed");
+}
+
+/// The async client delivers the reply through the success callback.
+#[test]
+fn async_command_round_trip_test() {
+    let client = TestClient::new(
+        ClientType::AsyncClient {
+            success_callback: record_reply,
+            failure_callback: fail_on_error,
+            allow_stack_response: false,
+        },
+        None,
+    );
+    let args: [&[u8]; 2] = [b"key", b"value"];
+
+    assert!(client.command(7, &args).is_null());
+    let replies = ASYNC_REPLIES.lock().unwrap().clone();
+    assert_eq!(replies, vec![(7, vec![b"key".to_vec(), b"value".to_vec()])]);
 }
 
 #[test]
