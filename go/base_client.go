@@ -4438,7 +4438,7 @@ func (client *baseClient) Exists(ctx context.Context, keys []string) (int64, err
 //
 //	ctx - The context for controlling the command execution.
 //	key - The key to expire.
-//	expireTime - Duration for the key to expire
+//	expireTime - Duration for the key to expire. Must be whole seconds; use PExpire for sub-second precision.
 //
 // Return value:
 //
@@ -4467,7 +4467,7 @@ func (client *baseClient) Expire(ctx context.Context, key string, expireTime tim
 //
 //	ctx - The context for controlling the command execution.
 //	key - The key to expire.
-//	expireTime - Duration for the key to expire
+//	expireTime - Duration for the key to expire. Must be whole seconds; use PExpireWithOptions for sub-second precision.
 //	expireCondition - The option to set expiry, see [options.ExpireCondition].
 //
 // Return value:
