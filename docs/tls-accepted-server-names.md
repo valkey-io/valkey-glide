@@ -258,10 +258,10 @@ around an inner verifier: a `WebPkiServerVerifier` over the custom roots, or
 params. With custom params it calls `create_rustls_config` on every connect
 (the `has_custom_params` branch). If names simply counted as custom params, every connect would
 rebuild the verifier, reload the platform root store and start with an empty
-session cache. Measured on real ElastiCache, that raised connect p50 from 4.9
-to 18.1 ms with cluster mode disabled, 5.0 to 54.9 ms with cluster mode
-enabled, and 52.8 to 127.2 ms on Serverless, and it added 75 to 100 KiB per
-connection (section 8).
+session cache. Measured on real ElastiCache through the alias, that raised
+connect p50 from 4.9 to 17.7 ms with cluster mode disabled, 5.0 to 54.4 ms with
+cluster mode enabled, and 52.8 to 126.5 ms on Serverless, and it added 75 to
+97 KiB per connection (section 8).
 
 So `TlsConnParams` carries a lazily built, shared config:
 
