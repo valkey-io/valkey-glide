@@ -679,6 +679,85 @@ where
             .await
     }
 
+    /// Replaces every node's connections with new ones, set up with the stored
+    /// database, credentials, protocol and client name. A node in the
+    /// connection map keeps serving on its old connections until its new ones
+    /// are up, so requests routed to it meanwhile, or to a random node, don't
+    /// fail. A node that can't be dialed now, or that a refresh already took
+    /// out of the map, gets a refresh that replaces its connections instead of
+    /// reusing them. Returns after one connection attempt per node. Requests
+    /// already sent on the old connections still get their replies.
+    pub async fn replace_all_connections(&self) {
+        let inner = &self.inner_core;
+        ClusterConnInner::refresh_iam_token_in_cluster_params(inner).await;
+        ClusterConnInner::refresh_cert_params_in_cluster_params(inner).await;
+        let params = inner.get_cluster_param(|params| params.clone());
+        let (connected, refreshing): (Vec<String>, Vec<String>) = {
+            let connections = inner.conn_lock.read();
+            (
+                connections
+                    .all_node_connections()
+                    .map(|(address, _)| address)
+                    .collect(),
+                connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .keys()
+                    .cloned()
+                    .collect(),
+            )
+        };
+        let swapped = future::join_all(connected.into_iter().map(|address| {
+            let params = &params;
+            async move {
+                let dial_address = ClusterAddress::ReadyToDial(address.clone())
+                    .prepare(params.address_resolver.as_deref());
+                let node = get_or_create_conn(
+                    &dial_address,
+                    None,
+                    params,
+                    RefreshConnectionType::AllConnections,
+                    inner.glide_connection_options.clone(),
+                )
+                .await;
+                let connections = inner.conn_lock.read();
+                match node {
+                    // A refresh that started meanwhile may keep the old
+                    // connections, so it is replaced below instead.
+                    Ok(node)
+                        if !connections
+                            .refresh_conn_state
+                            .refresh_address_in_progress
+                            .contains_key(&address) =>
+                    {
+                        // A node that left the topology stays out.
+                        if connections.node_for_address(&address).is_some() {
+                            connections.replace_or_add_connection_for_address(&address, node);
+                        }
+                        None
+                    }
+                    _ => Some(address),
+                }
+            }
+        }))
+        .await;
+        let to_refresh: HashSet<ClusterAddress> = swapped
+            .into_iter()
+            .flatten()
+            .chain(refreshing)
+            .map(ClusterAddress::ReadyToDial)
+            .collect();
+        if !to_refresh.is_empty() {
+            ClusterConnInner::refresh_and_update_connections(
+                inner.clone(),
+                to_refresh,
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::Replace,
+            )
+            .await;
+        }
+    }
+
     /// Get the username used to authenticate with all cluster servers
     pub async fn get_username(&mut self) -> RedisResult<Value> {
         self.route_operation_request(Operation::GetUsername).await

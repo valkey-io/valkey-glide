@@ -1072,6 +1072,12 @@ fn partial_results_failure(entries: &[(Value, Value)]) -> (bool, Option<RedisErr
     (timed_out, failure)
 }
 
+/// Whether a request that failed with `error` may still have run on the
+/// server: it timed out, or its reply nested too deeply to parse.
+fn outcome_unknown(error: &RedisError) -> bool {
+    error.is_timeout() || error.is_too_deep_reply()
+}
+
 /// Whether a command with this uppercased name (`Routable::command()` bytes) runs
 /// one of the connection-state post-hooks in `execute_command_owned`, which need a
 /// `Client` clone. Exactly the commands matched by `is_client_set_name_command`,
@@ -2965,19 +2971,22 @@ impl Client {
             .await;
             let unpacked =
                 raw_values.and_then(|values| Client::unpack_transaction_values(values, offset));
-            if let Ok(Some(values)) = &unpacked {
-                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
-                    .await;
-            }
             let result = match unpacked {
-                Ok(Some(values)) => Client::convert_pipeline_values_to_expected_types(
-                    pipeline,
-                    values,
-                    command_count,
-                    raise_on_error,
-                ),
+                Ok(Some(values)) => {
+                    self.apply_batch_connection_state_changes(pipeline, &values, &db_changes)
+                        .await;
+                    Client::convert_pipeline_values_to_expected_types(
+                        pipeline,
+                        values,
+                        command_count,
+                        raise_on_error,
+                    )
+                }
                 Ok(None) => Ok(Value::Nil),
-                Err(error) => Err(error),
+                Err(error) => {
+                    self.reconnect_after_failed_batch(pipeline, &error).await;
+                    Err(error)
+                }
             };
             self.track_blocking_failure(
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
@@ -3116,18 +3125,22 @@ impl Client {
                 },
             )
             .await;
-            if let Ok(values) = &raw_values {
-                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
-                    .await;
-            }
-            let result = raw_values.and_then(|values| {
-                Client::convert_pipeline_values_to_expected_types(
-                    pipeline,
-                    values,
-                    command_count,
-                    raise_on_error,
-                )
-            });
+            let result = match raw_values {
+                Ok(values) => {
+                    self.apply_batch_connection_state_changes(pipeline, &values, &db_changes)
+                        .await;
+                    Client::convert_pipeline_values_to_expected_types(
+                        pipeline,
+                        values,
+                        command_count,
+                        raise_on_error,
+                    )
+                }
+                Err(error) => {
+                    self.reconnect_after_failed_batch(pipeline, &error).await;
+                    Err(error)
+                }
+            };
             self.track_blocking_failure(
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
@@ -4979,20 +4992,54 @@ impl Client {
             .collect()
     }
 
+    /// A batch that failed as a whole after the server may have run it (a
+    /// timeout, a reply nested deeper than the parser's limit) has no replies to
+    /// record a `SELECT`, `RESET`, `AUTH`, `HELLO` or `CLIENT SETNAME` from
+    /// (#8380), so the connections it ran on go back to the recorded state. Any
+    /// other error means the batch didn't run (`EXECABORT`) or dropped the
+    /// connection, which reconnects with the recorded state anyway.
+    async fn reconnect_after_failed_batch(&self, pipeline: &redis::Pipeline, error: &RedisError) {
+        if outcome_unknown(error)
+            && pipeline
+                .cmd_iter()
+                .any(|cmd| needs_post_hook(name_bytes(&CmdName::of(cmd))))
+        {
+            self.reconnect_to_recorded_state().await;
+        }
+    }
+
+    /// Replaces the connections a batch's connection-state commands may have
+    /// run on with new ones, set up with the recorded database, credentials,
+    /// protocol and client name: the primary of a standalone client, and every
+    /// node of a cluster. State glide-core doesn't restore on reconnect, such
+    /// as a `WATCH`, is lost with the old connection. Requests already sent on
+    /// the old connections still get their replies. While a raw `MULTI` is
+    /// open, the commands were only queued, and a new connection would drop
+    /// the transaction, so the connections stay.
+    async fn reconnect_to_recorded_state(&self) {
+        if self.multi_active.load(Ordering::Acquire) {
+            return;
+        }
+        match self.get_or_initialize_client().await {
+            Ok(ClientWrapper::Standalone(client)) => client.reconnect_primary(),
+            Ok(ClientWrapper::Cluster { client, .. }) => client.replace_all_connections().await,
+            // The batch initialized the client, so only a client its pool
+            // discarded since then gets here, and it is never used again.
+            Ok(ClientWrapper::Lazy(_)) | Err(_) => {}
+        }
+    }
+
     /// Apply each successful connection-state command from a batch in execution
     /// order. `values` are the raw replies, one per command (a transaction's are
     /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
     /// later command error does not hide state changes the server already applied.
     ///
-    /// A batch that fails as a whole (a timeout, or a reply nested deeper than the
-    /// parser's limit) has no replies to read, so a `SELECT`, `RESET`, `AUTH`,
-    /// `HELLO` or `CLIENT SETNAME` the server applied is not recorded (#8380). The
-    /// connection then keeps the new state while replica reads, scoped connections
-    /// and reconnects use the recorded one. A pooled client's release repairs only
-    /// the database (`db_maybe_dirty`) and discards a client that sent `RESET`
-    /// (`unresettable`); an unrecorded `AUTH`, `HELLO` or `CLIENT SETNAME` stays
-    /// on it too. For a too-deep reply, redis-rs has already dropped the batch's
-    /// other replies.
+    /// In a non-atomic cluster batch, `SELECT`, `AUTH`, `CLIENT SETNAME` and
+    /// `RESET` go to every node, and a node whose part of the batch failed as a
+    /// whole (a reply nested too deeply, a timeout) turns their reply into that
+    /// error, though the nodes ran them. The connections then go back to the
+    /// recorded state, as for a batch that failed as a whole
+    /// (`reconnect_after_failed_batch`).
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
@@ -5000,6 +5047,7 @@ impl Client {
         db_changes: &[(usize, u32)],
     ) {
         let mut last_database = None;
+        let mut state_unknown = false;
         for (idx, cmd) in pipeline.cmd_iter().enumerate() {
             if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
                 continue;
@@ -5007,6 +5055,13 @@ impl Client {
             let Some(reply) = values.get(idx) else {
                 continue;
             };
+            if self.is_cluster
+                && !pipeline.is_atomic()
+                && matches!(reply, Value::ServerError(error) if outcome_unknown(&error.clone().into()))
+            {
+                state_unknown = true;
+                continue;
+            }
             if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
                 if let Err(error) = self.handle_reset_command().await {
                     log_warn(
@@ -5048,6 +5103,9 @@ impl Client {
         // final database, even when it includes several successful changes.
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
+        }
+        if state_unknown {
+            self.reconnect_to_recorded_state().await;
         }
     }
 

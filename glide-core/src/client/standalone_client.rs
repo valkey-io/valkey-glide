@@ -1225,6 +1225,15 @@ impl StandaloneClient {
         }
     }
 
+    /// Replaces the primary's connection with a new one, set up with the stored
+    /// database, credentials, protocol and client name, unless it is already
+    /// reconnecting. Requests already sent on the old connection still get
+    /// their replies; later ones wait for the new connection.
+    pub(super) fn reconnect_primary(&self) {
+        self.get_primary_connection()
+            .reconnect(ReconnectReason::ConnectionDropped);
+    }
+
     pub async fn send_command(&mut self, cmd: &redis::Cmd) -> RedisResult<Value> {
         let name = Routable::command(cmd);
         self.send_command_with_name(cmd, name.as_deref()).await
