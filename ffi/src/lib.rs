@@ -966,8 +966,9 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 ) -> u8;
 
 /// Nullable custom AWS credential-provider callback accepted by
-/// [`create_client_with_credential_provider`], [`create_client_from_json`], and
-/// [`create_client_from_uri`]. Pass `None`/`NULL` to use the default AWS credential chain.
+/// [`create_client_with_credential_provider`], [`create_client_from_json`],
+/// [`create_client_from_uri`], and [`glide_pool_create_with_credential_provider`]. Pass
+/// `None`/`NULL` to use the default AWS credential chain.
 ///
 /// The Rust core invokes the callback whenever it needs fresh credentials to generate an IAM
 /// token, possibly many times while the client is active. All string outputs must be UTF-8. The
@@ -995,7 +996,8 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 /// All other status values are invalid.
 ///
 /// # Parameters
-/// * `client_id` - The client identifier passed to the client creation function.
+/// * `client_id` - The client identifier passed to the client creation function. Every client of
+///   a pool passes the pool's `credential_provider_id` instead.
 /// * `access_key_id_buf` - Buffer to write the AWS Access Key ID into.
 /// * `access_key_id_buf_len` - Capacity of `access_key_id_buf`.
 /// * `access_key_id_len` - Output: actual or required byte length of the AWS Access Key ID.
