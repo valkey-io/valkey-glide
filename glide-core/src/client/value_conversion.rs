@@ -5304,24 +5304,34 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::search(ExpectedReturnType::FTSearchReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
-    #[case::search_with_sort_keys(ExpectedReturnType::FTSearchWithSortKeysReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
-    #[case::search_with_scores(ExpectedReturnType::FTSearchWithScoresReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
-    #[case::search_with_scores_and_sort_keys(ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
-    #[case::aggregate(ExpectedReturnType::FTAggregateReturnType, Value::Array(vec![]), Ok(Value::Array(vec![])))]
-    #[case::info_nil_field(
-        ExpectedReturnType::FTInfoReturnType,
-        Value::Array(vec![Value::SimpleString("fields".into()), Value::Array(vec![Value::Nil])]),
-        Err(ErrorKind::TypeError)
+    #[case::search(ExpectedReturnType::FTSearchReturnType)]
+    #[case::search_with_sort_keys(ExpectedReturnType::FTSearchWithSortKeysReturnType)]
+    #[case::search_with_scores(ExpectedReturnType::FTSearchWithScoresReturnType)]
+    #[case::search_with_scores_and_sort_keys(
+        ExpectedReturnType::FTSearchWithScoresAndSortKeysReturnType
     )]
-    fn ft_reply_converters_do_not_panic_on_empty_or_nil_replies(
+    #[case::aggregate(ExpectedReturnType::FTAggregateReturnType)]
+    fn ft_reply_converters_pass_empty_reply_through(
         #[case] expected_type: ExpectedReturnType<'static>,
-        #[case] reply: Value,
-        #[case] expected: Result<Value, ErrorKind>,
     ) {
-        let converted =
-            convert_to_expected_type(reply, Some(expected_type)).map_err(|err| err.kind());
-        assert_eq!(converted, expected);
+        assert_eq!(
+            convert_to_expected_type(Value::Array(vec![]), Some(expected_type)),
+            Ok(Value::Array(vec![]))
+        );
+    }
+
+    #[test]
+    fn ft_info_nil_fields_entry_is_type_error() {
+        let reply = Value::Array(vec![
+            Value::SimpleString("fields".into()),
+            Value::Array(vec![Value::Nil]),
+        ]);
+        let err = convert_to_expected_type(reply, Some(ExpectedReturnType::FTInfoReturnType))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Response couldn't be converted for FT.INFO - TypeError: (`fields` entry was \"Nil\")"
+        );
     }
 
     #[test]
