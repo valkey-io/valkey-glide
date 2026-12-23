@@ -2,9 +2,10 @@
 
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-"""``stop_cluster`` kills a node that refuses a graceful shutdown (a test left
-``requirepass`` set and no ``--auth`` is given) using the pid in its
-``server.log``, but never a pid that is no longer that node's server.
+"""``stop_cluster`` kills a node it could not shut down (for example, a test
+left ``requirepass`` set and no ``--auth`` is given) using the pid in its
+``server.log``, but never a pid that is no longer that node's server, and it
+leaves a Unix socket node for a later stop.
 """
 
 import os

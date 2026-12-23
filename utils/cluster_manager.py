@@ -1305,7 +1305,7 @@ def process_command_line(pid: int) -> str:
 
 
 def kill_logged_server(node_folder: str):
-    """SIGKILL a node that refused a graceful shutdown (for example, a test left
+    """SIGKILL a node `stop` could not shut down (for example, a test left
     `requirepass` set), using the pid it logged at startup. The pid is only
     killed while its process title is still this node's server title, so a
     reused pid is left alone."""
