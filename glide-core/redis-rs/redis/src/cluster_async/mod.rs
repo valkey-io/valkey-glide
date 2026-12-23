@@ -1338,17 +1338,6 @@ impl<C> InternalSingleNodeRouting<C> {
             }
         )
     }
-
-    /// The slot the request was first routed by, through any redirects since.
-    fn routed_slot(&self) -> Option<u16> {
-        match self {
-            InternalSingleNodeRouting::SpecificNode(route) => Some(route.slot()),
-            InternalSingleNodeRouting::Redirect {
-                previous_routing, ..
-            } => previous_routing.routed_slot(),
-            _ => None,
-        }
-    }
 }
 
 impl<C> From<SingleNodeRoutingInfo> for InternalSingleNodeRouting<C> {
@@ -1431,18 +1420,13 @@ impl<C> CmdArg<C> {
         }
     }
 
-    /// The slot this request was routed by, if it was routed by one.
-    fn routed_slot(&self) -> Option<u16> {
+    /// The slot of this request's keys, if they are all in one slot. A request that gets a
+    /// `MOVED` is a command or a transaction, and a transaction's keys are all in one slot.
+    fn key_slot(&self) -> Option<u16> {
         match self {
-            CmdArg::Cmd {
-                routing: InternalRoutingInfo::SingleNode(routing),
-                ..
-            }
-            | CmdArg::Pipeline {
-                route: Some(routing),
-                ..
-            } => routing.routed_slot(),
-            _ => None,
+            CmdArg::Cmd { cmd, .. } => key_slot(cmd),
+            CmdArg::Pipeline { pipeline, .. } => pipeline.cmd_iter().find_map(|cmd| key_slot(cmd)),
+            CmdArg::ClusterScan { .. } | CmdArg::OperationRequest(_) => None,
         }
     }
 }
@@ -1571,24 +1555,32 @@ impl RedirectNode {
         })
     }
 
-    /// Whether this `MOVED` redirect may update the slot map, for a request routed by
-    /// `routed_slot`. A node is asked about the slot of the request it received, so a `MOVED`
+    /// Whether this `MOVED` redirect may update the slot map, for a request whose keys are in
+    /// `key_slot`. A node answers `MOVED` with the slot of the keys it was sent, so a `MOVED`
     /// that names another slot says nothing reliable about that slot's owner.
-    pub(crate) fn names_routed_slot(&self, routed_slot: Option<u16>) -> bool {
-        match routed_slot {
-            Some(routed_slot) if routed_slot != self.slot => {
+    pub(crate) fn names_key_slot(&self, key_slot: Option<u16>) -> bool {
+        match key_slot {
+            Some(key_slot) if key_slot != self.slot => {
                 log_warn_rate_limited!(
                     "moved_error",
                     10,
                     format!(
-                        "Not updating the slot map: MOVED names slot {} ({}), but the request was routed by slot {}",
-                        self.slot, self.address, routed_slot
+                        "Not updating the slot map: MOVED names slot {} ({}), but the request's keys are in slot {}",
+                        self.slot, self.address, key_slot
                     )
                 );
                 false
             }
             _ => true,
         }
+    }
+}
+
+/// The slot of `cmd`'s keys, if they are all in one slot.
+pub(crate) fn key_slot(cmd: &Cmd) -> Option<u16> {
+    match RoutingInfo::for_routable(cmd)? {
+        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) => Some(route.slot()),
+        _ => None,
     }
 }
 
@@ -2221,9 +2213,7 @@ where
                             _ => Next::RefreshSlots {
                                 request: None,
                                 sleep_duration: None,
-                                moved_redirect: moved_redirect.filter(|redirect| {
-                                    redirect.names_routed_slot(request.info.cmd.routed_slot())
-                                }),
+                                moved_redirect,
                             }
                             .into(),
                         }
@@ -2370,12 +2360,12 @@ where
                                 .as_ref()
                                 .map(|redirect| Redirect::Moved(redirect.address.clone())),
                         );
-                        let routed_slot = request.info.cmd.routed_slot();
+                        let key_slot = request.info.cmd.key_slot();
                         Next::RefreshSlots {
                             request: Some(request),
                             sleep_duration: None,
                             moved_redirect: resolved_redirect_node
-                                .filter(|redirect| redirect.names_routed_slot(routed_slot)),
+                                .filter(|redirect| redirect.names_key_slot(key_slot)),
                         }
                         .into()
                     }

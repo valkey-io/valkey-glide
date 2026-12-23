@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
 
 use super::boxed_sleep;
+use super::key_slot;
 use super::CmdArg;
 use super::PendingRequest;
 use super::PipelineRetryStrategy;
@@ -1179,12 +1180,10 @@ where
 
         // Handle MOVED redirect by updating the topology
         if matches!(retry_method, RetryMethod::MovedRedirect) {
-            let routed_slot = original_cmd
-                .as_ref()
-                .ok()
-                .and_then(|cmd| routed_slot(pipeline, index, cmd));
+            // `original_cmd` is the command as sent, a multi-slot command's part for one slot.
+            let cmd_key_slot = original_cmd.as_ref().ok().and_then(|cmd| key_slot(cmd));
             let update_result = match resolved_moved_redirect.as_ref() {
-                Some(redirect) if !redirect.names_routed_slot(routed_slot) => Ok(()),
+                Some(redirect) if !redirect.names_key_slot(cmd_key_slot) => Ok(()),
                 Some(redirect) => pipeline_handle_moved_redirect(core.clone(), redirect).await,
                 None => Err(ServerError::ExtensionError {
                     code: "ParsingError".to_string(),
@@ -1271,19 +1270,6 @@ where
         ClusterConnInner::request_background_slot_refresh(&core);
     }
     Ok(())
-}
-
-/// The slot a batch command was routed by, if it was routed by one: its own route, or the
-/// route of its keys. `cmd` is the command as sent, a multi-slot command's part for one slot.
-fn routed_slot(pipeline: &Pipeline, index: usize, cmd: &Cmd) -> Option<u16> {
-    let routing = match pipeline.command_route(index) {
-        Some(route) => RoutingInfo::SingleNode(route.clone()),
-        None => RoutingInfo::for_routable(cmd)?,
-    };
-    match routing {
-        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) => Some(route.slot()),
-        _ => None,
-    }
 }
 
 /// Handles a MOVED redirection error by updating the cluster topology.
