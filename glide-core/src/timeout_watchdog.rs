@@ -730,10 +730,6 @@ impl WakeState {
         // At least 1, so a deadline never reads as `AWAKE`.
         (t.saturating_duration_since(self.base).as_nanos() as u64).max(1)
     }
-
-    fn millis(&self, t: Instant) -> u64 {
-        t.saturating_duration_since(self.base).as_millis() as u64
-    }
 }
 
 const AWAKE: u64 = 0;
@@ -959,13 +955,12 @@ impl TimeoutWatchdog {
         let _ = wake.thread.set(std::thread::current());
         let mut deadlines: BTreeMap<Instant, Vec<DeadlineEntry>> = BTreeMap::new();
         // Registrations whose command had completed before the thread took them
-        // from the channel, by the millisecond of their deadline. They still
-        // count, as they would have if the thread had taken them at once, until
-        // the thread's first wake after that deadline or the next cleanup.
-        // Nothing wakes it at their deadline, so a read between wakes can count
-        // more than main did, but every timeout that fires is a wake, so its
-        // diagnostic reads the same count.
-        let mut completed: BTreeMap<u64, usize> = BTreeMap::new();
+        // from the channel, by deadline. They still count, as they would have if
+        // the thread had taken them at once, until the thread's first wake after
+        // that deadline or the next cleanup. Nothing wakes it at their deadline,
+        // so a read between wakes can count more than main did, but every
+        // timeout that fires is a wake, so its diagnostic reads the same count.
+        let mut completed: BTreeMap<Instant, usize> = BTreeMap::new();
         let mut last_cleanup = Instant::now();
         // Registrations no longer counted: fired, cleaned up, or completed and
         // past their deadline.
@@ -975,9 +970,8 @@ impl TimeoutWatchdog {
             wake.next_wake.store(AWAKE, Ordering::SeqCst);
             let now = Instant::now();
 
-            let now_ms = wake.millis(now);
             while let Some(e) = completed.first_entry()
-                && *e.key() < now_ms
+                && *e.key() <= now
             {
                 retired += e.remove();
             }
@@ -1006,7 +1000,7 @@ impl TimeoutWatchdog {
                 match rx.try_recv() {
                     Ok(entry) => {
                         if entry.sender.is_closed() {
-                            *completed.entry(wake.millis(entry.deadline)).or_default() += 1;
+                            *completed.entry(entry.deadline).or_default() += 1;
                         } else {
                             deadlines.entry(entry.deadline).or_default().push(entry);
                         }
@@ -1058,7 +1052,7 @@ impl TimeoutWatchdog {
             match rx.try_recv() {
                 Ok(entry) => {
                     if entry.sender.is_closed() {
-                        *completed.entry(wake.millis(entry.deadline)).or_default() += 1;
+                        *completed.entry(entry.deadline).or_default() += 1;
                     } else {
                         deadlines.entry(entry.deadline).or_default().push(entry);
                     }
