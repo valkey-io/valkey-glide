@@ -4225,7 +4225,10 @@ impl Client {
             .as_ref()
             .is_some_and(|config| config.server_assisted);
 
-        tokio::time::timeout(client_creation_timeout, async move {
+        // Boxed so the future of `new` stays small: a caller that blocks on it, as the Rust sync
+        // client and Java do, holds it on its own stack, and without the box the poll function
+        // also copied this future into its own frame on the way into `timeout`.
+        let connect = Box::pin(async move {
             // Create shared, thread-safe wrapper for the internal client that starts as lazy
             // Arc<RwLock<T>> enables multiple async tasks to safely share and modify the client state
             let internal_client_arc =
@@ -4449,9 +4452,10 @@ impl Client {
             }
 
             Ok(client)
-        })
-        .await
-        .map_err(|_| ConnectionError::Timeout)?
+        });
+        tokio::time::timeout(client_creation_timeout, connect)
+            .await
+            .map_err(|_| ConnectionError::Timeout)?
     }
 
     /// Get the compression manager if compression is enabled
@@ -5782,6 +5786,14 @@ mod tests {
             .expect("lazy client construction does not touch the network");
         assert_eq!(client.server_address(), "127.0.0.1");
         assert_eq!(client.server_port(), Some(6379));
+    }
+
+    /// A caller that blocks on `Client::new`, as the Rust sync client and Java do, holds this
+    /// future on its own stack, which can be a 128 KiB musl thread.
+    #[test]
+    fn test_client_new_future_is_small() {
+        let size = std::mem::size_of_val(&Client::new(ConnectionRequest::default(), None));
+        assert!(size <= 4096, "the Client::new future takes {size} bytes");
     }
 
     #[test]
