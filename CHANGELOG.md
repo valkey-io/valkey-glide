@@ -1,3 +1,9 @@
+## 2.0.2
+
+#### Fixes
+
+* Python: Add missing dependency `sniffio` ([#5018](https://github.com/valkey-io/valkey-glide/pull/5018))
+
 #### Changes
 
 * Java: fix addReturnField method in FT module ([#4084]https://github.com/valkey-io/valkey-glide/pull/4084)
