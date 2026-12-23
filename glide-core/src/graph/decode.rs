@@ -7,10 +7,12 @@ use super::value::{GraphReply, GraphStatistics, GraphValue, tag};
 use bytes::Bytes;
 use redis::{RedisResult, Value};
 
-/// The deepest nesting of lists and maps the decoder follows. The parser
-/// already caps a reply at 100 levels, two per compact list or map, so this
-/// only bounds a `Value` built outside the parser.
-const MAX_DEPTH: usize = 128;
+/// The deepest nesting of lists and maps the decoder follows. It matches the
+/// parser's cap of 256 levels: a compact reply's cell is the fourth level and
+/// each list or map adds two, so the parser stops a reply at
+/// (256 - 4) / 2 = 126 of them, and this only bounds a `Value` built outside
+/// the parser.
+const MAX_DEPTH: usize = 126;
 
 /// A reply that doesn't decode. The server has run the query by then, as
 /// [`GraphError::Undecodable`]'s message says: a write is not undone, and

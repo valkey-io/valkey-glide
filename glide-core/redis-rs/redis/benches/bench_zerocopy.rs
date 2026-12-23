@@ -152,12 +152,47 @@ fn bench_codec_pipeline(c: &mut Criterion) {
     group.finish();
 }
 
+/// Nested shapes, where building the `Value` tree (not copying payloads) is
+/// most of the cost: many small arrays, a map of arrays, one reply nested 100
+/// levels deep (the deepest `main` accepted, so an A/B against it runs), and
+/// pipelined small arrays.
+fn bench_codec_nested(c: &mut Criterion) {
+    let mut group = c.benchmark_group("codec_nested");
+    let mut pairs = Vec::new();
+    encode_array_header(1000, &mut pairs);
+    pairs.extend_from_slice(&array_of_bulks(2, 16).repeat(1000));
+    let mut map = b"%100\r\n".to_vec();
+    for i in 0..100 {
+        encode_bulk(format!("key{i:05}").as_bytes(), &mut map);
+        map.extend_from_slice(&array_of_bulks(10, 16));
+    }
+    let mut deep = b"*1\r\n".repeat(100);
+    deep.extend_from_slice(b":0\r\n");
+    for (name, input, frames) in [
+        ("pairs_1000x2x16", pairs, 1),
+        ("map_100x10x16", map, 1),
+        ("deep_100", deep, 1),
+        ("pipeline_100x3x16", array_of_bulks(3, 16).repeat(100), 100),
+    ] {
+        group.throughput(Throughput::Bytes(input.len() as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(name), &input, |b, input| {
+            b.iter_batched(
+                || BytesMut::from(&input[..]),
+                |buf| assert_eq!(codec_decode_all(buf), frames),
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_single_get,
     bench_mget_array,
     bench_codec_single_get,
     bench_codec_mget_array,
-    bench_codec_pipeline
+    bench_codec_pipeline,
+    bench_codec_nested
 );
 criterion_main!(benches);
