@@ -723,6 +723,10 @@ struct WakeState {
     /// How many times `register` has woken the thread.
     #[cfg(test)]
     unparks: AtomicUsize,
+    /// Runs once on the thread after it finds the channel empty, before it
+    /// publishes when it will next wake.
+    #[cfg(test)]
+    before_sleep: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl WakeState {
@@ -895,6 +899,8 @@ impl TimeoutWatchdog {
             base: Instant::now(),
             #[cfg(test)]
             unparks: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_sleep: std::sync::Mutex::new(None),
         });
         let _unparker = std::sync::Arc::new(Unparker(wake.clone()));
         (
@@ -1038,6 +1044,10 @@ impl TimeoutWatchdog {
             pending.publish(retired);
             if !drained_all {
                 continue;
+            }
+            #[cfg(test)]
+            if let Some(hook) = wake.before_sleep.lock().unwrap().take() {
+                hook();
             }
 
             // Sleep until the next deadline, or the next cleanup if that is
@@ -1309,6 +1319,25 @@ mod tests {
 
         wait_for_signal(watchdog.register(Duration::ZERO, Instant::now()));
         drop(held);
+    }
+
+    /// A registration made after the thread found the channel empty, but
+    /// before it published when it will next wake, does not wake it, so the
+    /// thread's last look at the channel before it sleeps must take it.
+    #[test]
+    fn thread_checks_the_channel_once_more_before_it_sleeps() {
+        let (watchdog, rx, writer) = TimeoutWatchdog::prepare();
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel();
+        let handle = watchdog.clone();
+        *watchdog.wake.before_sleep.lock().unwrap() = Some(Box::new(move || {
+            // `next_wake` is still `AWAKE` here, so this does not unpark the thread.
+            signal_tx
+                .send(handle.register(Duration::ZERO, Instant::now()))
+                .unwrap();
+        }));
+        let wake = watchdog.wake.clone();
+        std::thread::spawn(move || TimeoutWatchdog::run(rx, writer, wake, CLEANUP_INTERVAL));
+        wait_for_signal(signal_rx.recv().unwrap());
     }
 
     /// The thread takes registrations from the channel and cleans up at least
