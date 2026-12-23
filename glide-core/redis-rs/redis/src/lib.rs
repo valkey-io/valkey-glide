@@ -372,6 +372,7 @@ pub use crate::types::{
 
     // error kinds
     ErrorKind,
+    ErrorCategory,
 
     // conversion traits
     FromRedisValue,

@@ -1,6 +1,6 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-use redis::{ErrorKind, RedisError};
+use redis::{ErrorCategory, ErrorKind, RedisError};
 
 #[repr(C)]
 #[derive(Debug, Clone, PartialEq)]
@@ -13,19 +13,15 @@ pub enum RequestErrorType {
     Closing = 5,
 }
 
+/// The wire code of `error`, one per [`ErrorCategory`].
 pub fn error_type(error: &RedisError) -> RequestErrorType {
-    if error.is_timeout() {
-        RequestErrorType::Timeout
-    } else if error.is_unrecoverable_error() {
-        RequestErrorType::Disconnect
-    } else if matches!(error.kind(), redis::ErrorKind::ExecAbortError) {
-        RequestErrorType::ExecAbort
-    } else if matches!(error.kind(), redis::ErrorKind::CircuitBreakerOpen) {
-        RequestErrorType::CircuitBreakerOpen
-    } else if matches!(error.kind(), redis::ErrorKind::ClientClosed) {
-        RequestErrorType::Closing
-    } else {
-        RequestErrorType::Unspecified
+    match error.error_category() {
+        ErrorCategory::Request => RequestErrorType::Unspecified,
+        ErrorCategory::ExecAbort => RequestErrorType::ExecAbort,
+        ErrorCategory::Timeout => RequestErrorType::Timeout,
+        ErrorCategory::Connection => RequestErrorType::Disconnect,
+        ErrorCategory::CircuitBreaker => RequestErrorType::CircuitBreakerOpen,
+        ErrorCategory::Closing => RequestErrorType::Closing,
     }
 }
 

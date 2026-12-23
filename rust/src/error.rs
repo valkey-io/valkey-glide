@@ -4,7 +4,7 @@
 //! Mirrors the Python exception hierarchy (`glide_shared.exceptions`):
 //! `GlideError` is the base; specific kinds map 1:1 to the Python subclasses.
 
-use redis::{ErrorKind, RedisError};
+use redis::{ErrorCategory, ErrorKind, RedisError};
 use thiserror::Error;
 
 /// Base error type for the GLIDE client.
@@ -69,19 +69,16 @@ impl GlideError {
 
     pub(crate) fn from_redis_error(err: RedisError) -> Self {
         let msg = glide_core::errors::error_text(&err);
-        // Mirror glide-core's `error_type` classifier (glide-core/src/errors.rs).
-        if err.is_timeout() {
-            GlideError::Timeout(msg)
-        } else if err.is_unrecoverable_error() {
-            GlideError::Connection(msg)
-        } else {
-            match err.kind() {
-                ErrorKind::ExecAbortError => GlideError::ExecAbort(msg),
-                ErrorKind::CircuitBreakerOpen => GlideError::CircuitBreaker(msg),
-                ErrorKind::ClientClosed => GlideError::Closing(msg),
-                ErrorKind::InvalidClientConfig => GlideError::Configuration(msg),
-                _ => GlideError::Request(msg),
+        match err.error_category() {
+            ErrorCategory::Timeout => GlideError::Timeout(msg),
+            ErrorCategory::Connection => GlideError::Connection(msg),
+            ErrorCategory::ExecAbort => GlideError::ExecAbort(msg),
+            ErrorCategory::CircuitBreaker => GlideError::CircuitBreaker(msg),
+            ErrorCategory::Closing => GlideError::Closing(msg),
+            ErrorCategory::Request if err.kind() == ErrorKind::InvalidClientConfig => {
+                GlideError::Configuration(msg)
             }
+            ErrorCategory::Request => GlideError::Request(msg),
         }
     }
 

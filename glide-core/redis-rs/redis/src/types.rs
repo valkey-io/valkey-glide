@@ -235,6 +235,24 @@ pub enum ErrorKind {
     ProtocolDesync,
 }
 
+/// The class of failure an error reports to its caller. Each category is one
+/// error class in every client.
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+pub enum ErrorCategory {
+    /// The request failed, such as an error reply from the server.
+    Request,
+    /// A transaction was aborted.
+    ExecAbort,
+    /// The request timed out.
+    Timeout,
+    /// The connection failed or was lost.
+    Connection,
+    /// The client circuit breaker is open.
+    CircuitBreaker,
+    /// The client is closed.
+    Closing,
+}
+
 #[derive(PartialEq, Debug, Clone, Display, Copy)]
 pub enum ServerErrorKind {
     ResponseError,
@@ -1429,6 +1447,64 @@ impl RedisError {
             )),
         };
         Self { repr }
+    }
+
+    /// The category of this error, which picks the error class clients report.
+    ///
+    /// Every kind is listed, so a new kind needs a category to compile, and the
+    /// category does not follow [`Self::is_unrecoverable_error`], so a change to
+    /// how an error is retried does not change its class.
+    pub fn error_category(&self) -> ErrorCategory {
+        match self.kind() {
+            ErrorKind::ExecAbortError => ErrorCategory::ExecAbort,
+            ErrorKind::CircuitBreakerOpen => ErrorCategory::CircuitBreaker,
+            ErrorKind::ClientClosed => ErrorCategory::Closing,
+
+            ErrorKind::ParseError
+            | ErrorKind::AuthenticationFailed
+            | ErrorKind::AllConnectionsUnavailable
+            | ErrorKind::ConnectionNotFoundForRoute
+            | ErrorKind::FatalSendError
+            | ErrorKind::FatalReceiveError => ErrorCategory::Connection,
+
+            ErrorKind::IoError if self.is_timeout() => ErrorCategory::Timeout,
+            ErrorKind::IoError => match self.as_io_error().map(io::Error::kind) {
+                Some(
+                    io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof,
+                ) => ErrorCategory::Connection,
+                _ => ErrorCategory::Request,
+            },
+
+            ErrorKind::ResponseError
+            | ErrorKind::PermissionDenied
+            | ErrorKind::TypeError
+            | ErrorKind::BusyLoadingError
+            | ErrorKind::NoScriptError
+            | ErrorKind::InvalidClientConfig
+            | ErrorKind::Moved
+            | ErrorKind::Ask
+            | ErrorKind::TryAgain
+            | ErrorKind::ClusterDown
+            | ErrorKind::CrossSlot
+            | ErrorKind::MasterDown
+            | ErrorKind::ClientError
+            | ErrorKind::ExtensionError
+            | ErrorKind::ReadOnly
+            | ErrorKind::MasterNameNotFoundBySentinel
+            | ErrorKind::NoValidReplicasFoundBySentinel
+            | ErrorKind::EmptySentinelList
+            | ErrorKind::NotBusy
+            | ErrorKind::RESP3NotSupported
+            | ErrorKind::NotAllSlotsCovered
+            | ErrorKind::UserOperationError
+            | ErrorKind::ProtocolDesync => ErrorCategory::Request,
+        }
     }
 
     pub(crate) fn retry_method(&self) -> RetryMethod {
