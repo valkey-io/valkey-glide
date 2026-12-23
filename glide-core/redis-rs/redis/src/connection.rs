@@ -1730,9 +1730,16 @@ pub fn resp3_is_pub_sub_state_cleared(
 }
 
 /// Common logic for checking real cause of hello3 command error
+///
+/// A server without `HELLO` (or with it renamed) replies "unknown command" and
+/// echoes the arguments, which include `AUTH <user> <password>`. That reply must
+/// never be returned as is. Redis before 7.0 quotes the name with backticks;
+/// Redis 7.0+ and Valkey use single quotes.
 pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
     if let Some(detail) = err.detail() {
-        if detail.starts_with("unknown command `HELLO`") {
+        if detail.starts_with("unknown command `HELLO`")
+            || detail.starts_with("unknown command 'HELLO'")
+        {
             return (
                 ErrorKind::RESP3NotSupported,
                 "Redis Server doesn't support HELLO command therefore resp3 cannot be used",
@@ -1746,6 +1753,43 @@ pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn server_error(reply: &[u8]) -> RedisError {
+        match crate::parse_redis_value(reply) {
+            Ok(Value::ServerError(e)) => e.into(),
+            other => panic!("expected a server error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_hello_unknown_command_hides_the_echoed_password() {
+        for reply in [
+            // Redis 7.0+ and Valkey
+            &b"-ERR unknown command 'HELLO', with args beginning with: '3' 'AUTH' 'app' 's3cretPW' \r\n"[..],
+            // Redis before 7.0
+            &b"-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, `app`, `s3cretPW`, \r\n"[..],
+        ] {
+            let err = get_resp3_hello_command_error(server_error(reply));
+            assert_eq!(err.kind(), ErrorKind::RESP3NotSupported);
+            assert!(!err.to_string().contains("s3cretPW"), "{err}");
+            assert!(!format!("{err:?}").contains("s3cretPW"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn test_hello_other_errors_pass_through_unchanged() {
+        for reply in [
+            &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
+            &b"-ERR max number of clients reached\r\n"[..],
+            &b"-NOPROTO unsupported protocol version\r\n"[..],
+        ] {
+            let original = server_error(reply);
+            let (kind, text) = (original.kind(), original.to_string());
+            let err = get_resp3_hello_command_error(original);
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.to_string(), text);
+        }
+    }
 
     #[test]
     fn test_effective_lib_name_prefers_non_empty_runtime_name() {
