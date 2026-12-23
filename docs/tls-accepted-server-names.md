@@ -198,6 +198,12 @@ inputs with the same message:
 Docs in every client say that the names add to the dialed host, that SNI does
 not change, that every listed name is trusted equally, and that on Serverless a
 name proves only "a Serverless cache in this region".
+The insecure TLS docs in Java, Node, Python and Go suggest insecure TLS when a
+CNAME does not match the certificate (`useInsecureTLS` in
+`TlsAdvancedConfiguration.java`, `insecure` in `BaseClient.ts`,
+`use_insecure_tls` in `glide_shared/config.py`, `UseInsecureTLS` in
+`go/config/config.go`). That advice is replaced with a pointer to the new
+setting.
 
 ## 5. Core design
 
