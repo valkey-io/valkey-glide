@@ -9657,4 +9657,160 @@ pub(crate) mod shared_client_tests {
             );
         });
     }
+
+    /// A connection-state command a raw `MULTI` queued is recorded only when
+    /// `EXEC` runs it (#8354): after `DISCARD`, or an `EXEC` that fails it, the
+    /// reconnect keeps the state the connection had; after an `EXEC` that runs
+    /// it, the reconnect keeps the new state. A `batch` command is sent as a
+    /// non-atomic batch of one.
+    #[rstest]
+    #[case::select(&["SELECT 5"], "db=5", "db=0")]
+    #[case::select_failing_at_exec(&["SELECT 99"], "db=0", "db=0")]
+    #[case::select_then_one_failing_at_exec(&["SELECT 5", "SELECT 99"], "db=5", "db=0")]
+    #[case::select_then_a_batch(&["SELECT 5", "batch PING"], "db=5", "db=0")]
+    #[case::client_setname(&["CLIENT SETNAME queued"], "name=queued", "name=before")]
+    #[case::auth(&["AUTH queued-user queued-password"], "user=queued-user", "user=default")]
+    #[case::hello(&["HELLO 2"], "resp=2", "resp=3")]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_connection_state_queued_in_raw_multi_survives_reconnect(
+        #[case] commands: &[&str],
+        #[case] after_exec: &str,
+        #[case] after_discard: &str,
+        #[values("EXEC", "DISCARD")] end: &str,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_name: Some("before".to_string()),
+                    protocol: ProtocolVersion::RESP3,
+                    ..Default::default()
+                },
+            )
+            .await;
+            // `CLIENT INFO` reports `resp=` from 7.0 on.
+            if after_exec.starts_with("resp=")
+                && !version_greater_or_equal(&mut test_basics.client, "7.0.0").await
+            {
+                return;
+            }
+            if after_exec.starts_with("user=") {
+                let mut set_user = redis::cmd("ACL");
+                set_user
+                    .arg("SETUSER")
+                    .arg("queued-user")
+                    .arg("on")
+                    .arg(">queued-password")
+                    .arg("~*")
+                    .arg("+@all");
+                test_basics
+                    .client
+                    .send_command(&mut set_user, None)
+                    .await
+                    .expect("create the test ACL user");
+            }
+
+            let multi = test_basics
+                .client
+                .send_command(&mut redis::cmd("MULTI"), None)
+                .await;
+            assert_eq!(multi, Ok(Value::Okay));
+            let queued_reply = Value::SimpleString("QUEUED".to_string());
+            for command in commands {
+                let batched = command.strip_prefix("batch ");
+                let mut queued = redis::Cmd::new();
+                for arg in batched.unwrap_or(command).split_ascii_whitespace() {
+                    queued.arg(arg);
+                }
+                if batched.is_some() {
+                    let mut batch = redis::Pipeline::new();
+                    batch.add_command(queued);
+                    let reply = test_basics
+                        .client
+                        .send_pipeline(&batch, None, true, None, Default::default())
+                        .await;
+                    assert_eq!(reply, Ok(Value::Array(vec![queued_reply.clone()])));
+                } else {
+                    let reply = test_basics.client.send_command(&mut queued, None).await;
+                    assert_eq!(reply, Ok(queued_reply.clone()));
+                }
+            }
+            let ended = test_basics
+                .client
+                .send_command(&mut redis::cmd(end), None)
+                .await;
+            assert_eq!(
+                ended.is_err(),
+                end == "EXEC" && commands.contains(&"SELECT 99"),
+                "{end} returned {ended:?}"
+            );
+
+            let expected = if end == "EXEC" {
+                after_exec
+            } else {
+                after_discard
+            };
+            let database = expected
+                .strip_prefix("db=")
+                .map_or(0, |db| db.parse().expect("a database number"));
+            assert_eq!(test_basics.client.current_database(), database);
+            let info = reset_test_get_info_after_reconnect(&mut test_basics.client).await;
+            assert!(
+                info.split_ascii_whitespace().any(|field| field == expected),
+                "expected {expected} after {commands:?} queued and {end}, then a reconnect, got: {info}"
+            );
+        });
+    }
+
+    /// A raw `EXEC` whose reply holds an error still fails with it: when the
+    /// transaction queued a `SELECT` (which core records from the `EXEC` reply
+    /// before returning), and when the same `Cmd` is sent again for a
+    /// transaction that queued none.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_raw_exec_with_an_error_in_its_reply_fails() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(false, TestConfiguration::default()).await;
+            let key = format!("str-key-{}", generate_random_string(8));
+            let mut exec = redis::cmd("EXEC");
+            for (queued, error) in [
+                (
+                    vec![vec!["SELECT", "5"], vec!["SELECT", "99"]],
+                    "out of range",
+                ),
+                (
+                    vec![
+                        vec!["SET", key.as_str(), "v"],
+                        vec!["LPUSH", key.as_str(), "x"],
+                    ],
+                    "WRONGTYPE",
+                ),
+            ] {
+                let multi = test_basics
+                    .client
+                    .send_command(&mut redis::cmd("MULTI"), None)
+                    .await;
+                assert_eq!(multi, Ok(Value::Okay));
+                for args in queued {
+                    let mut cmd = redis::Cmd::new();
+                    for arg in args {
+                        cmd.arg(arg);
+                    }
+                    test_basics
+                        .client
+                        .send_command(&mut cmd, None)
+                        .await
+                        .expect("the command is queued");
+                }
+                let reply = test_basics.client.send_command(&mut exec, None).await;
+                assert!(
+                    reply.as_ref().is_err_and(|e| e.to_string().contains(error)),
+                    "expected EXEC to fail with {error}, got {reply:?}"
+                );
+            }
+        });
+    }
 }
