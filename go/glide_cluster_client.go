@@ -2452,6 +2452,7 @@ func (client *ClusterClient) FunctionFlushAsyncWithRoute(ctx context.Context, ro
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *ClusterClient) FCallWithRoute(
@@ -2501,6 +2502,7 @@ func (client *ClusterClient) FCallWithRoute(
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *ClusterClient) FCallReadOnlyWithRoute(ctx context.Context,
@@ -2549,6 +2551,7 @@ func (client *ClusterClient) FCallReadOnlyWithRoute(ctx context.Context,
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *ClusterClient) FCallWithArgs(
@@ -2578,6 +2581,7 @@ func (client *ClusterClient) FCallWithArgs(
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *ClusterClient) FCallWithArgsWithRoute(ctx context.Context,
@@ -2629,6 +2633,7 @@ func (client *ClusterClient) FCallWithArgsWithRoute(ctx context.Context,
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *ClusterClient) FCallReadOnlyWithArgsWithRoute(ctx context.Context,
@@ -2679,6 +2684,7 @@ func (client *ClusterClient) FCallReadOnlyWithArgsWithRoute(ctx context.Context,
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *ClusterClient) FCallReadOnlyWithArgs(
