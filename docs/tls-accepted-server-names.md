@@ -145,7 +145,7 @@ that client's current style.
 
 | Client | Existing TLS style | New setting | Where |
 |---|---|---|---|
-| Java | `TlsAdvancedConfiguration.builder().useInsecureTLS(..).rootCertificates(..)` | `.acceptedServerNames(List<String>)` | `TlsAdvancedConfiguration.java` (builder fields and `validate()`), `TlsConfigHelper.java`, and `MonitorClient.java` (`serializeConfig`), which builds its own request |
+| Java | `TlsAdvancedConfiguration.builder().useInsecureTLS(..).rootCertificates(..)` | `.acceptedServerNames(List<String>)` | `TlsAdvancedConfiguration.java` (builder fields and `validate()`), `TlsConfigHelper.java`, `ConnectionManager.java` (`buildConnectionRequest`, which clients and `ClientPool` both use), and `MonitorClient.java` (`serializeConfig`), which builds its own request |
 | Node | `tlsAdvancedConfiguration: { insecure, rootCertificates }` | `acceptedServerNames?: string[]` | `BaseClient.ts` (`AdvancedBaseClientConfiguration.tlsAdvancedConfiguration` and `applyTlsAdvancedConfiguration`) |
 | Python (async and sync) | `TlsAdvancedConfiguration(use_insecure_tls=.., root_pem_cacerts=..)` | `accepted_server_names: Optional[List[str]]` | `glide_shared/config.py` (`TlsAdvancedConfiguration` and the shared `_apply_tls_config`) |
 | Go | `config.NewTlsConfiguration().WithRootCertificates(..).WithInsecureTLS(..)` | field `AcceptedServerNames []string` and `WithAcceptedServerNames(names ...string)` | `go/config/config.go` (`TlsConfiguration` and `applyTlsConfig`) |
