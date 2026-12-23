@@ -269,6 +269,10 @@ impl GlideClient {
     /// [`PipelineExt::query_async`]. When `raise_on_error` is `true`, the
     /// first errored command aborts with an error; otherwise error replies are
     /// returned inline.
+    ///
+    /// Returns `Ok(None)` when an atomic pipeline is aborted because a key
+    /// watched with `WATCH` changed before `EXEC`, and `Ok(Some(replies))`
+    /// otherwise.
     pub async fn exec(
         &self,
         pipeline: &crate::pipeline::Pipeline,
