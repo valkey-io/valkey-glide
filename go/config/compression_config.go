@@ -102,7 +102,7 @@ func (c *CompressionConfiguration) WithMinCompressionSize(size uint32) *Compress
 
 // WithMaxDecompressedSize sets the maximum allowed size in bytes for decompressed data.
 // This limit prevents decompression bombs (maliciously crafted compressed data that expands to huge sizes).
-// It applies to each reply as a whole: all values of an MGET or batch reply count toward it.
+// It applies to each reply as a whole: all compressed values in one MGET or batch reply count toward it together.
 // If nil, the Rust default (512MB) is used.
 func (c *CompressionConfiguration) WithMaxDecompressedSize(size *uint64) *CompressionConfiguration {
 	c.maxDecompressedSize = size

@@ -1723,12 +1723,17 @@ mod compression_tests {
     #[test]
     fn mget_reply_size_limit_covers_the_whole_reply() {
         let manager = size_limited_manager();
+        let lz4_manager = CompressionManager::new(
+            Box::new(Lz4Backend::new()),
+            CompressionConfig::new(CompressionBackendType::Lz4),
+        )
+        .unwrap();
         let fits = "B".repeat(80).into_bytes();
-        // Each value fits the 100-byte limit; together they do not.
+        // Each value fits the 100-byte limit; together they do not, whichever backend wrote them.
         let error = process_response_for_decompression(
             Value::Array(vec![
                 compressed(&manager, &fits),
-                compressed(&manager, &fits),
+                compressed(&lz4_manager, &fits),
             ]),
             RequestType::MGet,
             Some(&manager),
@@ -1742,8 +1747,11 @@ mod compression_tests {
     fn batch_reply_size_limit_covers_the_whole_batch() {
         let manager = size_limited_manager();
         let fits = "B".repeat(80).into_bytes();
+        // The plain value does not count; the nested reply and the last one share what is left.
         let batch = Value::Array(vec![
+            Value::BulkString(fits.clone().into()),
             compressed(&manager, &fits),
+            Value::Array(vec![compressed(&manager, &fits)]),
             compressed(&manager, &fits),
         ]);
 
@@ -1752,8 +1760,11 @@ mod compression_tests {
         else {
             panic!("expected array");
         };
-        assert_eq!(values[0], Value::BulkString(fits.into()));
-        assert_size_limit_error_reply(&values[1]);
+        assert_eq!(values.len(), 4);
+        assert_eq!(values[0], Value::BulkString(fits.clone().into()));
+        assert_eq!(values[1], Value::BulkString(fits.into()));
+        assert_size_limit_error_reply(&values[2]);
+        assert_size_limit_error_reply(&values[3]);
     }
 
     #[test]
