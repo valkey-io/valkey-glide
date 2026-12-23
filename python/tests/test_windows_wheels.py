@@ -29,6 +29,20 @@ def windows_step(name):
     )[0]
 
 
+def run_pwsh(tmp_path, script, **env):
+    # pwsh rewrites a startup profile in its cache directory on every run, and
+    # a concurrent pwsh that reads it mid-write crashes at startup. Give each
+    # test its own cache so parallel test workers never share that file.
+    return subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        cwd=tmp_path,
+        env={**os.environ, **env, "XDG_CACHE_HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
 @pytest.mark.parametrize(
     "member",
     [
@@ -86,22 +100,7 @@ def test_smoke_step_stops_at_each_native_failure(tmp_path, failed_command):
         (wheels / "glide-cp312-win_arm64.whl").touch()
     script = tmp_path / "smoke.ps1"
     script.write_text("\n".join(lines) + "\nWrite-Output 'upload-reached'\n")
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
-        cwd=tmp_path,
-        # pwsh rewrites a startup profile in its cache directory on every run, and
-        # a concurrent pwsh that reads it mid-write crashes at startup. Give each
-        # test its own cache so parallel test workers never share that file.
-        env={
-            **os.environ,
-            "PYTHON_VERSION": "3.12",
-            "WHEEL_TAG": "win_arm64",
-            "XDG_CACHE_HOME": str(tmp_path),
-        },
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    result = run_pwsh(tmp_path, script, PYTHON_VERSION="3.12", WHEEL_TAG="win_arm64")
     if failed_command:
         assert result.returncode != 0
         assert f"native-{failed_command}" in result.stdout
@@ -180,18 +179,8 @@ def test_windows_matrix(tmp_path, event):
     script = tmp_path / "matrix.ps1"
     script.write_text(textwrap.dedent(matrix_job.split("run: |\n", 1)[1]))
     output = tmp_path / "output"
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
-        env={
-            **os.environ,
-            "GITHUB_EVENT_NAME": event,
-            "GITHUB_OUTPUT": str(output),
-            # Own pwsh cache, as in test_smoke_step_stops_at_each_native_failure.
-            "XDG_CACHE_HOME": str(tmp_path),
-        },
-        capture_output=True,
-        text=True,
-        timeout=30,
+    result = run_pwsh(
+        tmp_path, script, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output)
     )
     assert result.returncode == 0, result.stderr
     name, value = output.read_text().strip().split("=", 1)
