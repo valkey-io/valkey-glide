@@ -726,6 +726,9 @@ struct WakeState {
     /// Set when the watchdog is made. Per instance, not process-wide, so a
     /// forked child's new watchdog never depends on state copied mid-update.
     base: Instant,
+    /// How many times `register` has woken the thread.
+    #[cfg(test)]
+    unparks: AtomicUsize,
 }
 
 impl WakeState {
@@ -897,6 +900,8 @@ impl TimeoutWatchdog {
             next_wake: AtomicU64::new(AWAKE),
             thread: std::sync::OnceLock::new(),
             base: Instant::now(),
+            #[cfg(test)]
+            unparks: AtomicUsize::new(0),
         });
         let _unparker = std::sync::Arc::new(Unparker(wake.clone()));
         (
@@ -939,6 +944,8 @@ impl TimeoutWatchdog {
         if self.wake.nanos(deadline) < self.wake.next_wake.load(Ordering::SeqCst)
             && let Some(thread) = self.wake.thread.get()
         {
+            #[cfg(test)]
+            self.wake.unparks.fetch_add(1, Ordering::Relaxed);
             thread.unpark();
         }
         rx
@@ -1263,23 +1270,30 @@ mod tests {
         }
     }
 
-    /// The thread sleeps through registrations whose deadline is later than
-    /// the one it waits for, leaving them in the channel, and wakes for an
-    /// earlier one. `pending_count` counts them all from the moment they are
-    /// made.
+    /// Waits until the thread has drained the channel and published when it
+    /// will next wake.
+    fn wait_for_sleep(watchdog: &TimeoutWatchdog) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watchdog.wake.next_wake.load(Ordering::SeqCst) == AWAKE {
+            assert!(Instant::now() < deadline, "worker did not go to sleep");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// With its thread asleep until a 60 s deadline, the watchdog does not
+    /// wake it for later deadlines, and does wake it for an earlier one.
+    /// `pending_count` counts them all from the moment they are made.
     #[test]
     fn register_wakes_the_thread_only_for_an_earlier_deadline() {
         let watchdog = start_with_cleanup(Duration::from_secs(3600));
         let start = Instant::now();
         let mut held = vec![watchdog.register(Duration::from_secs(60), start)];
-        wait_for_drained(&watchdog, 1);
+        wait_for_sleep(&watchdog);
+        let unparks = watchdog.wake.unparks.load(Ordering::Relaxed);
         for i in 1..=100 {
             held.push(watchdog.register(Duration::from_secs(60 + i), start));
-            std::thread::sleep(Duration::from_millis(1));
         }
-        // The first of them can still meet the thread's last look at the
-        // channel before it sleeps; the others wait there.
-        assert!(watchdog.pending.drained() <= 2);
+        assert_eq!(watchdog.wake.unparks.load(Ordering::Relaxed), unparks);
         assert_eq!(watchdog.pending.load(), 101);
 
         wait_for_signal(watchdog.register(Duration::ZERO, Instant::now()));
