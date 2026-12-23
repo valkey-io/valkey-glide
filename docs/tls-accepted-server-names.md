@@ -96,7 +96,9 @@ On every TLS handshake the client:
    step 1.
 
 The names apply to every connection the client opens. Adding a name can never
-make a valid connection fail, so there is no reason to limit them.
+make a valid handshake fail, so there is no reason to limit them. The one
+behaviour it changes is a scope on a lazy parent that has not connected yet
+(section 5.4).
 
 | Connection | Gets the names |
 |---|---|
@@ -322,6 +324,8 @@ the certificate fields, so a parent with names and platform roots would slip
 past it and its scope would dial the alias with no names. Names therefore count
 as configured material in `request_configures_cert_material`, and such a scope
 fails with `ParentCertMaterialUnavailable` exactly as it does for certificates.
+Without names, the same scope connects on platform roots, so with names and no
+certificates a lazy parent hands out scopes only after its first command.
 
 ### 5.5 Errors
 
