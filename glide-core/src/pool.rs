@@ -1124,14 +1124,15 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
 /// [`update_state_for_command`], recording only what the server ended:
 /// - UNWATCH answered `+OK` ends the WATCH.
 /// - DISCARD answered `+OK` ends the MULTI and the WATCH.
-/// - EXEC answered with a reply or EXECABORT ends both: inside a MULTI the server
-///   ends the transaction on every EXEC it receives, even one it refuses.
 /// - DISCARD or EXEC answered "without MULTI" shows no MULTI is open; the WATCH
 ///   stays.
+/// - EXEC with any other answer from the server ends both: inside a MULTI the
+///   server ends the transaction on every EXEC it receives. That covers a reply
+///   (also one holding a queued command's error), EXECABORT and a cluster redirect.
 ///
-/// Any other refusal (an argument, an ACL denial), or no reply at all (a timeout, or
-/// a command dropped before it was sent), keeps the state recorded, so release
-/// still sends DISCARD or UNWATCH.
+/// Any other refusal of UNWATCH or DISCARD (an argument, an ACL denial), or no
+/// reply at all (a timeout, or a command dropped before it was sent), keeps the
+/// state recorded, so release still sends DISCARD or UNWATCH.
 pub fn update_state_for_reply(
     state: &mut ConnectionState,
     cmd: &str,
@@ -1144,18 +1145,17 @@ pub fn update_state_for_reply(
             state.watch_active = false;
             state.multi_active = false;
         }
-        Ok(value) if is("EXEC") && !matches!(value, redis::Value::ServerError(_)) => {
+        Err(e) if (is("EXEC") || is("DISCARD")) && crate::client::Client::is_without_multi(e) => {
+            state.multi_active = false;
+        }
+        Ok(_) if is("EXEC") => {
             state.watch_active = false;
             state.multi_active = false;
         }
-        Err(e) if is("EXEC") && e.kind() == redis::ErrorKind::ExecAbortError => {
+        // `code()` is set only for an error the server sent, never for a timeout, a
+        // dropped connection or a client-side refusal.
+        Err(e) if is("EXEC") && e.code().is_some() => {
             state.watch_active = false;
-            state.multi_active = false;
-        }
-        Err(e)
-            if (is("EXEC") || is("DISCARD"))
-                && e.detail().is_some_and(|d| d.ends_with("without MULTI")) =>
-        {
             state.multi_active = false;
         }
         _ => {}
@@ -2206,7 +2206,7 @@ mod connection_state_tests {
             ))
         };
         // (command, reply, (watch, multi) before, (watch, multi) after)
-        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 16] = [
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 18] = [
             ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
             ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
             ("UNWATCH", timed_out(), (true, false), (true, false)),
@@ -2245,6 +2245,20 @@ mod connection_state_tests {
                 reply("-ERR EXEC without MULTI\r\n"),
                 (true, false),
                 (true, false),
+            ),
+            (
+                "EXEC",
+                reply(
+                    "*2\r\n+OK\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                ),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-CROSSSLOT Keys in request don't hash to the same slot\r\n"),
+                (true, true),
+                (false, false),
             ),
             ("EXEC", timed_out(), (true, true), (true, true)),
             ("PING", reply("+OK\r\n"), (true, true), (true, true)),

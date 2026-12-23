@@ -4612,7 +4612,7 @@ impl Client {
             // node, so the others answer "without MULTI" and the `None`-policy
             // aggregate surfaces that as an Err.
             if let Err(e) = &discard_result
-                && !Self::is_discard_without_multi(e)
+                && !Self::is_without_multi(e)
             {
                 return discard_result.map(|_| ());
             }
@@ -4695,11 +4695,12 @@ impl Client {
         Ok(())
     }
 
-    /// True when `e` is the server's "DISCARD without MULTI" reply (no transaction
-    /// open) — the one DISCARD error `reset_connection_state` tolerates.
-    fn is_discard_without_multi(e: &RedisError) -> bool {
+    /// True when `e` is the server's "DISCARD without MULTI" or "EXEC without MULTI"
+    /// reply (no transaction open). It is the one DISCARD error
+    /// `reset_connection_state` tolerates; the scope state reads it from both.
+    pub(crate) fn is_without_multi(e: &RedisError) -> bool {
         e.detail()
-            .map(|d| d.contains("DISCARD without MULTI"))
+            .map(|d| d.contains("without MULTI"))
             .unwrap_or(false)
     }
 

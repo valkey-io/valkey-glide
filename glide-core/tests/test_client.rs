@@ -3575,8 +3575,9 @@ pub(crate) mod shared_client_tests {
     /// A DISCARD, EXEC or UNWATCH the server refuses ends nothing: `DISCARD extra`
     /// leaves the MULTI open, and with no MULTI open (also after a refused MULTI) a
     /// refused DISCARD, EXEC or UNWATCH leaves the WATCH armed. Release cleans up
-    /// whatever is left. The last case is the control: an EXEC refused inside a MULTI
-    /// still ends it, so release has nothing to clean (it passes without the fix too).
+    /// whatever is left. The last two cases end with an EXEC error inside a MULTI,
+    /// which still ends the transaction, so release re-idles the connection with
+    /// nothing to clean.
     #[cfg(feature = "proto")]
     #[rstest]
     #[case::discard_with_an_argument("MULTI", &["DISCARD extra"])]
@@ -3585,11 +3586,12 @@ pub(crate) mod shared_client_tests {
     #[case::exec_after_a_refused_multi("WATCH k", &["MULTI extra", "EXEC"])]
     #[case::unwatch_with_an_argument("WATCH k", &["UNWATCH extra"])]
     #[case::exec_with_an_argument("MULTI", &["EXEC extra"])]
+    #[case::exec_with_a_failed_queued_command("MULTI", &["SET k v", "LPUSH k x", "EXEC"])]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_scope_released_after_a_refused_transaction_command_is_clean(
         #[case] opened: &str,
-        #[case] refused: &[&str],
+        #[case] then: &[&str],
     ) {
         block_on_all(async move {
             let (scope, bytes, _test_basics) = standalone_scope().await;
@@ -3600,13 +3602,16 @@ pub(crate) mod shared_client_tests {
             };
             let (name, mut args) = words(opened);
             assert_eq!(scope.send(&name, &mut args).await, Ok(Value::Okay));
-            for line in refused {
+            let (last, queued) = then.split_last().unwrap();
+            for line in queued {
                 let (name, mut args) = words(line);
-                scope
-                    .send(&name, &mut args)
-                    .await
-                    .expect_err("the server refuses it");
+                let _ = scope.send(&name, &mut args).await;
             }
+            let (name, mut args) = words(last);
+            scope
+                .send(&name, &mut args)
+                .await
+                .expect_err("the server answers it with an error");
             assert_released_connection_is_clean(&scope, &bytes).await;
         });
     }
