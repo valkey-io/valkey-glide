@@ -192,9 +192,8 @@ fn create_pool_client(
         connection_request_bytes,
         client_type,
         None, // no pubsub callback for pooled clients (managed at pool level)
-        // shortcut: pooled clients get no address resolver, because the pool FFI has no
-        // resolver argument and the Python pools never pass one. A resolver set by
-        // the caller is ignored. Add one to the pool create calls if a binding needs it.
+        // No address resolver: the pool create calls take no resolver argument, so a
+        // resolver set by the caller is ignored (#8428).
         None,
         credential_provider,
         callback_id,
