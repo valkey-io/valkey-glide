@@ -3856,6 +3856,80 @@ mod cluster_async {
         );
     }
 
+    /// Runs a cluster scan against one node whose CLUSTER SLOTS reply gives it `ranges`, which
+    /// cover every slot only once each range is cut to slots 0-16383. The scan must finish after
+    /// one SCAN.
+    fn cluster_scan_keeps_slots_within_range(name: &'static str, ranges: &'static [(i64, i64)]) {
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |cmd: &[u8], _port| {
+            if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                let node = Value::Array(vec![
+                    Value::BulkString(name.as_bytes().to_vec().into()),
+                    Value::Int(6379),
+                ]);
+                return Err(Ok(Value::Array(
+                    ranges
+                        .iter()
+                        .map(|&(start, end)| {
+                            Value::Array(vec![Value::Int(start), Value::Int(end), node.clone()])
+                        })
+                        .collect(),
+                )));
+            }
+            respond_startup(name, cmd)?;
+            if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"INFO") {
+                return Err(Ok(Value::BulkString(
+                    b"cluster_my_epoch:1\r\n".to_vec().into(),
+                )));
+            }
+            if contains_slice(cmd, b"SCAN") {
+                return Err(Ok(Value::Array(vec![
+                    Value::BulkString(b"0".to_vec().into()),
+                    Value::Array(vec![]),
+                ])));
+            }
+            panic!("unexpected command: {}", String::from_utf8_lossy(cmd));
+        });
+        let (scan_state, _) = runtime
+            .block_on(
+                connection
+                    .cluster_scan(redis::ScanStateRC::new(), redis::ClusterScanArgs::default()),
+            )
+            .unwrap();
+        assert!(scan_state.is_finished(), "one SCAN should finish the scan");
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_skips_slot_range_past_the_last_slot() {
+        cluster_scan_keeps_slots_within_range(
+            "test_async_cluster_scan_skips_slot_range_past_the_last_slot",
+            &[(0, 16383), (16384, 16400)],
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_keeps_slots_of_range_ending_past_the_last_slot() {
+        cluster_scan_keeps_slots_within_range(
+            "test_async_cluster_scan_keeps_slots_of_range_ending_past_the_last_slot",
+            &[(0, 15999), (16000, 65535)],
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_keeps_slots_of_range_starting_below_slot_zero() {
+        cluster_scan_keeps_slots_within_range(
+            "test_async_cluster_scan_keeps_slots_of_range_starting_below_slot_zero",
+            &[(-1, 100), (101, 16383)],
+        );
+    }
+
     /// Runs one `cluster_scan` against a mock cluster whose SCAN finds no connection
     /// `failures` times. With `move_slots`, each failure also moves every slot to the other
     /// node, so each refresh sends the scan somewhere new. With `epoch_reread_fails`, the
@@ -4612,6 +4686,68 @@ mod cluster_async {
 
         // Assert there was only a single MOVED error
         assert_eq!(cloned_moved_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_update_slots_based_on_moved_error_ignores_slot_past_the_last() {
+        // A MOVED for slot 16384 to the primary that owns slot 16383 must not extend its range:
+        // the cluster scan that finishes on that primary would mark slot 16384 as scanned.
+        let name =
+            "test_async_cluster_update_slots_based_on_moved_error_ignores_slot_past_the_last";
+        let key = "test"; // slot 6918, owned by 6379
+        let moved_sent = atomic::AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0), // Rate limiter to disable slot refresh
+            name,
+            move |cmd: &[u8], port| {
+                respond_startup_two_nodes(name, cmd)?;
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"INFO") {
+                    return Err(Ok(Value::BulkString(
+                        b"cluster_my_epoch:1\r\n".to_vec().into(),
+                    )));
+                }
+                if contains_slice(cmd, b"GET") {
+                    if port == 6379 && !moved_sent.swap(true, Ordering::SeqCst) {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 16384 {name}:6380\r\n").as_bytes(),
+                        ));
+                    }
+                    return Err(Ok(Value::Nil));
+                }
+                if contains_slice(cmd, b"SCAN") {
+                    return Err(Ok(Value::Array(vec![
+                        Value::BulkString(b"0".to_vec().into()),
+                        Value::Array(vec![]),
+                    ])));
+                }
+                panic!("unexpected command: {}", String::from_utf8_lossy(cmd));
+            },
+        );
+
+        let value = runtime.block_on(
+            cmd("GET")
+                .arg(key)
+                .query_async::<_, Option<Value>>(&mut connection),
+        );
+        assert_eq!(value, Ok(None));
+
+        let mut scan_state = redis::ScanStateRC::new();
+        for _ in 0..2 {
+            (scan_state, _) = runtime
+                .block_on(connection.cluster_scan(scan_state, redis::ClusterScanArgs::default()))
+                .unwrap();
+        }
+        assert!(
+            scan_state.is_finished(),
+            "one SCAN per primary should finish the scan"
+        );
     }
 
     #[test]

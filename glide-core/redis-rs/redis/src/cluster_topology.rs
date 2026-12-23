@@ -132,18 +132,27 @@ pub(crate) fn parse_and_count_slots(
                 continue;
             }
 
-            // Parse slot range boundaries
-            let start = if let Value::Int(start) = item[0] {
-                start as u16
-            } else {
+            // Parse slot range boundaries. Only slots 0..SLOT_SIZE exist, and the slot map and
+            // cluster SCAN assume that, so keep the part of the range inside them and skip a
+            // range with none.
+            let (Value::Int(first), Value::Int(last)) = (&item[0], &item[1]) else {
                 continue;
             };
-
-            let end = if let Value::Int(end) = item[1] {
-                end as u16
-            } else {
+            let start = (*first).max(0);
+            let end = (*last).min(i64::from(SLOT_SIZE) - 1);
+            if (start, end) != (*first, *last) || start > end {
+                log_warn(
+                    "cluster_topology",
+                    format!(
+                        "CLUSTER SLOTS range [{first}, {last}] from {addr_of_answering_node} is not within slots 0-{}",
+                        SLOT_SIZE - 1
+                    ),
+                );
+            }
+            if start > end {
                 continue;
-            };
+            }
+            let (start, end) = (start as u16, end as u16);
 
             // Parses a single node entry from CLUSTER SLOTS response.
             //
