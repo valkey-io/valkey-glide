@@ -1282,10 +1282,14 @@ mod tests {
     }
 
     /// Waits until the thread has drained the channel and published when it
-    /// will next wake.
+    /// will next wake. Callers hold a deadline, so `u64::MAX` (asleep with no
+    /// deadline) means the thread has not taken it yet.
     fn wait_for_sleep(watchdog: &TimeoutWatchdog) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while watchdog.wake.next_wake.load(Ordering::SeqCst) == AWAKE {
+        while matches!(
+            watchdog.wake.next_wake.load(Ordering::SeqCst),
+            AWAKE | u64::MAX
+        ) {
             assert!(Instant::now() < deadline, "worker did not go to sleep");
             std::thread::sleep(Duration::from_millis(1));
         }
