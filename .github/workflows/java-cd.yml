@@ -540,10 +540,8 @@ jobs:
                   # Every job above would write its own .module under one name and the merge would
                   # keep one at random, pointing Gradle at some platform's JAR. java/build.gradle
                   # disables them; fail here if one comes back.
-                  shopt -s nullglob
-                  modules=(*.module)
-                  if [ ${#modules[@]} -gt 0 ]; then
-                    echo "::error::Gradle module metadata must not be published: ${modules[*]}"
+                  if compgen -G '*.module' > /dev/null; then
+                    echo "::error::Gradle module metadata must not be published:" *.module
                     exit 1
                   fi
                   for i in *.jar *.pom; do md5sum "$i" | cut -d ' ' -f 1 > "$i.md5"; done
