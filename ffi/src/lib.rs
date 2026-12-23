@@ -2072,7 +2072,10 @@ mod tests_ffi_credentials_provider {
         );
         rejects([&big, b"secret", b""], "access_key_id length");
         rejects([half, half, b"t"], "aggregate bytes");
+    }
 
+    #[test]
+    fn validate_custom_credentials_rejects_a_null_pointer_with_a_length() {
         let null_with_length = unsafe {
             validate_custom_credentials(
                 std::ptr::null(),
