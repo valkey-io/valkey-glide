@@ -25,8 +25,8 @@ node itself.
 
 GLIDE's reply parser caps a reply at 100 nested RESP levels, and a list or map
 in the compact reply takes two, so a value can nest at most 48 lists or maps. A
-deeper value fails the call with a `ConnectionError` after the query has run on
-the server, and it also fails the other requests in flight on that connection.
+deeper value fails only that call, with a `RequestError`, after the query has
+run on the server, so sending it again runs it again.
 
 Every call waits for the client's request timeout. A longer query fails with a
 `TimeoutError` while it keeps running on the server, so a write's outcome is
