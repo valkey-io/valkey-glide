@@ -163,8 +163,40 @@ mod standalone_client_tests {
         });
     }
 
+    /// A command the server holds reads sent while it waits for its reply.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_held_command_reads_sent_while_awaiting_its_reply() {
+        block_on_all(async move {
+            let mut test_basics = setup_test_basics_internal(&TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            // The server holds a BLPOP on an empty list until its 1 s timeout.
+            let mut blpop = redis::Cmd::new();
+            blpop.arg("BLPOP").arg(generate_random_string(8)).arg(1);
+            let send = test_basics.client.send_command(&blpop);
+            let sent = async {
+                while blpop
+                    .watchdog_phase
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != redis::PHASE_SENT
+                {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                reply = send => panic!("replied before it read sent: {reply:?}"),
+                () = sent => {}
+            }
+        });
+    }
+
     /// A send waiting for a reconnect fails once the client is killed. A-B: hangs
     /// without the kill's signal, spins without `get_connection`'s dropped check.
+    /// It never had a connection, so the watchdog would read it as queued, not sent.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -209,14 +241,18 @@ mod standalone_client_tests {
             let waiter = tokio::spawn(async move {
                 let mut ping = redis::Cmd::new();
                 ping.arg("PING");
-                waiting_client.send_command(&ping).await
+                let result = waiting_client.send_command(&ping).await;
+                let phase = ping
+                    .watchdog_phase
+                    .load(std::sync::atomic::Ordering::Acquire);
+                (result, phase)
             });
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             assert!(!waiter.is_finished(), "the send waits for the reconnect");
 
             client.kill();
 
-            let result = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            let (result, phase) = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
                 .await
                 .expect("the waiting send fails promptly after kill()")
                 .expect("waiter task panicked");
@@ -224,6 +260,7 @@ mod standalone_client_tests {
                 result.map_err(|err| err.kind()),
                 Err(redis::ErrorKind::ClientClosed)
             );
+            assert_eq!(phase, redis::PHASE_QUEUED);
         });
     }
 

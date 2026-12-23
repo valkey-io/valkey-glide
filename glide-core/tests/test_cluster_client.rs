@@ -1287,7 +1287,9 @@ mod cluster_client_tests {
     /// A cluster command the server holds is diagnosed as sent and the server as
     /// unresponsive. A multi-slot command is sent as one part per slot. The
     /// connection's response timer has the same duration as the watchdog and can
-    /// fire first; the command still reads sent while its error goes back.
+    /// fire first; the command still reads sent while its error goes back. The
+    /// single-slot command reads saturated at an inflight limit of 1. The multi-slot
+    /// one reads steady: an earlier attempt's parts can still hold a slot.
     #[rstest]
     // On macOS the watchdog thread wakes a few ms late, so the connection's
     // response timer always ends a single-node command first and the watchdog
@@ -1296,15 +1298,28 @@ mod cluster_client_tests {
         target_os = "macos",
         ignore = "macOS: the watchdog thread wakes late, so the response timer always fires first"
     )]
-    #[case::single_slot(&["{k}1"])]
-    #[case::multi_slot(&["a", "b", "c", "d", "e", "f"])]
+    #[case::single_slot(
+        &["{k}1"],
+        Some(1),
+        "inflight=1→1 SATURATED (at the inflight limit of 1)"
+    )]
+    #[case::multi_slot(
+        &["a", "b", "c", "d", "e", "f"],
+        None,
+        "STABLE (inflight steady during timeout window)"
+    )]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
-    fn test_timeout_diagnosis_of_a_held_command(#[case] keys: &[&str]) {
+    fn test_timeout_diagnosis_of_a_held_command(
+        #[case] keys: &[&str],
+        #[case] inflight_requests_limit: Option<u32>,
+        #[case] trend: &str,
+    ) {
         block_on_all(async {
             let (capture, _guard) = LogCapture::start();
             let mut test_basics = setup_test_basics_internal(TestConfiguration {
                 shared_server: false,
                 request_timeout: Some(300),
+                inflight_requests_limit,
                 ..Default::default()
             })
             .await;
@@ -1324,7 +1339,9 @@ mod cluster_client_tests {
             )
             .await;
             assert!(
-                line.contains("cause=ServerUnresponsive") && line.contains("phase=Sent"),
+                line.contains("cause=ServerUnresponsive")
+                    && line.contains("phase=Sent")
+                    && line.contains(trend),
                 "{line}"
             );
         });

@@ -2302,7 +2302,7 @@ impl Client {
                                 log_warn_rate_limited!(
                                     "timeout_watchdog",
                                     2,
-                                    event.to_string()
+                                    event.log_line(self.inflight_requests_limit as usize)
                                 );
                                 Err(io::Error::from(io::ErrorKind::TimedOut).into())
                             }

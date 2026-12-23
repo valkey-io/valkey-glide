@@ -512,7 +512,7 @@ where
                 // caller's task, so a timeout after this point is reported as Sent.
                 // "Sent" means handed to the connection: `req_packed_command` may still wait for
                 // room in the connection's pipeline channel. glide-core's standalone
-                // `send_request` marks it at the same point (before even getting the connection).
+                // `send_request` marks it at the same point, once it has the connection.
                 cmd.watchdog_phase
                     .store(crate::cmd::PHASE_SENT, Ordering::Release);
                 match conn.req_packed_command(cmd).await {
