@@ -4670,45 +4670,65 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
-    fn test_async_cluster_moved_for_a_random_primary_route_updates_the_slot_map() {
+    fn test_async_cluster_moved_for_a_command_routed_by_another_slot_updates_the_slot_map() {
         // A (6379) owns every slot in the slot map, but B (6380) owns slot 15495 (key `a`). A
-        // `SET a` routed to a random primary reaches A, which answers with a MOVED for the key's
-        // slot. The client must record it, so that `GET a` goes straight to B.
-        let name = "test_async_cluster_moved_for_a_random_primary_route_updates_the_slot_map";
-        let MockEnv {
-            runtime,
-            async_connection: mut connection,
-            handler: _handler,
-            ..
-        } = MockEnv::new(name, move |cmd: &[u8], port| {
-            let one_primary = vec![MockSlotRange {
-                primary_port: 6379,
-                replica_ports: vec![],
-                slot_range: (0..16383),
-            }];
-            respond_startup_with_config(name, cmd, Some(one_primary), false)?;
-            if port == 6379 && cmd.starts_with(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n") {
-                return Err(parse_redis_value(
-                    format!("-MOVED 15495 {name}:6380\r\n").as_bytes(),
-                ));
-            }
-            Err(Ok(Value::BulkString(port.to_string().into_bytes().into())))
-        });
-        let get_a = runtime.block_on(async move {
-            connection
-                .route_command(
-                    cmd("SET").arg("a").arg("x"),
-                    RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary),
-                )
-                .await
-                .unwrap();
-            cmd("GET")
-                .arg("a")
-                .query_async::<_, String>(&mut connection)
-                .await
-                .unwrap()
-        });
-        assert_eq!(get_a, "6380");
+        // `SET a` routed by another slot (a random primary's for a single command, slot 0 for a
+        // batch command) reaches A, which answers with a MOVED for the key's slot. The client
+        // must record it, so that `GET a` goes straight to B.
+        for batch in [true, false] {
+            let name = if batch {
+                "test_async_cluster_moved_for_a_command_routed_by_another_slot_batch"
+            } else {
+                "test_async_cluster_moved_for_a_command_routed_by_another_slot_single"
+            };
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = MockEnv::new(name, move |cmd: &[u8], port| {
+                let one_primary = vec![MockSlotRange {
+                    primary_port: 6379,
+                    replica_ports: vec![],
+                    slot_range: (0..16383),
+                }];
+                respond_startup_with_config(name, cmd, Some(one_primary), false)?;
+                if port == 6379 && cmd.starts_with(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n") {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 15495 {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::BulkString(port.to_string().into_bytes().into())))
+            });
+            let get_a = runtime.block_on(async move {
+                let set_a = cmd("SET").arg("a").arg("x").clone();
+                if batch {
+                    let mut pipeline = redis::pipe();
+                    pipeline.add_command_with_route(
+                        set_a,
+                        SingleNodeRoutingInfo::SpecificNode(Route::new(0, SlotAddr::Master)),
+                    );
+                    connection
+                        .route_pipeline(&pipeline, 0, 1, None, None)
+                        .await
+                        .unwrap();
+                } else {
+                    connection
+                        .route_command(
+                            &set_a,
+                            RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary),
+                        )
+                        .await
+                        .unwrap();
+                }
+                cmd("GET")
+                    .arg("a")
+                    .query_async::<_, String>(&mut connection)
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(get_a, "6380", "batch: {batch}");
+        }
     }
 
     #[test]
