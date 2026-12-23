@@ -111,6 +111,9 @@ public class GlideNativeBridge {
     /** Check if the native client is connected */
     public static native boolean isConnected(long clientPtr);
 
+    /** Answer GET from the client-side cache; null means send the command */
+    public static native byte[] tryGetCached(long clientPtr, byte[] key, boolean requireUtf8);
+
     /** Get client information from native layer */
     public static native String getClientInfo(long clientPtr);
 

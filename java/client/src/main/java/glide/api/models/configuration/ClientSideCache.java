@@ -27,6 +27,7 @@ import lombok.Getter;
  *     .entryTtlMs(300)
  *     .evictionPolicy(EvictionPolicy.LRU)
  *     .enableMetrics(true)
+ *     .fastPath(true) // answer hits on the calling thread
  *     .build();
  * }</pre>
  */
@@ -68,6 +69,21 @@ public class ClientSideCache {
     @Builder.Default private final boolean serverAssisted = false;
 
     /**
+     * Whether {@code GET} answers a cache hit on the calling thread. Defaults to false.
+     *
+     * <p>A hit then returns an already completed future, so non-async stages run on the calling
+     * thread. Use the {@code ...Async} stage variants for heavy work, or for a stage that calls
+     * itself, such as a {@code thenCompose} or {@code thenAccept} loop, which can otherwise overflow
+     * the calling thread's stack. A hit is served even at the in-flight requests limit, with the
+     * circuit breaker open, or while reconnecting.
+     *
+     * <p>Has no effect with {@code serverAssisted} caching (an invalidation push could race the
+     * read), with compression, for {@code ClientPool} clients, or while OpenTelemetry is initialized:
+     * those hits take the regular path.
+     */
+    @Builder.Default private final boolean fastPath = false;
+
+    /**
      * Creates a ClientSideCache with auto-generated cache ID and default settings.
      *
      * @param maxCacheKb Maximum memory limit for the cache in kilobytes.
@@ -107,7 +123,8 @@ public class ClientSideCache {
             long entryTtlMs,
             EvictionPolicy evictionPolicy,
             boolean enableMetrics,
-            boolean serverAssisted) {
+            boolean serverAssisted,
+            boolean fastPath) {
         if (maxCacheKb <= 0) {
             throw new IllegalArgumentException("maxCacheKb must be positive");
         }
@@ -120,5 +137,6 @@ public class ClientSideCache {
         this.evictionPolicy = evictionPolicy;
         this.enableMetrics = enableMetrics;
         this.serverAssisted = serverAssisted;
+        this.fastPath = fastPath;
     }
 }
