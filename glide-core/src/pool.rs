@@ -181,8 +181,9 @@ pub struct ClientPool {
     /// `should_create` refuses until this instant, after a failed create.
     create_retry_at: Option<Instant>,
     /// `total_count` when the last failed create gave its slot back, less the
-    /// clients discarded since. While a backoff is pending, `should_create` starts a create only up to it, so
-    /// one retry runs at a time however many acquires wait.
+    /// clients discarded since. While a backoff is pending, `should_create`
+    /// starts a create only up to it, so one retry runs at a time however many
+    /// acquires wait.
     create_retry_base: u32,
 }
 
