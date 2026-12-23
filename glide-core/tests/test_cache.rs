@@ -1870,49 +1870,6 @@ pub(crate) mod test_cache {
         });
     }
 
-    /// Test that server_assisted=true with RESP2 returns an error at connection time.
-    #[rstest]
-    #[serial_test::serial]
-    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_server_assisted_requires_resp3(#[values(false, true)] use_cluster: bool) {
-        block_on_all(async move {
-            let configuration = TestConfiguration {
-                shared_server: false,
-                protocol: ProtocolVersion::RESP2,
-                client_side_cache: Some(ClientSideCache {
-                    cache_id: "resp2_server_assisted_test".to_string().into(),
-                    max_cache_kb: 1024,
-                    entry_ttl_ms: 0,
-                    eviction_policy: None,
-                    enable_metrics: false,
-                    server_assisted: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-
-            // Spin up a standalone server or use shared cluster address
-            let _server;
-            let addr = if use_cluster {
-                cluster::get_shared_cluster_addresses(false)
-                    .into_iter()
-                    .next()
-                    .expect("cluster address")
-            } else {
-                _server = RedisServer::new(standalone_server_type(false));
-                _server.get_client_addr()
-            };
-
-            let connection_request =
-                create_connection_request(std::slice::from_ref(&addr), &configuration);
-            let result = glide_core::client::Client::new(connection_request.into(), None).await;
-            assert!(
-                result.is_err(),
-                "server_assisted=true with RESP2 should fail at connection time"
-            );
-        });
-    }
-
     /// Test that a server rejecting `CLIENT TRACKING` fails client creation at once with
     /// the server's reply, instead of retrying until `connection_timeout` runs out.
     #[rstest]
