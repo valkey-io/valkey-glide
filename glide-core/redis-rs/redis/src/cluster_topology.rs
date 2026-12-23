@@ -9,7 +9,7 @@ use crate::types::AddressResolver;
 use crate::{cluster::TlsMode, ErrorKind, RedisError, RedisResult, Value};
 #[cfg(all(feature = "cluster-async", not(feature = "tokio-comp")))]
 use async_std::sync::RwLock;
-use glide_logger::log_warn;
+use glide_logger::{log_warn, log_warn_rate_limited};
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -141,12 +141,13 @@ pub(crate) fn parse_and_count_slots(
             let start = (*first).max(0);
             let end = (*last).min(i64::from(SLOT_SIZE) - 1);
             if (start, end) != (*first, *last) || start > end {
-                log_warn(
+                log_warn_rate_limited!(
                     "cluster_topology",
+                    10,
                     format!(
-                        "CLUSTER SLOTS range [{first}, {last}] from {addr_of_answering_node} is not within slots 0-{}",
+                        "CLUSTER SLOTS range [{first}, {last}] from {addr_of_answering_node} is not a valid range of slots 0-{}",
                         SLOT_SIZE - 1
-                    ),
+                    )
                 );
             }
             if start > end {
