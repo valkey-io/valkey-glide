@@ -35,6 +35,12 @@
 //! a write is applied even when its result can't be decoded: return
 //! properties (`n.name`) rather than the node itself.
 //!
+//! GLIDE's reply parser caps a reply at 100 nested RESP levels, and a list or
+//! map in the compact reply takes two, so a value can nest at most 48 lists
+//! or maps. A deeper value fails the call with a [`GlideError::Connection`]
+//! after the query has run on the server, and it also fails the other
+//! requests in flight on that connection.
+//!
 //! Every call waits for the client's request timeout. A
 //! longer query fails with a [`GlideError::Timeout`] while it keeps running on
 //! the server, so a write's outcome is then unknown; use a client with a
