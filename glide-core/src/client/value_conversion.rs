@@ -1610,7 +1610,7 @@ fn convert_inner_map_by_type(
     value_type: Option<ExpectedReturnType>,
 ) -> RedisResult<Value> {
     // With no key or value type every pair comes back unchanged, so return the map
-    // as is instead of rebuilding it (HGETALL, HELLO, CONFIG GET).
+    // as is instead of rebuilding it (HGETALL, HELLO, PUBSUB NUMSUB).
     if key_type.is_none() && value_type.is_none() {
         return Ok(Value::Map(map));
     }
