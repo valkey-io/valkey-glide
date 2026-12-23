@@ -174,37 +174,28 @@ def test_graph_result_is_truthy_without_rows():
 @pytest.mark.parametrize(
     "reply",
     [
-        None,
-        5,
-        [1, [], []],
-        [1, [], [], {}, None],
-        # Columns: not a list of bytes.
-        [1, "user_secret", [], statistics()],
-        [1, b"user_secret", [], statistics()],
-        [1, ["user_secret"], [], statistics()],
-        [1, [5], [], statistics()],
-        [1, [b"\xff"], [], statistics()],
-        # Statistics: a missing key, `str` keys, not a map, a line not bytes.
-        [1, [], [], {b"lines": []}],
-        [1, [], [], {k.decode(): v for k, v in statistics().items()}],
-        [1, [], [], 5],
-        [1, [], [], statistics(lines=["user_secret"])],
-        # Rows and cells of a shape core never sends.
-        [1, [b"c"], 5, statistics()],
-        [1, [b"c"], [5], statistics()],
-        [1, [b"c"], [[5]], statistics()],
-        [1, [b"c"], [[[3]]], statistics()],
-        [1, [b"c"], [[[3, 1, 2]]], statistics()],
-        # A string payload that isn't bytes, or isn't UTF-8.
-        [1, [b"c"], [[[2, "user_secret"]]], statistics()],
-        [1, [b"c"], [[[2, b"user_secret\xff"]]], statistics()],
-        # A list or map payload of the wrong shape.
-        [1, [b"c"], [[[6, 5]]], statistics()],
-        [1, [b"c"], [[[6, [5]]]], statistics()],
-        [1, [b"c"], [[[10, []]]], statistics()],
-        [1, [b"c"], [[[10, {"user_secret": [3, 1]}]]], statistics()],
-        # A tag that isn't an integer isn't echoed as an unknown tag.
-        [1, [b"c"], [[[b"user_secret", None]]], statistics()],
+        # One case per way decoding can raise: each exception type the decoder
+        # catches, and a tag that isn't an integer.
+        pytest.param(None, id="not-a-list"),
+        pytest.param(
+            [1, [b"c"], [[[2, b"user_secret\xff"]]], statistics()],
+            id="string-not-utf8",
+        ),
+        pytest.param([1, ["user_secret"], [], statistics()], id="column-not-bytes"),
+        pytest.param(
+            [
+                1,
+                [],
+                [],
+                {k: v for k, v in statistics().items() if k != b"nodes_created"},
+            ],
+            id="statistics-key-missing",
+        ),
+        # Not echoed as an unknown tag.
+        pytest.param(
+            [1, [b"c"], [[[b"user_secret", None]]], statistics()],
+            id="tag-not-integer",
+        ),
     ],
 )
 def test_graph_malformed_reply_is_one_request_error(reply):
