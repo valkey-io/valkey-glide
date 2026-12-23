@@ -291,6 +291,7 @@ import {
     createZUnion,
     createZUnionStore,
     dropOtelSpan,
+    freeLeakedValue,
     getStatistics,
     compressionConfigToProtobuf,
     toClientCreationError,
@@ -506,6 +507,22 @@ function validateReloadInterval(value: number | undefined): void {
     if (!Number.isInteger(value) || value <= 0 || value > MAX_UINT32) {
         throw new ConfigurationError(
             `mutualTls.reloadIntervalSeconds must be a positive integer no greater than ${MAX_UINT32}.`,
+        );
+    }
+}
+
+/**
+ * Rejects a slot ID outside 0 to 16383. protobufjs encodes the `int32` `slotId`
+ * modulo 2^32, so 2^32 would reach the core as slot 0 and 1.5 as slot 1, both
+ * valid. The core cannot reject what it never receives, so this check has to
+ * stay client-side.
+ *
+ * @internal
+ */
+function validateSlotId(id: number): void {
+    if (!Number.isInteger(id) || id < 0 || id > 16383) {
+        throw new RequestError(
+            `Invalid slot ID: ${id}. Slot ID must be between 0 and 16383`,
         );
     }
 }
@@ -1258,6 +1275,19 @@ export interface BaseClientConfiguration {
      * ```
      */
     lazyConnect?: boolean;
+    /**
+     * Connects in the background instead of during client creation or the first command.
+     *
+     * - **Default**: `false`.
+     *
+     * @remarks
+     * `createClient` returns at once and the client retries, as set by `connectionBackoff`,
+     * until the first connection is up. Until then every command fails at once with a
+     * {@link ConnectionError} that includes the last attempt's error, such as `WRONGPASS`, and
+     * `updateConnectionPassword` with `immediateAuth` `false` stores the password for the next
+     * attempt. When set, `lazyConnect` has no effect.
+     */
+    connectInBackground?: boolean;
 
     /**
      * Configuration for automatic compression of values.
@@ -1513,7 +1543,13 @@ export enum ObjectType {
     STREAM = "Stream",
 }
 
-function getRequestErrorClass(
+/**
+ * Maps the core's `RequestErrorType` code to the error class every path
+ * raises for it: command responses and the scope acquire.
+ *
+ * @internal
+ */
+export function getRequestErrorClass(
     type: response.RequestErrorType | null | undefined,
 ): typeof RequestError {
     if (type === response.RequestErrorType.Disconnect) {
@@ -1543,9 +1579,21 @@ function getRequestErrorClass(
     return RequestError;
 }
 
+/**
+ * An incoming pub/sub message.
+ *
+ * Each field is decoded with the decoder in effect for the message: the one passed to
+ * {@link BaseClient.tryGetPubSubMessage}, then the `decoder` of `pubsubSubscriptions`, then the
+ * client's `defaultDecoder`. With `Decoder.String`, a field that is not valid UTF-8 is delivered
+ * as a `Buffer` instead of being dropped, so any field can be a `Buffer` even on a client that
+ * uses strings.
+ */
 export interface PubSubMsg {
+    /** The message payload. */
     message: GlideString;
+    /** The channel the message was published to. */
     channel: GlideString;
+    /** The pattern that matched `channel`, for pattern subscriptions; otherwise `null`. */
     pattern?: GlideString | null;
 }
 
@@ -1690,15 +1738,17 @@ export class BaseClient {
                 }),
             });
         } else if (route.type === "primarySlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Primary,
                     slotId: route.id,
                 }),
             });
         } else if (route.type === "replicaSlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Replica,
                     slotId: route.id,
                 }),
@@ -1791,8 +1841,11 @@ export class BaseClient {
         );
 
         if (callback) {
-            const pubsubMessage =
-                this.notificationToPubSubMessageSafe(response);
+            const pubsubDecoder = this.getPubsubDecoder();
+            const pubsubMessage = this.notificationToPubSubMessageSafe(
+                response,
+                pubsubDecoder,
+            );
 
             if (pubsubMessage) {
                 callback(pubsubMessage, context);
@@ -2401,6 +2454,13 @@ export class BaseClient {
         return [null, null];
     }
 
+    private getPubsubDecoder(): Decoder | undefined {
+        return (
+            this.config as
+                GlideClientConfiguration | GlideClusterClientConfiguration
+        ).pubsubSubscriptions?.decoder;
+    }
+
     public async getPubSubMessage(): Promise<PubSubMsg> {
         if (this.isClosed) {
             throw new ClosingError(
@@ -2424,6 +2484,13 @@ export class BaseClient {
         });
     }
 
+    /**
+     * Returns the next queued pub/sub message without waiting, or `null` if none.
+     *
+     * @param decoder - Overrides the subscription `decoder` and the client's `defaultDecoder`
+     *   for this message. With `Decoder.String`, a field that is not valid UTF-8 is returned
+     *   as a `Buffer` instead of being dropped.
+     */
     public tryGetPubSubMessage(decoder?: Decoder): PubSubMsg | null {
         if (this.isClosed) {
             throw new ClosingError(
@@ -2441,6 +2508,9 @@ export class BaseClient {
             );
         }
 
+        // Per-call decoder overrides the subscription decoder, which overrides defaultDecoder.
+        const effectiveDecoder = decoder ?? this.getPubsubDecoder();
+
         let msg: PubSubMsg | null = null;
         this.completePubSubFuturesSafe();
 
@@ -2448,7 +2518,7 @@ export class BaseClient {
             const pushNotification = this.pendingPushNotification.shift()!;
             msg = this.notificationToPubSubMessageSafe(
                 pushNotification,
-                decoder,
+                effectiveDecoder,
             );
         }
 
@@ -2460,12 +2530,16 @@ export class BaseClient {
     ): PubSubMsg | null {
         let msg: PubSubMsg | null = null;
         const responsePointer = pushNotification.respPointer;
-        let nextPushNotificationValue: Record<string, unknown>;
+        // `decoder` is already resolved by the caller: per-call decoder, then the
+        // subscription decoder. The client's `defaultDecoder` is the last fallback.
         const isStringDecoder =
             (decoder ?? this.defaultDecoder) === Decoder.String;
 
         if (responsePointer) {
-            nextPushNotificationValue =
+            // The native layer decodes the fields. With a string decoder, a field that is
+            // not valid UTF-8 comes back as a Buffer instead of throwing, so the message
+            // is delivered. The pointer is consumed by this single call.
+            const nextPushNotificationValue =
                 typeof responsePointer === "number"
                     ? (valueFromPointer(
                           responsePointer,
@@ -2501,34 +2575,23 @@ export class BaseClient {
                         pattern: null,
                     };
                 }
-            } else if (
-                messageKind === "PSubscribe" ||
-                messageKind === "Subscribe" ||
-                messageKind === "SSubscribe" ||
-                messageKind === "Unsubscribe" ||
-                messageKind === "SUnsubscribe" ||
-                messageKind === "PUnsubscribe"
-            ) {
-                // pass
-            } else {
-                Logger.log(
-                    "error",
-                    "unknown notification",
-                    `Unknown notification: '${messageKind}'`,
-                );
             }
         }
 
         return msg;
     }
     completePubSubFuturesSafe() {
+        const pubsubDecoder = this.getPubsubDecoder();
+
         while (
             this.pendingPushNotification.length > 0 &&
             this.pubsubFutures.length > 0
         ) {
             const nextPushNotification = this.pendingPushNotification.shift()!;
-            const pubsubMessage =
-                this.notificationToPubSubMessageSafe(nextPushNotification);
+            const pubsubMessage = this.notificationToPubSubMessageSafe(
+                nextPushNotification,
+                pubsubDecoder,
+            );
 
             if (pubsubMessage) {
                 const [resolve] = this.pubsubFutures.shift()!;
@@ -10206,6 +10269,7 @@ export class BaseClient {
             clientAz: clientAz ?? null,
             connectionRetryStrategy: options.connectionBackoff,
             lazyConnect: options.lazyConnect ?? false,
+            connectInBackground: options.connectInBackground ?? false,
             clientSideCache,
         };
 
@@ -10468,7 +10532,7 @@ export class BaseClient {
      *     Default: 5000.
      * @returns A new {@link IsolatedScope}.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ConnectionError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     public async scopedConnection(
@@ -10480,20 +10544,34 @@ export class BaseClient {
     }
 
     /**
+     * @internal
+     * Rejects every pending call with a {@link ClosingError}. Settled slots are no-ops.
+     */
+    public rejectPendingCalls(errorMessage?: string): void {
+        this.promiseCallbackFunctions.forEach(([, reject]) => {
+            reject(new ClosingError(errorMessage || ""));
+        });
+    }
+
+    /**
      *  Terminate the client by closing all associated resources and any active promises.
      *  All open promises will be closed with an exception.
      * @param errorMessage - If defined, this error message will be passed along with the exceptions when closing all open promises.
      */
     public close(errorMessage?: string): void {
         this.isClosed = true;
-        this.promiseCallbackFunctions.forEach(([, reject]) => {
-            reject(new ClosingError(errorMessage || ""));
-        });
+        this.rejectPendingCalls(errorMessage);
 
         // Handle pubsub futures
         this.pubsubFutures.forEach(([, reject]) => {
             reject(new ClosingError(errorMessage || ""));
         });
+
+        // Free the native values of pushes that were never read.
+        for (const { respPointer } of this.pendingPushNotification.splice(0)) {
+            const { high, low } = respPointer as { high: number; low: number };
+            freeLeakedValue(high, low);
+        }
 
         // Drop the cached connection request so its credentials do not outlive
         // the client.

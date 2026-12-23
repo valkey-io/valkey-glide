@@ -85,6 +85,7 @@ cp ../ffi/target/release/libglide_ffi.dylib glide-shared/glide_shared/   # .so o
 
 # Manual async client build (from glide-async/)
 source ../.env/bin/activate
+cp ../README.md .   # pyproject.toml names it as the readme; maturin fails without it
 maturin develop --release
 
 # Manual sync client build (from glide-sync/) — setup.py vendors ffi/ + glide-shared/ into

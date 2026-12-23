@@ -30,7 +30,7 @@
 //! [`execute_scope_command`]) so every queued command reaches the server and its
 //! own EXECABORT governs the transaction, as on the non-scoped path.
 
-use crate::client::{AuthGeneration, Client};
+use crate::client::{AuthGeneration, Client, ScopeReauth, queued_scope_reauth_error};
 use crate::errors::RequestErrorType;
 use crate::pool::{
     ScopeMutex, ScopedConnection, get_client_scope_pools, get_scope_registry, slot_for_key,
@@ -273,12 +273,12 @@ pub async fn execute_scope_command(
     for arg in args {
         cmd.arg(arg.as_slice());
     }
-    // Before any state tracking, so a rejected command leaves the scope untouched.
-    if let Some(c) = client {
-        c.reject_write_in_read_only(&cmd)?;
-    }
-
     let mut conn = entry.lock().await;
+
+    // Before any state tracking, so a rejected command leaves the tracked state untouched.
+    if let Some(c) = client {
+        reject_write_in_read_only_scope(c, &mut conn, cmd_name, &cmd).await?;
+    }
 
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
@@ -287,6 +287,44 @@ pub async fn execute_scope_command(
     // would attempt AUTH while the server is still in the old mode.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
+
+    // Re-authenticate after a credential rotation before recording the command,
+    // so a command refused here has recorded nothing. Skipped where AUTH can't
+    // run: an open transaction (queued, corrupting the EXEC reply) or RESP2
+    // subscribed mode (rejected outright). The bookmark stays unadvanced, so it
+    // retries after EXEC/DISCARD, or on the next borrow for subscribed mode.
+    if let Some(c) = client
+        && !(multi_active_before_command || subscribed_before_command)
+    {
+        let ScopedConnection {
+            connection,
+            last_auth_generation,
+            ..
+        } = &mut *conn;
+        match c
+            .reauth_scope_connection(connection, last_auth_generation)
+            .await
+        {
+            Ok(ScopeReauth::Current) => {}
+            // Queued in a transaction the state lost track of (a DISCARD the server
+            // rejected clears `multi_active` but leaves it open). Mark it open, so
+            // later commands defer the re-AUTH until EXEC or DISCARD instead of
+            // queuing more, and release sends DISCARD. When the command was the
+            // caller's own EXEC or DISCARD, the retry goes through.
+            Ok(ScopeReauth::Queued) => {
+                conn.state.multi_active = true;
+                return Err(queued_scope_reauth_error());
+            }
+            Err(error) => {
+                // A failed re-auth makes this connection unusable for every later
+                // command.
+                if error.kind() == redis::ErrorKind::AuthenticationFailed {
+                    conn.state.must_discard = true;
+                }
+                return Err(conn.command_error(error));
+            }
+        }
+    }
     update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
 
     // Cluster mode: validate slot consistency (skip in standalone — no slots).
@@ -349,7 +387,8 @@ pub async fn execute_scope_command(
         conn.state.blocking_in_flight = true;
     }
 
-    // Execute via Client (gets timeout, decompression, IAM refresh) or raw fallback
+    // Execute via Client (gets timeout, decompression) or raw fallback. The
+    // re-AUTH already ran above.
     let result = match client {
         Some(c) => {
             let ScopedConnection {
@@ -357,21 +396,11 @@ pub async fn execute_scope_command(
                 last_auth_generation,
                 ..
             } = &mut *conn;
-            c.send_command_on_connection(
-                &cmd,
-                connection,
-                last_auth_generation,
-                multi_active_before_command || subscribed_before_command,
-            )
-            .await
+            c.send_command_on_connection(&cmd, connection, last_auth_generation, true)
+                .await
         }
         None => conn.connection.send_packed_command(&cmd).await,
     };
-
-    // A failed re-auth makes this connection unusable for every later command.
-    if matches!(&result, Err(e) if e.kind() == redis::ErrorKind::AuthenticationFailed) {
-        conn.state.must_discard = true;
-    }
 
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an
@@ -387,7 +416,51 @@ pub async fn execute_scope_command(
         conn.state.blocking_in_flight = already_poisoned || poisoned;
     }
 
-    result
+    result.map_err(|error| conn.command_error(error))
+}
+
+/// The read-only gate of a read-only standalone parent, applied to a scope.
+///
+/// The transaction commands write nothing themselves, so they pass, and each command queued
+/// between MULTI and EXEC is gated on its own. They cannot join `is_readonly_cmd`
+/// instead: that list also routes commands to replicas, and a read-only EXEC would
+/// send transactions there.
+///
+/// A write rejected while a MULTI is open never reaches the server, so EXEC would
+/// commit the rest of the queue. The scope sends a GET with no key in its place:
+/// the server refuses it before queueing it, and that refusal flags the transaction,
+/// so EXEC fails with the server's own EXECABORT, as if it had refused the write.
+/// Outside a transaction that refusal changes nothing.
+async fn reject_write_in_read_only_scope(
+    client: &Client,
+    conn: &mut ScopedConnection,
+    cmd_name: &str,
+    cmd: &Cmd,
+) -> RedisResult<()> {
+    if ["WATCH", "MULTI", "EXEC", "DISCARD", "UNWATCH"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(cmd_name))
+    {
+        return Ok(());
+    }
+    let Err(rejected) = client.reject_write_in_read_only(cmd) else {
+        return Ok(());
+    };
+    if conn.state.multi_active {
+        let ScopedConnection {
+            connection,
+            last_auth_generation,
+            ..
+        } = conn;
+        // The reply is the refusal. A GET the connection has written stays ahead of any
+        // EXEC, so even unanswered it flags the transaction first; one still unwritten
+        // when its request times out is dropped, and EXEC then commits the queue.
+        // Re-AUTH is deferred: inside the MULTI the server would only queue it.
+        let _ = client
+            .send_command_on_connection(&redis::cmd("GET"), connection, last_auth_generation, true)
+            .await;
+    }
+    Err(rejected)
 }
 
 /// Whether a failed blocking command may have left a server-side waiter armed or the
@@ -1205,16 +1278,16 @@ pub enum ScopeAcquireError {
 }
 
 impl ScopeAcquireError {
-    /// `Timeout` for the deadline. Terminal causes are `Disconnect` when the
-    /// parent or pool is gone (every binding maps that to its closed-client
-    /// error) and `Unspecified` for a configuration problem (the generic request
-    /// error, whose message carries the specifics). No new variant is added to
-    /// the `#[repr(C)]` enum, so the native interfaces are unchanged here.
+    /// `Timeout` for the deadline. Terminal causes are `Closing` when the
+    /// parent or pool is gone (it will never serve again, so the caller gets
+    /// the same closed-client error as a command on a closed client) and
+    /// `Unspecified` for a configuration problem (the generic request error,
+    /// whose message carries the specifics).
     pub fn request_error_type(self) -> RequestErrorType {
         match self {
             Self::DeadlineExceeded { .. } | Self::RuntimeStalled => RequestErrorType::Timeout,
             Self::Terminal(ScopeFailCause::ParentUnregistered | ScopeFailCause::PoolClosed) => {
-                RequestErrorType::Disconnect
+                RequestErrorType::Closing
             }
             Self::Terminal(
                 ScopeFailCause::ParentCertMaterialUnavailable
@@ -1227,7 +1300,7 @@ impl ScopeAcquireError {
 
 /// The native interfaces deliver every command failure as a `RedisError` run
 /// through [`crate::errors::error_type`], so the acquire error travels the same
-/// way rather than growing a second delivery path per language. The `io` kinds
+/// way rather than growing a second delivery path per language. The error kinds
 /// are chosen so `error_type` lands on the same [`RequestErrorType`] as
 /// [`ScopeAcquireError::request_error_type`]; a test pins the two together.
 impl From<ScopeAcquireError> for RedisError {
@@ -1237,8 +1310,8 @@ impl From<ScopeAcquireError> for RedisError {
             RequestErrorType::Timeout => {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, message).into()
             }
-            RequestErrorType::Disconnect => {
-                std::io::Error::new(std::io::ErrorKind::NotConnected, message).into()
+            RequestErrorType::Closing => {
+                RedisError::from((redis::ErrorKind::ClientClosed, "scope acquire", message))
             }
             _ => RedisError::from((redis::ErrorKind::ClientError, "scope acquire", message)),
         }
@@ -2051,6 +2124,24 @@ mod tests {
             assert!(
                 converted.to_string().contains(&err.to_string()),
                 "message lost: {converted}"
+            );
+        }
+    }
+
+    /// A parent or pool that is gone will never serve again, so the acquire
+    /// reports the closed-client error, not a disconnect that promises a
+    /// reconnect. The test above carries the type through the `RedisError`.
+    #[test]
+    fn scope_acquire_on_a_closed_parent_or_pool_reports_closing() {
+        for cause in [
+            ScopeFailCause::ParentUnregistered,
+            ScopeFailCause::PoolClosed,
+        ] {
+            let err = super::ScopeAcquireError::Terminal(cause);
+            assert_eq!(
+                err.request_error_type(),
+                crate::errors::RequestErrorType::Closing,
+                "{err}"
             );
         }
     }
@@ -3504,7 +3595,7 @@ mod tests {
             .expect("release must stop the in-flight command")
             .expect("command task");
         let err = result.expect_err("a released command fails");
-        assert!(err.is_connection_dropped(), "{err}");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
     }
 
     /// Release closes the socket under a blocking command

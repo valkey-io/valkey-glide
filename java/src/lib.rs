@@ -1162,6 +1162,56 @@ pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeak
     .unwrap_or(0)
 }
 
+/// Creates a span under the given parent context, or a standalone span if parsing it fails.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeakedOtelSpanWithTraceContextNative<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    name: JString<'local>,
+    trace_id: JString<'local>,
+    span_id: JString<'local>,
+    trace_flags: jint,
+    trace_state: JString<'local>,
+) -> jlong {
+    run_ffi(|| {
+        let result = (|| -> Result<jlong, FFIError> {
+            let name: String = env.get_string(&name)?.into();
+            let trace_id: String = env.get_string(&trace_id)?.into();
+            let span_id: String = env.get_string(&span_id)?.into();
+            let trace_state: Option<String> = match env.get_string(&trace_state) {
+                Ok(state) => Some(state.into()),
+                Err(JniError::NullPtr(_)) => None,
+                Err(err) => return Err(err.into()),
+            };
+            let span = u8::try_from(trace_flags)
+                .ok()
+                .and_then(|flags| {
+                    glide_core::GlideSpan::new_with_remote_context(
+                        &name,
+                        &trace_id,
+                        &span_id,
+                        flags,
+                        trace_state.as_deref(),
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| {
+                    glide_logger::log_warn_rate_limited!(
+                        "OpenTelemetry",
+                        5,
+                        "Invalid parent span context; falling back to a standalone span"
+                    );
+                    glide_core::GlideOpenTelemetry::new_span(&name)
+                });
+            Ok(Arc::into_raw(Arc::new(span)) as jlong)
+        })();
+        handle_errors(&mut env, result)
+    })
+    .unwrap_or(0)
+}
+
 /// Drops an OpenTelemetry span given its pointer
 /// # Safety
 /// * `span_ptr` must not be `null`.
@@ -1440,6 +1490,38 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_isConnected(
         }
     })
     .unwrap_or(0)
+}
+
+/// Answers `GET key` from the client-side cache on the calling thread. Returns null to send
+/// the command as usual: no hit, a declined client state, or (with `require_utf8`) a value that
+/// is not valid UTF-8.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_internal_GlideNativeBridge_tryGetCached<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    client_ptr: jlong,
+    key: JByteArray<'local>,
+    require_utf8: jni::sys::jboolean,
+) -> jni::sys::jbyteArray {
+    run_ffi(|| {
+        let handle_id = client_ptr as u64;
+        let value = {
+            // Release the handle-table guard before allocating the Java array.
+            let client = get_handle_table().get(&handle_id)?;
+            let key = env.convert_byte_array(&key).ok()?;
+            let value = client.peek_cached_string(&key)?;
+            if require_utf8 != 0 && std::str::from_utf8(&value).is_err() {
+                return None;
+            }
+            client.record_cache_hit();
+            value
+        };
+        // If allocation fails, the pending Java exception is thrown on return.
+        env.byte_array_from_slice(&value)
+            .ok()
+            .map(|array| array.into_raw())
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Get client information from native layer.

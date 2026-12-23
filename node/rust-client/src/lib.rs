@@ -213,13 +213,7 @@ impl ResponseBuffer {
     /// (e.g., push() finds the buffer already closed).
     fn free_response_value(response: &CommandResponse) {
         if let (Some(high), Some(low)) = (response.resp_pointer_high, response.resp_pointer_low) {
-            let mut bytes = [0u8; 8];
-            (&mut bytes[..4]).write_u32::<LittleEndian>(low).unwrap();
-            (&mut bytes[4..]).write_u32::<LittleEndian>(high).unwrap();
-            let pointer = u64::from_le_bytes(bytes);
-            if pointer != 0 {
-                unsafe { drop(Box::from_raw(pointer as *mut Value)) };
-            }
+            free_leaked_value(high, low);
         }
     }
 
@@ -668,12 +662,18 @@ fn parse_route_bytes(
             )))
         }
         RoutesValue::SlotIdRoute(slot_id_route) => {
+            let slot = match u16::try_from(slot_id_route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(invalid_route_error(format!(
+                        "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                        slot_id_route.slot_id
+                    )));
+                }
+            };
             let slot_addr = get_slot_addr(&slot_id_route.slot_type)?;
             Ok(Some(RoutingInfo::SingleNode(
-                SingleNodeRoutingInfo::SpecificNode(Route::new(
-                    slot_id_route.slot_id as u16,
-                    slot_addr,
-                )),
+                SingleNodeRoutingInfo::SpecificNode(Route::new(slot, slot_addr)),
             )))
         }
         RoutesValue::ByAddressRoute(by_address_route) => {
@@ -956,20 +956,25 @@ pub struct GlideClientHandle {
     provider_handle_open: bool,
 }
 
-/// Logs the disconnect warning for a `Disconnection` push and returns `true`,
-/// so the push listeners can drop it instead of queueing it for JS.
+/// Returns whether a push should go to JS. JS only uses pub/sub messages, so
+/// every other kind (subscribe confirmations, `Invalidate` from client
+/// tracking, `Other`) is dropped here, before its value is leaked. Otherwise a
+/// client that never reads its push queue keeps growing it.
 ///
-/// Logging here, as the push arrives, means the warning fires even for clients
-/// that never read the push queue (no pub/sub callback, no `getPubSubMessage`).
-fn handle_disconnection_push(push_info: &PushInfo) -> bool {
-    if push_info.kind != redis::PushKind::Disconnection {
-        return false;
+/// The disconnect warning is logged here, as the push arrives, so it fires
+/// even for clients that never read the push queue.
+fn forward_push_to_js(push_info: &PushInfo) -> bool {
+    match push_info.kind {
+        redis::PushKind::Message | redis::PushKind::PMessage | redis::PushKind::SMessage => true,
+        redis::PushKind::Disconnection => {
+            log_warn(
+                "disconnect notification",
+                "Transport disconnected, messages might be lost",
+            );
+            false
+        }
+        _ => false,
     }
-    log_warn(
-        "disconnect notification",
-        "Transport disconnected, messages might be lost",
-    );
-    true
 }
 
 /// Wrap an already-created [`Client`] in a [`GlideClientHandle`] with a dedicated
@@ -1046,7 +1051,7 @@ pub(crate) async fn create_handle_for_client(
         // the caller receiving the handle and the listener being scheduled.
         task::spawn_local(async move {
             while let Some(push_info) = push_receiver.recv().await {
-                if handle_disconnection_push(&push_info) {
+                if !forward_push_to_js(&push_info) {
                     continue;
                 }
                 let push_value = Value::Push {
@@ -1587,7 +1592,7 @@ pub fn create_direct_client<'a>(
     // Spawn a pinned worker task that owns the Client and processes commands.
     // Client::new is called INSIDE spawn_pinned so the push listener is set up
     // atomically with the connection — this prevents a race where PubSub push
-    // notifications (subscription confirmations) arrive before the listener task
+    // notifications (pub/sub messages) arrive before the listener task
     // is running, which would cause them to buffer silently with no wake_callback
     // fired, resulting in PubSub tests timing out.
     worker_pool.spawn_pinned(move || async move {
@@ -1651,12 +1656,12 @@ pub fn create_direct_client<'a>(
         // Use a weak wake handle to avoid extending callback lifetime after close().
         // Push messages arrive from glide-core via the push_receiver channel.
         // NOTE: push listener is spawned BEFORE resolving the promise so that
-        // cluster-mode push notifications (e.g. subscription confirmations)
+        // cluster-mode push notifications (e.g. pub/sub messages)
         // cannot arrive in the window between promise resolution and listener
         // scheduling.
         task::spawn_local(async move {
             while let Some(push_info) = push_receiver.recv().await {
-                if handle_disconnection_push(&push_info) {
+                if !forward_push_to_js(&push_info) {
                     continue;
                 }
                 let push_value = Value::Push {
@@ -2642,6 +2647,25 @@ pub fn init(level: Option<Level>, file_name: Option<String>) -> Level {
     logger_level.into()
 }
 
+/// Converts one field of a push message (channel, pattern or payload).
+///
+/// With `string_decoder`, a bulk string that is valid UTF-8 becomes a JS string, as in
+/// `resp_value_to_js`. One that is not valid UTF-8 becomes a `Buffer` instead of an error, so a
+/// binary pub/sub message is delivered and not dropped. Other values convert as usual.
+fn push_item_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Result<Unknown<'a>> {
+    match val {
+        Value::BulkString(data) if string_decoder => match std::str::from_utf8(data.as_ref()) {
+            Ok(str) => js_env
+                .create_string(str)
+                .and_then(|val| val.into_unknown(js_env)),
+            Err(_) => {
+                BufferSlice::from_data(js_env, redis::bytes_into_vec(data))?.into_unknown(js_env)
+            }
+        },
+        other => resp_value_to_js(other, js_env, string_decoder),
+    }
+}
+
 fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Result<Unknown<'a>> {
     match val {
         Value::Nil => Null.into_unknown(js_env),
@@ -2748,7 +2772,7 @@ fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Re
             obj.set_named_property("kind", format!("{kind:?}"))?;
             let js_array_view = data
                 .into_iter()
-                .map(|item| resp_value_to_js(item, js_env, string_decoder))
+                .map(|item| push_item_to_js(item, js_env, string_decoder))
                 .collect::<Result<Vec<_>, _>>()?;
             obj.set_named_property("values", js_array_view)?;
             obj.into_unknown(js_env)
@@ -2849,6 +2873,17 @@ pub fn create_leaked_string_vec(message: Vec<Uint8Array>) -> [u32; 2] {
     let bytes_vec: Vec<Bytes> = message.iter().map(|v| Bytes::from(v.to_vec())).collect();
     let pointer = from_mut(Box::leak(Box::new(bytes_vec)));
     split_pointer(pointer)
+}
+
+/// Frees a leaked `Value` by its split pointer without converting it.
+/// `close()` calls this for pushes still queued, since nothing else frees them.
+/// @internal
+#[napi]
+pub fn free_leaked_value(high_bits: u32, low_bits: u32) {
+    let pointer = (low_bits as u64) | ((high_bits as u64) << 32);
+    if pointer != 0 {
+        unsafe { drop(Box::from_raw(pointer as *mut Value)) };
+    }
 }
 
 /// Free a previously leaked string vec by its split pointer.
@@ -3663,6 +3698,8 @@ mod tests {
                     credentials_provider: None,
                 }),
             }),
+            // IAM requires TLS. Lazy clients never connect, so no certificate is needed.
+            tls_mode: Some(TlsMode::SecureTls),
             ..Default::default()
         }
     }
@@ -4009,22 +4046,30 @@ mod tests {
     }
 
     #[test]
-    fn disconnection_push_is_handled_natively() {
-        assert!(handle_disconnection_push(&push(
-            redis::PushKind::Disconnection
-        )));
-    }
-
-    #[test]
-    fn other_pushes_are_forwarded_to_js() {
+    fn pubsub_message_pushes_are_forwarded_to_js() {
         for kind in [
             redis::PushKind::Message,
             redis::PushKind::PMessage,
             redis::PushKind::SMessage,
-            redis::PushKind::Subscribe,
-            redis::PushKind::Invalidate,
         ] {
-            assert!(!handle_disconnection_push(&push(kind)));
+            assert!(forward_push_to_js(&push(kind)));
+        }
+    }
+
+    #[test]
+    fn other_pushes_are_dropped_natively() {
+        for kind in [
+            redis::PushKind::Disconnection,
+            redis::PushKind::Invalidate,
+            redis::PushKind::Subscribe,
+            redis::PushKind::PSubscribe,
+            redis::PushKind::SSubscribe,
+            redis::PushKind::Unsubscribe,
+            redis::PushKind::PUnsubscribe,
+            redis::PushKind::SUnsubscribe,
+            redis::PushKind::Other("redirect".to_string()),
+        ] {
+            assert!(!forward_push_to_js(&push(kind)));
         }
     }
 }
