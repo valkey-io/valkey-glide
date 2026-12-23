@@ -724,7 +724,7 @@ async def test_close_fails_pending_scope(scope_client):
     scope_client._lib.glide_scope_acquire_pipe.side_effect = queue_acquire
 
     async def acquire():
-        with pytest.raises(pipe.ConnectionError, match="closed for test"):
+        with pytest.raises(pipe.ClosingError, match="closed for test"):
             await scope_client.scoped_connection()
 
     with anyio.fail_after(5):

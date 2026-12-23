@@ -192,17 +192,12 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -323,17 +318,12 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -402,16 +392,11 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ubuntu
                   target: aarch64-unknown-linux-gnu
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Build and Publish valkey-glide
               working-directory: java
@@ -468,16 +453,11 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ubuntu
                   target: x86_64-unknown-linux-gnu
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Run Docker Test
               working-directory: java/e2e/dns-failover-test
@@ -569,17 +549,12 @@ jobs:
             - name: Install shared software dependencies
               uses: ./.github/actions/install-shared-dependencies
               with:
+                  protoc-version: "29.1"
                   os: ${{ matrix.host.OS }}
                   target: ${{ matrix.host.TARGET }}
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   language: java
                   engine-version: ${{ matrix.engine.version }}
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             # Ensure Rust is in PATH for container environments
             - name: Setup Rust Build
@@ -662,3 +637,7 @@ jobs:
                   cargo-toml-folder: java
                   github-token: ${{ secrets.GITHUB_TOKEN }}
               name: lint java rust
+
+            - name: test java rust
+              working-directory: ./java
+              run: cargo test --locked --lib

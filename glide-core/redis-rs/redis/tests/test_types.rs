@@ -573,6 +573,150 @@ mod types {
     }
 
     #[test]
+    fn extract_error_returns_a_reply_without_an_error_as_is() {
+        use redis::{PushKind, Value};
+        let buffer = |value: &Value| -> *const () {
+            match value {
+                Value::Array(v) | Value::Set(v) | Value::Push { data: v, .. } => v.as_ptr().cast(),
+                Value::Map(pairs)
+                | Value::Attribute {
+                    attributes: pairs, ..
+                } => pairs.as_ptr().cast(),
+                _ => unreachable!("{value:?} has no buffer"),
+            }
+        };
+
+        for value in [
+            Value::Map(vec![(
+                Value::BulkString(b"k".to_vec().into()),
+                Value::Array(vec![
+                    Value::Int(1),
+                    Value::Set(vec![Value::Okay]),
+                    Value::Push {
+                        kind: PushKind::Message,
+                        data: vec![Value::Nil],
+                    },
+                    Value::Attribute {
+                        data: Box::new(Value::Int(2)),
+                        attributes: vec![(
+                            Value::SimpleString("ttl".to_string()),
+                            Value::Double(1.5),
+                        )],
+                    },
+                ]),
+            )]),
+            Value::Array(vec![Value::Int(1)]),
+            Value::Set(vec![Value::Okay]),
+            Value::Push {
+                kind: PushKind::Message,
+                data: vec![Value::Nil],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(2)),
+                attributes: vec![(Value::SimpleString("ttl".to_string()), Value::Double(1.5))],
+            },
+        ] {
+            let expected = value.clone();
+            let before = buffer(&value);
+
+            let value = value.extract_error().unwrap();
+            // Rebuilding a container allocates a new buffer, so the same buffer means it was
+            // not rebuilt.
+            assert_eq!(buffer(&value), before, "{value:?}");
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn extract_error_moves_a_top_level_error_out() {
+        use redis::{ServerError, Value};
+        let detail = "value is not an integer".to_string();
+        let buffer = detail.as_ptr();
+
+        let err = Value::ServerError(ServerError::ExtensionError {
+            code: "E1".to_string(),
+            detail: Some(detail),
+        })
+        .extract_error()
+        .unwrap_err();
+        // Cloning the error allocates a new message, so the same buffer means it was moved.
+        assert_eq!(err.detail().map(str::as_ptr), Some(buffer));
+    }
+
+    #[test]
+    fn extract_error_returns_the_first_error() {
+        use redis::{PushKind, RedisError, ServerError, Value};
+        let err = |code: &str| {
+            Value::ServerError(ServerError::ExtensionError {
+                code: code.to_string(),
+                detail: None,
+            })
+        };
+        let first = || {
+            RedisError::from(ServerError::ExtensionError {
+                code: "E1".to_string(),
+                detail: None,
+            })
+        };
+
+        for value in [
+            err("E1"),
+            Value::Array(vec![Value::Okay, err("E1"), err("E2")]),
+            Value::Map(vec![(err("E1"), Value::Int(1))]),
+            Value::Map(vec![(err("E1"), err("E2"))]),
+            Value::Map(vec![(Value::Int(1), err("E1")), (err("E2"), Value::Int(2))]),
+            Value::Set(vec![Value::Nil, err("E1")]),
+            Value::Push {
+                kind: PushKind::Message,
+                data: vec![err("E1"), err("E2")],
+            },
+            Value::Attribute {
+                data: Box::new(err("E1")),
+                attributes: vec![(err("E2"), Value::Int(2))],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(1)),
+                attributes: vec![(err("E1"), Value::Int(2))],
+            },
+            Value::Attribute {
+                data: Box::new(Value::Int(1)),
+                attributes: vec![(Value::Int(2), err("E1"))],
+            },
+            Value::Array(vec![
+                Value::Array(vec![Value::Map(vec![(
+                    Value::Int(1),
+                    Value::Set(vec![err("E1")]),
+                )])]),
+                err("E2"),
+            ]),
+        ] {
+            assert_eq!(value.clone().extract_error(), Err(first()), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn extract_error_vec_returns_the_first_error() {
+        use redis::{RedisError, ServerError, Value};
+        let err = |code: &str| ServerError::ExtensionError {
+            code: code.to_string(),
+            detail: None,
+        };
+
+        assert_eq!(
+            Value::extract_error_vec(vec![
+                Value::Okay,
+                Value::Array(vec![Value::ServerError(err("E1"))]),
+                Value::ServerError(err("E2")),
+            ]),
+            Err(RedisError::from(err("E1")))
+        );
+        assert_eq!(
+            Value::extract_error_vec(vec![Value::Okay, Value::Int(1)]),
+            Ok(vec![Value::Okay, Value::Int(1)])
+        );
+    }
+
+    #[test]
     fn test_expiry_is_single_arg() {
         assert!(Expiry::PERSIST.is_single_arg());
         assert!(!Expiry::EX(1).is_single_arg());
