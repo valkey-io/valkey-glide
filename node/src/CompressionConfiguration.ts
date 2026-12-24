@@ -77,6 +77,7 @@ export interface CompressionConfiguration {
      * Maximum allowed size in bytes for decompressed data.
      * This limit prevents decompression bombs (maliciously crafted compressed data
      * that expands to huge sizes).
+     * It applies to each reply as a whole: all compressed values in one MGET or batch reply count toward it together.
      * If not set, defaults to 512MB (matching Valkey's proto-max-bulk-len).
      */
     maxDecompressedSize?: number;

@@ -99,15 +99,20 @@ impl std::fmt::Display for CompressionError {
 
 impl std::error::Error for CompressionError {}
 
-/// Decompressing a reply element would exceed `max_decompressed_size`.
+/// Decompressing a reply would exceed `max_decompressed_size`.
 ///
 /// The read path returns this instead of `CompressionError` so that no caller can classify a
 /// decompression failure differently from `decompress_or_keep`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SizeLimitExceeded {
+    /// Backend that decoded the value that crossed the limit.
     pub backend: String,
+    /// Compressed size of the value that crossed the limit.
     pub compressed_size: usize,
+    /// Decompressed size of the reply up to and including that value. ZSTD stops reading soon
+    /// after crossing the limit, so for ZSTD this is a lower bound.
     pub decompressed_size: usize,
+    /// The configured `max_decompressed_size`.
     pub max_size: usize,
 }
 
@@ -115,9 +120,10 @@ impl std::fmt::Display for SizeLimitExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Decompression size limit exceeded: {} decompression of {} data would produce {} bytes, \
-            exceeding the maximum allowed size of {} bytes. \
-            To handle larger values, increase 'maxDecompressedSize' in your compression configuration.",
+            "Decompression size limit exceeded: {} decompression of {} data would bring this request's \
+            decompressed values to at least {}, exceeding the maximum allowed size of {}. \
+            To handle larger values, increase 'maxDecompressedSize' in your compression configuration \
+            or read fewer values per call.",
             self.backend.to_uppercase(),
             format_size(self.compressed_size),
             format_size(self.decompressed_size),
@@ -313,7 +319,9 @@ pub struct CompressionConfig {
     pub backend: CompressionBackendType,
     pub compression_level: Option<i32>,
     pub min_compression_size: usize,
-    /// Maximum allowed size for decompressed data to prevent decompression bombs.
+    /// Maximum allowed size for decompressed data to prevent decompression bombs. It caps the
+    /// total decompressed size of one reply: every compressed value of an MGET or batch reply
+    /// counts toward it.
     /// Defaults to [`DEFAULT_MAX_DECOMPRESSED_SIZE`].
     pub max_decompressed_size: usize,
 }
@@ -495,6 +503,12 @@ impl CompressionManager {
     }
 
     pub fn decompress_value(&self, value: &[u8]) -> CompressionResult<Vec<u8>> {
+        self.decompress_value_within(value, self.config.max_decompressed_size)
+    }
+
+    /// Decompresses `value`, failing with `SizeLimitExceeded` once it would produce more than
+    /// `max_size` bytes.
+    fn decompress_value_within(&self, value: &[u8], max_size: usize) -> CompressionResult<Vec<u8>> {
         if !self.config.enabled {
             return Ok(value.to_vec());
         }
@@ -505,8 +519,6 @@ impl CompressionManager {
 
         // Extract backend ID from header and route to appropriate backend
         if let Some(backend_id) = extract_backend_id(value) {
-            let max_size = self.config.max_decompressed_size;
-
             // If the data was compressed with our configured backend, use it
             // This respects the client's compression configuration
             let result = if backend_id == self.backend.backend_id() {
@@ -1007,14 +1019,25 @@ pub fn decompress_single_value_response(
     value: redis::Value,
     manager: &CompressionManager,
 ) -> Result<redis::Value, SizeLimitExceeded> {
+    let mut budget = manager.config.max_decompressed_size;
+    decompress_reply_value(value, manager, &mut budget)
+}
+
+/// Decompresses one value of a reply. `budget` is how many bytes the rest of the reply may
+/// still decompress to, so one MGET or batch reply cannot exceed `max_decompressed_size` in total.
+fn decompress_reply_value(
+    value: redis::Value,
+    manager: &CompressionManager,
+    budget: &mut usize,
+) -> Result<redis::Value, SizeLimitExceeded> {
     use redis::Value;
 
     match value {
-        Value::BulkString(bytes) => match decompress_or_keep(&bytes, manager)? {
+        Value::BulkString(bytes) => match decompress_or_keep(&bytes, manager, budget)? {
             Some(decompressed) => Ok(Value::BulkString(decompressed.into())),
             None => Ok(Value::BulkString(bytes)),
         },
-        Value::SimpleString(s) => match decompress_or_keep(s.as_bytes(), manager)? {
+        Value::SimpleString(s) => match decompress_or_keep(s.as_bytes(), manager, budget)? {
             Some(decompressed) => Ok(match String::from_utf8(decompressed) {
                 Ok(decompressed_string) => Value::SimpleString(decompressed_string),
                 Err(e) => Value::BulkString(e.into_bytes().into()),
@@ -1027,17 +1050,28 @@ pub fn decompress_single_value_response(
 
 /// A plain value can begin with the magic header by coincidence, and the client cannot tell
 /// that from a corrupted compressed value, so a header that does not decode keeps its stored
-/// bytes (`None`).
+/// bytes (`None`). The size check runs first, against what the reply has left of the limit, so
+/// such a value fails the reply when its claimed or partly decoded size exceeds that.
 fn decompress_or_keep(
     bytes: &[u8],
     manager: &CompressionManager,
+    budget: &mut usize,
 ) -> Result<Option<Vec<u8>>, SizeLimitExceeded> {
     if !has_magic_header(bytes) {
         return Ok(None);
     }
-    match manager.decompress_value(bytes) {
-        Ok(decompressed) => Ok(Some(decompressed)),
-        Err(CompressionError::SizeLimitExceeded(limit)) => Err(limit),
+    match manager.decompress_value_within(bytes, *budget) {
+        Ok(decompressed) => {
+            *budget = budget.saturating_sub(decompressed.len());
+            Ok(Some(decompressed))
+        }
+        Err(CompressionError::SizeLimitExceeded(mut limit)) => {
+            // Report the reply against the configured limit, not this value against what was left.
+            let max_size = manager.config.max_decompressed_size;
+            limit.decompressed_size += max_size - *budget;
+            limit.max_size = max_size;
+            Err(limit)
+        }
         Err(other) => {
             log_warn_rate_limited!(
                 "decompression",
@@ -1057,9 +1091,10 @@ pub fn decompress_mget_response(
 
     match value {
         Value::Array(values) => {
+            let mut budget = manager.config.max_decompressed_size;
             let decompressed_values: Result<Vec<_>, _> = values
                 .into_iter()
-                .map(|v| decompress_single_value_response(v, manager))
+                .map(|v| decompress_reply_value(v, manager, &mut budget))
                 .collect();
             Ok(Value::Array(decompressed_values?))
         }
@@ -1072,18 +1107,20 @@ pub fn decompress_mget_response(
 /// This function processes the response from a batch operation and decompresses
 /// individual response values using magic header detection. Each element of the
 /// batch response is one command's reply; nested arrays within a reply (like an
-/// MGET response within a batch) are decompressed element by element.
+/// MGET response within a batch) are decompressed element by element. The values the
+/// batch returns decompress to at most `max_decompressed_size` in total.
 ///
 /// # Arguments
 /// * `response` - The batch response value (typically an array of responses)
 /// * `manager` - The compression manager to use for decompression
-/// * `raise_on_error` - If `false`, an oversized command reply becomes an in-place
-///   `Value::ServerError`; if `true`, the batch fails.
+/// * `raise_on_error` - If `false`, a command reply that would take the batch past the size
+///   limit becomes an in-place `Value::ServerError`; if `true`, the batch fails.
 ///
 /// # Returns
 /// * `Ok(Value)` - The processed response with decompressed values
 /// * `Err(SizeLimitExceeded)` - If `raise_on_error` is `true` and decompressing an element
-///   would exceed the size limit, or if a non-array response would exceed it
+///   would take the batch's decompressed total past the size limit, or if a non-array
+///   response would exceed it
 pub fn decompress_batch_response(
     response: redis::Value,
     manager: &CompressionManager,
@@ -1099,12 +1136,14 @@ pub fn decompress_batch_response(
         // A non-array response has no per-command position to hold the error.
         return decompress_single_value_response(response, manager);
     };
+    let mut budget = manager.config.max_decompressed_size;
     let mut processed = Vec::with_capacity(replies.len());
     for reply in replies {
         processed.push(decompress_batch_reply_or_error(
             reply,
             manager,
             raise_on_error,
+            &mut budget,
         )?);
     }
     Ok(Value::Array(processed))
@@ -1114,9 +1153,13 @@ fn decompress_batch_reply_or_error(
     reply: redis::Value,
     manager: &CompressionManager,
     raise_on_error: bool,
+    budget: &mut usize,
 ) -> Result<redis::Value, SizeLimitExceeded> {
-    match decompress_batch_reply(reply, manager) {
+    let budget_before = *budget;
+    match decompress_batch_reply(reply, manager, budget) {
         Err(limit) if !raise_on_error => {
+            // The error replaces the whole reply, so its values no longer count.
+            *budget = budget_before;
             let error = redis::make_extension_error(
                 "DecompressionError".to_string(),
                 Some(limit.to_string()),
@@ -1132,11 +1175,12 @@ fn decompress_batch_reply_or_error(
 }
 
 /// Decompresses one command's reply within a batch response, recursing into nested arrays.
-/// The reply fails as a whole if any of its elements would exceed the size limit, as the
-/// same command does outside a batch.
+/// The reply fails as a whole if any of its elements would exceed what the batch has left of
+/// the size limit.
 fn decompress_batch_reply(
     reply: redis::Value,
     manager: &CompressionManager,
+    budget: &mut usize,
 ) -> Result<redis::Value, SizeLimitExceeded> {
     use redis::Value;
 
@@ -1144,11 +1188,11 @@ fn decompress_batch_reply(
         Value::Array(values) => {
             let mut processed = Vec::with_capacity(values.len());
             for value in values {
-                processed.push(decompress_batch_reply(value, manager)?);
+                processed.push(decompress_batch_reply(value, manager, budget)?);
             }
             Ok(Value::Array(processed))
         }
-        other => decompress_single_value_response(other, manager),
+        other => decompress_reply_value(other, manager, budget),
     }
 }
 
