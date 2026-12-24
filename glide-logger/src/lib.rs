@@ -3,7 +3,6 @@
  */
 use once_cell::sync::OnceCell;
 use std::{
-    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     sync::{Mutex, RwLock},
 };
@@ -135,33 +134,6 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
     Some(dirpath)
 }
 
-fn resolve_log_path(logs_dir: &str, file: &str) -> (PathBuf, String) {
-    if file.chars().last().is_some_and(std::path::is_separator) {
-        let dir = if Path::new(file).is_absolute() {
-            PathBuf::from(file)
-        } else {
-            Path::new(logs_dir).join(file)
-        };
-        return (dir, String::new());
-    }
-    let path = Path::new(file);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let dir = if path.is_absolute() {
-            parent.to_path_buf()
-        } else {
-            Path::new(logs_dir).join(parent)
-        };
-        let prefix = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        return (dir, prefix);
-    }
-    (PathBuf::from(logs_dir), file.to_string())
-}
-
 // Initialize the global logger to error level on the first call only
 // In any of the calls to the function, including the first - resetting the existence loggers to the new setting
 // provided by using the global reloadable handle
@@ -240,8 +212,7 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
             // Check if the environment variable GLIDE_LOG is set
             let logs_dir =
                 create_directory_from_env(ENV_GLIDE_LOG_DIR).unwrap_or(FILE_DIRECTORY.to_string());
-            let (dir, prefix) = resolve_log_path(&logs_dir, file);
-            if prefix.is_empty() {
+            if file.is_empty() || file.ends_with(std::path::is_separator) {
                 restore_console_after_first_init_failure(reloads, initialized_subscriber);
                 return Err(format!(
                     "Invalid log file path '{file}': missing filename prefix"
@@ -249,8 +220,8 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
             }
             let appender = match RollingFileAppender::builder()
                 .rotation(Rotation::HOURLY)
-                .filename_prefix(prefix)
-                .build(&dir)
+                .filename_prefix(file)
+                .build(&logs_dir)
             {
                 Ok(app) => app,
                 Err(err) => {
