@@ -162,8 +162,9 @@ public class ConfigurationMapper {
         // Jedis runs a custom HostnameVerifier even with SslOptions set, and GLIDE cannot run it.
         if (jedisConfig.getHostnameVerifier() != null) {
             throw new JedisConfigurationException(
-                    "Custom HostnameVerifier is not supported in GLIDE. Please use system hostname"
-                            + " verification or SslOptions with SslVerifyMode.INSECURE for testing.");
+                    "Custom HostnameVerifier is not supported in GLIDE, with or without SslOptions. Please"
+                            + " remove it: GLIDE verifies the hostname itself unless SslVerifyMode.INSECURE is"
+                            + " set.");
         }
 
         boolean needsAdvancedConfig = false;

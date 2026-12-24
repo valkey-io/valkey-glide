@@ -226,7 +226,7 @@ try (GlideClient client = GlideClient.createClient(config).get()) {
 ### Partially Mapped Parameters
 - `sslSocketFactory` → Requires SSL/TLS migration to system certificate store
 - `sslParameters` → Limited mapping; custom protocols/ciphers not supported
-- `hostnameVerifier` → Standard verification works; custom verifiers require `useInsecureTLS`
+- `hostnameVerifier` → Standard verification works; a custom verifier is rejected at client creation whenever TLS is on, with or without `SslOptions`
 
 ### Unsupported Parameters
 - `blockingSocketTimeoutMillis` → No equivalent (GLIDE uses async I/O model)
