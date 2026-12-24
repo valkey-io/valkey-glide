@@ -4367,47 +4367,47 @@ pub(crate) mod scope_pool_tests {
     }
 
     /// `reset_connection_state` must restore the configured db when a SELECT may
-    /// have landed untracked. With a raw MULTI/EXEC batch, the SELECT reply is
-    /// QUEUED and its success is inside the EXEC reply. The connection moves to
-    /// the new db while `current_database` still reads the configured value; the
+    /// have landed untracked. A SELECT that times out client-side and runs once
+    /// the server is free again is not recorded: the connection moves to the new
+    /// db while `current_database` still reads the configured value; the
     /// `db_maybe_dirty` flag is what makes release fail safe here. A-B: without the
     /// flag (drift-only check) this leaks the wrong db.
     #[tokio::test]
     async fn release_restores_db_when_current_database_underreports() {
         use redis::FromRedisValue as _;
         let server = TestServer::start().await;
-
-        let mut client = {
-            let mut request = crate::client::ConnectionRequest::default();
-            request.addresses.push(crate::client::NodeAddress {
-                host: "127.0.0.1".into(),
-                port: server.port,
-                unix_socket_path: None,
-            });
-            crate::client::Client::new(request, None)
-                .await
-                .expect("client connects to the test server")
-        };
-
-        // A raw MULTI queues the SELECT. EXEC applies it, but the QUEUED reply
-        // alone cannot update current_database.
-        let mut pipe = redis::pipe();
-        pipe.cmd("MULTI").cmd("SELECT").arg(3).cmd("EXEC");
-        client
-            .send_pipeline(&pipe, None, true, None, Default::default())
+        let mut request = request_for(&[server.port]);
+        // Below the pause, so the SELECT times out before the server runs it.
+        request.request_timeout = Some(100);
+        let mut client = crate::client::Client::new(request, None)
             .await
-            .expect("raw MULTI/SELECT/EXEC succeeds");
+            .expect("client connects to the test server");
+        let mut observer = crate::client::Client::new(request_for(&[server.port]), None)
+            .await
+            .expect("observer connects");
+
+        observer
+            .send_command(redis::cmd("CLIENT").arg("PAUSE").arg(500).arg("ALL"), None)
+            .await
+            .expect("CLIENT PAUSE");
+        let select = client.send_command(redis::cmd("SELECT").arg(3), None).await;
+        assert!(select.is_err(), "the paused SELECT times out: {select:?}");
         assert_eq!(
             client.current_database(),
             0,
             "current_database under-reports: it still reads the configured db"
         );
 
-        // Confirm the connection really drifted to db 3.
-        let info_before = client
-            .send_command(redis::cmd("CLIENT").arg("INFO"), None)
-            .await
-            .expect("CLIENT INFO");
+        // Confirm the connection really drifted to db 3 once the pause ended.
+        // Each try times out while the server is still paused.
+        let info_before = loop {
+            if let Ok(info) = client
+                .send_command(redis::cmd("CLIENT").arg("INFO"), None)
+                .await
+            {
+                break info;
+            }
+        };
         let info_before = String::from_redis_value(&info_before).unwrap_or_default();
         assert!(
             info_before.contains(" db=3"),

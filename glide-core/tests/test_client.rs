@@ -9669,6 +9669,7 @@ pub(crate) mod shared_client_tests {
     #[case::select_failing_at_exec(&["SELECT 99"], "db=0", "db=0")]
     #[case::select_then_one_failing_at_exec(&["SELECT 5", "SELECT 99"], "db=5", "db=0")]
     #[case::select_then_a_batch(&["SELECT 5", "batch PING"], "db=5", "db=0")]
+    #[case::select_in_a_batch(&["batch SELECT 5"], "db=5", "db=0")]
     #[case::client_setname(&["CLIENT SETNAME queued"], "name=queued", "name=before")]
     #[case::auth(&["AUTH queued-user queued-password"], "user=queued-user", "user=default")]
     #[case::hello(&["HELLO 2"], "resp=2", "resp=3")]
