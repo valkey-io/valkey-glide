@@ -214,6 +214,13 @@ public class ClusterConfigurationMapper {
 
         logger.info("Mapping SSL/TLS configuration from Jedis to GLIDE cluster mode");
 
+        // Jedis runs a custom HostnameVerifier even with SslOptions set, and GLIDE cannot run it.
+        if (jedisConfig.getHostnameVerifier() != null) {
+            throw new JedisException(
+                    "Custom HostnameVerifier is not supported in GLIDE cluster mode. Please use system"
+                            + " hostname verification or SslOptions with SslVerifyMode.INSECURE for testing.");
+        }
+
         boolean needsAdvancedConfig = false;
 
         if (jedisConfig.getSslOptions() != null) {
@@ -222,10 +229,6 @@ public class ClusterConfigurationMapper {
             throw new JedisException(
                     "Custom SSLSocketFactory is not supported in GLIDE cluster mode. Please use system"
                             + " certificate store or SslOptions with SslVerifyMode.INSECURE for testing.");
-        } else if (jedisConfig.getHostnameVerifier() != null) {
-            throw new JedisException(
-                    "Custom HostnameVerifier is not supported in GLIDE cluster mode. Please use system"
-                            + " hostname verification or SslOptions with SslVerifyMode.INSECURE for testing.");
         }
 
         if (jedisConfig.getSslParameters() != null) {

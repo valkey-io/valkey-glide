@@ -3,6 +3,7 @@ package redis.clients.jedis;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import glide.api.models.configuration.AdvancedBaseClientConfiguration;
@@ -13,6 +14,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Named;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import redis.clients.jedis.exceptions.JedisException;
 
 /** TLS decisions made by the standalone and cluster Jedis-to-GLIDE mappers. */
 class ConfigurationMapperTlsTest {
@@ -58,5 +60,19 @@ class ConfigurationMapperTlsTest {
                 () ->
                         assertEquals(
                                 DefaultJedisClientConfig.DEFAULT_TIMEOUT_MILLIS, advanced.getConnectionTimeout()));
+    }
+
+    /** GLIDE cannot run a custom HostnameVerifier, so it is rejected even next to SslOptions. */
+    @ParameterizedTest
+    @MethodSource("mappers")
+    void customHostnameVerifierIsRejectedWithSslOptions(
+            Function<JedisClientConfig, BaseClientConfiguration> mapper) {
+        JedisClientConfig config =
+                DefaultJedisClientConfig.builder()
+                        .sslOptions(SslOptions.builder().sslVerifyMode(SslVerifyMode.INSECURE).build())
+                        .hostnameVerifier((hostname, session) -> false)
+                        .build();
+
+        assertThrows(JedisException.class, () -> mapper.apply(config));
     }
 }
