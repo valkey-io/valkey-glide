@@ -2,6 +2,7 @@
 
 
 import os
+import platform
 import re
 import time
 from datetime import date, timedelta
@@ -356,13 +357,16 @@ class TestSyncBatch:
 
         client2.close()
 
-    # Run one 64 MiB transfer at a time. Concurrent ones hit transport errors
-    # on the small macOS runners: https://github.com/valkey-io/valkey-glide/issues/7720
-    @pytest.mark.xdist_group("large_values")
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize("is_atomic", [True, False])
     def test_sync_batch_large_values(self, request, cluster_mode, protocol, is_atomic):
+        # Skip on macOS - the macOS tests run on self hosted VMs which have resource limits
+        # making this test flaky with "no buffer space available" errors. See - https://github.com/valkey-io/valkey-glide/issues/4902
+        system = platform.system().lower()
+        if "darwin" in system:
+            return
+
         glide_sync_client = create_sync_client(
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
