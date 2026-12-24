@@ -732,7 +732,7 @@ enum CommandInput<'a> {
     Owned(Cmd),
 }
 
-impl<'a> CommandInput<'a> {
+impl CommandInput<'_> {
     #[inline]
     fn as_mut(&mut self) -> &mut Cmd {
         match self {
@@ -742,19 +742,15 @@ impl<'a> CommandInput<'a> {
     }
 
     /// The command to send. With `share` (a cluster client), an owned command
-    /// moves into `shared`, the `Arc` that redis-rs then routes with no copy;
-    /// otherwise it moves into `storage`. A borrowed command stays the caller's.
+    /// moves into `shared`, the `Arc` that redis-rs then routes with no copy,
+    /// leaving an empty command in its place. Otherwise the command stays where
+    /// it is.
     #[inline]
-    fn into_sendable(
-        self,
-        share: bool,
-        shared: &'a OnceLock<Arc<Cmd>>,
-        storage: &'a mut Option<Cmd>,
-    ) -> &'a Cmd {
+    fn sendable<'s>(&'s mut self, share: bool, shared: &'s OnceLock<Arc<Cmd>>) -> &'s Cmd {
         match self {
             Self::Borrowed(cmd) => cmd,
-            Self::Owned(cmd) if share => shared.get_or_init(|| Arc::new(cmd)),
-            Self::Owned(cmd) => storage.insert(cmd),
+            Self::Owned(cmd) if share => shared.get_or_init(|| Arc::new(std::mem::take(cmd))),
+            Self::Owned(cmd) => cmd,
         }
     }
 }
@@ -2183,6 +2179,7 @@ impl Client {
         // this future in the cluster event loop.
         // A permit whose slot was already moved onto `cmd` (`attach_slot_to`, the
         // RDMA transfer path) arrives with `slot == None` and keeps it there.
+        let mut attached_slot = false;
         let _standalone_slot = match slot {
             Some(slot) if matches!(client, ClientWrapper::Standalone(_)) => {
                 // Drop any tracker a reused `Cmd` still carries from an earlier
@@ -2195,6 +2192,7 @@ impl Client {
                 cmd.set_inflight_tracker(redis::cluster_async::InflightRequestTracker::from_slot(
                     slot,
                 ));
+                attached_slot = true;
                 None
             }
             None => None,
@@ -2231,12 +2229,8 @@ impl Client {
         // up front and is routed with no copy; otherwise redis-rs stores the copy
         // it makes, if it makes one.
         let shared_cmd = OnceLock::new();
-        let mut owned_storage = None;
-        let owned_cmd = command.into_sendable(
-            matches!(client, ClientWrapper::Cluster { .. }),
-            &shared_cmd,
-            &mut owned_storage,
-        );
+        let is_cluster = matches!(client, ClientWrapper::Cluster { .. });
+        let owned_cmd = command.sendable(is_cluster, &shared_cmd);
 
         // Partial results apply only to a cluster fan-out that redis-rs collects
         // per node; every other request keeps its timeout and accounting as is.
@@ -2402,6 +2396,13 @@ impl Client {
                 .await
             }
         };
+        // The request has ended, and any copy still in the event loop holds its own
+        // tracker. Release the slot from a caller's `Cmd` the caller keeps after
+        // this call; until it is dropped, it would hold the slot of a finished
+        // request.
+        if attached_slot && let CommandInput::Borrowed(cmd) = &mut command {
+            cmd.clear_inflight_tracker();
+        }
         self.track_blocking_failure(|| is_blocking_cmd, &result);
 
         // A partial result holds node failures as values: a node timeout counts
@@ -5551,25 +5552,24 @@ mod tests {
         cmd.arg("key");
         let data_ptr = cmd.arg_idx(1).unwrap().as_ptr();
         let shared = std::sync::OnceLock::new();
-        let mut storage = None;
+        let mut input = CommandInput::Owned(cmd);
 
-        let sent = CommandInput::Owned(cmd).into_sendable(true, &shared, &mut storage);
+        let sent = input.sendable(true, &shared);
 
         let shared = shared.get().expect("an owned cluster command is shared");
         assert!(std::ptr::eq(sent, &**shared));
         assert_eq!(sent.arg_idx(1).unwrap().as_ptr(), data_ptr);
-        assert!(storage.is_none());
     }
 
     #[test]
-    fn an_owned_command_for_a_standalone_client_moves_into_storage() {
+    fn an_owned_command_for_a_standalone_client_stays_in_place() {
         let mut cmd = redis::cmd("MGET");
         cmd.arg("key");
         let data_ptr = cmd.arg_idx(1).unwrap().as_ptr();
         let shared = std::sync::OnceLock::new();
-        let mut storage = None;
+        let mut input = CommandInput::Owned(cmd);
 
-        let sent = CommandInput::Owned(cmd).into_sendable(false, &shared, &mut storage);
+        let sent = input.sendable(false, &shared);
 
         assert_eq!(sent.arg_idx(1).unwrap().as_ptr(), data_ptr);
         assert!(shared.get().is_none());
@@ -5581,13 +5581,12 @@ mod tests {
         cmd.arg("key");
         let caller: *const redis::Cmd = &cmd;
         let shared = std::sync::OnceLock::new();
-        let mut storage = None;
+        let mut input = CommandInput::Borrowed(&mut cmd);
 
-        let sent = CommandInput::Borrowed(&mut cmd).into_sendable(true, &shared, &mut storage);
+        let sent = input.sendable(true, &shared);
 
         assert!(std::ptr::eq(sent, caller));
         assert!(shared.get().is_none());
-        assert!(storage.is_none());
     }
 
     use super::{

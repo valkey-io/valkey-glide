@@ -124,6 +124,49 @@ mod cluster_client_tests {
         });
     }
 
+    /// A command the caller keeps after `send_command` returns must not hold the
+    /// request's in-flight slot.
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_kept_command_releases_its_inflight_slot() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            let available = test_basics.client.available_inflight_count();
+
+            let mut kept = Vec::new();
+            for routing in [
+                None,
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    None,
+                ))),
+            ] {
+                let mut cmd = redis::cmd("PING");
+                test_basics
+                    .client
+                    .send_command(&mut cmd, routing)
+                    .await
+                    .unwrap();
+                kept.push(cmd);
+            }
+
+            // The event loop may drop its copy of a request just after the reply.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while test_basics.client.available_inflight_count() != available
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(test_basics.client.available_inflight_count(), available);
+            drop(kept);
+        });
+    }
+
     /// A pooled IAM client's re-AUTH goes to every node, but a transaction is
     /// open on one: that node's QUEUED must fail the borrow instead of hiding
     /// behind the other nodes' OK. The transaction is opened on each node in
