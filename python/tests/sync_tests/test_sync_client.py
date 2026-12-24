@@ -140,6 +140,7 @@ from tests.utils.utils import (
     convert_string_to_bytes_object,
     create_long_running_lua_script,
     create_lua_lib_with_long_running_function,
+    create_sync_client_config,
     delete_acl_username_and_password,
     flatten_cluster_response_lists,
     generate_lua_lib_code,
@@ -13591,44 +13592,24 @@ class TestSyncScripts:
         tcp_nodelay: Optional[bool],
     ):
         """Test TCP_NODELAY configuration option for sync client."""
-        valkey_cluster = (
-            pytest.valkey_cluster if cluster_mode else pytest.standalone_cluster  # type: ignore
+        key = get_random_string(10)
+        config = create_sync_client_config(request, cluster_mode)
+        assert config.advanced_config is not None
+        config.advanced_config.tcp_nodelay = tcp_nodelay
+        client: TGlideClient = (
+            GlideClusterClient.create(config)
+            if cluster_mode
+            else GlideClient.create(config)
         )
-
-        if cluster_mode:
-            cluster_config = GlideClusterClientConfiguration(
-                addresses=valkey_cluster.nodes_addr,
-                advanced_config=AdvancedGlideClusterClientConfiguration(
-                    tcp_nodelay=tcp_nodelay
-                ),
-            )
-            cluster_client = GlideClusterClient.create(cluster_config)
-            try:
-                # Verify client can connect and execute commands
-                assert_connected_sync(cluster_client)
-                assert cluster_client.set("key", "value") == "OK"
-                assert cluster_client.get("key") == b"value"
-                # Clean up test key
-                cluster_client.delete(["key"])
-            finally:
-                cluster_client.close()
-        else:
-            standalone_config = GlideClientConfiguration(
-                addresses=valkey_cluster.nodes_addr,
-                advanced_config=AdvancedGlideClientConfiguration(
-                    tcp_nodelay=tcp_nodelay
-                ),
-            )
-            standalone_client = GlideClient.create(standalone_config)
-            try:
-                # Verify client can connect and execute commands
-                assert_connected_sync(standalone_client)
-                assert standalone_client.set("key", "value") == "OK"
-                assert standalone_client.get("key") == b"value"
-                # Clean up test key
-                standalone_client.delete(["key"])
-            finally:
-                standalone_client.close()
+        try:
+            # Verify client can connect and execute commands
+            assert_connected_sync(client)
+            assert client.set(key, "value") == "OK"
+            assert client.get(key) == b"value"
+            # Clean up test key
+            client.delete([key])
+        finally:
+            client.close()
 
     # Testing the inflight_requests_limit parameter in sync client. Sending the allowed amount + 1 of requests
     # to glide, using blocking commands, and checking the N+1 request returns immediately with error.

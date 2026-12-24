@@ -142,6 +142,7 @@ from tests.utils.utils import (
     compare_maps,
     convert_bytes_to_string_object,
     convert_string_to_bytes_object,
+    create_client_config,
     create_long_running_lua_script,
     create_lua_lib_with_long_running_function,
     delete_acl_username_and_password,
@@ -13542,44 +13543,24 @@ class TestScripts:
         tcp_nodelay: Optional[bool],
     ):
         """Test TCP_NODELAY configuration option."""
-        valkey_cluster = (
-            pytest.valkey_cluster if cluster_mode else pytest.standalone_cluster  # type: ignore
+        key = get_random_string(10)
+        config = create_client_config(request, cluster_mode)
+        assert config.advanced_config is not None
+        config.advanced_config.tcp_nodelay = tcp_nodelay
+        client: TGlideClient = (
+            await GlideClusterClient.create(config)
+            if cluster_mode
+            else await GlideClient.create(config)
         )
-
-        if cluster_mode:
-            cluster_config = GlideClusterClientConfiguration(
-                addresses=valkey_cluster.nodes_addr,
-                advanced_config=AdvancedGlideClusterClientConfiguration(
-                    tcp_nodelay=tcp_nodelay
-                ),
-            )
-            cluster_client = await GlideClusterClient.create(cluster_config)
-            try:
-                # Verify client can connect and execute commands
-                await assert_connected(cluster_client)
-                assert await cluster_client.set("key", "value") == "OK"
-                assert await cluster_client.get("key") == b"value"
-                # Clean up test key
-                await cluster_client.delete(["key"])
-            finally:
-                await cluster_client.close()
-        else:
-            standalone_config = GlideClientConfiguration(
-                addresses=valkey_cluster.nodes_addr,
-                advanced_config=AdvancedGlideClientConfiguration(
-                    tcp_nodelay=tcp_nodelay
-                ),
-            )
-            standalone_client = await GlideClient.create(standalone_config)
-            try:
-                # Verify client can connect and execute commands
-                await assert_connected(standalone_client)
-                assert await standalone_client.set("key", "value") == "OK"
-                assert await standalone_client.get("key") == b"value"
-                # Clean up test key
-                await standalone_client.delete(["key"])
-            finally:
-                await standalone_client.close()
+        try:
+            # Verify client can connect and execute commands
+            await assert_connected(client)
+            assert await client.set(key, "value") == "OK"
+            assert await client.get(key) == b"value"
+            # Clean up test key
+            await client.delete([key])
+        finally:
+            await client.close()
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
