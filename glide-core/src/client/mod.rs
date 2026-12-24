@@ -2183,11 +2183,7 @@ impl Client {
     ) -> Option<u32> {
         let mut last_database = None;
         for (position, cmd) in pending {
-            let db = self
-                .is_select_command(&cmd)
-                .then(|| self.extract_database_id_from_select(&cmd).ok())
-                .flatten()
-                .map(|db| db as u32);
+            let db = self.selected_database(&cmd);
             last_database = self
                 .apply_connection_state_change(&cmd, &replies[position], db)
                 .await
@@ -5098,10 +5094,8 @@ impl Client {
             .cmd_iter()
             .enumerate()
             .filter_map(|(idx, cmd)| {
-                if self.is_select_command(cmd) {
-                    self.extract_database_id_from_select(cmd)
-                        .ok()
-                        .map(|db| (idx, db as u32))
+                if let Some(db) = self.selected_database(cmd) {
+                    Some((idx, db))
                 } else if self.is_reset_command(cmd) {
                     Some((idx, 0))
                 } else {
@@ -5109,6 +5103,17 @@ impl Client {
                 }
             })
             .collect()
+    }
+
+    /// The database a `SELECT` moves the connection to; `None` for any other
+    /// command or an index that doesn't parse.
+    fn selected_database(&self, cmd: &Cmd) -> Option<u32> {
+        if !self.is_select_command(cmd) {
+            return None;
+        }
+        self.extract_database_id_from_select(cmd)
+            .ok()
+            .map(|db| db as u32)
     }
 
     /// Apply each successful connection-state command from a batch in execution
