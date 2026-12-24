@@ -34,10 +34,7 @@ const getTlsClientConfigurationOption = (addresses: [string, number][]) =>
         requestTimeout: TLS_REQUEST_TIMEOUT,
     });
 
-// These tests were very flaky for Amazon Linux Containers.
-// Disabled for now as they are not critical.
-// See https://github.com/valkey-io/valkey-glide/issues/4989
-describe.skip("TLS with custom certificates", () => {
+describe("TLS with custom certificates", () => {
     let standaloneCluster: ValkeyCluster;
     let clusterModeCluster: ValkeyCluster;
     let standaloneClient: GlideClient | undefined;
@@ -72,7 +69,7 @@ describe.skip("TLS with custom certificates", () => {
         clusterModeCluster = await ValkeyCluster.createCluster(
             true,
             3,
-            2,
+            1,
             getServerVersion,
             true,
             startupTlsConfig,
@@ -80,9 +77,6 @@ describe.skip("TLS with custom certificates", () => {
 
         // Read CA certificate after servers start (certificates now exist)
         caCertData = getCaCertificateData();
-
-        // Small delay to ensure cluster is fully ready after TLS setup
-        await new Promise((resolve) => setTimeout(resolve, 1000));
     }, CLUSTER_CREATION_TIMEOUT);
 
     afterEach(async () => {
