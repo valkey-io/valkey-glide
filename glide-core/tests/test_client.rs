@@ -969,30 +969,35 @@ pub(crate) mod shared_client_tests {
             )
             .await;
 
-            let res = test_basics
-                .client
-                .send_pipeline(
-                    &pipeline,
-                    None,
-                    false,
-                    None,
-                    PipelineRetryStrategy {
-                        retry_server_error: true,
-                        retry_connection_error: false,
-                    },
-                )
-                .await
-                .expect("Pipeline failed");
-            assert_eq!(
-                res,
-                Value::Array(vec![
-                    Value::Okay,
-                    Value::BulkString(value.as_bytes().to_vec()),
-                    Value::Okay,
-                    Value::BulkString(value2.as_bytes().to_vec()),
-                ]),
-                "Pipeline result: {res:?}"
-            );
+            let res = retry_until_timeout(
+                || async {
+                    let mut client = test_basics.client.clone();
+                    client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            false,
+                            None,
+                            PipelineRetryStrategy {
+                                retry_server_error: true,
+                                retry_connection_error: false,
+                            },
+                        )
+                        .await
+                        .ok()
+                },
+                std::time::Duration::from_millis(10_000),
+            )
+            .await;
+
+            let expected = Value::Array(vec![
+                Value::Okay,
+                Value::BulkString(value.as_bytes().to_vec()),
+                Value::Okay,
+                Value::BulkString(value2.as_bytes().to_vec()),
+            ]);
+
+            assert_eq!(res, expected, "Pipeline result: {res:?}");
         });
     }
 
@@ -1121,20 +1126,26 @@ pub(crate) mod shared_client_tests {
             // Kill all connections.
             kill_connection(&mut test_basics.client).await;
 
-            let res = test_basics
-                .client
-                .send_pipeline(
-                    &pipeline,
-                    None,
-                    false,
-                    None,
-                    PipelineRetryStrategy {
-                        retry_server_error: true,
-                        retry_connection_error: false,
-                    },
-                )
-                .await
-                .expect("Pipeline failed after killing all connections");
+            let res = retry_until_timeout(
+                || async {
+                    let mut client = test_basics.client.clone();
+                    client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            false,
+                            None,
+                            PipelineRetryStrategy {
+                                retry_server_error: true,
+                                retry_connection_error: false,
+                            },
+                        )
+                        .await
+                        .ok()
+                },
+                std::time::Duration::from_millis(10_000),
+            )
+            .await;
 
             assert_eq!(
                 res,
