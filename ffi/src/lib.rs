@@ -6342,59 +6342,64 @@ mod tests_response_arena {
         assert_eq!(&small[..], &[0u8; 4], "no partial write on error");
     }
 
-    /// A nested reply converts down to its innermost value, for every
-    /// aggregate: one past [`BUILD_RECURSION`] that is still built by plain
-    /// recursion (10 levels), and one as deep as the codec allows (256 levels)
-    /// on a 64 KiB stack, since a sync client converts on the caller's thread
-    /// and musl gives a thread 128 KiB.
-    #[test]
-    fn a_nested_reply_converts_down_to_its_innermost_value() {
-        fn convert(levels: usize) {
-            let wraps: [fn(Value) -> Value; 4] = [
-                |v| Value::Array(vec![v]),
-                |v| Value::Set(vec![v]),
-                |v| Value::Map(vec![(Value::Okay, v)]),
-                |v| Value::Push {
-                    kind: redis::PushKind::Message,
-                    data: vec![v],
-                },
-            ];
-            for wrap in wraps {
-                let mut value = Value::Int(7);
-                for _ in 0..levels {
-                    value = wrap(value);
-                }
-                let (root, arena_ptr) =
-                    valkey_value_to_arena_response(value, &[]).expect("arena build failed");
-                // Follow each aggregate's last child down to the scalar.
-                let mut node = unsafe { &*root };
-                loop {
-                    let last = |len: i64| len as usize - 1;
-                    node = unsafe {
-                        match node.response_type {
-                            ResponseType::Array => {
-                                &*node.array_value.add(last(node.array_value_len))
-                            }
-                            ResponseType::Sets => &*node.sets_value.add(last(node.sets_value_len)),
-                            ResponseType::Map => {
-                                &*(*node.array_value.add(last(node.array_value_len))).map_value
-                            }
-                            _ => break,
-                        }
-                    };
-                }
-                assert!(
-                    matches!(node.response_type, ResponseType::Int),
-                    "{levels} levels"
-                );
-                assert_eq!(node.int_value, 7, "{levels} levels");
-                unsafe { free_response_arena(arena_ptr) };
+    /// Converts a reply nested `levels` deep, in every aggregate, and checks it
+    /// down to its innermost value.
+    fn convert_nested(levels: usize) {
+        let wraps: [fn(Value) -> Value; 4] = [
+            |v| Value::Array(vec![v]),
+            |v| Value::Set(vec![v]),
+            |v| Value::Map(vec![(Value::Okay, v)]),
+            |v| Value::Push {
+                kind: redis::PushKind::Message,
+                data: vec![v],
+            },
+        ];
+        for wrap in wraps {
+            let mut value = Value::Int(7);
+            for _ in 0..levels {
+                value = wrap(value);
             }
+            let (root, arena_ptr) =
+                valkey_value_to_arena_response(value, &[]).expect("arena build failed");
+            // Follow each aggregate's last child down to the scalar.
+            let mut node = unsafe { &*root };
+            loop {
+                let last = |len: i64| len as usize - 1;
+                node = unsafe {
+                    match node.response_type {
+                        ResponseType::Array => &*node.array_value.add(last(node.array_value_len)),
+                        ResponseType::Sets => &*node.sets_value.add(last(node.sets_value_len)),
+                        ResponseType::Map => {
+                            &*(*node.array_value.add(last(node.array_value_len))).map_value
+                        }
+                        _ => break,
+                    }
+                };
+            }
+            assert!(
+                matches!(node.response_type, ResponseType::Int),
+                "{levels} levels"
+            );
+            assert_eq!(node.int_value, 7, "{levels} levels");
+            unsafe { free_response_arena(arena_ptr) };
         }
-        convert(10);
+    }
+
+    /// A reply past [`BUILD_RECURSION`] but within [`PLAIN_RECURSION`] is built
+    /// by plain recursion, all the way down.
+    #[test]
+    fn a_reply_past_build_recursion_converts_fully() {
+        convert_nested(10);
+    }
+
+    /// A reply nested as deep as the codec allows (256 levels) converts on a
+    /// 64 KiB stack: a sync client converts on the caller's thread, and musl
+    /// gives a thread 128 KiB.
+    #[test]
+    fn a_reply_at_the_nesting_limit_converts_on_a_small_stack() {
         std::thread::Builder::new()
             .stack_size(64 * 1024)
-            .spawn(|| convert(256))
+            .spawn(|| convert_nested(256))
             .unwrap()
             .join()
             .unwrap();
