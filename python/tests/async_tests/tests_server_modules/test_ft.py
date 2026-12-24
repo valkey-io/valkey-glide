@@ -80,7 +80,10 @@ from tests.utils.ft_test_helpers import (
     INKEYS_DOCS,
     MULTI_SHARD_DOC_COUNT,
     REDUCERS_DOCS,
+    REDUCERS_EXPECTED_DISTINCT_PRICE_COUNT,
     REDUCERS_EXPECTED_FIRST_VALUE_TITLE,
+    REDUCERS_EXPECTED_MAX_PRICE,
+    REDUCERS_EXPECTED_MIN_PRICE,
     REDUCERS_EXPECTED_TOLIST_PRICES,
     REDUCERS_RANDOM_SAMPLE_POSSIBLE_PRICES,
     VECTOR_RANGE_AGGREGATE_EXPECTED_DISTANCES,
@@ -2415,6 +2418,61 @@ class TestFt:
         assert set(capped_sample).issubset(REDUCERS_RANDOM_SAMPLE_POSSIBLE_PRICES)
 
         assert await ft.dropindex(glide_client, index) == OK
+
+    @pytest.mark.requires_search_1_3
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "reducer, expected",
+        [
+            (
+                FtAggregateReducer.count_distinctish("@price", name="value"),
+                REDUCERS_EXPECTED_DISTINCT_PRICE_COUNT,
+            ),
+            (
+                FtAggregateReducer.quantile("@price", 0, name="value"),
+                REDUCERS_EXPECTED_MIN_PRICE,
+            ),
+            (
+                FtAggregateReducer.quantile("@price", 1, name="value"),
+                REDUCERS_EXPECTED_MAX_PRICE,
+            ),
+        ],
+        ids=["count_distinctish", "quantile_min", "quantile_max"],
+    )
+    async def test_ft_aggregate_distinctish_and_quantile_reducers(
+        self, glide_client: TGlideClient, reducer, expected
+    ):
+        prefix = "{ft-distinctish-quantile-" + str(uuid.uuid4()) + "}:"
+        index = prefix + "index"
+
+        assert (
+            await ft.create(
+                glide_client,
+                index,
+                schema=[TagField("category"), NumericField("price")],
+                options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
+            )
+            == OK
+        )
+
+        try:
+            for doc_id, doc in REDUCERS_DOCS.items():
+                await glide_client.hset(prefix + doc_id, doc)
+            await self._poll_until_indexed(glide_client, index, len(REDUCERS_DOCS))
+
+            result = await ft.aggregate(
+                glide_client,
+                index,
+                query="*",
+                options=FtAggregateOptions(
+                    clauses=[FtAggregateGroupBy(["@category"], [reducer])]
+                ),
+            )
+            assert len(result) == 1
+            assert float(result[0][b"value"]) == expected
+        finally:
+            await ft.dropindex(glide_client, index)
 
     @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True, False])

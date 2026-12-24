@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 from abc import ABC, abstractmethod
+from decimal import Decimal
 from typing import List, Mapping, Optional, Union
 
 from glide_shared.commands.command_args import OrderBy
@@ -222,6 +223,71 @@ class FtAggregateReducer:
         Since: Valkey 9.1.0 and Valkey Search 1.3.0.
         """
         return cls(FtAggregateReducerKeywords.RANDOM_SAMPLE, [field, str(size)], name)
+
+    @classmethod
+    def count_distinctish(
+        cls, field: TEncodable, name: Optional[TEncodable] = None
+    ) -> "FtAggregateReducer":
+        """
+        Create a COUNT_DISTINCTISH reducer, which returns an approximate count of the distinct
+        values of `field` across the records in a group.
+
+        Args:
+            field (TEncodable): The property whose distinct values are counted.
+            name (Optional[TEncodable]): User defined property name for the reducer. If not
+                provided, the server generates a default name.
+
+        Returns:
+            FtAggregateReducer: A reducer that can be passed to `FtAggregateGroupBy`.
+
+        Examples:
+            >>> FtAggregateReducer.count_distinctish("@user", name="unique_users")
+            # Approximates the number of distinct "user" values in each group.
+
+        Since: Valkey 9.1.0 and Valkey Search 1.3.0.
+        """
+        return cls(FtAggregateReducerKeywords.COUNT_DISTINCTISH, [field], name)
+
+    @classmethod
+    def quantile(
+        cls,
+        field: TEncodable,
+        quantile: float,
+        name: Optional[TEncodable] = None,
+    ) -> "FtAggregateReducer":
+        """
+        Create a QUANTILE reducer, which returns the value of `field` at the given quantile
+        across the records in a group. The result is an approximation, not the exact value: the
+        rank can be off by up to 1% of the group size, and for groups of more than 500 values
+        the result can depend on record order.
+
+        Args:
+            field (TEncodable): The property whose values are ranked.
+            quantile (float): The quantile to return, from ``0`` (the minimum) to ``1`` (the
+                maximum), inclusive. For example, ``0.5`` returns the median.
+            name (Optional[TEncodable]): User defined property name for the reducer. If not
+                provided, the server generates a default name.
+
+        Returns:
+            FtAggregateReducer: A reducer that can be passed to `FtAggregateGroupBy`.
+
+        Raises:
+            ValueError: If `quantile` is outside 0 to 1, or is NaN.
+
+        Examples:
+            >>> FtAggregateReducer.quantile("@latency", 0.95, name="p95_latency")
+            # Returns the 95th percentile of "latency" in each group.
+
+        Since: Valkey 9.1.0 and Valkey Search 1.3.0.
+        """
+        if not 0 <= quantile <= 1:
+            raise ValueError("quantile: quantile must be between 0 and 1.")
+        # Plain decimal (no exponent, no trailing ".0"), like Go and Java, so the
+        # server-generated default reducer name matches theirs. Fixed-point
+        # formatting does not depend on the caller's Decimal context.
+        quantile_arg = format(Decimal(repr(float(quantile))), "f")
+        quantile_arg = quantile_arg.rstrip("0").rstrip(".")
+        return cls(FtAggregateReducerKeywords.QUANTILE, [field, quantile_arg], name)
 
 
 class FtAggregateGroupBy(FtAggregateClause):
