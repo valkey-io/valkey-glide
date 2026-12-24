@@ -7481,7 +7481,7 @@ pub(super) mod refresh_task_resolution_tests {
     }
     // RecordingConnection uses process-wide gates because Connect has no test
     // context. Serialize the tests which exercise those gates and remove
-    // permits left by a previous test before starting.
+    // permits and the dial wakeup left by a previous test before starting.
     static GATED_TEST_LOCK: TokioMutex<()> = TokioMutex::const_new(());
     static POST_CONNECT_GATE: Mutex<Option<Arc<PostConnectGate>>> = Mutex::new(None);
 
@@ -7574,6 +7574,9 @@ pub(super) mod refresh_task_resolution_tests {
         while let Ok(permit) = RELEASE_POISON_CONNECT.try_acquire() {
             permit.forget();
         }
+        // A dial no test waited for stores its `notify_one`, and a wait for this test's
+        // first dial would return on it before that dial starts.
+        let _ = POISON_CONNECT_STARTED.notified().now_or_never();
         guard
     }
 
