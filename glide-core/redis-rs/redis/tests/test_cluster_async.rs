@@ -8573,6 +8573,117 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_dont_route_a_cmd_any_node_answers_to_a_random_node() {
+        // 6380 refuses every command, so slot 6000 has no connected owner. A command routed by a
+        // slot argument, and a script called with no keys and routed to that slot, are answered
+        // by any node from its own data, so neither goes to a random node.
+        for (name, cmd, route) in [
+            (
+                "test_async_cluster_dont_route_a_slot_argument_cmd_to_a_random_node",
+                redis::cmd("CLUSTER")
+                    .arg("COUNTKEYSINSLOT")
+                    .arg(6000)
+                    .clone(),
+                None,
+            ),
+            (
+                "test_async_cluster_dont_route_a_script_with_no_keys_to_a_random_node",
+                redis::cmd("EVALSHA").arg("sha").arg(0).clone(),
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(6000, SlotAddr::Master)),
+                )),
+            ),
+        ] {
+            let sent = Arc::new(AtomicU32::new(0));
+            let counter = sent.clone();
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(name, three_shards(), true, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Err(Ok(Value::Int(0)))
+            });
+            let err = runtime
+                .block_on(async {
+                    match route {
+                        Some(route) => connection.route_command(&cmd, route).await,
+                        None => cmd.query_async::<_, Value>(&mut connection).await,
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{name}");
+            assert_eq!(sent.load(Ordering::Relaxed), 0, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_a_script_with_no_keys_on_a_random_primary_route_to_a_connected_primary(
+    ) {
+        // 6380 refuses every command. The caller lets any primary run the script, so every call
+        // runs on 6379 or 6381, whichever slot the route would pick.
+        let name = "test_async_cluster_route_a_script_with_no_keys_on_a_random_primary_route";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, three_shards(), true, |_, _| Err(Ok(Value::Okay)));
+        let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary);
+        for command in ["EVALSHA", "FCALL"] {
+            let script = redis::cmd(command).arg("name").arg(0).clone();
+            for _ in 0..50 {
+                runtime
+                    .block_on(connection.route_command(&script, route.clone()))
+                    .unwrap_or_else(|err| panic!("{command}: {err:?}"));
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_a_slot_assignment_for_a_slot_with_no_owner_to_a_node() {
+        // The slot map lists no owner for slot 12182, and 6380, the owner of slot 6000, refuses
+        // every command. Any node can assign slot 12182, but only an owner can count its keys or
+        // change slot 6000.
+        let name = "test_async_cluster_route_a_slot_assignment_for_a_slot_with_no_owner";
+        let mut slots = three_shards();
+        slots.pop();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, slots, true, |_, _| Err(Ok(Value::Okay)));
+        for (args, reaches_a_node) in [
+            (vec!["ADDSLOTS", "12182"], true),
+            (vec!["SETSLOT", "12182", "NODE", "id"], true),
+            (vec!["COUNTKEYSINSLOT", "12182"], false),
+            (vec!["SETSLOT", "6000", "NODE", "id"], false),
+        ] {
+            let reply = runtime.block_on(
+                redis::cmd("CLUSTER")
+                    .arg(&args)
+                    .query_async::<_, Value>(&mut connection),
+            );
+            match (reply, reaches_a_node) {
+                (Ok(_), true) => {}
+                (Err(err), false) => {
+                    assert_eq!(
+                        err.kind(),
+                        ErrorKind::ConnectionNotFoundForRoute,
+                        "{args:?}"
+                    )
+                }
+                (reply, _) => panic!("{args:?}: {reply:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_dont_route_rdma_transfer_to_a_random_node() {
         // An RDMA transfer must reach the key's primary. A random node may be a
         // READONLY replica, which answers an RDMA read itself instead of replying
@@ -8628,6 +8739,38 @@ mod cluster_async {
                 Ok::<_, RedisError>(())
             })
             .unwrap();
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node() {
+        // In a batch, a key command for a slot no node owns goes to a random node, and later
+        // commands for the slot follow it. An RDMA transfer for that slot must still fail, as it
+        // does on its own, so nothing of the batch is sent.
+        let name = "test_async_cluster_dont_route_rdma_transfer_in_a_batch_to_a_random_node";
+        let sent = Arc::new(AtomicU32::new(0));
+        let sent_clone = sent.clone();
+        let mut slots = three_shards();
+        // The keyslot of "foo" is 12182 and it isn't covered by any node.
+        slots.pop();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, slots, false, move |_, _| {
+            sent_clone.fetch_add(1, Ordering::Relaxed);
+            Err(Ok(Value::Nil))
+        });
+
+        let mut batch = redis::pipe();
+        batch.cmd("GET").arg("foo");
+        batch.cmd("BLOB.RDMA_GET").arg(&["foo", "1", "2", "3"]);
+        let err = runtime
+            .block_on(batch.query_async::<_, Value>(&mut connection))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{err:?}");
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -8768,6 +8911,31 @@ mod cluster_async {
             .into()
     }
 
+    /// Answers SET, MSET, GET and MGET from `values`, whichever node the command reaches.
+    fn answer_from_store(
+        values: &std::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+        received_cmd: &[u8],
+    ) -> Result<(), RedisResult<Value>> {
+        let args: Vec<Vec<u8>> =
+            from_owned_redis_value(parse_redis_value(received_cmd).unwrap()).unwrap();
+        let mut values = values.lock().unwrap();
+        let value_of = |key: &Vec<u8>| {
+            values
+                .get(key)
+                .map_or(Value::Nil, |value| Value::BulkString(value.clone().into()))
+        };
+        Err(Ok(match args[0].as_slice() {
+            b"GET" => value_of(&args[1]),
+            b"MGET" => Value::Array(args[1..].iter().map(value_of).collect()),
+            _ => {
+                for pair in args[1..].chunks(2) {
+                    values.insert(pair[0].clone(), pair[1].clone());
+                }
+                Value::Okay
+            }
+        }))
+    }
+
     /// A client that retries once with a 1 ms wait between tries. When `refuse_6380` is set, 6380
     /// refuses every command, so the client never gets a connection to it. The startup commands
     /// get `slots`, and every other command goes to `handler`.
@@ -8830,6 +8998,78 @@ mod cluster_async {
             .block_on(cmd("MGET").arg(&keys[..]).query_async(&mut connection))
             .unwrap();
         assert_eq!(values, keys);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_read_sees_its_write_when_slot_owner_has_no_connection() {
+        // As after a scale-in (#7950): the slot map lists 6380, which refuses every command, as
+        // the owner of the slot of "key1", which moved to 6381; 6379 redirects "key1" there. Every
+        // command of one batch for that slot goes to the same random node, so a read never runs
+        // on 6381 before an earlier write of the batch that 6379 bounced. Each write is followed
+        // by a read, often enough that independent random nodes would reorder one of the pairs.
+        const PAIRS: usize = 50;
+        for (name, multi_key) in [
+            (
+                "test_async_cluster_batch_read_sees_its_write_when_slot_owner_has_no_connection",
+                false,
+            ),
+            (
+                "test_async_cluster_batch_multi_key_read_sees_its_write_when_slot_owner_has_no_connection",
+                true,
+            ),
+        ] {
+            let values = std::sync::Mutex::new(HashMap::<Vec<u8>, Vec<u8>>::new());
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(
+                name,
+                three_shards(),
+                true,
+                move |received_cmd: &[u8], port| {
+                    if port == 6379 && contains_slice(received_cmd, b"key1") {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                        ));
+                    }
+                    // Every node answers from one shared store; only 6379's MOVED for "key1" and
+                    // 6380's refusal model which node owns a key.
+                    answer_from_store(&values, received_cmd)
+                },
+            );
+            // "bar" is in slot 5061, which 6379 owns, and "key1" in slot 9189.
+            let mut pipe = redis::pipe();
+            let mut expected = Vec::new();
+            for pair in 0..PAIRS {
+                let value = format!("v{pair}");
+                if multi_key {
+                    pipe.cmd("MSET")
+                        .arg(&["key1", &value, "bar", &value])
+                        .ignore();
+                    pipe.cmd("MGET").arg(&["key1", "bar"]);
+                    expected.push(vec![Some(value.clone()), Some(value)]);
+                } else {
+                    pipe.cmd("SET").arg("key1").arg(&value).ignore();
+                    pipe.cmd("GET").arg("key1");
+                    expected.push(vec![Some(value)]);
+                }
+            }
+
+            let reads: Vec<Value> = runtime
+                .block_on(pipe.query_async(&mut connection))
+                .unwrap_or_else(|err| panic!("multi_key: {multi_key}: {err:?}"));
+            let reads: Vec<Vec<Option<String>>> = reads
+                .into_iter()
+                .map(|read| match read {
+                    Value::Array(_) => from_owned_redis_value(read).unwrap(),
+                    read => vec![from_owned_redis_value(read).unwrap()],
+                })
+                .collect();
+            assert_eq!(reads, expected, "multi_key: {multi_key}");
+        }
     }
 
     #[test]

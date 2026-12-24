@@ -952,7 +952,6 @@ impl RoutingInfo {
             | RouteBy::ThirdArg
             | RouteBy::SecondArgAfterKeyCount
             | RouteBy::ThirdArgAfterKeyCount
-            | RouteBy::SecondArgSlot
             | RouteBy::StreamsIndex
             | RouteBy::MultiShard(_) => {
                 if matches!(cmd, b"SPUBLISH") {
@@ -973,11 +972,48 @@ impl RoutingInfo {
                     true
                 }
             }
-            RouteBy::AllNodes
+            // Any node runs a command routed by a slot argument, such as CLUSTER
+            // COUNTKEYSINSLOT, on its own data or config instead of replying MOVED.
+            RouteBy::SecondArgSlot
+            | RouteBy::AllNodes
             | RouteBy::AllPrimaries
             | RouteBy::Random
             | RouteBy::RandomPrimary
             | RouteBy::Undefined => false,
+        }
+    }
+
+    /// Returns true if `cmd` is routed by a slot argument, such as CLUSTER COUNTKEYSINSLOT.
+    pub(crate) fn is_slot_argument_command(cmd: &[u8]) -> bool {
+        matches!(base_routing(cmd), RouteBy::SecondArgSlot)
+    }
+
+    /// Returns true if `cmd` can assign a slot that has no owner.
+    pub(crate) fn is_slot_assignment_command(cmd: &[u8]) -> bool {
+        matches!(cmd, b"CLUSTER ADDSLOTS" | b"CLUSTER SETSLOT")
+    }
+
+    /// Which nodes other than the owner of its slot may be sent `r` when the owner has no
+    /// connection. `get_connection` asks this before it sends a command to a random node, and a
+    /// non-atomic batch asks it before it sends a command to the node recorded for its slot.
+    pub(crate) fn other_nodes<R>(r: &R) -> OtherNodes
+    where
+        R: Routable + ?Sized,
+    {
+        let Some(name) = Routable::command(r) else {
+            return OtherNodes::Redirect;
+        };
+        if !Self::is_key_routing_command(&name)
+            || matches!(
+                Self::for_routable(r),
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
+            )
+        {
+            OtherNodes::None
+        } else if is_cursor_cmd(&name) {
+            OtherNodes::NotReadonly
+        } else {
+            OtherNodes::Redirect
         }
     }
 
@@ -1175,6 +1211,23 @@ impl RoutingInfo {
             key,
         )))
     }
+}
+
+/// The nodes other than its slot's owner that a command may be sent to while the owner has no
+/// connection, from [`RoutingInfo::other_nodes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OtherNodes {
+    /// Any node: a node that does not own the slot redirects the command with MOVED. A key-based
+    /// command called with a key, or a command with no name to route by.
+    Redirect,
+    /// Any node not sent READONLY. Other nodes redirect the command, but a replica of its slot
+    /// that was sent READONLY answers it itself, with a cursor it did not issue: a key scan.
+    NotReadonly,
+    /// No node: other nodes answer the command from their own data or config, as for CLUSTER
+    /// COUNTKEYSINSLOT, a script called with no keys or `SCAN`. An RDMA transfer is here too,
+    /// because a replica that was sent READONLY answers it itself (see
+    /// [`RoutingInfo::is_key_routing_command`]).
+    None,
 }
 
 /// Returns `true` for the scan commands. A cursor is only valid on the node that

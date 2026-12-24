@@ -1,5 +1,5 @@
 use crate::cluster_async::ConnectionFuture;
-use crate::cluster_routing::{Route, ShardAddrs, SlotAddr};
+use crate::cluster_routing::{OtherNodes, Route, ShardAddrs, SlotAddr};
 use crate::cluster_slotmap::{ReadFromReplicaStrategy, SlotMap, SlotMapValue};
 use crate::cluster_topology::TopologyHash;
 use dashmap::DashMap;
@@ -313,7 +313,7 @@ impl RefreshConnectionStates {
 pub(crate) struct ConnectionsContainer<Connection> {
     connection_map: DashMap<String, ClusterNode<Connection>>,
     pub(crate) slot_map: SlotMap,
-    read_from_replica_strategy: ReadFromReplicaStrategy,
+    pub(crate) read_from_replica_strategy: ReadFromReplicaStrategy,
     topology_hash: TopologyHash,
     pub(crate) refresh_conn_state: RefreshConnectionStates,
 }
@@ -651,6 +651,31 @@ where
                 ReadFromReplicaStrategy::AlwaysFromPrimary
             ),
             SlotAddr::ReplicaRequired => true,
+        }
+    }
+
+    /// Whether `lookup_route` never sends `route` to a replica: a primary-only lookup, or any
+    /// lookup of a slot with no replicas in the slot map or of a slot the map does not list.
+    pub(crate) fn route_reaches_primary(&self, route: &Route) -> bool {
+        !self.route_uses_node_rotation(route)
+            || self
+                .slot_map
+                .slot_value_for_route(route)
+                .map_or(true, |slot_value| slot_value.addrs.replicas().is_empty())
+    }
+
+    /// Whether `address`, which may not own a command's slot, may be sent a command whose
+    /// [`RoutingInfo::other_nodes`](crate::cluster_routing::RoutingInfo::other_nodes) is
+    /// `other_nodes`. Connections are sent READONLY only under a replica read strategy, and a
+    /// primary never answers for a slot it does not own.
+    pub(crate) fn may_send_to(&self, other_nodes: OtherNodes, address: &String) -> bool {
+        match other_nodes {
+            OtherNodes::Redirect => true,
+            OtherNodes::NotReadonly => {
+                self.read_from_replica_strategy == ReadFromReplicaStrategy::AlwaysFromPrimary
+                    || self.is_primary(address)
+            }
+            OtherNodes::None => false,
         }
     }
 
@@ -1166,6 +1191,17 @@ mod tests {
                 "{strategy:?}"
             );
         }
+    }
+
+    #[test]
+    fn route_reaches_primary_unless_its_lookup_may_pick_a_replica() {
+        let container = create_container();
+        let read = |slot| Route::new(slot, SlotAddr::ReplicaOptional);
+        // Slot 500 has no replicas and the slot map lists no range for slot 1001.
+        assert!(container.route_reaches_primary(&read(500)));
+        assert!(container.route_reaches_primary(&read(1001)));
+        assert!(!container.route_reaches_primary(&read(1500)));
+        assert!(container.route_reaches_primary(&Route::new(1500, SlotAddr::Master)));
     }
 
     #[test]
