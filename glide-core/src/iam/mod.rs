@@ -840,7 +840,7 @@ fn strip_scheme(full: String) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json;
     use serial_test::serial;
@@ -2001,7 +2001,7 @@ mod tests {
     }
 
     /// Polls `done` for up to 5 s, failing with `failure`.
-    async fn wait_until(failure: &str, mut done: impl AsyncFnMut() -> bool) {
+    pub(crate) async fn wait_until(failure: &str, mut done: impl AsyncFnMut() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !done().await {
             assert!(std::time::Instant::now() < deadline, "{failure}");

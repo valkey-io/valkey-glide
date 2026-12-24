@@ -8481,17 +8481,15 @@ mod tests {
 
     /// Polls until a command reports a failed background attempt.
     async fn wait_for_failed_attempt(client: &mut Client) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !client
-            .send_command(&mut redis::cmd("PING"), None)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("last attempt")
-        {
-            assert!(std::time::Instant::now() < deadline, "no failed attempt");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        crate::iam::tests::wait_until("no failed attempt", async || {
+            client
+                .send_command(&mut redis::cmd("PING"), None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("last attempt")
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8558,11 +8556,10 @@ mod tests {
     /// Polls until the IAM token manager has a token.
     async fn wait_for_iam_token(client: &Client) {
         let manager = client.iam_token_manager().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while manager.get_token().await.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "no IAM token");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        crate::iam::tests::wait_until("no IAM token", async || {
+            !manager.get_token().await.is_empty()
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
