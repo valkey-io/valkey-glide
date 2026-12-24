@@ -37,8 +37,8 @@ impl Admission {
         Ok(Self { client: wrapper })
     }
 
-    /// [`check`](Self::check) without the circuit breaker, for the pool release
-    /// reset only (see `Client::send_reset_command`).
+    /// [`check`](Self::check) without the circuit breaker, for
+    /// `Client::send_reset_command` only.
     pub(super) async fn check_ignoring_breaker(client: &Client) -> RedisResult<Self> {
         Ok(Self {
             client: client.get_or_initialize_client().await?,

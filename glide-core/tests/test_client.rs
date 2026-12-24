@@ -6205,11 +6205,12 @@ pub(crate) mod shared_client_tests {
         }
     }
 
-    /// Send CLIENT INFO and return as String (handles both standalone and cluster responses).
-    async fn reset_test_get_client_info(client: &mut Client) -> String {
+    /// Send CLIENT INFO to every node: a map of node address to its line in
+    /// cluster mode, the line itself in standalone mode.
+    async fn client_info_on_all_nodes(client: &mut Client) -> redis::RedisResult<Value> {
         let mut cmd = redis::Cmd::new();
         cmd.arg("CLIENT").arg("INFO");
-        let val = client
+        client
             .send_command(
                 &mut cmd,
                 Some(RoutingInfo::MultiNode((
@@ -6218,8 +6219,11 @@ pub(crate) mod shared_client_tests {
                 ))),
             )
             .await
-            .unwrap();
-        parse_client_info_value(val)
+    }
+
+    /// Send CLIENT INFO and return as String (handles both standalone and cluster responses).
+    async fn reset_test_get_client_info(client: &mut Client) -> String {
+        parse_client_info_value(client_info_on_all_nodes(client).await.unwrap())
     }
 
     /// Kill connection and retry CLIENT INFO until reconnect succeeds.
@@ -6227,18 +6231,7 @@ pub(crate) mod shared_client_tests {
         kill_connection(client).await;
         retry(|| async {
             let mut c = client.clone();
-            let mut cmd = redis::Cmd::new();
-            cmd.arg("CLIENT").arg("INFO");
-            let val = c
-                .send_command(
-                    &mut cmd,
-                    Some(RoutingInfo::MultiNode((
-                        MultipleNodeRoutingInfo::AllNodes,
-                        None,
-                    ))),
-                )
-                .await
-                .ok()?;
+            let val = client_info_on_all_nodes(&mut c).await.ok()?;
             Some(parse_client_info_value(val))
         })
         .await
@@ -9499,6 +9492,63 @@ pub(crate) mod shared_client_tests {
                 3,
                 "the successful SELECT must be recorded before the later error is raised"
             );
+        });
+    }
+
+    /// A cluster transaction runs on one primary, so a `SELECT` in it changes only
+    /// that node's connection. Before the transaction returns, every node must be
+    /// on the new database, as after `select()`, also when a later command in the
+    /// transaction fails.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_transaction_select_moves_every_node() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut test_basics.client, "9.0.0").await {
+                return;
+            }
+            let key = format!("{{{}}}k", generate_random_string(8));
+            let mut transaction = redis::Pipeline::new();
+            transaction
+                .atomic()
+                .cmd("SELECT")
+                .arg(1)
+                .cmd("SET")
+                .arg(&key)
+                .arg("value")
+                .cmd("LPUSH")
+                .arg(&key)
+                .arg("value");
+            let error = test_basics
+                .client
+                .send_transaction(&transaction, None, None, true)
+                .await
+                .expect_err("LPUSH on a string must fail");
+            assert!(
+                error.to_string().contains("WRONGTYPE"),
+                "expected a WRONGTYPE error, got: {error}"
+            );
+
+            let reply = client_info_on_all_nodes(&mut test_basics.client)
+                .await
+                .expect("CLIENT INFO on every node");
+            let infos: HashMap<String, String> =
+                redis::from_owned_redis_value(reply).expect("one CLIENT INFO per node");
+            assert!(infos.len() > 1, "expected several nodes: {infos:?}");
+            for (node, info) in infos {
+                assert!(
+                    info.split_whitespace().any(|field| field == "db=1"),
+                    "{node} is not on database 1 after the transaction: {info}"
+                );
+            }
         });
     }
 

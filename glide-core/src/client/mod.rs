@@ -1993,10 +1993,12 @@ impl Client {
         }
     }
 
-    /// Dispatch for the pool release reset: takes an in-flight slot but skips the
-    /// circuit breaker, which would refuse the reset locally and discard a client
-    /// whose connection is fine, and the tracking and IAM reconcile that serve
-    /// borrower commands.
+    /// Dispatch for the pool release reset and for the `SELECT` that follows a
+    /// cluster transaction (`select_on_every_cluster_node`): takes an in-flight
+    /// slot but skips the circuit breaker, which would refuse the command locally
+    /// (discarding a pooled client whose connection is fine, or leaving the other
+    /// nodes on the old database), and the tracking and IAM reconcile that serve
+    /// caller commands.
     async fn send_reset_command(
         &mut self,
         cmd: &mut Cmd,
@@ -2966,8 +2968,14 @@ impl Client {
             let unpacked =
                 raw_values.and_then(|values| Client::unpack_transaction_values(values, offset));
             if let Ok(Some(values)) = &unpacked {
-                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
+                let db = self
+                    .apply_batch_connection_state_changes(pipeline, values, &db_changes)
                     .await;
+                if let Some(db) = db
+                    && self.is_cluster_mode()
+                {
+                    self.select_on_every_cluster_node(db).await;
+                }
             }
             let result = match unpacked {
                 Ok(Some(values)) => Client::convert_pipeline_values_to_expected_types(
@@ -4960,7 +4968,9 @@ impl Client {
     ///
     /// The batch replies are applied by
     /// [`Self::apply_batch_connection_state_changes`], which also tracks the
-    /// connection state cleared by `RESET` and resyncs replica databases.
+    /// connection state cleared by `RESET` and resyncs standalone replica
+    /// databases; a cluster transaction's change is sent to every node by
+    /// [`Self::select_on_every_cluster_node`].
     fn batch_db_changes(&self, pipeline: &redis::Pipeline) -> Vec<(usize, u32)> {
         pipeline
             .cmd_iter()
@@ -4993,12 +5003,15 @@ impl Client {
     /// (`unresettable`); an unrecorded `AUTH`, `HELLO` or `CLIENT SETNAME` stays
     /// on it too. For a too-deep reply, redis-rs has already dropped the batch's
     /// other replies.
+    ///
+    /// Returns the database of the batch's last successful `SELECT` or `RESET`,
+    /// if any.
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
         values: &[Value],
         db_changes: &[(usize, u32)],
-    ) {
+    ) -> Option<u32> {
         let mut last_database = None;
         for (idx, cmd) in pipeline.cmd_iter().enumerate() {
             if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
@@ -5044,10 +5057,37 @@ impl Client {
                 );
             }
         }
-        // The primary has already executed the batch. Replicas need only its
-        // final database, even when it includes several successful changes.
+        // The primary has already executed the batch. The other nodes need only
+        // its final database, even when it includes several successful changes:
+        // standalone replicas get it here, the nodes of a cluster transaction in
+        // `select_on_every_cluster_node`.
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
+        }
+        last_database
+    }
+
+    /// A cluster transaction runs on one node, so a `SELECT` in it moved only that
+    /// node's connection. Send `SELECT db` to every node, replicas included, the
+    /// way `select()` does, so the transaction returns with every connection on
+    /// the database the client recorded. Its post-hook records `db` again.
+    ///
+    /// It is part of the transaction the server already ran, so it skips the
+    /// circuit breaker like the pool release reset, but it needs its own in-flight
+    /// slot and has its own request timeout, after the transaction's. A failure is
+    /// logged rather than returned: a node whose connection dropped reconnects on
+    /// the recorded database, and one that rejected the `SELECT` or timed out stays
+    /// on the old one.
+    async fn select_on_every_cluster_node(&mut self, db: u32) {
+        let mut select = redis::cmd("SELECT");
+        select.arg(db);
+        if let Err(error) = self.send_reset_command(&mut select, None).await {
+            log_warn(
+                "select_on_every_cluster_node",
+                format!(
+                    "failed to select database {db} on every node after a transaction: {error}"
+                ),
+            );
         }
     }
 
