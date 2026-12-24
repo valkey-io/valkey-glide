@@ -54,6 +54,7 @@ EXCLUDED_TESTS = {
         # Async-only: the sync client has no event loop whose waiters could queue
         "test_many_waiters_time_out_together",
         "test_cancelled_waiter_passes_its_wake_on",
+        "test_release_wakes_a_waiter_on_another_loop",
         "test_connection_timeout_on_unavailable_host",
         "test_invalid_tls_config_fails_fast",
         "test_aclose_alias",

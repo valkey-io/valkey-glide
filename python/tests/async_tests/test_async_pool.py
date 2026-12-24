@@ -282,6 +282,44 @@ class TestAsyncClientPool:
             pool.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
+    async def test_release_wakes_a_waiter_on_another_loop(
+        self, cluster_mode, monkeypatch
+    ):
+        """A release wakes an acquire waiting on another thread's event loop."""
+
+        class _NoBackOff:
+            """anyio, but the back-off re-check never fires within the test."""
+
+            move_on_after = staticmethod(lambda _delay: anyio.move_on_after(60))
+
+            def __getattr__(self, name):
+                return getattr(anyio, name)
+
+        monkeypatch.setattr(client_pool_module, "anyio", _NoBackOff())
+        config = _get_pool_client_config(cluster_mode)
+        pool = await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
+        await _wait_for_pool_ready(pool, 1)
+        try:
+            held = await pool.acquire()
+            leases = []
+            other_loop = threading.Thread(
+                target=lambda: leases.append(asyncio.run(pool.acquire(timeout=60))),
+                daemon=True,
+            )
+            other_loop.start()
+
+            async def _queued() -> bool:
+                return bool(pool._waiters)
+
+            await wait_for(_queued, "the other loop's acquire never waited")
+            pool.release(held)
+            await asyncio.get_running_loop().run_in_executor(None, other_loop.join, 10)
+            assert leases, "the waiter on the other loop did not wake on the release"
+            pool.release(leases[0])
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
     async def test_cancelled_waiter_passes_its_wake_on(self, cluster_mode):
         """A waiter cancelled after a release picked it hands the wake to the
         next waiter, so the released connection is not left for the back-off."""
