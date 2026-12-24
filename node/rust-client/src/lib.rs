@@ -304,6 +304,21 @@ impl Drop for ReleaseWorkerPoolOnDrop {
     }
 }
 
+/// Spawn `create_task` on the worker pool, counted as one client of the pool until the
+/// task ends, however it ends: normal exit, early return, panic, or never running.
+fn spawn_on_worker_pool<F, Fut>(create_task: F) -> task::JoinHandle<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    let worker_pool = acquire_worker_pool();
+    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
+    worker_pool.spawn_pinned(move || async move {
+        let _worker_pool_guard = worker_pool_guard;
+        create_task().await
+    })
+}
+
 /// RAII guard that clears the pool blocking flag when dropped.
 /// Ensures the flag is always unset on every exit path from a `spawn_local` task,
 /// including early returns, panics, and task cancellation.
@@ -1026,18 +1041,13 @@ pub(crate) async fn create_handle_for_client(
     // Weak wake handles for the worker / push listener.
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
-    // Acquire a worker-pool slot.
-    let worker_pool = acquire_worker_pool();
-    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
-
     let response_buffer_push = Arc::clone(&response_buffer);
     let wake_tsfn_push = Arc::downgrade(&wake_tsfn);
 
     // Oneshot channel: worker → caller, delivers the constructed GlideClientHandle.
     let (handle_tx, handle_rx) = tokio::sync::oneshot::channel::<GlideClientHandle>();
 
-    worker_pool.spawn_pinned(move || async move {
-        let _worker_pool_guard = worker_pool_guard;
+    spawn_on_worker_pool(move || async move {
         // Clone command_tx for the handle; drop the original so the channel
         // closes when the handle is dropped, letting the message loop exit.
         let command_tx_for_handle = command_tx.clone();
@@ -1597,10 +1607,6 @@ pub fn create_direct_client<'a>(
     // in-flight tasks do not keep the JS callback alive after close().
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
-    // Acquire a reference to the worker pool (increments client count).
-    let worker_pool = acquire_worker_pool();
-    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
-
     // Create push notification channel for pub/sub
     let (push_sender, mut push_receiver) = mpsc::unbounded_channel::<PushInfo>();
     let response_buffer_push = Arc::clone(&response_buffer);
@@ -1612,9 +1618,7 @@ pub fn create_direct_client<'a>(
     // notifications (pub/sub messages) arrive before the listener task
     // is running, which would cause them to buffer silently with no wake_callback
     // fired, resulting in PubSub tests timing out.
-    worker_pool.spawn_pinned(move || async move {
-        let _worker_pool_guard = worker_pool_guard;
-
+    spawn_on_worker_pool(move || async move {
         // Create the client on this worker thread
         let client = match Client::new(connection_request, Some(push_sender)).await {
             Ok(c) => c,
@@ -4121,30 +4125,26 @@ mod tests {
     }
 
     #[test]
-    fn worker_pool_guard_releases_on_pinned_task_panic() {
+    fn worker_pool_task_holds_the_pool_until_it_panics() {
         let _serial = WORKER_POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (baseline, _) = worker_pool_counts();
-        let pool = acquire_worker_pool();
-        let guard = ReleaseWorkerPoolOnDrop;
-        let join = pool.spawn_pinned(move || async move {
-            let _worker_pool_guard = guard;
-            tokio::task::yield_now().await;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (panic_tx, panic_rx) = tokio::sync::oneshot::channel::<()>();
+        let join = spawn_on_worker_pool(move || async move {
+            started_tx.send(()).expect("test is waiting");
+            let _ = panic_rx.await;
             panic!("boom in pinned task");
         });
-        drop(pool);
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the pinned task must start");
+        assert_eq!(worker_pool_counts(), (1, true));
+        panic_tx.send(()).expect("the pinned task is waiting");
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("test runtime");
         assert!(rt.block_on(join).is_err(), "the pinned task must panic");
-        let (count, pool_present) = worker_pool_counts();
-        assert_eq!(
-            count, baseline,
-            "pinned-task panic must not leak a pool reference"
-        );
-        if baseline == 0 {
-            assert!(!pool_present, "last release must drop the pool");
-        }
+        assert_eq!(worker_pool_counts(), (0, false));
     }
 }
