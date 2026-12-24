@@ -23,7 +23,7 @@ import anyio
 import pytest
 from glide import GlideClient, GlideClusterClient, Script, TGlideClient
 from glide.glide_client import _client_registry
-from glide_shared import ClosingError, RequestError
+from glide_shared import ClosingError, ConfigurationError, RequestError
 from glide_shared.commands.batch import Batch, ClusterBatch
 from glide_shared.commands.batch_options import ClusterBatchOptions
 from glide_shared.commands.bitmap import (
@@ -666,7 +666,7 @@ class TestGlideClients:
 
         start_time = time.time()
 
-        with pytest.raises(ClosingError) as exc_info:
+        with pytest.raises(ConfigurationError) as exc_info:
             tls_config = TlsAdvancedConfiguration(root_pem_cacerts=invalid_cert)
 
             if cluster_mode:

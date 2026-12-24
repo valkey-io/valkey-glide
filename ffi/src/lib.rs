@@ -534,7 +534,8 @@ pub struct ConnectionResponse {
 pub enum ConnectionErrorType {
     /// Any other failure, including failing to connect or authenticate.
     Unspecified = 0,
-    /// The connection request was rejected by validation, before any connection was attempted.
+    /// The connection request has settings that can never work, found by a check before
+    /// connecting or, for sharded subscriptions, by the engine version check after it.
     Configuration = 1,
 }
 

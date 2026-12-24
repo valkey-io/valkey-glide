@@ -31,7 +31,7 @@ use redis::{
     PushInfo, RedisError, RedisResult, RetryStrategy, ScanStateRC, Value,
 };
 use regex::Regex;
-pub use standalone_client::StandaloneClient;
+pub use standalone_client::{StandaloneClient, StandaloneClientConnectionError};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
@@ -297,6 +297,26 @@ pub(crate) fn validate_unix_socket_addresses(request: &ConnectionRequest) -> Res
         .addresses
         .iter()
         .try_for_each(|address| validate_unix_socket_address(address, tls))
+}
+
+/// Validate a standalone request's read-only mode, which can't be combined with an AZ
+/// affinity read strategy or with DISCOVER_ALL node discovery.
+pub(crate) fn validate_read_only(request: &ConnectionRequest) -> Result<(), &'static str> {
+    if !request.read_only {
+        return Ok(());
+    }
+    if matches!(
+        request.read_from,
+        Some(ReadFrom::AZAffinity(_))
+            | Some(ReadFrom::AZAffinityReplicasAndPrimary(_))
+            | Some(ReadFrom::AZAffinityAllNodes(_))
+    ) {
+        return Err("read-only mode is not compatible with AZAffinity strategies");
+    }
+    if request.node_discovery_mode == NodeDiscoveryMode::DiscoverAll {
+        return Err("read-only mode is not compatible with DISCOVER_ALL node discovery mode");
+    }
+    Ok(())
 }
 
 /// Get Valkey connection info with IAM token integration
@@ -1621,14 +1641,23 @@ impl Client {
         config.connect_in_background = false;
         let iam_manager_ref = self.iam_token_manager.as_ref();
         if config.cluster_mode_enabled {
-            let (client, cert_material_manager, cert_material) = create_cluster_client(
+            let tls_material = ClusterTlsMaterial::load(&config).await?;
+            let sharded_subscriptions = has_sharded_subscriptions(&config);
+            let (mut client, cert_material_manager, cert_material) = create_cluster_client(
                 config,
+                tls_material,
                 push_sender,
                 iam_manager_ref,
                 self.pubsub_synchronizer.clone(),
                 None,
             )
             .await?;
+            if sharded_subscriptions && !engine_supports_sharded_subscriptions(&mut client).await? {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    SHARDED_SUBSCRIPTIONS_NEED_7_0,
+                )));
+            }
             let wrapper = ClientWrapper::Cluster {
                 client,
                 _cert_material_manager: cert_material_manager,
@@ -1644,11 +1673,17 @@ impl Client {
             .await
             // TODO #7653: Return a connection error, not a request error.
             .map_err(|e| {
-                RedisError::from((
-                    ErrorKind::IoError,
-                    "Standalone connect failed",
-                    format!("{e:?}"),
-                ))
+                let kind = match &e {
+                    StandaloneClientConnectionError::FailedConnection(errs)
+                        if errs
+                            .iter()
+                            .any(|(_, err)| err.kind() == ErrorKind::InvalidClientConfig) =>
+                    {
+                        ErrorKind::InvalidClientConfig
+                    }
+                    _ => ErrorKind::IoError,
+                };
+                RedisError::from((kind, "Standalone connect failed", format!("{e:?}")))
             })?;
             let cert_material = client.cert_material().clone();
             Ok((ClientWrapper::Standalone(client), cert_material))
@@ -3384,7 +3419,7 @@ impl Client {
         if let Some(iam_config) = &auth_info.iam_config {
             // TODO #7707: Also reject IAM authentication with `TlsMode::InsecureTls`.
             if tls_mode == TlsMode::NoTls {
-                return Err(ConnectionError::IAMError(
+                return Err(ConnectionError::Configuration(
                     "IAM authentication requires TLS; refusing to send an IAM token over a plaintext connection".to_string(),
                 ));
             }
@@ -3393,16 +3428,16 @@ impl Client {
             // blank region as a server-side auth error, neither of which names
             // the real problem.
             if iam_config.cluster_name.trim().is_empty() {
-                return Err(ConnectionError::IAMError(
+                return Err(ConnectionError::Configuration(
                     "IAM authentication requires a non-empty cluster name".to_string(),
                 ));
             }
             if iam_config.region.trim().is_empty() {
-                return Err(ConnectionError::IAMError(
+                return Err(ConnectionError::Configuration(
                     "IAM authentication requires a non-empty region".to_string(),
                 ));
             }
-            if let Some(username) = &auth_info.username {
+            if let Some(username) = auth_info.username.as_ref().filter(|u| !u.is_empty()) {
                 match crate::iam::IAMTokenManager::new(
                     iam_config.cluster_name.clone(),
                     username.clone(),
@@ -3417,10 +3452,15 @@ impl Client {
                         token_manager.start_refresh_task();
                         Ok(Some(std::sync::Arc::new(token_manager)))
                     }
+                    Err(crate::iam::GlideIAMError::InvalidRefreshInterval { max, actual }) => {
+                        Err(ConnectionError::Configuration(format!(
+                            "IAM authentication requires a refresh interval of at least 1 and less than {max} seconds, got {actual}"
+                        )))
+                    }
                     Err(e) => Err(ConnectionError::IAMError(e.to_string())),
                 }
             } else {
-                Err(ConnectionError::IAMError(
+                Err(ConnectionError::Configuration(
                     "IAM authentication requires a username".to_string(),
                 ))
             }
@@ -3635,9 +3675,152 @@ async fn build_cluster_cert_material_manager(
     Ok(Some(Arc::new(manager)))
 }
 
+/// A cluster client's TLS material, checked and parsed before it connects.
+struct ClusterTlsMaterial {
+    /// Re-reads the path-based client certificate and key, when they are configured.
+    manager: Option<Arc<crate::tls_reload::CertReloadManager>>,
+    /// The parameters the client connects with, or `None` without TLS material.
+    params: Option<redis::TlsConnParams>,
+    /// The byte-based material, which the cluster builder parses again.
+    certificates: Option<TlsCertificates>,
+}
+
+impl ClusterTlsMaterial {
+    /// Checks and parses the request's TLS material without connecting. Every
+    /// error has the kind [`ErrorKind::InvalidClientConfig`].
+    async fn load(request: &ConnectionRequest) -> RedisResult<Self> {
+        let tls_mode = request.tls_mode.unwrap_or_default();
+        let has_root_certs = !request.root_certs.is_empty();
+        let has_client_cert = !request.client_cert.is_empty();
+        let has_client_key = !request.client_key.is_empty();
+        let has_cert_path = request.client_cert_path.is_some();
+        let has_key_path = request.client_key_path.is_some();
+        validate_client_cert_config(has_client_cert, has_client_key, has_cert_path, has_key_path)?;
+
+        // Combine + validate the root certs first (fail fast on an empty entry) so the
+        // cert-reload manager, built next, never sees unvalidated root material.
+        let root_cert_bytes = combine_root_certs(&request.root_certs)?;
+
+        // Build the certificate reload manager when path-based mTLS is configured; it
+        // validates the initial material and, if reload is enabled, drives the
+        // background re-read task. The handle is wired into the cluster reconnect loop
+        // so rotated certificates are adopted on reconnect (see
+        // `refresh_cert_params_in_cluster_params`).
+        //
+        // With path-based material the cluster keeps insecure TLS, which never verifies the
+        // server, so the manager doesn't parse the CA, as in standalone mode.
+        let manager = build_cluster_cert_material_manager(
+            request,
+            root_cert_bytes
+                .clone()
+                .filter(|_| tls_mode != TlsMode::InsecureTls),
+        )
+        .await?;
+
+        // `params` seeds the initial nodes and (when present) is handed to the
+        // cluster builder directly. `certificates` carries the raw byte material for
+        // the byte-based case, which the builder re-parses at connect time. For the
+        // path-based case we intentionally leave `certificates` as `None` and pass
+        // the manager's already-validated params instead, so the builder does not
+        // re-read/re-parse the files (which would skip the key-match check and could
+        // observe a torn rotation).
+        let (params, certificates) = if let Some(manager) = &manager {
+            if tls_mode == TlsMode::NoTls {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "TLS certificates provided but TLS is disabled",
+                )));
+            }
+            // Path-based mTLS: reuse the manager's validated params as the single source
+            // of truth for the initial cluster connection.
+            (Some(manager.get_params().await), None)
+        } else if has_root_certs || has_client_cert || has_client_key {
+            // TODO #7707: Reject root certificates with `TlsMode::InsecureTls`, which ignores them.
+            if tls_mode == TlsMode::NoTls {
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "TLS certificates provided but TLS is disabled",
+                )));
+            }
+
+            let client_tls = if has_client_cert && has_client_key {
+                Some(redis::ClientTlsConfig {
+                    client_cert: request.client_cert.clone(),
+                    client_key: request.client_key.clone(),
+                })
+            } else {
+                None
+            };
+
+            let tls_certs = TlsCertificates {
+                client_tls,
+                root_cert: root_cert_bytes,
+            };
+            let params = retrieve_tls_certificates(tls_certs.clone())?;
+            redis::validate_client_tls_params(&params)?;
+            (Some(params), Some(tls_certs))
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            manager,
+            params,
+            certificates,
+        })
+    }
+}
+
+/// The error for sharded subscriptions on an engine older than 7.0.
+const SHARDED_SUBSCRIPTIONS_NEED_7_0: &str =
+    "Sharded subscriptions provided, but the engine version is < 7.0";
+
+/// Whether the request subscribes to sharded channels.
+fn has_sharded_subscriptions(request: &ConnectionRequest) -> bool {
+    request
+        .pubsub_subscriptions
+        .as_ref()
+        .is_some_and(|subscriptions| {
+            subscriptions.contains_key(&redis::PubSubSubscriptionKind::Sharded)
+        })
+}
+
+/// Whether the cluster's engine serves sharded subscriptions, which need 7.0 or later.
+///
+/// Callers that subscribe to sharded channels check this before they use a new cluster
+/// client. Creating the client can succeed even if the engine does not support sharded
+/// pubsub: the initial connections may exclude the target node for sharded subscriptions,
+/// and the resubscription tasks then fail when `setup_connection()` cannot establish a
+/// connection to the node. Skipping the subscriptions in `setup_connection()` instead would
+/// leave the application unaware that they were not applied, so client creation fails.
+async fn engine_supports_sharded_subscriptions(
+    con: &mut redis::cluster_async::ClusterConnection<GlideConnection>,
+) -> RedisResult<bool> {
+    let info_res = con
+        .route_command(
+            redis::cmd("INFO").arg("SERVER"),
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+        )
+        .await?;
+    let info_dict: InfoDict = FromRedisValue::from_redis_value(&info_res)?;
+    match info_dict.get::<String>("redis_version") {
+        Some(version) => match (Versioning::new(version), Versioning::new("7.0")) {
+            (Some(server_ver), Some(min_ver)) => Ok(server_ver >= min_ver),
+            _ => Err(RedisError::from((
+                ErrorKind::ResponseError,
+                "Failed to parse engine version",
+            ))),
+        },
+        _ => Err(RedisError::from((
+            ErrorKind::ResponseError,
+            "Could not determine engine version from INFO result",
+        ))),
+    }
+}
+
 #[allow(clippy::type_complexity)]
 async fn create_cluster_client(
     request: ConnectionRequest,
+    tls_material: ClusterTlsMaterial,
     push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
     iam_token_manager: Option<&Arc<crate::iam::IAMTokenManager>>,
     pubsub_synchronizer: Arc<dyn crate::pubsub::PubSubSynchronizer>,
@@ -3651,70 +3834,12 @@ async fn create_cluster_client(
 
     let valkey_connection_info = get_valkey_connection_info(&request, iam_token_manager).await;
 
-    let has_root_certs = !request.root_certs.is_empty();
-    let has_client_cert = !request.client_cert.is_empty();
-    let has_client_key = !request.client_key.is_empty();
-    let has_cert_path = request.client_cert_path.is_some();
-    let has_key_path = request.client_key_path.is_some();
-    validate_client_cert_config(has_client_cert, has_client_key, has_cert_path, has_key_path)?;
-
-    // Combine + validate the root certs first (fail fast on an empty entry) so the
-    // cert-reload manager, built next, never sees unvalidated root material.
-    let root_cert_bytes = combine_root_certs(&request.root_certs)?;
-
-    // Build the certificate reload manager when path-based mTLS is configured; it
-    // validates the initial material and, if reload is enabled, drives the
-    // background re-read task. The handle is wired into the cluster reconnect loop
-    // so rotated certificates are adopted on reconnect (see
-    // `refresh_cert_params_in_cluster_params`).
-    let cert_material_manager =
-        build_cluster_cert_material_manager(&request, root_cert_bytes.clone()).await?;
+    let ClusterTlsMaterial {
+        manager: cert_material_manager,
+        params: tls_params,
+        certificates: tls_certificates,
+    } = tls_material;
     let cert_material_handle = cert_material_manager.as_ref().map(|m| m.get_handle());
-
-    // `tls_params` seeds the initial nodes and (when present) is handed to the
-    // cluster builder directly. `tls_certificates` carries the raw byte material for
-    // the byte-based case, which the builder re-parses at connect time. For the
-    // path-based case we intentionally leave `tls_certificates` as `None` and pass
-    // the manager's already-validated params instead, so the builder does not
-    // re-read/re-parse the files (which would skip the key-match check and could
-    // observe a torn rotation).
-    let (tls_params, tls_certificates) = if let Some(manager) = &cert_material_manager {
-        if tls_mode == TlsMode::NoTls {
-            return Err(RedisError::from((
-                ErrorKind::InvalidClientConfig,
-                "TLS certificates provided but TLS is disabled",
-            )));
-        }
-        // Path-based mTLS: reuse the manager's validated params as the single source
-        // of truth for the initial cluster connection.
-        (Some(manager.get_params().await), None)
-    } else if has_root_certs || has_client_cert || has_client_key {
-        // TODO #7707: Reject root certificates with `TlsMode::InsecureTls`, which ignores them.
-        if tls_mode == TlsMode::NoTls {
-            return Err(RedisError::from((
-                ErrorKind::InvalidClientConfig,
-                "TLS certificates provided but TLS is disabled",
-            )));
-        }
-
-        let client_tls = if has_client_cert && has_client_key {
-            Some(redis::ClientTlsConfig {
-                client_cert: request.client_cert.clone(),
-                client_key: request.client_key.clone(),
-            })
-        } else {
-            None
-        };
-
-        let tls_certs = TlsCertificates {
-            client_tls,
-            root_cert: root_cert_bytes,
-        };
-        let params = retrieve_tls_certificates(tls_certs.clone())?;
-        (Some(params), Some(tls_certs))
-    } else {
-        (None, None)
-    };
     // Snapshot both halves before the locals are consumed by the builder below;
     // scoped connections inherit them from the parent `Client`.
     let inherited_cert_material = InheritedCertMaterial {
@@ -3832,7 +3957,7 @@ async fn create_cluster_client(
     let cert_params_provider: Option<Arc<dyn redis::CertParamsProvider>> =
         cert_material_handle.map(|handle| Arc::new(handle) as Arc<dyn redis::CertParamsProvider>);
 
-    let mut con = client
+    let con = client
         .get_generic_async_connection(
             push_sender,
             Some(pubsub_synchronizer),
@@ -3841,51 +3966,6 @@ async fn create_cluster_client(
         )
         .await?;
 
-    // This validation ensures that sharded subscriptions are not applied to Redis engines older than version 7.0,
-    // preventing scenarios where the client becomes inoperable or, worse, unaware that sharded pubsub messages are not being received.
-    // The issue arises because `client.get_async_connection()` might succeed even if the engine does not support sharded pubsub.
-    // For example, initial connections may exclude the target node for sharded subscriptions, allowing the creation to succeed,
-    // but subsequent resubscription tasks will fail when `setup_connection()` cannot establish a connection to the node.
-    //
-    // One approach to handle this would be to check the engine version inside `setup_connection()` and skip applying sharded subscriptions.
-    // However, this approach would leave the application unaware that the subscriptions were not applied, requiring the user to analyze logs to identify the issue.
-    // Instead, we explicitly check the engine version here and fail the connection creation if it is incompatible with sharded subscriptions.
-
-    if let Some(pubsub_subscriptions) = &request.pubsub_subscriptions
-        && pubsub_subscriptions.contains_key(&redis::PubSubSubscriptionKind::Sharded)
-    {
-        let info_res = con
-            .route_command(
-                redis::cmd("INFO").arg("SERVER"),
-                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
-            )
-            .await?;
-        let info_dict: InfoDict = FromRedisValue::from_redis_value(&info_res)?;
-        match info_dict.get::<String>("redis_version") {
-            Some(version) => match (Versioning::new(version), Versioning::new("7.0")) {
-                (Some(server_ver), Some(min_ver)) => {
-                    if server_ver < min_ver {
-                        return Err(RedisError::from((
-                            ErrorKind::InvalidClientConfig,
-                            "Sharded subscriptions provided, but the engine version is < 7.0",
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(RedisError::from((
-                        ErrorKind::ResponseError,
-                        "Failed to parse engine version",
-                    )));
-                }
-            },
-            _ => {
-                return Err(RedisError::from((
-                    ErrorKind::ResponseError,
-                    "Could not determine engine version from INFO result",
-                )));
-            }
-        }
-    }
     Ok((con, cert_material_manager, inherited_cert_material))
 }
 
@@ -3957,12 +4037,19 @@ where
 }
 
 impl ConnectionError {
-    /// Whether the request was rejected by validation, before any connection was attempted.
+    /// Whether client creation rejected settings that can never work, found by a check
+    /// before connecting or, for sharded subscriptions, by the engine version check after it.
     ///
     /// Excludes `CompressionConfiguration`, whose reported type predates this check.
     pub fn is_configuration(&self) -> bool {
         matches!(self, ConnectionError::Configuration(_))
     }
+}
+
+/// TLS material that fails its checks makes every connection fail, so client creation
+/// reports it as a configuration error.
+fn invalid_tls_material(error: RedisError) -> ConnectionError {
+    ConnectionError::Configuration(error.to_string())
 }
 
 fn sanitized_request_string(request: &ConnectionRequest) -> String {
@@ -4177,6 +4264,26 @@ impl Client {
             None => RetryStrategy::default(),
         };
         validate_unix_socket_addresses(&request).map_err(ConnectionError::Configuration)?;
+        if request.addresses.is_empty() {
+            return Err(ConnectionError::Configuration(
+                "No addresses provided".to_string(),
+            ));
+        }
+        if !request.cluster_mode_enabled {
+            validate_read_only(&request)
+                .map_err(|message| ConnectionError::Configuration(message.to_string()))?;
+        }
+        // The connection setup repeats this check for direct callers of redis-rs.
+        if request.protocol.unwrap_or_default() == redis::ProtocolVersion::RESP2
+            && request
+                .client_side_cache
+                .as_ref()
+                .is_some_and(|cache| cache.server_assisted)
+        {
+            return Err(ConnectionError::Configuration(
+                "server_assisted_cache requires RESP3 protocol".to_string(),
+            ));
+        }
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
         // error.
@@ -4388,8 +4495,13 @@ impl Client {
                     last_error: None,
                 }))
             } else if request.cluster_mode_enabled {
-                let (client, cert_material_manager, cert_material) = create_cluster_client(
+                let tls_material = ClusterTlsMaterial::load(&request)
+                    .await
+                    .map_err(invalid_tls_material)?;
+                let sharded_subscriptions = has_sharded_subscriptions(&request);
+                let (mut client, cert_material_manager, cert_material) = create_cluster_client(
                     request,
+                    tls_material,
                     push_sender,
                     iam_token_manager.as_ref(),
                     pubsub_synchronizer.clone(),
@@ -4397,14 +4509,27 @@ impl Client {
                 )
                 .await
                 .map_err(ConnectionError::Cluster)?;
+                if sharded_subscriptions
+                    && !engine_supports_sharded_subscriptions(&mut client)
+                        .await
+                        .map_err(ConnectionError::Cluster)?
+                {
+                    return Err(ConnectionError::Configuration(
+                        SHARDED_SUBSCRIPTIONS_NEED_7_0.to_string(),
+                    ));
+                }
                 let _ = cert_material_cell.set(cert_material);
                 ClientWrapper::Cluster {
                     client,
                     _cert_material_manager: cert_material_manager,
                 }
             } else {
+                let tls_material = standalone_client::TlsMaterial::load(&request)
+                    .await
+                    .map_err(invalid_tls_material)?;
                 let standalone = StandaloneClient::create_client_with_rdma(
                     request,
+                    tls_material,
                     push_sender,
                     iam_token_manager.as_ref(),
                     Some(pubsub_synchronizer.clone()),
@@ -6156,6 +6281,175 @@ mod tests {
                 assert!(!message.contains("InvalidClientConfig"), "{message}");
             }
         }
+    }
+
+    /// A cluster client with insecure TLS and a path-based client identity stays
+    /// insecure, so, as in standalone mode, it never parses the CA.
+    #[tokio::test]
+    async fn test_insecure_cluster_with_path_based_identity_ignores_the_ca() {
+        let test_data = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tls_reload/test_data");
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: true,
+            tls_mode: Some(TlsMode::InsecureTls),
+            root_certs: vec![b"not a certificate".to_vec()],
+            client_cert_path: Some(format!("{test_data}/cert_a.pem")),
+            client_key_path: Some(format!("{test_data}/key_a.pem")),
+            ..Default::default()
+        };
+
+        // Nothing listens on port 1, so creation fails, but not on the CA.
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("nothing listens on port 1"),
+            Err(error) => error,
+        };
+        assert!(!error.is_configuration(), "{error:?}");
+    }
+
+    // Static discovery reports success even when its node fails, so in that
+    // mode only the check before connecting rejects the pair.
+    #[rstest::rstest]
+    #[case::cluster(true, crate::client::NodeDiscoveryMode::Standard)]
+    #[case::standalone_static(false, crate::client::NodeDiscoveryMode::Static)]
+    #[tokio::test]
+    async fn test_new_rejects_mismatched_client_identity(
+        #[case] cluster_mode_enabled: bool,
+        #[case] node_discovery_mode: crate::client::NodeDiscoveryMode,
+    ) {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled,
+            node_discovery_mode,
+            tls_mode: Some(TlsMode::SecureTls),
+            client_cert: include_bytes!("../tls_reload/test_data/cert_a.pem").to_vec(),
+            client_key: include_bytes!("../tls_reload/test_data/key_b.pem").to_vec(),
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("a mismatched client certificate and key should fail client creation"),
+            Err(error) => error,
+        };
+        // Every binding raises its configuration class for this error.
+        assert!(error.is_configuration(), "{error:?}");
+        assert!(error.to_string().contains("do not match"), "{error}");
+    }
+
+    /// Settings that can never work fail creation as configuration errors, before the
+    /// lazy branch, so lazy clients fail at creation too.
+    #[rstest::rstest]
+    #[case::no_addresses(
+        false,
+        false,
+        None,
+        crate::client::NodeDiscoveryMode::Standard,
+        "No addresses provided"
+    )]
+    #[case::cluster_no_addresses(
+        true,
+        false,
+        None,
+        crate::client::NodeDiscoveryMode::Standard,
+        "No addresses provided"
+    )]
+    #[case::read_only_az_affinity(
+        false,
+        true,
+        Some(ReadFrom::AZAffinity("us-east-1a".to_string())),
+        crate::client::NodeDiscoveryMode::Standard,
+        "read-only mode is not compatible with AZAffinity strategies"
+    )]
+    #[case::read_only_discover_all(
+        false,
+        true,
+        None,
+        crate::client::NodeDiscoveryMode::DiscoverAll,
+        "read-only mode is not compatible with DISCOVER_ALL node discovery mode"
+    )]
+    #[tokio::test]
+    async fn test_new_rejects_static_configuration_errors(
+        #[case] cluster_mode_enabled: bool,
+        #[case] read_only: bool,
+        #[case] read_from: Option<ReadFrom>,
+        #[case] node_discovery_mode: crate::client::NodeDiscoveryMode,
+        #[case] expected: &str,
+        #[values(false, true)] lazy_connect: bool,
+    ) {
+        let addresses = if read_only {
+            vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }]
+        } else {
+            vec![]
+        };
+        let request = ConnectionRequest {
+            addresses,
+            cluster_mode_enabled,
+            read_only,
+            read_from,
+            node_discovery_mode,
+            lazy_connect,
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("expected a configuration error"),
+            Err(error) => error,
+        };
+        assert!(error.is_configuration(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("configuration error: {expected}")
+        );
+    }
+
+    /// A server-assisted client-side cache needs RESP3, so with RESP2 creation fails as a
+    /// configuration error before connecting, lazy or not.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_new_rejects_server_assisted_cache_with_resp2(
+        #[values(false, true)] cluster_mode_enabled: bool,
+        #[values(false, true)] lazy_connect: bool,
+    ) {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled,
+            lazy_connect,
+            protocol: Some(redis::ProtocolVersion::RESP2),
+            client_side_cache: Some(crate::client::types::ClientSideCache {
+                cache_id: "server_assisted_resp2".to_string(),
+                max_cache_kb: 1024,
+                entry_ttl_ms: 0,
+                eviction_policy: None,
+                enable_metrics: false,
+                server_assisted: true,
+            }),
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("a server-assisted cache with RESP2 should fail creation"),
+            Err(error) => error,
+        };
+        assert!(error.is_configuration(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "configuration error: server_assisted_cache requires RESP3 protocol"
+        );
     }
 
     #[test]
@@ -9108,5 +9402,111 @@ mod tests {
         {
             panic!("IAM with non-empty cluster name and region must be accepted");
         }
+    }
+
+    #[cfg(feature = "proto")]
+    fn iam_request(
+        tls_mode: TlsMode,
+        username: Option<&str>,
+        cluster_name: &str,
+        region: &str,
+        refresh_interval_seconds: Option<u32>,
+        credentials_provider: Option<crate::iam::CredentialsProvider>,
+    ) -> ConnectionRequest {
+        ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            tls_mode: Some(tls_mode),
+            authentication_info: Some(crate::client::types::AuthenticationInfo {
+                username: username.map(str::to_string),
+                password: None,
+                iam_config: Some(crate::client::types::IamAuthenticationConfig {
+                    cluster_name: cluster_name.to_string(),
+                    region: region.to_string(),
+                    service_type: crate::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds,
+                    credentials_provider,
+                }),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// IAM settings that can never work fail creation as configuration errors.
+    #[tokio::test]
+    #[cfg(feature = "proto")]
+    async fn test_static_iam_errors_are_configuration_errors() {
+        let (user, cluster, region) = (Some("iam-test-user"), "test-cluster", "us-east-1");
+        let cases = [
+            (
+                "no TLS",
+                iam_request(TlsMode::NoTls, user, cluster, region, None, None),
+            ),
+            (
+                "blank cluster name",
+                iam_request(TlsMode::SecureTls, user, " ", region, None, None),
+            ),
+            (
+                "blank region",
+                iam_request(TlsMode::SecureTls, user, cluster, " ", None, None),
+            ),
+            (
+                "no username",
+                iam_request(TlsMode::SecureTls, None, cluster, region, None, None),
+            ),
+            (
+                "empty username",
+                iam_request(TlsMode::SecureTls, Some(""), cluster, region, None, None),
+            ),
+            (
+                "zero refresh interval",
+                iam_request(TlsMode::SecureTls, user, cluster, region, Some(0), None),
+            ),
+        ];
+        for (name, request) in cases {
+            match Client::new(request, None).await {
+                Err(ConnectionError::Configuration(message)) if name == "zero refresh interval" => {
+                    assert_eq!(
+                        message,
+                        "IAM authentication requires a refresh interval of at least 1 and less than 43200 seconds, got 0"
+                    )
+                }
+                Err(ConnectionError::Configuration(message)) => assert!(
+                    message.starts_with("IAM authentication requires"),
+                    "{name}: {message}"
+                ),
+                Err(error) => panic!("{name}: expected a configuration error, got {error:?}"),
+                Ok(_) => panic!("{name}: expected a configuration error, got a client"),
+            }
+        }
+    }
+
+    /// A credentials provider that fails at creation is an IAM error, not a
+    /// configuration error: the settings themselves are valid.
+    #[tokio::test]
+    #[cfg(feature = "proto")]
+    async fn test_iam_credentials_failure_is_an_iam_error() {
+        let provider: crate::iam::CredentialsProvider = Arc::new(|| {
+            Err(crate::iam::GlideIAMError::CredentialsError(
+                "provider failure".to_string(),
+            ))
+        });
+        let request = iam_request(
+            TlsMode::SecureTls,
+            Some("iam-test-user"),
+            "test-cluster",
+            "us-east-1",
+            None,
+            Some(provider),
+        );
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("a failing credentials provider should fail client creation"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ConnectionError::IAMError(_)), "{error:?}");
     }
 }

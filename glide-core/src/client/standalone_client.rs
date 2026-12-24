@@ -62,6 +62,92 @@ async fn build_cert_material_manager(
     Ok(Some(Arc::new(manager)))
 }
 
+/// A standalone client's TLS material, checked and parsed before it connects.
+pub(crate) struct TlsMaterial {
+    /// Re-reads the path-based client certificate and key, when they are configured.
+    manager: Option<Arc<crate::tls_reload::CertReloadManager>>,
+    /// The parameters the client connects with, or `None` without TLS material.
+    params: Option<redis::TlsConnParams>,
+}
+
+impl TlsMaterial {
+    /// Checks and parses the request's TLS material without connecting. Every
+    /// error has the kind [`redis::ErrorKind::InvalidClientConfig`].
+    pub(crate) async fn load(connection_request: &ConnectionRequest) -> RedisResult<Self> {
+        let tls_mode = connection_request.tls_mode;
+        let has_root_certs = !connection_request.root_certs.is_empty();
+        let has_client_cert = !connection_request.client_cert.is_empty();
+        let has_client_key = !connection_request.client_key.is_empty();
+        let has_cert_path = connection_request.client_cert_path.is_some();
+        let has_key_path = connection_request.client_key_path.is_some();
+        super::validate_client_cert_config(
+            has_client_cert,
+            has_client_key,
+            has_cert_path,
+            has_key_path,
+        )?;
+
+        // Combine + validate the root certs first (fail fast on an empty entry) so the
+        // cert-reload manager, built next, never sees unvalidated root material.
+        let root_cert_bytes = super::combine_root_certs(&connection_request.root_certs)?;
+        // Insecure TLS does not verify the server, so it never parses the root certificates.
+        let root_cert_bytes = root_cert_bytes.filter(|_| tls_mode != Some(TlsMode::InsecureTls));
+
+        // Build the certificate reload manager when path-based mTLS is configured.
+        // It performs the initial parse + validation and, if reload is enabled,
+        // drives the background re-read task. The resulting handle is shared with
+        // every node's reconnection loop.
+        let manager = build_cert_material_manager(connection_request, root_cert_bytes.clone())
+            .await
+            .map_err(|err| {
+                RedisError::from((
+                    redis::ErrorKind::InvalidClientConfig,
+                    "TLS certificate reload configuration error",
+                    err,
+                ))
+            })?;
+
+        let params = if let Some(manager) = &manager {
+            // Path-based mTLS: seed the initial params from the (validated) manager.
+            if tls_mode.unwrap_or(TlsMode::NoTls) == TlsMode::NoTls {
+                return Err(RedisError::from((
+                    redis::ErrorKind::InvalidClientConfig,
+                    "TLS certificates provided but TLS is disabled",
+                )));
+            }
+            Some(manager.get_params().await)
+        } else if has_root_certs || has_client_cert || has_client_key {
+            // TODO #7707: Reject root certificates with `TlsMode::InsecureTls`, which ignores them.
+            if tls_mode.unwrap_or(TlsMode::NoTls) == TlsMode::NoTls {
+                return Err(RedisError::from((
+                    redis::ErrorKind::InvalidClientConfig,
+                    "TLS certificates provided but TLS is disabled",
+                )));
+            }
+
+            let client_tls = if has_client_cert && has_client_key {
+                Some(redis::ClientTlsConfig {
+                    client_cert: connection_request.client_cert.clone(),
+                    client_key: connection_request.client_key.clone(),
+                })
+            } else {
+                None
+            };
+
+            let tls_certificates = redis::TlsCertificates {
+                client_tls,
+                root_cert: root_cert_bytes,
+            };
+            let params = redis::retrieve_tls_certificates(tls_certificates)?;
+            redis::validate_client_tls_params(&params)?;
+            Some(params)
+        } else {
+            None
+        };
+        Ok(Self { manager, params })
+    }
+}
+
 #[derive(Debug)]
 enum ReadFrom {
     Primary,
@@ -262,8 +348,12 @@ impl StandaloneClient {
         iam_token_manager: Option<&Arc<crate::iam::IAMTokenManager>>,
         pubsub_synchronizer: Option<Arc<dyn crate::pubsub::PubSubSynchronizer>>,
     ) -> Result<Self, StandaloneClientConnectionError> {
+        let tls_material = TlsMaterial::load(&connection_request)
+            .await
+            .map_err(|err| StandaloneClientConnectionError::FailedConnection(vec![(None, err)]))?;
         Self::create_client_with_rdma(
             connection_request,
+            tls_material,
             push_sender,
             iam_token_manager,
             pubsub_synchronizer,
@@ -272,10 +362,12 @@ impl StandaloneClient {
         .await
     }
 
-    /// As [`Self::create_client`], with every node connection able to open an RDMA
-    /// session over `rdma_fabric`. `None` behaves exactly like `create_client`.
+    /// As [`Self::create_client`], with TLS material the caller has already loaded, and
+    /// with every node connection able to open an RDMA session over `rdma_fabric`. With
+    /// `None` for `rdma_fabric`, it behaves like `create_client`.
     pub(crate) async fn create_client_with_rdma(
         mut connection_request: ConnectionRequest,
+        tls_material: TlsMaterial,
         push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
         iam_token_manager: Option<&Arc<crate::iam::IAMTokenManager>>,
         pubsub_synchronizer: Option<Arc<dyn crate::pubsub::PubSubSynchronizer>>,
@@ -301,36 +393,13 @@ impl StandaloneClient {
             )])
         })?;
 
-        // Validate read_only mode is not combined with AZAffinity strategies
-        if connection_request.read_only
-            && matches!(
-                connection_request.read_from,
-                Some(ClientReadFrom::AZAffinity(_))
-                    | Some(ClientReadFrom::AZAffinityReplicasAndPrimary(_))
-                    | Some(ClientReadFrom::AZAffinityAllNodes(_))
-            )
-        {
-            return Err(StandaloneClientConnectionError::FailedConnection(vec![(
+        // `Client::new` already checked this too; it is repeated for direct callers.
+        super::validate_read_only(&connection_request).map_err(|message| {
+            StandaloneClientConnectionError::FailedConnection(vec![(
                 None,
-                RedisError::from((
-                    redis::ErrorKind::InvalidClientConfig,
-                    "read-only mode is not compatible with AZAffinity strategies",
-                )),
-            )]));
-        }
-
-        // Validate read_only mode is not combined with DISCOVER_ALL
-        if connection_request.read_only
-            && connection_request.node_discovery_mode == NodeDiscoveryMode::DiscoverAll
-        {
-            return Err(StandaloneClientConnectionError::FailedConnection(vec![(
-                None,
-                RedisError::from((
-                    redis::ErrorKind::InvalidClientConfig,
-                    "read-only mode is not compatible with DISCOVER_ALL node discovery mode",
-                )),
-            )]));
-        }
+                RedisError::from((redis::ErrorKind::InvalidClientConfig, message)),
+            )])
+        })?;
 
         let valkey_connection_info =
             get_valkey_connection_info(&connection_request, iam_token_manager).await;
@@ -358,88 +427,11 @@ impl StandaloneClient {
 
         let tcp_nodelay = connection_request.tcp_nodelay;
 
-        let has_root_certs = !connection_request.root_certs.is_empty();
-        let has_client_cert = !connection_request.client_cert.is_empty();
-        let has_client_key = !connection_request.client_key.is_empty();
-        let has_cert_path = connection_request.client_cert_path.is_some();
-        let has_key_path = connection_request.client_key_path.is_some();
-        super::validate_client_cert_config(
-            has_client_cert,
-            has_client_key,
-            has_cert_path,
-            has_key_path,
-        )
-        .map_err(|err| StandaloneClientConnectionError::FailedConnection(vec![(None, err)]))?;
-
-        // Combine + validate the root certs first (fail fast on an empty entry) so the
-        // cert-reload manager, built next, never sees unvalidated root material.
-        let root_cert_bytes = super::combine_root_certs(&connection_request.root_certs)
-            .map_err(|err| StandaloneClientConnectionError::FailedConnection(vec![(None, err)]))?;
-
-        // Build the certificate reload manager when path-based mTLS is configured.
-        // It performs the initial parse + validation and, if reload is enabled,
-        // drives the background re-read task. The resulting handle is shared with
-        // every node's reconnection loop.
-        let cert_material_manager =
-            build_cert_material_manager(&connection_request, root_cert_bytes.clone())
-                .await
-                .map_err(|err| {
-                    StandaloneClientConnectionError::FailedConnection(vec![(
-                        None,
-                        RedisError::from((
-                            redis::ErrorKind::InvalidClientConfig,
-                            "TLS certificate reload configuration error",
-                            err,
-                        )),
-                    )])
-                })?;
+        let TlsMaterial {
+            manager: cert_material_manager,
+            params: tls_params,
+        } = tls_material;
         let cert_material_handle = cert_material_manager.as_ref().map(|m| m.get_handle());
-
-        let tls_params = if let Some(manager) = &cert_material_manager {
-            // Path-based mTLS: seed the initial params from the (validated) manager.
-            if tls_mode.unwrap_or(TlsMode::NoTls) == TlsMode::NoTls {
-                return Err(StandaloneClientConnectionError::FailedConnection(vec![(
-                    None,
-                    RedisError::from((
-                        redis::ErrorKind::InvalidClientConfig,
-                        "TLS certificates provided but TLS is disabled",
-                    )),
-                )]));
-            }
-            Some(manager.get_params().await)
-        } else if has_root_certs || has_client_cert || has_client_key {
-            // TODO #7707: Reject root certificates with `TlsMode::InsecureTls`, which ignores them.
-            if tls_mode.unwrap_or(TlsMode::NoTls) == TlsMode::NoTls {
-                return Err(StandaloneClientConnectionError::FailedConnection(vec![(
-                    None,
-                    RedisError::from((
-                        redis::ErrorKind::InvalidClientConfig,
-                        "TLS certificates provided but TLS is disabled",
-                    )),
-                )]));
-            }
-
-            let client_tls = if has_client_cert && has_client_key {
-                Some(redis::ClientTlsConfig {
-                    client_cert: connection_request.client_cert.clone(),
-                    client_key: connection_request.client_key.clone(),
-                })
-            } else {
-                None
-            };
-
-            let tls_certificates = redis::TlsCertificates {
-                client_tls,
-                root_cert: root_cert_bytes,
-            };
-            Some(
-                redis::retrieve_tls_certificates(tls_certificates).map_err(|err| {
-                    StandaloneClientConnectionError::FailedConnection(vec![(None, err)])
-                })?,
-            )
-        } else {
-            None
-        };
 
         // Snapshot both halves before the locals are handed to the nodes; scoped
         // connections inherit them from the parent `Client`.
