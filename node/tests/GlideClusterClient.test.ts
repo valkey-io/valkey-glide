@@ -46,6 +46,7 @@ import {
     convertGlideRecordToRecord,
     convertRecordToGlideRecord,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import { runBaseTests } from "./SharedTests";
 import {
     assertClientTrackingInfo,
@@ -128,7 +129,7 @@ describe("GlideClusterClient", () => {
                 getServerVersion,
             );
         }
-    }, 120000);
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         await flushClient(client);

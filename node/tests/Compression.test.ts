@@ -29,6 +29,7 @@ import {
     Transaction,
     validateCompressionConfiguration,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     getClientConfigurationOption,
     getServerVersion,
@@ -96,7 +97,7 @@ describe("Compression", () => {
                   getServerVersion,
               )
             : await ValkeyCluster.createCluster(true, 3, 1, getServerVersion);
-    }, TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         client?.close();
