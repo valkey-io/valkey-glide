@@ -2660,8 +2660,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeClusterScanA
                         scan_args_builder = scan_args_builder.with_object_type(obj_type.into());
                     }
                     scan_args_builder =
-                    scan_args_builder.allow_non_covered_slots(allow_non_covered_slots != 0);
-                let scan_args = scan_args_builder.build();
+                        scan_args_builder.allow_non_covered_slots(allow_non_covered_slots != 0);
+                    let scan_args = scan_args_builder.build();
 
                     // Execute cluster scan
                     let result = client
