@@ -92,21 +92,18 @@ describe("TLS with custom certificates", () => {
     });
 
     afterAll(async () => {
-        try {
-            if (standaloneCluster) {
-                await standaloneCluster.close();
+        // Close each cluster on its own, so a failure to stop one still stops the other
+        for (const cluster of [standaloneCluster, clusterModeCluster]) {
+            try {
+                await cluster?.close();
+            } catch (error) {
+                Logger.log(
+                    "warn",
+                    "TlsCertificateTest",
+                    "Error closing cluster",
+                    error as Error,
+                );
             }
-
-            if (clusterModeCluster) {
-                await clusterModeCluster.close();
-            }
-        } catch (error) {
-            Logger.log(
-                "warn",
-                "TlsCertificateTest",
-                "Error closing clusters",
-                error as Error,
-            );
         }
     });
 
