@@ -234,14 +234,28 @@ impl ResponseBuffer {
 
 use parking_lot::Mutex as PLMutex2;
 
-/// Global worker pool state with reference counting for clean shutdown.
-/// When the last client is dropped, the pool is dropped, allowing worker threads to exit.
-/// This prevents the process from hanging on exit due to non-daemon worker threads.
+/// Global worker pool state with reference counting.
+/// When the last client is dropped, the pool is dropped, so its worker threads exit
+/// instead of living until the process exits.
 struct WorkerPoolState {
     /// The actual pool handle, None if no clients exist
     pool: Option<LocalPoolHandle>,
     /// Number of active clients using the pool
     client_count: usize,
+}
+
+impl WorkerPoolState {
+    /// Returns the pool, building it with `num_workers` workers if it doesn't exist, and
+    /// counts one more client. The client is counted only once the pool exists, so a panic
+    /// while building it leaves the count unchanged.
+    fn acquire(&mut self, num_workers: usize) -> LocalPoolHandle {
+        let pool = self
+            .pool
+            .get_or_insert_with(|| LocalPoolHandle::new(num_workers))
+            .clone();
+        self.client_count += 1;
+        pool
+    }
 }
 
 static WORKER_POOL_STATE: OnceLock<PLMutex2<WorkerPoolState>> = OnceLock::new();
@@ -259,17 +273,13 @@ fn get_worker_pool_state() -> &'static PLMutex2<WorkerPoolState> {
 /// Creates the pool if it doesn't exist.
 /// Returns a clone of the LocalPoolHandle.
 fn acquire_worker_pool() -> LocalPoolHandle {
-    let mut state = get_worker_pool_state().lock();
-    state.client_count += 1;
-    if state.pool.is_none() {
-        // The shared sizing (glide-core::worker_pool) caps the default at 8: on many-core
-        // hosts the raw CPU count costs file descriptors proportional to it before any
-        // connection exists, and this build aborts (`panic = "abort"`) if a worker cannot
-        // be created.
-        let num_workers = socket_listener_pool_size();
-        state.pool = Some(LocalPoolHandle::new(num_workers));
-    }
-    state.pool.as_ref().unwrap().clone()
+    // The shared sizing (glide-core::worker_pool) caps the default at 8: on many-core
+    // hosts the raw CPU count costs file descriptors proportional to it before any
+    // connection exists, and this build aborts (`panic = "abort"`) if a worker cannot
+    // be created. Computed before taking the lock, so the lock is held only for the
+    // count and, for the first client, the pool build.
+    let num_workers = socket_listener_pool_size();
+    get_worker_pool_state().lock().acquire(num_workers)
 }
 
 /// Release a reference to the worker pool, decrementing the client count.
@@ -4097,6 +4107,17 @@ mod tests {
             assert_eq!(worker_pool_counts().0, baseline + 1);
         }
         assert_eq!(worker_pool_counts().0, baseline);
+    }
+
+    #[test]
+    fn failed_worker_pool_build_counts_no_client() {
+        let mut state = WorkerPoolState {
+            pool: None,
+            client_count: 0,
+        };
+        let build = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.acquire(0)));
+        assert!(build.is_err(), "a pool with no workers must fail to build");
+        assert_eq!((state.client_count, state.pool.is_some()), (0, false));
     }
 
     #[test]
