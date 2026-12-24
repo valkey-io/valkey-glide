@@ -95,6 +95,9 @@ EXCLUDED_TESTS = {
         "test_inflight_commands_get_closing_error_on_close",
         "test_pubsub_callback_with_closed_client_no_crash",
         "test_client_death_mid_command",
+        # Async-only: submission_order applies to commands submitted without awaiting
+        # earlier replies; each sync call blocks until its reply, so it has no sync form.
+        "test_submission_order_applies_unawaited_commands_in_order",
         # Async-only: _CompatFuture is the trio/anyio future shim, which has no
         # sync counterpart (the sync client blocks on FFI calls instead).
         "test_set_result_from_worker_thread_wakes_waiter",

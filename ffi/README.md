@@ -93,6 +93,29 @@ and server, including cancelling a transfer and freeing its allocation. Its test
 ignored because CI has no GPU. It loads `libcuda.so.1` at run time instead of linking
 CUDA, and its module documentation lists what it needs and how to run it.
 
+## Submission order of async clients
+
+By default an async client's runtime starts its commands in any order. The `submission_order` field of the
+connection request (in Python, `submission_order=True` on the advanced client configuration) makes the client start
+them in the order they were submitted, for callers that submit commands without waiting for earlier replies. When the
+field is unset, the `GLIDE_SUBMISSION_ORDER` environment variable decides: `1` turns it on, unset or any other value
+leaves it off. An explicit `false` turns it off even when the variable is `1`. The choice is made when the client is
+created.
+
+With more than one worker thread the order is not kept either way. Under load the order can still change on any
+client: a request that finds its node connection's queue full waits for room and can be sent after a later request.
+On a cluster client, a single-node command can also be sent ahead of a batch or multi-node command submitted before
+it. A client created with lazy connect connects when its first command arrives, and commands submitted while it is
+still connecting can start in any order: await one command before relying on the order.
+
+## Environment variables read by async clients
+
+Both are read when a client is created:
+
+- `GLIDE_TOKIO_WORKER_THREADS`: number of worker threads of the client's runtime (default 1).
+- `GLIDE_SUBMISSION_ORDER`: `1` turns on submission order for clients whose connection request leaves
+  `submission_order` unset (see above).
+
 ## Generating the C Header File
 
 ```bash

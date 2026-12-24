@@ -2076,6 +2076,8 @@ pub struct ClientAdapter {
     /// For async/multi_thread clients this is None since the main runtime handles everything.
     background_runtime: ManuallyDrop<Option<Runtime>>,
     core: Arc<CommandExecutionCore>,
+    /// Starts this client's async requests; see [`SubmissionQueue`].
+    submissions: Arc<SubmissionQueue>,
     pubsub_callback: Arc<std::sync::RwLock<PubSubCallback>>,
     /// Set when the client has an address resolver, which then runs on the thread blocked in a
     /// sync command; see [`CallerDispatch`].
@@ -2159,7 +2161,7 @@ impl ClientAdapter {
                     .pipe_client_id
                     .load(std::sync::atomic::Ordering::Relaxed);
                 if cid != 0 && get_async_pipe().is_some() {
-                    self.runtime.spawn(async move {
+                    let task = async move {
                         match request_future.await {
                             Ok(value) => {
                                 let buf: &[(*mut u8, usize)] =
@@ -2198,10 +2200,11 @@ impl ClientAdapter {
                                 }
                             }
                         }
-                    });
+                    };
+                    self.submissions.spawn(&self.runtime, task);
                     return std::ptr::null_mut();
                 }
-                self.runtime.spawn(async move {
+                let task = async move {
                     let result = request_future.await;
                     let _ = Self::handle_result(
                         result,
@@ -2211,7 +2214,8 @@ impl ClientAdapter {
                         response_buf,
                         allow_stack_response,
                     );
-                });
+                };
+                self.submissions.spawn(&self.runtime, task);
                 std::ptr::null_mut()
             }
             ClientType::SyncClient => {
@@ -2720,6 +2724,72 @@ fn dispatch_async_push_notification(
     true
 }
 
+/// Starts an async client's requests on its runtime.
+///
+/// Each request is spawned as its own task from the caller's thread, and tokio does not start
+/// such tasks in spawn order: a worker regularly takes a newly spawned task ahead of the tasks it
+/// has already queued. When `ordered`, a spawned task therefore does not run its own request: it
+/// runs the oldest request that has not started yet, so requests start, and are sent, in the order
+/// they were submitted, whichever task runs first. Otherwise each task runs its own request.
+struct SubmissionQueue {
+    ordered: bool,
+    requests: std::sync::Mutex<std::collections::VecDeque<RequestTask>>,
+}
+
+type RequestTask = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+impl SubmissionQueue {
+    fn new(ordered: bool) -> Arc<Self> {
+        Arc::new(Self {
+            ordered,
+            requests: Default::default(),
+        })
+    }
+
+    fn spawn(
+        self: &Arc<Self>,
+        runtime: &Runtime,
+        request: impl Future<Output = ()> + Send + 'static,
+    ) {
+        if !self.ordered {
+            runtime.spawn(request);
+            return;
+        }
+        // Boxed before locking: a method call evaluates its receiver, here the lock, before its
+        // argument, so boxing inline would allocate inside the section every caller shares.
+        let request: RequestTask = Box::pin(request);
+        self.lock().push_back(request);
+        let queue = Arc::clone(self);
+        runtime.spawn(async move {
+            // Every task is spawned after its own request was queued, so one is waiting.
+            let oldest = queue.lock().pop_front();
+            if let Some(request) = oldest {
+                request.await;
+            }
+        });
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<RequestTask>> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The `GLIDE_SUBMISSION_ORDER` fallback: only `1` turns ordered submission on.
+fn ordered_submission(value: Result<String, std::env::VarError>) -> bool {
+    value.as_deref() == Ok("1")
+}
+
+/// Whether a new client starts its commands in submission order: its `submission_order` option
+/// when the caller set it, else the environment, which is read only in that case.
+fn submission_order(
+    option: Option<bool>,
+    env: impl FnOnce() -> Result<String, std::env::VarError>,
+) -> bool {
+    option.unwrap_or_else(|| ordered_submission(env()))
+}
+
 /// Stack size of every runtime thread that runs a connect. It is exact: `RUST_MIN_STACK` in the
 /// host process neither shrinks nor grows these threads.
 const RUNTIME_THREAD_STACK_SIZE: usize = 2 * 1024 * 1024;
@@ -2921,6 +2991,63 @@ fn reentrant_call_error() -> RedisError {
 #[cfg(all(test, not(miri)))]
 mod tests_block_on_worker {
     use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "spawns thousands of tasks")]
+    fn submitted_requests_start_in_submission_order() {
+        let rt = worker_runtime("glide-order-test", Some(1)).unwrap();
+        let queue = SubmissionQueue::new(true);
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for i in 0..10_000 {
+            let started = started.clone();
+            queue.spawn(&rt, async move {
+                started.lock().unwrap().push(i);
+                // Requeue on the worker, as a request waiting for its reply does.
+                tokio::task::yield_now().await;
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while started.lock().unwrap().len() < 10_000 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "requests did not all start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let started = started.lock().unwrap();
+        assert!(
+            started.windows(2).all(|w| w[0] < w[1]),
+            "requests started out of order"
+        );
+    }
+
+    #[test]
+    fn ordered_submission_is_on_only_for_1() {
+        assert!(!ordered_submission(Err(std::env::VarError::NotPresent)));
+        assert!(ordered_submission(Ok("1".to_string())));
+        for other in ["0", "", "true", " 1"] {
+            assert!(!ordered_submission(Ok(other.to_string())), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn submission_order_option_takes_precedence_over_the_variable() {
+        let unset = || Err(std::env::VarError::NotPresent);
+        let one = || Ok("1".to_string());
+        // A set option must not read the environment.
+        let unread = || -> Result<String, std::env::VarError> { panic!("read the variable") };
+        assert!(submission_order(Some(true), unread));
+        assert!(!submission_order(Some(false), unread));
+        assert!(!submission_order(Some(false), one));
+        assert!(submission_order(None, one));
+        assert!(!submission_order(None, unset));
+        for other in ["0", "", "true"] {
+            assert!(
+                !submission_order(None, || Ok(other.to_string())),
+                "{other:?}"
+            );
+        }
+    }
 
     fn runtime() -> Runtime {
         worker_runtime("test worker", Some(1)).unwrap()
@@ -3169,6 +3296,8 @@ fn create_client_internal(
         .into());
     }
     let has_external_blocking_provider = credential_provider.is_some();
+    // Taken before `request` moves into the core's request, which has no use for it.
+    let submission_order_option = request.submission_order;
     let runtime = match &client_type {
         ClientType::SyncClient => {
             // current_thread runtime: block_on drives the reactor directly on the
@@ -3306,6 +3435,10 @@ fn create_client_internal(
         has_external_blocking_provider,
         background_runtime: ManuallyDrop::new(background_runtime),
         core,
+        // Decided per client: a running client keeps the mode it was created with.
+        submissions: SubmissionQueue::new(submission_order(submission_order_option, || {
+            std::env::var("GLIDE_SUBMISSION_ORDER")
+        })),
         pubsub_callback: pubsub_callback_store.clone(),
         caller_dispatch,
     });
