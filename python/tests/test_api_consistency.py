@@ -53,6 +53,9 @@ EXCLUDED_TESTS = {
         "test_abandoned_acquire_returns_its_slot",
         # Async-only: the sync client has no event loop whose waiters could queue
         "test_many_waiters_time_out_together",
+        "test_cancelled_waiter_passes_its_wake_on",
+        "test_release_wakes_a_waiter_on_another_loop",
+        "test_wake_that_finds_nothing_keeps_the_back_off",
         "test_connection_timeout_on_unavailable_host",
         "test_invalid_tls_config_fails_fast",
         "test_aclose_alias",
@@ -99,6 +102,7 @@ EXCLUDED_TESTS = {
         # sync counterpart (the sync client blocks on FFI calls instead).
         "test_set_result_from_worker_thread_wakes_waiter",
         "test_set_exception_from_worker_thread_wakes_waiter",
+        "test_set_result_from_another_trio_run_wakes_waiter",
         # Backend-pinning fixture override for the _CompatFuture tests above
         "anyio_backend",
         # Nested helper functions in lifecycle tests

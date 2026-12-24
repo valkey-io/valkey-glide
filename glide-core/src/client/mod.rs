@@ -4518,15 +4518,6 @@ impl Client {
         panic!("the breaker did not open after 64 failures");
     }
 
-    /// Whether the release reset would have anything to send or would fail.
-    #[cfg(test)]
-    pub(crate) fn borrow_is_dirty_for_test(&self) -> bool {
-        self.multi_seen.load(Ordering::Acquire)
-            || self.watch_seen.load(Ordering::Acquire)
-            || self.unresettable.load(Ordering::Acquire)
-            || self.shared.db_maybe_dirty.load(Ordering::Acquire)
-    }
-
     /// Mark the borrow as having sent MULTI, as `track_transaction_state` does.
     #[cfg(test)]
     pub(crate) fn set_multi_sent_for_test(&self, sent: bool) {
@@ -4555,6 +4546,17 @@ impl Client {
         &self.latency_tracker
     }
 
+    /// Whether [`reset_connection_state`](Self::reset_connection_state) would send
+    /// or fail anything. A clean borrow needs none, so the pool returns it to idle
+    /// without running the reset.
+    pub fn needs_connection_reset(&self, configured_db: u32) -> bool {
+        self.unresettable.load(Ordering::Acquire)
+            || self.multi_seen.load(Ordering::Acquire)
+            || self.watch_seen.load(Ordering::Acquire)
+            || self.current_database() != configured_db
+            || self.shared.db_maybe_dirty.load(Ordering::Acquire)
+    }
+
     /// Reset connection state to a clean baseline after a pool borrow is returned.
     /// Like the scope pool's `ConnectionState`, it sends only the commands the
     /// borrow's own dispatches call for, so a clean borrow sends nothing. A reset
@@ -4580,6 +4582,7 @@ impl Client {
     /// UNSUBSCRIBE: callers must not subscribe on a pooled client (use the parent
     /// client's pub/sub API, which keeps dedicated connections).
     pub async fn reset_connection_state(&mut self, configured_db: u32) -> RedisResult<()> {
+        // Keep in step with `needs_connection_reset`.
         if self.unresettable.load(Ordering::Acquire) {
             return Err(RedisError::from((
                 ErrorKind::ClientError,
