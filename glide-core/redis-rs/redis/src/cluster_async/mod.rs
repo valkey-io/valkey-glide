@@ -4747,11 +4747,16 @@ where
                     } else if cmd
                         .as_deref()
                         .is_some_and(|cmd| RoutingInfo::other_nodes(cmd) != OtherNodes::Redirect)
+                        && !(routable_cmd
+                            .as_deref()
+                            .is_some_and(RoutingInfo::is_slot_assignment_command)
+                            && core.conn_lock.read().address_for_route(&route).is_none())
                     {
                         // A random node may answer the command wrongly: a READONLY replica answers
                         // a scan with a cursor it did not issue, and any node answers a slot
                         // argument command or a script called with no keys from its own data.
-                        // Failing refreshes the slot map instead.
+                        // Failing refreshes the slot map instead. A slot the slot map lists no
+                        // owner for is still assigned on any node by ADDSLOTS or SETSLOT.
                         return Err(not_found());
                     } else {
                         log_debug_lazy!(

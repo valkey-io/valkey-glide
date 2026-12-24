@@ -8640,6 +8640,46 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_a_slot_assignment_for_a_slot_with_no_owner_to_a_node() {
+        // The slot map lists no owner for slot 12182, and 6380, the owner of slot 6000, refuses
+        // every command. Any node can assign slot 12182, but only an owner can count its keys or
+        // change slot 6000.
+        let name = "test_async_cluster_route_a_slot_assignment_for_a_slot_with_no_owner";
+        let mut slots = three_shards();
+        slots.pop();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, slots, true, |_, _| Err(Ok(Value::Okay)));
+        for (args, reaches_a_node) in [
+            (vec!["ADDSLOTS", "12182"], true),
+            (vec!["SETSLOT", "12182", "NODE", "id"], true),
+            (vec!["COUNTKEYSINSLOT", "12182"], false),
+            (vec!["SETSLOT", "6000", "NODE", "id"], false),
+        ] {
+            let reply = runtime.block_on(
+                redis::cmd("CLUSTER")
+                    .arg(&args)
+                    .query_async::<_, Value>(&mut connection),
+            );
+            match (reply, reaches_a_node) {
+                (Ok(_), true) => {}
+                (Err(err), false) => {
+                    assert_eq!(
+                        err.kind(),
+                        ErrorKind::ConnectionNotFoundForRoute,
+                        "{args:?}"
+                    )
+                }
+                (reply, _) => panic!("{args:?}: {reply:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_dont_route_rdma_transfer_to_a_random_node() {
         // An RDMA transfer must reach the key's primary. A random node may be a
         // READONLY replica, which answers an RDMA read itself instead of replying

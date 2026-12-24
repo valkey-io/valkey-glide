@@ -988,6 +988,11 @@ impl RoutingInfo {
         matches!(base_routing(cmd), RouteBy::SecondArgSlot)
     }
 
+    /// Returns true if `cmd` can assign a slot that has no owner.
+    pub(crate) fn is_slot_assignment_command(cmd: &[u8]) -> bool {
+        matches!(cmd, b"CLUSTER ADDSLOTS" | b"CLUSTER SETSLOT")
+    }
+
     /// Which nodes other than the owner of its slot may be sent `r` when the owner has no
     /// connection. `get_connection` asks this before it sends a command to a random node, and a
     /// non-atomic batch asks it before it sends a command to the node recorded for its slot.
