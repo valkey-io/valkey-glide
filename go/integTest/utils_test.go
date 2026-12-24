@@ -118,6 +118,11 @@ func createLuaLibWithLongRunningFunction(libName, funcName string, timeout int, 
 	return code.String()
 }
 
+// scriptKillRequestTimeout is the request timeout for clients that send SCRIPT KILL or wait on a long
+// script. The server reads SCRIPT KILL only once the script has run past busy-reply-threshold (5 s by
+// default), and slow runners answer later still, so the default 5 s request timeout races the reply.
+const scriptKillRequestTimeout = 15 * time.Second
+
 func CreateLongRunningLuaScript(timeout int, readonly bool) string {
 	var code strings.Builder
 

@@ -1453,11 +1453,10 @@ func (suite *GlideTestSuite) TestScriptExists() {
 }
 
 func (suite *GlideTestSuite) TestScriptKill() {
-	killClient := suite.defaultClient()
-
-	// Use a longer request timeout so InvokeScript blocks until killed
-	invokeConfig := suite.defaultClientConfig().WithRequestTimeout(12 * time.Second)
-	invokeClient, err := suite.client(invokeConfig)
+	longTimeoutConfig := suite.defaultClientConfig().WithRequestTimeout(scriptKillRequestTimeout)
+	killClient, err := suite.client(longTimeoutConfig)
+	require.NoError(suite.T(), err)
+	invokeClient, err := suite.client(longTimeoutConfig)
 	require.NoError(suite.T(), err)
 
 	// Ensure no script is running at the beginning
@@ -1483,7 +1482,7 @@ func (suite *GlideTestSuite) TestScriptKill() {
 	require.Eventually(suite.T(), func() bool {
 		result, killErr = killClient.ScriptKill(context.Background())
 		return killErr == nil
-	}, 10*time.Second, 500*time.Millisecond, "Timed out waiting for script kill to succeed")
+	}, 2*scriptKillRequestTimeout, 500*time.Millisecond, "Timed out waiting for script kill to succeed")
 
 	// Wait for invoke to complete after kill
 	<-invokeDone
