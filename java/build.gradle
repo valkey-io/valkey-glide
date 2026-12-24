@@ -89,6 +89,13 @@ subprojects {
         }
     }
 
+    // Publish the POM only. Each release job writes its own `.module` under the same file name,
+    // pointing at that job's classifier JAR, and the release merge keeps whichever copy it unpacks
+    // last, so Gradle would resolve some platform's JAR instead of the JAR Maven resolves.
+    tasks.withType(GenerateModuleMetadata).configureEach {
+        enabled = false
+    }
+
     ext {
         defaultReleaseVersion = "255.255.255"
         failedTests = []
