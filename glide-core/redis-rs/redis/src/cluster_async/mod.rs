@@ -4073,6 +4073,16 @@ where
         slot: u16,
         new_primary: Arc<String>,
     ) -> RedisResult<()> {
+        // No slot exists past SLOT_SIZE - 1, and the slot map and cluster SCAN assume none
+        // does, so leave the map unchanged.
+        if slot >= crate::cluster_topology::SLOT_SIZE {
+            log_warn_rate_limited!(
+                "moved_error",
+                10,
+                format!("Ignoring MOVED for slot {slot} to {new_primary}: no such slot")
+            );
+            return Ok(());
+        }
         let curr_shard_addrs = inner.conn_lock.read().slot_map.shard_addrs_for_slot(slot);
         // let curr_shard_addrs = connections_container.slot_map.shard_addrs_for_slot(slot);
         // Check if the new primary is part of the current shard and update if required
