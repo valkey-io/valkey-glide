@@ -6,6 +6,7 @@ import {
     afterAll,
     afterEach,
     beforeAll,
+    beforeEach,
     describe,
     expect,
     it,
@@ -62,7 +63,6 @@ import {
     generateLuaLibCode,
     flattenClusterResponseArrays,
     getClientConfigurationOption,
-    getClientCount,
     getFirstResult,
     getRandomKey,
     getUnixSeconds,
@@ -239,10 +239,10 @@ describe("GlideClusterClient", () => {
                 const info = (await defaultClient.customCommand(
                     ["CLIENT", "INFO"],
                     { route: "allNodes" },
-                )) as GlideRecord<string>;
+                )) as Record<string, string>;
 
-                for (const entry of info) {
-                    expect(entry.value).toContain("lib-name=GlideJS");
+                for (const value of Object.values(info)) {
+                    expect(value).toContain("lib-name=GlideJS");
                 }
             } finally {
                 defaultClient.close();
@@ -261,10 +261,10 @@ describe("GlideClusterClient", () => {
                 const info = (await overrideOnlyClient.customCommand(
                     ["CLIENT", "INFO"],
                     { route: "allNodes" },
-                )) as GlideRecord<string>;
+                )) as Record<string, string>;
 
-                for (const entry of info) {
-                    expect(entry.value).toContain("lib-name=custom-client");
+                for (const value of Object.values(info)) {
+                    expect(value).toContain("lib-name=custom-client");
                 }
             } finally {
                 overrideOnlyClient.close();
@@ -283,12 +283,10 @@ describe("GlideClusterClient", () => {
                 const info = (await tagOnlyClient.customCommand(
                     ["CLIENT", "INFO"],
                     { route: "allNodes" },
-                )) as GlideRecord<string>;
+                )) as Record<string, string>;
 
-                for (const entry of info) {
-                    expect(entry.value).toContain(
-                        "lib-name=GlideJS(framework:1.2)",
-                    );
+                for (const value of Object.values(info)) {
+                    expect(value).toContain("lib-name=GlideJS(framework:1.2)");
                 }
             } finally {
                 tagOnlyClient.close();
@@ -310,10 +308,10 @@ describe("GlideClusterClient", () => {
                 const info = (await combinedClient.customCommand(
                     ["CLIENT", "INFO"],
                     { route: "allNodes" },
-                )) as GlideRecord<string>;
+                )) as Record<string, string>;
 
-                for (const entry of info) {
-                    expect(entry.value).toContain(
+                for (const value of Object.values(info)) {
+                    expect(value).toContain(
                         "lib-name=custom-client(framework:1.2)",
                     );
                 }
@@ -806,6 +804,180 @@ describe("GlideClusterClient", () => {
             ).rejects.toThrowError(RequestError);
         },
         TIMEOUT,
+    );
+
+    describe.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
+        "customCommand response conversion_%p",
+        (protocol) => {
+            beforeEach(async () => {
+                client = await GlideClusterClient.createClient(
+                    getClientConfigurationOption(
+                        cluster.getAddresses(),
+                        protocol,
+                    ),
+                );
+            });
+
+            it.each([
+                ["allNodes", Decoder.String],
+                ["allNodes", Decoder.Bytes],
+                ["allPrimaries", Decoder.String],
+                ["allPrimaries", Decoder.Bytes],
+            ] as const)(
+                "returns a Record of node replies with route %p and decoder %p",
+                async (route, decoder) => {
+                    const expected = await client.info({
+                        sections: [InfoOptions.Server],
+                        route,
+                    });
+                    const result = (await client.customCommand(
+                        ["INFO", "server"],
+                        { route, decoder },
+                    )) as Record<string, GlideString>;
+
+                    expect(Array.isArray(result)).toBe(false);
+                    expect(Object.keys(result).sort()).toEqual(
+                        Object.keys(expected).sort(),
+                    );
+
+                    for (const value of Object.values(result)) {
+                        expect(Buffer.isBuffer(value)).toBe(
+                            decoder === Decoder.Bytes,
+                        );
+                        expect(value.toString()).toContain("# Server");
+                    }
+                },
+                TIMEOUT,
+            );
+
+            it(
+                "converts maps nested in node replies",
+                async () => {
+                    const parameter = "maxmemory-policy";
+                    const route = "allPrimaries";
+                    const result = await client.customCommand(
+                        ["CONFIG", "GET", parameter],
+                        { route },
+                    );
+
+                    expect(result).toEqual(
+                        await client.configGet([parameter], { route }),
+                    );
+                },
+                TIMEOUT,
+            );
+
+            it(
+                "returns aggregated replies with a multi-node route",
+                async () => {
+                    const route = "allPrimaries";
+                    const key = getRandomKey();
+                    expect(await client.set(key, "value")).toEqual("OK");
+
+                    expect(
+                        await client.customCommand(["PING"], { route }),
+                    ).toEqual("PONG");
+                    expect(
+                        await client.customCommand(["DBSIZE"], { route }),
+                    ).toEqual(await client.dbsize({ route }));
+                    expect(
+                        await client.customCommand(["KEYS", key], { route }),
+                    ).toEqual([key]);
+                    expect(
+                        await client.customCommand(["KEYS", getRandomKey()], {
+                            route,
+                        }),
+                    ).toEqual([]);
+
+                    // Aggregated into a single map, which is converted as well.
+                    const channel = getRandomKey();
+                    expect(
+                        await client.customCommand(
+                            ["PUBSUB", "NUMSUB", channel],
+                            { route },
+                        ),
+                    ).toEqual({ [channel]: 0 });
+
+                    // `__proto__` is kept as a regular entry.
+                    const result = await client.customCommand(
+                        ["PUBSUB", "NUMSUB", "__proto__"],
+                        { route },
+                    );
+                    expect(Object.entries(result as object)).toEqual([
+                        ["__proto__", 0],
+                    ]);
+                },
+                TIMEOUT,
+            );
+
+            it(
+                "does not convert arrays which mix maps and other values",
+                async () => {
+                    const result = (await client.customCommand(
+                        ["EVAL", "return {{map={a=1}}, 42}", "0"],
+                        { route: "allPrimaries" },
+                    )) as Record<string, GlideReturnType>;
+                    // RESP2 has no map type, so the server sends a flat array.
+                    const map =
+                        protocol === ProtocolVersion.RESP3
+                            ? [{ key: "a", value: 1 }]
+                            : ["a", 1];
+
+                    expect(Object.keys(result).length).toBeGreaterThan(0);
+
+                    for (const value of Object.values(result)) {
+                        expect(value).toEqual([map, 42]);
+                    }
+                },
+                TIMEOUT,
+            );
+
+            it(
+                "does not convert replies without a multi-node route",
+                async () => {
+                    const key = getRandomKey();
+                    const hash = [{ key: "field", value: "value" }];
+                    expect(await client.hset(key, { field: "value" })).toEqual(
+                        1,
+                    );
+
+                    expect(
+                        await client.customCommand(["HGETALL", key]),
+                    ).toEqual(hash);
+                    expect(
+                        await client.customCommand(["HGETALL", key], {
+                            route: {
+                                type: "primarySlotKey",
+                                key,
+                            },
+                        }),
+                    ).toEqual(hash);
+                    expect(
+                        await client.customCommand(["HMGET", key, "missing"]),
+                    ).toEqual([null]);
+
+                    const [host, port] = Object.keys(
+                        await client.info({ route: "allPrimaries" }),
+                    )[0].split(":");
+
+                    for (const route of [
+                        "randomNode",
+                        {
+                            type: "routeByAddress",
+                            host,
+                            port: Number(port),
+                        },
+                    ] as Routes[]) {
+                        expect(
+                            await client.customCommand(["INFO", "server"], {
+                                route,
+                            }),
+                        ).toEqual(expect.stringContaining("# Server"));
+                    }
+                },
+                TIMEOUT,
+            );
+        },
     );
 
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
@@ -3839,11 +4011,26 @@ describe("GlideClusterClient", () => {
             );
 
             try {
-                // Get initial client count
-                const clientsBeforeLazyInit =
-                    await getClientCount(monitoringClient);
+                // Identify the lazy client by a unique name rather than by
+                // counting connections, since connections of preceding tests
+                // are closed asynchronously and may still be listed.
+                const lazyClientName = `lazy_conn_${protocol}_${getRandomKey()}`;
 
-                // Create lazy client
+                // Returns true if a connection with the given name is present
+                // in CLIENT LIST of any node.
+                const clientListContains = async (
+                    name: string,
+                ): Promise<boolean> => {
+                    const result = (await monitoringClient.customCommand(
+                        ["CLIENT", "LIST"],
+                        { route: "allNodes" },
+                    )) as Record<string, string>;
+                    return Object.values(result).some((clients) =>
+                        clients.includes(`name=${name} `),
+                    );
+                };
+
+                // Create lazy client with a unique name
                 const lazyClient = await GlideClusterClient.createClient(
                     getClientConfigurationOption(
                         cluster.getAddresses(),
@@ -3851,36 +4038,22 @@ describe("GlideClusterClient", () => {
                         {
                             lazyConnect: true, // Lazy connection
                             requestTimeout: 3000,
+                            clientName: lazyClientName,
                         },
                     ),
                 );
 
                 try {
                     // Verify no new connections were established
-                    const clientsAfterLazyInit =
-                        await getClientCount(monitoringClient);
-                    expect(clientsAfterLazyInit).toEqual(clientsBeforeLazyInit);
+                    expect(await clientListContains(lazyClientName)).toBe(
+                        false,
+                    );
 
                     // Send first command with lazy client
-                    const pingResponse = await lazyClient.ping();
-                    expect(pingResponse).toBeDefined();
+                    expect(await lazyClient.ping()).toEqual("PONG");
 
-                    // Check client count after first command
-                    const clientsAfterFirstCommand =
-                        await getClientCount(monitoringClient);
-
-                    // We need to verify the lazy connection is working properly
-                    // Connection count assertions are racy: prior tests may still be
-                    // closing connections asynchronously. Assert only directional change.
-
-                    // Verify the ping worked (which means the lazy connection was established)
-                    expect(pingResponse).toBeDefined();
-
-                    // Less strict assertion about connection count:
-                    // The connections shouldn't decrease, and they may increase
-                    expect(clientsAfterFirstCommand).toBeGreaterThanOrEqual(
-                        clientsBeforeLazyInit,
-                    );
+                    // Verify the first command established the connection
+                    expect(await clientListContains(lazyClientName)).toBe(true);
                 } finally {
                     await lazyClient.close();
                 }
