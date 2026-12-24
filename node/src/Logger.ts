@@ -71,7 +71,8 @@ export class Logger {
      *   To turn off logging completely, set the level to level "off".
      * @param fileName - If provided the target of the logs will be the file mentioned.
      *   Otherwise, logs will be printed to the console.
-     * @throws {Error} If the provided log file path cannot be initialized.
+     * @throws {Error} If the log file cannot be created at the given path, or the file name
+     *   is empty or ends with a path separator.
      */
     public static init(level?: LevelOptions, fileName?: string) {
         if (!this._instance) {
@@ -84,7 +85,8 @@ export class Logger {
      *
      * @param level - Set the logger level to one of [ERROR, WARN, INFO, DEBUG, TRACE, OFF].
      * @param fileName - The target of the logs will be the file mentioned.
-     * @throws {Error} If the provided log file path cannot be initialized.
+     * @throws {Error} If the log file cannot be created at the given path, or the file name
+     *   is empty or ends with a path separator.
      */
     public static setLoggerConfig(level: LevelOptions, fileName?: string) {
         this._instance = new this(level, fileName);
