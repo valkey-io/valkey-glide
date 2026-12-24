@@ -3241,7 +3241,8 @@ mod cluster_async {
                 let rest_ids: Vec<_> = rest.iter().map(|(id, _, _, _)| id.clone()).collect();
 
                 // Connect through node0 (use node0 as initial node)
-                let client = redis::cluster::ClusterClientBuilder::new(vec![cluster.nodes[0].clone()])
+                let client =
+                    redis::cluster::ClusterClientBuilder::new(vec![cluster.nodes[0].clone()])
                         .use_protocol(use_protocol())
                         // Force slots refresh to be immediate after MOVED error
                         .slots_refresh_rate_limit(Duration::from_secs(0), 0)
@@ -3704,8 +3705,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-                    .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-                    .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -3924,8 +3925,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-            .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-            .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -4045,8 +4046,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-                    .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-                    .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -6372,9 +6373,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.periodic_topology_checks(Duration::from_millis(10))
-                            // Disable the rate limiter to refresh slots immediately
-                            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .periodic_topology_checks(Duration::from_millis(10))
+                    // Disable the rate limiter to refresh slots immediately
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -6611,9 +6613,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.retries(2)
-                // Disable the rate limiter to refresh slots immediately
-                .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .retries(2)
+                    // Disable the rate limiter to refresh slots immediately
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -6829,9 +6832,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.periodic_topology_checks(Duration::from_millis(10))
-                // Disable the rate limiter to refresh slots immediately on the periodic checks
-                .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .periodic_topology_checks(Duration::from_millis(10))
+                    // Disable the rate limiter to refresh slots immediately on the periodic checks
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -7651,8 +7655,8 @@ mod cluster_async {
                 .arg("+ssubscribe")
                 .arg("+sunsubscribe")
                 .arg("+unsubscribe")
-                .arg("+ping")      // Allow PING initially
-                .arg("+cluster")   // Allow CLUSTER commands for topology discovery
+                .arg("+ping") // Allow PING initially
+                .arg("+cluster") // Allow CLUSTER commands for topology discovery
                 .arg("allkeys")
                 .query_async(&mut admin_connection)
                 .await
@@ -7675,7 +7679,7 @@ mod cluster_async {
             let _: () = redis::cmd("ACL")
                 .arg("SETUSER")
                 .arg(test_user)
-                .arg("-ping")  // Revoke PING
+                .arg("-ping") // Revoke PING
                 .query_async(&mut admin_connection)
                 .await
                 .unwrap();
