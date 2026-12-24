@@ -8,7 +8,7 @@
 //! The watchdog is a pure timer — it just signals "timeout fired" with `()`.
 //! All diagnostic event construction moves to the consumer side (`client/mod.rs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -25,25 +25,44 @@ mod pending_snapshot {
         atomic::{AtomicUsize, Ordering},
     };
 
+    /// One count: the registrations made, less the ones the worker no longer
+    /// counts. A handle adds each registration as it makes it and only the
+    /// worker takes them away, so a single load is always a count the
+    /// instance really had, whether or not the worker has taken them from the
+    /// channel yet.
     #[derive(Clone)]
     pub(super) struct Reader(Arc<AtomicUsize>);
 
-    pub(super) struct Writer(Arc<AtomicUsize>);
+    pub(super) struct Writer {
+        count: Arc<AtomicUsize>,
+        retired: usize,
+    }
 
     pub(super) fn new() -> (Reader, Writer) {
         let count = Arc::new(AtomicUsize::new(0));
-        (Reader(Arc::clone(&count)), Writer(count))
+        (Reader(Arc::clone(&count)), Writer { count, retired: 0 })
     }
 
     impl Reader {
         pub(super) fn load(&self) -> usize {
             self.0.load(Ordering::Relaxed)
         }
+
+        pub(super) fn note_registered(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     impl Writer {
-        pub(super) fn publish(&mut self, count: usize) {
-            self.0.store(count, Ordering::Relaxed);
+        /// `retired` is how many registrations the worker has stopped counting.
+        /// Each was added before `register` sent it, and the worker received it
+        /// after that, so this never takes the count below zero.
+        pub(super) fn publish(&mut self, retired: usize) {
+            if retired != self.retired {
+                self.count
+                    .fetch_sub(retired - self.retired, Ordering::Relaxed);
+                self.retired = retired;
+            }
         }
     }
 }
@@ -671,7 +690,56 @@ struct DeadlineEntry {
 pub struct TimeoutWatchdog {
     tx: mpsc::Sender<DeadlineEntry>,
     pending: pending_snapshot::Reader,
+    wake: std::sync::Arc<WakeState>,
+    // Last, so the channel's sender is gone when the last handle wakes the
+    // thread to see the disconnect.
+    _unparker: std::sync::Arc<Unparker>,
 }
+
+/// Wakes the watchdog thread when the last handle drops, so it sees the
+/// channel disconnect and exits.
+struct Unparker(std::sync::Arc<WakeState>);
+
+impl Drop for Unparker {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
+/// When the watchdog thread will next look at the channel, so `register` wakes
+/// it only for a deadline earlier than that.
+struct WakeState {
+    /// Nanoseconds after `base` at which the thread wakes by itself; `AWAKE`
+    /// while it is running, `u64::MAX` while it sleeps with no deadline.
+    next_wake: AtomicU64,
+    thread: std::sync::OnceLock<std::thread::Thread>,
+    /// Set when the watchdog is made. Per instance, not process-wide, so a
+    /// forked child's new watchdog never depends on state copied mid-update.
+    base: Instant,
+    /// How many times `register` has woken the thread.
+    #[cfg(test)]
+    unparks: AtomicUsize,
+    /// Runs once on the thread after it finds the channel empty, before it
+    /// publishes when it will next wake.
+    #[cfg(test)]
+    before_sleep: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl WakeState {
+    fn nanos(&self, t: Instant) -> u64 {
+        // At least 1, so a deadline never reads as `AWAKE`.
+        (t.saturating_duration_since(self.base).as_nanos() as u64).max(1)
+    }
+}
+
+const AWAKE: u64 = 0;
+
+/// How often the watchdog thread drops the entries of completed commands. It
+/// also wakes at least this often, so the channel holds at most about this
+/// long of registrations.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Points to the slot that holds the global watchdog pointer. Read it
 /// through [`global_slot`]. Both are atomic pointers, so reads take no lock
@@ -823,15 +891,35 @@ impl TimeoutWatchdog {
     ) {
         let (tx, rx) = mpsc::channel();
         let (pending, writer) = pending_snapshot::new();
-        (Self { tx, pending }, rx, writer)
+        let wake = std::sync::Arc::new(WakeState {
+            next_wake: AtomicU64::new(AWAKE),
+            thread: std::sync::OnceLock::new(),
+            base: Instant::now(),
+            #[cfg(test)]
+            unparks: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_sleep: std::sync::Mutex::new(None),
+        });
+        let _unparker = std::sync::Arc::new(Unparker(wake.clone()));
+        (
+            Self {
+                tx,
+                pending,
+                wake,
+                _unparker,
+            },
+            rx,
+            writer,
+        )
     }
 
     /// Start an independent watchdog with its own pending-entry snapshot.
     pub fn start() -> Self {
         let (watchdog, rx, pending) = Self::prepare();
+        let wake = watchdog.wake.clone();
         std::thread::Builder::new()
             .name("glide-timeout-watchdog".into())
-            .spawn(move || Self::run(rx, pending))
+            .spawn(move || Self::run(rx, pending, wake, CLEANUP_INTERVAL))
             .expect("Failed to spawn timeout watchdog thread");
         watchdog
     }
@@ -845,30 +933,57 @@ impl TimeoutWatchdog {
     pub fn register(&self, timeout: Duration, submitted_at: Instant) -> oneshot::Receiver<()> {
         let (sender, rx) = oneshot::channel();
         let deadline = submitted_at + timeout;
+        self.pending.note_registered();
         let _ = self.tx.send(DeadlineEntry { deadline, sender });
+        // Pairs with the fence in `run` before it rechecks the channel: either it
+        // sees this entry, or this load sees when it will next wake.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.wake.nanos(deadline) < self.wake.next_wake.load(Ordering::SeqCst)
+            && let Some(thread) = self.wake.thread.get()
+        {
+            #[cfg(test)]
+            self.wake.unparks.fetch_add(1, Ordering::Relaxed);
+            thread.unpark();
+        }
         rx
     }
 
     /// Watchdog thread main loop.
-    fn run(rx: mpsc::Receiver<DeadlineEntry>, mut pending: pending_snapshot::Writer) {
+    fn run(
+        rx: mpsc::Receiver<DeadlineEntry>,
+        mut pending: pending_snapshot::Writer,
+        wake: std::sync::Arc<WakeState>,
+        cleanup_interval: Duration,
+    ) {
+        // Before the first drain, so a registration made earlier is still seen.
+        let _ = wake.thread.set(std::thread::current());
         let mut deadlines: BTreeMap<Instant, Vec<DeadlineEntry>> = BTreeMap::new();
+        // Registrations whose command had completed before the thread took them
+        // from the channel, by deadline and then the order taken. They still
+        // count, as they would have if the thread had taken them at once, until
+        // the thread's first wake after that deadline or the next cleanup.
+        // Nothing wakes it at their deadline, so a read between wakes can count
+        // more than main did. Every timeout that fires is a wake, so its
+        // diagnostic reads what main's would, apart from completed registrations
+        // still in the channel whose deadline passed while the thread was waking.
+        let mut completed: BTreeSet<(Instant, u64)> = BTreeSet::new();
+        let mut taken: u64 = 0;
         let mut last_cleanup = Instant::now();
-        let mut local_count: usize = 0;
+        // Registrations no longer counted: fired, cleaned up, or completed and
+        // past their deadline.
+        let mut retired: usize = 0;
 
         loop {
+            wake.next_wake.store(AWAKE, Ordering::SeqCst);
             let now = Instant::now();
 
-            // Periodic cleanup of entries whose receivers were dropped (command completed)
-            // Run at most once per second to amortize cost
-            if now.duration_since(last_cleanup) > Duration::from_secs(1) {
-                deadlines.retain(|_, entries| {
-                    let before = entries.len();
-                    entries.retain(|e| !e.sender.is_closed());
-                    local_count -= before - entries.len();
-                    !entries.is_empty()
-                });
-                last_cleanup = now;
-            }
+            // The due ones in one split, not one by one, so that a timeout's
+            // signal never waits on them. `taken` never reaches `u64::MAX`.
+            let later = completed.split_off(&(now, u64::MAX));
+            let due = std::mem::replace(&mut completed, later);
+            retired += due.len();
+            // Before any timeout fires, so its diagnostic reads the count as of now.
+            pending.publish(retired);
 
             // Fire all expired deadlines
             while let Some(entry) = deadlines.first_entry() {
@@ -876,7 +991,7 @@ impl TimeoutWatchdog {
                     break;
                 }
                 let (_, entries) = entry.remove_entry();
-                local_count -= entries.len();
+                retired += entries.len();
                 for e in entries {
                     if e.sender.is_closed() {
                         continue; // Command completed before timeout
@@ -884,20 +999,26 @@ impl TimeoutWatchdog {
                     let _ = e.sender.send(());
                 }
             }
+            drop(due);
 
             // Drain new registrations (bounded to prevent starvation of deadline firing)
             const MAX_DRAIN_BATCH: usize = 256;
+            let mut drained_all = false;
             for _ in 0..MAX_DRAIN_BATCH {
                 match rx.try_recv() {
                     Ok(entry) => {
                         if entry.sender.is_closed() {
-                            // Already cancelled, don't count it
+                            completed.insert((entry.deadline, taken));
+                            taken += 1;
                         } else {
-                            local_count += 1;
                             deadlines.entry(entry.deadline).or_default().push(entry);
                         }
                     }
-                    Err(_) => break,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        drained_all = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return,
                 }
                 // If a deadline is now due, stop draining and go fire it
                 if deadlines.keys().next().is_some_and(|d| *d <= now) {
@@ -905,28 +1026,58 @@ impl TimeoutWatchdog {
                 }
             }
 
+            // Periodic cleanup of entries whose receivers were dropped (command completed).
+            // Run at most once per interval to amortize cost, and only with the
+            // channel empty, so it covers every registration made before it.
+            if drained_all && now.duration_since(last_cleanup) >= cleanup_interval {
+                deadlines.retain(|_, entries| {
+                    let before = entries.len();
+                    entries.retain(|e| !e.sender.is_closed());
+                    retired += before - entries.len();
+                    !entries.is_empty()
+                });
+                retired += completed.len();
+                completed.clear();
+                last_cleanup = now;
+            }
+
             // Only this worker can publish to this instance's snapshot.
-            pending.publish(local_count);
+            pending.publish(retired);
+            if !drained_all {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(hook) = wake.before_sleep.lock().unwrap().take() {
+                hook();
+            }
 
-            // Wait for next event
-            let wait_result = if let Some(next_deadline) = deadlines.keys().next() {
-                let sleep_duration = next_deadline.saturating_duration_since(Instant::now());
-                rx.recv_timeout(sleep_duration)
-            } else {
-                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            // Sleep until the next deadline, or the next cleanup if that is
+            // sooner. `register` wakes the thread only for an earlier deadline;
+            // later ones wait in the channel until then.
+            let next_cleanup = last_cleanup + cleanup_interval;
+            let next = match deadlines.keys().next() {
+                Some(d) => Some((*d).min(next_cleanup)),
+                None => (!completed.is_empty()).then_some(next_cleanup),
             };
-
-            match wait_result {
+            wake.next_wake
+                .store(next.map_or(u64::MAX, |d| wake.nanos(d)), Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            match rx.try_recv() {
                 Ok(entry) => {
                     if entry.sender.is_closed() {
-                        // Already cancelled, don't count it
+                        completed.insert((entry.deadline, taken));
+                        taken += 1;
                     } else {
-                        local_count += 1;
                         deadlines.entry(entry.deadline).or_default().push(entry);
                     }
+                    continue;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            match next {
+                Some(d) => std::thread::park_timeout(d.saturating_duration_since(Instant::now())),
+                None => std::thread::park(),
             }
         }
     }
@@ -1080,7 +1231,11 @@ mod tests {
     #[test]
     fn retired_worker_cannot_overwrite_replacement_snapshot() {
         let (retired, rx, writer) = TimeoutWatchdog::prepare();
-        let worker = std::thread::spawn(move || TimeoutWatchdog::run(rx, writer));
+        let wake = retired.wake.clone();
+        // No cleanup wake, so once asleep the worker wakes only when asked.
+        let worker = std::thread::spawn(move || {
+            TimeoutWatchdog::run(rx, writer, wake, Duration::from_secs(3600))
+        });
         // Establish that the old worker is running before creating its replacement.
         let first = retired.register(Duration::ZERO, Instant::now());
         wait_for_signal(first);
@@ -1090,10 +1245,15 @@ mod tests {
         let mut second = replacement.register(Duration::from_secs(60), Instant::now());
         wait_for_pending(&replacement, 2);
 
-        // Force a publication by the retired worker AFTER the replacement's 2.
-        // Joining ensures its final zero publication has completed before asserting.
+        // Force a publication by the retired worker AFTER the replacement's 2,
+        // and leave it a pending registration of its own, which must not show
+        // in the replacement's count. With the worker asleep on that 60 s
+        // deadline, only the last handle's drop can wake it to exit, and
+        // joining ensures its final publication has completed before asserting.
         let wake = retired.register(Duration::ZERO, Instant::now());
         wait_for_signal(wake);
+        let _stray = retired.register(Duration::from_secs(60), Instant::now());
+        wait_for_sleep(&retired);
         drop(retired);
         join_worker(worker);
         assert_eq!(replacement.pending.load(), 2);
@@ -1109,14 +1269,118 @@ mod tests {
         wait_for_pending(&elected, 2);
 
         // Model a candidate losing the CAS and being dropped before its spawned
-        // worker is first scheduled. The real worker loop publishes zero before
-        // observing Disconnected; that publication must belong only to the loser.
+        // worker is first scheduled. The real worker loop publishes before
+        // observing Disconnected; that publication, and the loser's own
+        // pending registration, must belong only to the loser.
         let (loser, rx, writer) = TimeoutWatchdog::prepare();
+        let wake = loser.wake.clone();
+        let _stray = loser.register(Duration::from_secs(60), Instant::now());
         drop(loser);
-        join_worker(std::thread::spawn(move || TimeoutWatchdog::run(rx, writer)));
+        join_worker(std::thread::spawn(move || {
+            TimeoutWatchdog::run(rx, writer, wake, CLEANUP_INTERVAL)
+        }));
         assert_eq!(elected.pending.load(), 2);
         assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
+
+    /// A watchdog whose thread is driven by hand, cleaning up every
+    /// `cleanup_interval`.
+    fn start_with_cleanup(cleanup_interval: Duration) -> TimeoutWatchdog {
+        let (watchdog, rx, writer) = TimeoutWatchdog::prepare();
+        let wake = watchdog.wake.clone();
+        std::thread::spawn(move || TimeoutWatchdog::run(rx, writer, wake, cleanup_interval));
+        watchdog
+    }
+
+    /// Waits until the thread has drained the channel and published when it
+    /// will next wake. Callers hold a deadline, so `u64::MAX` (asleep with no
+    /// deadline) means the thread has not taken it yet.
+    fn wait_for_sleep(watchdog: &TimeoutWatchdog) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(
+            watchdog.wake.next_wake.load(Ordering::SeqCst),
+            AWAKE | u64::MAX
+        ) {
+            assert!(Instant::now() < deadline, "worker did not go to sleep");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// With its thread asleep until a 60 s deadline, the watchdog does not
+    /// wake it for later deadlines, and does wake it for an earlier one.
+    /// `pending_count` counts them all from the moment they are made.
+    #[test]
+    fn register_wakes_the_thread_only_for_an_earlier_deadline() {
+        let watchdog = start_with_cleanup(Duration::from_secs(3600));
+        let start = Instant::now();
+        let mut held = vec![watchdog.register(Duration::from_secs(60), start)];
+        wait_for_sleep(&watchdog);
+        let unparks = watchdog.wake.unparks.load(Ordering::Relaxed);
+        for i in 1..=100 {
+            held.push(watchdog.register(Duration::from_secs(60 + i), start));
+        }
+        assert_eq!(watchdog.wake.unparks.load(Ordering::Relaxed), unparks);
+        assert_eq!(watchdog.pending.load(), 101);
+
+        wait_for_signal(watchdog.register(Duration::ZERO, Instant::now()));
+        drop(held);
+    }
+
+    /// A registration made after the thread found the channel empty, but
+    /// before it published when it will next wake, does not wake it, so the
+    /// thread's last look at the channel before it sleeps must take it.
+    #[test]
+    fn thread_checks_the_channel_once_more_before_it_sleeps() {
+        let (watchdog, rx, writer) = TimeoutWatchdog::prepare();
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel();
+        let handle = watchdog.clone();
+        *watchdog.wake.before_sleep.lock().unwrap() = Some(Box::new(move || {
+            // `next_wake` is still `AWAKE` here, so this does not unpark the thread.
+            signal_tx
+                .send(handle.register(Duration::ZERO, Instant::now()))
+                .unwrap();
+        }));
+        let wake = watchdog.wake.clone();
+        std::thread::spawn(move || TimeoutWatchdog::run(rx, writer, wake, CLEANUP_INTERVAL));
+        wait_for_signal(signal_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    /// The thread takes registrations from the channel and cleans up at least
+    /// once per cleanup interval, even while its next deadline is later.
+    #[test]
+    fn thread_drains_and_cleans_up_at_least_once_per_cleanup_interval() {
+        let watchdog = start_with_cleanup(Duration::from_millis(20));
+        let start = Instant::now();
+        let _first = watchdog.register(Duration::from_secs(60), start);
+        wait_for_sleep(&watchdog);
+        // Completed at once, so it stops counting at the cleanup after its drain.
+        drop(watchdog.register(Duration::from_secs(61), start));
+        wait_for_pending(&watchdog, 1);
+    }
+
+    /// A registration whose command completed before the thread took it from
+    /// the channel still counts, as if the thread had taken it at once, and
+    /// stops counting at the thread's first wake after its deadline.
+    #[test]
+    fn completed_registration_counts_until_its_deadline() {
+        let watchdog = start_with_cleanup(Duration::from_secs(3600));
+        let start = Instant::now();
+        let _held = watchdog.register(Duration::from_secs(60), start);
+        wait_for_sleep(&watchdog);
+        let timeout = Duration::from_millis(500);
+        drop(watchdog.register(timeout, start));
+        // An earlier deadline wakes the thread, which takes both from the channel.
+        // Once it is asleep again, it has published the count after firing that one.
+        wait_for_signal(watchdog.register(Duration::ZERO, Instant::now()));
+        wait_for_sleep(&watchdog);
+        assert_eq!(watchdog.pending.load(), 2);
+
+        let past = start + timeout + Duration::from_millis(5);
+        std::thread::sleep(past.saturating_duration_since(Instant::now()));
+        wait_for_signal(watchdog.register(Duration::ZERO, Instant::now()));
+        wait_for_sleep(&watchdog);
+        assert_eq!(watchdog.pending.load(), 1);
     }
 
     // ── Diagnosis ────────────────────────────────────────────────────────
