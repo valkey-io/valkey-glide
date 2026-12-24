@@ -969,15 +969,14 @@ mod aio_support {
     /// The command whose reply this replaces ran on the server; sending it
     /// again runs it twice. The detail says so, since a caller sees only the
     /// message. Because the batch fails as a whole, the replies of
-    /// its other commands are dropped, so glide-core can't record a `SELECT`
-    /// or `RESET` that ran earlier in it: the connection stays on that database
-    /// while glide-core keeps the old one. glide-core records a failed batch's
-    /// changes from its replies (valkey-io/valkey-glide#7731), which this case
-    /// doesn't have.
+    /// its other commands are dropped, so glide-core can't record a `SELECT`,
+    /// `RESET`, `AUTH`, `HELLO` or `CLIENT SETNAME` that ran in it. glide-core
+    /// replaces the batch's connections instead, so they go back to the state
+    /// it recorded (valkey-io/valkey-glide#8380).
     fn too_deep_reply_error() -> RedisError {
         RedisError::from((
             ErrorKind::ResponseError,
-            "Response nested too deeply",
+            crate::types::TOO_DEEP_REPLY_DESCRIPTION,
             format!(
                 "the command ran on the server, but its reply nests aggregates more than \
                  {MAX_RECURSE_DEPTH} levels deep and was dropped (in a batch, the other \
