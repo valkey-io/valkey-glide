@@ -4286,6 +4286,7 @@ where
                             cmd.as_ref(),
                             indices.iter(),
                         );
+                        new_cmd.set_bypass_cache(cmd.bypass_cache());
                         // A part holds the command's inflight slot too, so the slot is not
                         // released while a part is still in flight after the caller gave up.
                         if let Some(tracker) = cmd.inflight_tracker() {

@@ -578,6 +578,9 @@ pub struct ClientShared {
     // while it's set. Mirrors the open-transaction half of the scope path's
     // `defer_reauth`; the scope path also defers RESP2 subscribed mode, which is out
     // of contract for a pooled client (see `reset_connection_state`).
+    // `dispatch` uses this flag to bypass cache lookups and fills. If cleared
+    // too early, a cache hit skips the server queue. If left set, reads bypass
+    // the cache until EXEC, DISCARD or RESET clears it.
     multi_active: Arc<AtomicBool>,
     // Whether this client is in cluster mode (immutable).
     is_cluster: bool,
@@ -1973,7 +1976,7 @@ impl Client {
     }
 
     /// Record what an admitted command may change on the connection, for the
-    /// re-AUTH defer and the release reset.
+    /// re-AUTH defer, cache bypass and release reset.
     ///
     /// `cmd_name` is the command's `Routable::command()` bytes.
     fn track_command(&self, cmd: &Cmd, cmd_name: &[u8], routing: Option<&RoutingInfo>) {
@@ -2149,6 +2152,11 @@ impl Client {
         // connection, letting that connection suppress false-positive
         // response-wait warnings (#6283).
         cmd.set_is_blocking(is_blocking_cmd);
+        // A raw MULTI must queue the original command, even on a cache hit.
+        // Set this on every dispatch because callers can reuse a Cmd after EXEC.
+        cmd.set_bypass_cache(
+            self.client_side_cache.is_some() && self.multi_active.load(Ordering::Acquire),
+        );
         // No per-command `Cmd` clone (its `data` and `args` Vecs were two
         // allocations, plus a tracker refcount bump): the request borrows the
         // caller's `Cmd` for its whole lifetime (a cluster command makes one shared
@@ -4809,15 +4817,16 @@ impl Client {
         self.is_pool_managed.load(Ordering::Acquire)
     }
 
-    /// Track raw MULTI/WATCH: `multi_active` for
-    /// [`prepare_for_borrow`](Self::prepare_for_borrow)'s re-AUTH defer,
-    /// `multi_seen`/`watch_seen` for the release reset. A single `MULTI` that the
-    /// server rejects puts `multi_active` back after its reply (see
-    /// `send_command_ungated`); `multi_seen` stays set. A `MULTI` sent in a
-    /// non-atomic batch stays tracked as open even when rejected (#8281), which
-    /// errs on the side of an open transaction. `send_transaction` is not
-    /// tracked: redis-rs adds its MULTI/EXEC bracket at pack time, outside
-    /// `cmd_iter()`, so it always closes, and the server rejects a WATCH inside it.
+    /// Track raw MULTI/WATCH before dispatch. `multi_active` defers re-AUTH
+    /// in [`prepare_for_borrow`](Self::prepare_for_borrow) and bypasses cache
+    /// lookups and fills in `dispatch`. `multi_seen` and `watch_seen` drive the
+    /// release reset. If the server rejects a single `MULTI`, `send_command_ungated`
+    /// restores the previous flag unless several nodes may have received it.
+    /// `multi_seen` stays set. A rejected `MULTI` in a non-atomic batch stays
+    /// tracked as open (#8281), so later reads still bypass the cache.
+    /// `send_transaction` is not tracked: redis-rs adds its MULTI/EXEC bracket
+    /// at pack time, outside `cmd_iter()`, so it always closes, and the server
+    /// rejects a WATCH inside it.
     /// `upper_name` is the command's `Routable::command()` bytes.
     fn track_transaction_state(&self, upper_name: &[u8]) {
         match upper_name {

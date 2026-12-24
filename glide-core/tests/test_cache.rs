@@ -16,6 +16,157 @@ pub(crate) mod test_cache {
     use utilities::cluster::*;
     use utilities::*;
 
+    fn raw_multi_config(id: &str) -> TestConfiguration {
+        TestConfiguration {
+            shared_server: true,
+            client_side_cache: Some(ClientSideCache {
+                cache_id: id.to_string().into(),
+                max_cache_kb: 1,
+                enable_metrics: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn primary_for(key: &str) -> RoutingInfo {
+        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+            get_slot(key.as_bytes()),
+            SlotAddr::Master,
+        )))
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_raw_multi_bypasses_cache(
+        #[values(false, true)] use_cluster: bool,
+        #[values("EXEC", "DISCARD")] finish: &str,
+    ) {
+        block_on_all(async {
+            let config = raw_multi_config(&format!("raw_multi_{use_cluster}_{finish}"));
+            let mut basics = setup_test_basics(use_cluster, config).await;
+            let client = &mut basics.client;
+            let hot = "{raw-multi}hot";
+            let cold = "{raw-multi}cold";
+            // MULTI, EXEC and DISCARD have no key. Keep the whole transaction on one primary.
+            let route = use_cluster.then(|| primary_for(hot));
+            let mut send =
+                async |cmd: &mut redis::Cmd| client.send_command(cmd, route.clone()).await.unwrap();
+            let mut get = redis::cmd("GET");
+            get.arg(hot);
+            let one = Value::BulkString(b"one".to_vec().into());
+            let two = Value::BulkString(b"two".to_vec().into());
+            let updated = Value::BulkString(b"updated".to_vec().into());
+            send(redis::cmd("MSET").arg(hot).arg("one").arg(cold).arg("two")).await;
+            assert_eq!(send(&mut get).await, one);
+
+            let queued = Value::SimpleString("QUEUED".to_string());
+            assert_eq!(send(&mut redis::cmd("MULTI")).await, Value::Okay);
+            assert_eq!(send(&mut get).await, queued);
+            assert_eq!(
+                send(redis::cmd("SET").arg(cold).arg("updated")).await,
+                queued
+            );
+            assert_eq!(send(redis::cmd("GET").arg(cold)).await, queued);
+            // Neither a full hit nor a partial hit may change the queued keys.
+            assert_eq!(send(redis::cmd("MGET").arg(hot).arg(hot)).await, queued);
+            let keys = [hot, cold, "{raw-multi}missing", hot];
+            assert_eq!(send(redis::cmd("MGET").arg(&keys[..])).await, queued);
+            let result = send(&mut redis::cmd(finish)).await;
+            if finish == "EXEC" {
+                assert_eq!(
+                    result,
+                    Value::Array(vec![
+                        one.clone(),
+                        Value::Okay,
+                        updated.clone(),
+                        Value::Array(vec![one.clone(), one.clone()]),
+                        Value::Array(vec![one.clone(), updated.clone(), Value::Nil, one.clone()])
+                    ])
+                );
+            } else {
+                assert_eq!(result, Value::Okay);
+            }
+
+            // The cold GET must not have cached QUEUED. The reused Cmd must hit again.
+            let expected = if finish == "EXEC" { updated } else { two };
+            assert_eq!(send(redis::cmd("GET").arg(cold)).await, expected);
+            assert_eq!(send(&mut get).await, one);
+            assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(3));
+            assert_eq!(client.cache_hit_rate().unwrap(), Value::Double(1.0 / 3.0));
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_raw_multi_bypasses_cache_on_split_mget() {
+        block_on_all(async {
+            let mut basics = setup_test_basics(true, raw_multi_config("raw_multi_split")).await;
+            let client = &mut basics.client;
+            let hot = "{user1000}raw-multi";
+            let other = "{foo}raw-multi";
+            let primary = Some(primary_for(hot));
+            client
+                .send_command(redis::cmd("SET").arg(hot).arg("one"), None)
+                .await
+                .unwrap();
+            let one = Value::BulkString(b"one".to_vec().into());
+            assert_eq!(send_get(client, hot).await.unwrap(), one);
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
+            client
+                .send_command(&mut redis::cmd("MULTI"), primary.clone())
+                .await
+                .unwrap();
+
+            // Leave MGET unrouted so it splits. QUEUED and an array can't be
+            // combined, so check what the primary actually queued via EXEC.
+            let _ = client
+                .send_command(redis::cmd("MGET").arg(hot).arg(other), None)
+                .await;
+            let exec = client
+                .send_command(&mut redis::cmd("EXEC"), primary)
+                .await
+                .unwrap();
+            assert_eq!(exec, Value::Array(vec![Value::Array(vec![one])]));
+            assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(1));
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_raw_multi_rejected_discard_never_caches_queued() {
+        block_on_all(async {
+            let config = raw_multi_config("raw_multi_rejected_discard");
+            let mut basics = setup_test_basics(false, config.clone()).await;
+            let mut peer = create_client(&basics.server, config).await;
+            let client = &mut basics.client;
+            let key = "raw-multi-rejected-discard";
+            let mut send = async |cmd: &mut redis::Cmd| client.send_command(cmd, None).await;
+            send(redis::cmd("SET").arg(key).arg("QUEUED"))
+                .await
+                .unwrap();
+            send(&mut redis::cmd("MULTI")).await.unwrap();
+            // A rejected DISCARD can leave the server queue open even if local tracking lost it.
+            let err = send(redis::cmd("DISCARD").arg("extra")).await.unwrap_err();
+            assert!(err.is_server_reply());
+            let mut get = redis::cmd("GET");
+            get.arg(key);
+            assert_eq!(
+                send(&mut get).await.unwrap(),
+                Value::SimpleString("QUEUED".into())
+            );
+            let data = Value::BulkString(b"QUEUED".to_vec().into());
+            assert_eq!(send_get(&mut peer, key).await.unwrap(), data);
+            assert_eq!(peer.cache_hit_rate().unwrap(), Value::Double(0.0));
+            send(&mut redis::cmd("DISCARD")).await.unwrap();
+            assert_eq!(send(&mut get).await.unwrap(), data);
+            assert!(matches!(client.cache_hit_rate().unwrap(), Value::Double(rate) if rate > 0.0));
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
