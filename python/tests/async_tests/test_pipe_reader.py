@@ -3,7 +3,10 @@
 import asyncio
 import gc
 import json
+import multiprocessing
 import os
+import queue
+import select
 import struct
 import subprocess
 import sys
@@ -12,10 +15,12 @@ import warnings
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any, Callable, Optional
 from unittest.mock import Mock
 
 import anyio
 import pytest
+from glide import GlideClient
 from glide import glide_client as pipe
 from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.config import GlideClientConfiguration, NodeAddress
@@ -774,3 +779,361 @@ async def test_scope_grant_wakes_owning_loop(scope_client, anyio_backend, failed
             await tasks.start(complete)
     assert client._pending_futures == {}
     client._lib.glide_scope_release.assert_not_called()
+
+
+def test_pipe_reads_are_serialized_across_readers(monkeypatch, pipe_client, pipe_read):
+    future = pipe_client._pending_futures[1]
+    frame = pipe._FRAME_STRUCT.pack(7, 1, 100, 101)
+    first_reading = threading.Event()
+    second_read = threading.Event()
+
+    def read(fd, size):
+        if not first_reading.is_set():
+            first_reading.set()
+            # Unserialized, the second reader takes the frame's tail meanwhile.
+            second_read.wait(0.5)
+            return frame[:16]
+        second_read.set()
+        return frame[16:]
+
+    pipe_read.side_effect = read
+    monkeypatch.setattr(pipe, "_free_orphaned_frame", Mock())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(pipe._on_async_pipe_readable)
+        assert first_reading.wait(5)
+        second = pool.submit(pipe._on_async_pipe_readable)
+        assert first.result(timeout=5) and second.result(timeout=5)
+    assert future.result(timeout=1) == "OK"
+    assert pipe._pipe_remainder == b""
+
+
+def test_pubsub_is_queued_under_the_read_lock_and_responses_handled_outside(
+    monkeypatch, pipe_client, pipe_read
+):
+    future = pipe_client._pending_futures[1]
+    pubsub_locked = []
+    response_locked = []
+
+    def parse(response_ptr):
+        response_locked.append(pipe._async_pipe_read_lock.locked())
+        return "OK", None
+
+    monkeypatch.setattr(
+        pipe,
+        "_dispatch_pubsub",
+        lambda client, payload: pubsub_locked.append(
+            pipe._async_pipe_read_lock.locked()
+        ),
+    )
+    pipe._c_parse_response.side_effect = parse
+    payload = b"payload"
+    pipe_read.return_value = (
+        pipe._FRAME_STRUCT.pack(7, pipe._PUBSUB_SENTINEL, len(payload), 0)
+        + payload
+        + pipe._FRAME_STRUCT.pack(7, 1, 100, 101)
+    )
+    assert pipe._on_async_pipe_readable()
+    assert future.result(timeout=1) == "OK"
+    assert pubsub_locked == [True]
+    assert response_locked == [False]
+
+
+def test_pubsub_read_on_its_clients_loop_is_still_queued(monkeypatch, pipe_client):
+    handled = []
+    monkeypatch.setattr(
+        pipe, "_handle_inline_pubsub", lambda client, payload: handled.append(payload)
+    )
+
+    async def read_on_the_clients_loop():
+        pipe_client._loop = asyncio.get_running_loop()
+        pipe._dispatch_pubsub(pipe_client, b"message")
+        # Run inline, it would overtake a frame another reader already queued.
+        assert handled == []
+        await asyncio.sleep(0)
+        assert handled == [b"message"]
+
+    asyncio.run(read_on_the_clients_loop())
+
+
+def test_response_read_on_another_loop_is_resolved_on_the_clients_loop(
+    monkeypatch, pipe_client
+):
+    pipe_client._loop = Mock()
+    monkeypatch.setattr(pipe, "_async_pipe_loop", pipe_client._loop)
+    future = Mock()
+
+    async def read_on_another_loop():
+        pipe._resolve_future(future, "OK", pipe_client)
+
+    asyncio.run(read_on_another_loop())
+    future.set_result.assert_not_called()
+    pipe_client._loop.call_soon_threadsafe.assert_called_once_with(
+        pipe._settle_future, future, "OK"
+    )
+
+
+def test_reply_queued_for_a_cancelled_future_raises_nothing_on_its_loop(pipe_client):
+    loop_errors = []
+
+    async def cancel_after_another_reader_queued_the_reply():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: loop_errors.append(context))
+        pipe_client._loop = loop
+        future = loop.create_future()
+        reader = threading.Thread(
+            target=pipe._resolve_future, args=(future, "OK", pipe_client)
+        )
+        reader.start()
+        reader.join()
+        future.cancel()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert future.cancelled()
+
+    asyncio.run(cancel_after_another_reader_queued_the_reply())
+    assert loop_errors == []
+
+
+_FORK_UNSUPPORTED = not hasattr(os, "fork") or (
+    hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+)
+
+
+@pytest.mark.skipif(_FORK_UNSUPPORTED, reason="needs fork() on a GIL build")
+def test_forked_child_can_take_pipe_locks_held_at_fork():
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_both_locks():
+        with pipe._async_pipe_lock, pipe._async_pipe_read_lock:
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold_both_locks)
+    holder.start()
+    try:
+        assert held.wait(5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            locks = (pipe._async_pipe_lock, pipe._async_pipe_read_lock)
+            os._exit(0 if all(lock.acquire(timeout=5) for lock in locks) else 1)
+        _, status = os.waitpid(pid, 0)
+    finally:
+        release.set()
+        holder.join()
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
+# Reader registration is process-wide and this session already registered a
+# reader on a loop of its own, so each case below runs in a worker process.
+# Windows reads the pipe on one thread, so none of them applies there.
+_UNIX_READERS = pytest.mark.skipif(
+    os.name == "nt", reason="Windows reads the pipe on a single thread"
+)
+
+
+def _server_config(request) -> Any:
+    # Imported here: the Windows wheel job runs this module without glide_sync.
+    from tests.utils.utils import create_client_config
+
+    return create_client_config(request, cluster_mode=False)
+
+
+async def _set_and_get(config: Any, key: str) -> Optional[bytes]:
+    client = await GlideClient.create(config)
+    try:
+        await client.set(key, key)
+        return await client.get(key)
+    finally:
+        await client.close()
+
+
+def _report(result_queue: multiprocessing.Queue, run: Callable[[], Any]) -> None:
+    try:
+        result_queue.put(("OK", run()))
+    except BaseException as exc:  # noqa: BLE001 - reported to the parent
+        result_queue.put(("ERROR", f"{type(exc).__name__}: {exc}"))
+
+
+def _idle_reader_loop_worker(config: Any, result_queue: multiprocessing.Queue):
+    def run():
+        idle_loop = asyncio.new_event_loop()
+        try:
+            idle_client = idle_loop.run_until_complete(GlideClient.create(config))
+            # idle_loop registered the reader and stays open without running.
+            new_value = asyncio.run(_set_and_get(config, "idle_reader"))
+            resumed_value = idle_loop.run_until_complete(idle_client.get("idle_reader"))
+            idle_loop.run_until_complete(idle_client.close())
+            return new_value, resumed_value
+        finally:
+            idle_loop.close()
+
+    _report(result_queue, run)
+
+
+def _reader_loop_goes_idle_worker(config: Any, result_queue: multiprocessing.Queue):
+    def run():
+        reader_loop = asyncio.new_event_loop()
+        other_loop = asyncio.new_event_loop()
+        reader_ready = threading.Event()
+        other_created = threading.Event()
+
+        async def hold_reader_until_other_client_exists():
+            client = await GlideClient.create(config)
+            reader_ready.set()
+            await reader_loop.run_in_executor(None, other_created.wait)
+            return client
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as runner:
+                reader = runner.submit(
+                    reader_loop.run_until_complete,
+                    hold_reader_until_other_client_exists(),
+                )
+                assert reader_ready.wait(30)
+                try:
+                    other_client = other_loop.run_until_complete(
+                        GlideClient.create(config)
+                    )
+                finally:
+                    other_created.set()
+                reader_client = reader.result(timeout=30)
+            # reader_loop is open and idle; other_loop must still be answered.
+            other_loop.run_until_complete(other_client.set("goes_idle", "value"))
+            value = other_loop.run_until_complete(other_client.get("goes_idle"))
+            other_loop.run_until_complete(other_client.close())
+            reader_loop.run_until_complete(reader_client.close())
+            return value
+        finally:
+            other_loop.close()
+            reader_loop.close()
+
+    _report(result_queue, run)
+
+
+def _closed_reader_loop_worker(config: Any, result_queue: multiprocessing.Queue):
+    def run():
+        idle_loop = asyncio.new_event_loop()
+        third_loop = asyncio.new_event_loop()
+        try:
+            idle_client = idle_loop.run_until_complete(GlideClient.create(config))
+            idle_loop.run_until_complete(idle_client.set("closed_reader", "value"))
+            # A second reader loop, closed when asyncio.run() returns.
+            asyncio.run(_set_and_get(config, "closed_reader:other"))
+            # Send a GET in one loop iteration, so its reply waits in the pipe.
+            pending = idle_loop.create_task(idle_client.get("closed_reader"))
+            idle_loop.call_soon(idle_loop.stop)
+            idle_loop.run_forever()
+            assert idle_client._pending_futures, "the GET was not sent"
+            readable, _, _ = select.select([pipe._async_pipe_read_fd], [], [], 10)
+            assert readable, "the GET's reply never reached the pipe"
+            # idle_loop is open, the other reader loop closed: the new client
+            # must not reset the pipe and drain the waiting reply.
+            third_client = third_loop.run_until_complete(GlideClient.create(config))
+            value = idle_loop.run_until_complete(pending)
+            third_loop.run_until_complete(third_client.close())
+            idle_loop.run_until_complete(idle_client.close())
+            return value
+        finally:
+            third_loop.close()
+            idle_loop.close()
+
+    _report(result_queue, run)
+
+
+def _fork_child_worker(config: Any, result_queue: multiprocessing.Queue) -> None:
+    def run():
+        # Each loop has to register its own reader in the child.
+        return (
+            asyncio.run(_set_and_get(config, "fork_child_first")),
+            asyncio.run(_set_and_get(config, "fork_child_second")),
+        )
+
+    _report(result_queue, run)
+
+
+def _collect(
+    worker: Any,
+    result_queue: multiprocessing.Queue,
+    hang_message: str,
+) -> Any:
+    worker.join(timeout=120.0)
+    if worker.is_alive():
+        worker.kill()
+        worker.join()
+        pytest.fail(hang_message)
+    try:
+        step, payload = result_queue.get(timeout=5.0)
+    except queue.Empty:
+        pytest.fail(f"worker exited without a result (exit code {worker.exitcode})")
+    assert step == "OK", payload
+    return payload
+
+
+def _run_in_spawned_worker(request, target, hang_message: str) -> Any:
+    config = _server_config(request)
+    ctx = multiprocessing.get_context("spawn")
+    result_queue: multiprocessing.Queue = ctx.Queue()
+    worker = ctx.Process(target=target, args=(config, result_queue))
+    worker.start()
+    return _collect(worker, result_queue, hang_message)
+
+
+@_UNIX_READERS
+def test_new_loop_is_answered_while_the_reader_loop_idles(request):
+    new_value, resumed_value = _run_in_spawned_worker(
+        request,
+        _idle_reader_loop_worker,
+        "worker hung: a new loop's command was never answered",
+    )
+    assert new_value == b"idle_reader"
+    assert resumed_value == b"idle_reader"
+
+
+@_UNIX_READERS
+def test_loop_is_answered_after_the_reader_loop_goes_idle(request):
+    value = _run_in_spawned_worker(
+        request,
+        _reader_loop_goes_idle_worker,
+        "worker hung: a client created while the reader loop ran got no reader",
+    )
+    assert value == b"value"
+
+
+@_UNIX_READERS
+def test_closed_reader_loop_does_not_drain_an_open_loops_reply(request):
+    value = _run_in_spawned_worker(
+        request,
+        _closed_reader_loop_worker,
+        "worker hung: the idle loop's reply was drained",
+    )
+    assert value == b"value"
+
+
+@_UNIX_READERS
+@pytest.mark.skipif(_FORK_UNSUPPORTED, reason="needs fork() on a GIL build")
+def test_forked_child_registers_a_reader_for_each_of_its_loops(request):
+    config = _server_config(request)
+    ctx = multiprocessing.get_context("fork")
+    result_queue: multiprocessing.Queue = ctx.Queue()
+
+    async def fork_while_this_loop_holds_the_reader():
+        client = await GlideClient.create(config)
+        await client.set("fork_parent", "ready")
+        child = ctx.Process(target=_fork_child_worker, args=(config, result_queue))
+        child.start()
+        return client, child
+
+    loop = asyncio.new_event_loop()
+    try:
+        client, child = loop.run_until_complete(fork_while_this_loop_holds_the_reader())
+        first, second = _collect(
+            child, result_queue, "forked child hung: its second loop got no reader"
+        )
+        assert first == b"fork_child_first"
+        assert second == b"fork_child_second"
+        loop.run_until_complete(client.close())
+    finally:
+        loop.close()
