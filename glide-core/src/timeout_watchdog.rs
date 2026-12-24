@@ -407,7 +407,8 @@ pub enum CommandPhase {
 pub enum TimeoutCause {
     /// Command was sent but the server didn't respond in time.
     ServerUnresponsive { node: String },
-    /// Command never left the client — Tokio or connection pool bottleneck.
+    /// Command never left the client: a Tokio or connection pool bottleneck, or a
+    /// wait for its connection to reconnect.
     ClientBackpressure {
         queue_depth: usize,
         scheduling_delay: Duration,
@@ -535,10 +536,20 @@ impl TimeoutEvent {
             TimeoutCause::SystemOverload { .. } => "TimeoutSystemOverload",
         }
     }
-}
 
-impl std::fmt::Display for TimeoutEvent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    /// The log line, with the inflight trend judged against the client's inflight limit.
+    pub(crate) fn log_line(&self, inflight_limit: usize) -> String {
+        let mut line = String::new();
+        // Writing to a `String` cannot fail.
+        let _ = self.write_line(&mut line, Some(inflight_limit));
+        line
+    }
+
+    fn write_line(
+        &self,
+        f: &mut impl std::fmt::Write,
+        inflight_limit: Option<usize>,
+    ) -> std::fmt::Result {
         write!(f, "Timeout: cmd={} node={} cause=", self.command, self.node)?;
         if self.is_waiting_to_retry() {
             f.write_str("WaitingToRetry")?;
@@ -553,14 +564,22 @@ impl std::fmt::Display for TimeoutEvent {
         write!(f, " pending={}", self.pending_commands)?;
         if let (Some(at_reg), Some(at_fire)) = (self.inflight_at_register, self.inflight_at_timeout)
         {
-            let trend = if at_fire > at_reg + 10 {
-                "BUILDING (backpressure increasing during timeout window)"
-            } else if at_reg > at_fire + 10 {
-                "DRAINING (backpressure decreasing, system recovering)"
+            write!(f, " inflight={}→{} ", at_reg, at_fire)?;
+            // At 95% of the limit or more the client is full or nearly so: the count only
+            // jitters as requests finish or time out and new ones take their slots.
+            if let Some(limit) = inflight_limit.filter(|&limit| at_fire >= limit - limit / 20) {
+                write!(f, "SATURATED (at the inflight limit of {limit})")?;
             } else {
-                "STABLE (system was already saturated at submission)"
-            };
-            write!(f, " inflight={}→{} {}", at_reg, at_fire, trend)?;
+                // A move of at most a tenth of the larger count, or of 10, is noise.
+                let band = (at_reg.max(at_fire) / 10).max(10);
+                f.write_str(if at_fire > at_reg + band {
+                    "BUILDING (backpressure increasing during timeout window)"
+                } else if at_reg > at_fire + band {
+                    "DRAINING (backpressure decreasing, system recovering)"
+                } else {
+                    "STABLE (inflight steady during timeout window)"
+                })?;
+            }
         }
         if let Some(p99) = self.recent_p99_latency {
             write!(f, " p99={:?}", p99)?;
@@ -575,6 +594,12 @@ impl std::fmt::Display for TimeoutEvent {
             write!(f, " rss={}MB", rss / (1024 * 1024))?;
         }
         Ok(())
+    }
+}
+
+impl std::fmt::Display for TimeoutEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write_line(f, None)
     }
 }
 
@@ -1149,7 +1174,15 @@ mod tests {
         #[case] logged: &str,
         #[case] counted: &str,
     ) {
-        // The cause the timeout arm gives each phase when few commands are pending.
+        let event = timeout_event(phase, retry_count);
+        let line = event.to_string();
+        assert!(line.contains(logged), "{line}");
+        assert_eq!(event.kind(), counted);
+    }
+
+    /// A timeout with the cause the timeout arm gives `phase` when few commands
+    /// are pending.
+    fn timeout_event(phase: CommandPhase, retry_count: u8) -> TimeoutEvent {
         let cause = match phase {
             CommandPhase::Queued => TimeoutCause::ClientBackpressure {
                 queue_depth: 0,
@@ -1159,7 +1192,7 @@ mod tests {
                 node: "unknown".to_owned(),
             },
         };
-        let event = TimeoutEvent {
+        TimeoutEvent {
             cause,
             command: "MGET",
             node: "unknown".to_owned(),
@@ -1173,10 +1206,27 @@ mod tests {
             inflight_at_register: None,
             inflight_at_timeout: None,
             retry_count,
+        }
+    }
+
+    /// A count at 95% of the inflight limit or more is saturated whichever way it moved
+    /// (the first case is from #7875); below it, a move of at most a tenth of the
+    /// larger count, or of 10, is noise.
+    #[rstest::rstest]
+    #[case::at_the_limit(4973, 4865, "SATURATED (at the inflight limit of 5000)")]
+    #[case::drained_from_the_limit(5000, 2000, "DRAINING")]
+    #[case::building(100, 200, "BUILDING")]
+    #[case::noise_below_the_limit(4300, 4749, "STABLE (inflight steady during timeout window)")]
+    #[case::noise_at_a_small_count(0, 10, "STABLE (inflight steady during timeout window)")]
+    fn inflight_trend(#[case] at_register: usize, #[case] at_timeout: usize, #[case] trend: &str) {
+        let event = TimeoutEvent {
+            inflight_at_register: Some(at_register),
+            inflight_at_timeout: Some(at_timeout),
+            ..timeout_event(CommandPhase::Sent, 0)
         };
-        let line = event.to_string();
-        assert!(line.contains(logged), "{line}");
-        assert_eq!(event.kind(), counted);
+        let line = event.log_line(5000);
+        let expected = format!("inflight={at_register}→{at_timeout} {trend}");
+        assert!(line.contains(&expected), "{line}");
     }
 
     // ── Latency Tracker ──────────────────────────────────────────────────

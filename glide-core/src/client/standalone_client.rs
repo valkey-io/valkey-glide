@@ -1088,12 +1088,13 @@ impl StandaloneClient {
         cmd: &redis::Cmd,
         reconnecting_connection: &ReconnectingConnection,
     ) -> RedisResult<Value> {
-        // Mark command as sent for watchdog diagnostics
-        cmd.watchdog_phase
-            .store(redis::PHASE_SENT, std::sync::atomic::Ordering::Release);
         // Shared (`Arc`) handle: no per-command `GlideConnection` clone, `state`
         // mutex or connection-available wait while connected.
         let live = reconnecting_connection.get_shared_connection().await?;
+        // Mark command as sent for watchdog diagnostics. Only now: while the
+        // connection reconnects, the command is still queued in the client.
+        cmd.watchdog_phase
+            .store(redis::PHASE_SENT, std::sync::atomic::Ordering::Release);
         let result = live.send_packed_command(cmd).await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {

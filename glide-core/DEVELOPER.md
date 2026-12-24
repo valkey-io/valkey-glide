@@ -128,7 +128,7 @@ When a timeout fires, a structured log line is emitted:
 ```
 Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
   elapsed=252ms configured=250ms pending=47
-  inflight=850→920 BUILDING (backpressure increasing during timeout window)
+  inflight=700→920 BUILDING (backpressure increasing during timeout window)
   p99=15ms suggested_timeout=45ms rss=384MB
 ```
 
@@ -153,18 +153,19 @@ Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
 
 | Cause | Meaning | Typical Action |
 |-------|---------|----------------|
-| `ServerUnresponsive` | Command was sent but the server didn't respond. For a multi-slot command it also covers a part that is waiting to retry, since only the command as a whole is tracked | Check server health, network, slow queries; for a multi-slot command, also look for a failing node or slot migration |
-| `ClientBackpressure` | Command never left the client (phase=Queued, no retries) | Tokio runtime is starved or connection pool is exhausted |
+| `ServerUnresponsive` | Command was sent but the server didn't respond. Only the command as a whole is tracked, so for a multi-slot command it also covers a part that is waiting to retry, and for a standalone command sent to every node (such as `SCRIPT LOAD`) a node whose connection is reconnecting | Check server health, network, slow queries; for a multi-slot or all-nodes command, also look for a failing or reconnecting node or a slot migration |
+| `ClientBackpressure` | Command never left the client (phase=Queued, no retries) | Tokio runtime is starved, connection pool is exhausted, or the connection to the node is reconnecting (check that the node is up) |
 | `WaitingToRetry` | An attempt failed and the command timed out before its retry was sent (phase=Queued, `retries` > 0), for example while sleeping before a cluster retry | Look for the failure the client is retrying (node down, failover, topology change) |
 | `SystemOverload` | >100 commands pending across many nodes | Local resource exhaustion (CPU, memory, FDs) |
 
 ### Inflight Trend
 
-The `inflight=X→Y` field shows the number of in-flight requests at command submission vs. at timeout fire:
+The `inflight=X→Y` field shows the number of in-flight requests at command submission vs. at timeout fire. The noise band is a tenth of the larger count, or 10 when that is more, and a move within it is treated as noise:
 
-- **BUILDING** (`Y > X + 10`): Backpressure is increasing — the system is falling behind. New commands are arriving faster than they complete.
-- **DRAINING** (`X > Y + 10`): Backpressure is decreasing — the system is recovering. The timeout was likely caused by a transient spike.
-- **STABLE** (within ±10): The system was already saturated when the command was submitted. The timeout reflects steady-state overload.
+- **SATURATED** (`Y` at 95% or more of `inflight_requests_limit`): The client is at or near its inflight limit. New requests are rejected once it is full, and the count only jitters as requests finish or time out. Checked first, whichever way the count moved.
+- **BUILDING** (`Y` above `X` by more than the noise band): Backpressure is increasing. The system is falling behind, and new commands arrive faster than they complete.
+- **DRAINING** (`X` above `Y` by more than the noise band): Backpressure is decreasing. The system is recovering, and the timeout was likely caused by a transient spike.
+- **STABLE** (within the noise band): The inflight count did not change much during the timeout window. Judge it by the count: a low one means the client was nearly idle, so the delay is not client backpressure; a high one means steady load below the limit.
 
 ### OpenTelemetry
 
