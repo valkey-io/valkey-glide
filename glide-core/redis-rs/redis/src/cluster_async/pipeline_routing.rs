@@ -356,6 +356,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_key_scan_keeps_the_writes_of_its_slot_on_one_node() {
+        // Slot A's primary has no connection while the batch maps its first write of "bar", so the
+        // write stays on the READONLY replica. The primary reconnects while the batch waits for
+        // slot B's owner. A key scan of "bar" may not follow the replica and goes to the primary,
+        // but the batch's later write of "bar" must still follow the first one (#8440).
+        let (primary_a, replica_a, owner_b) = (
+            "resolved-node:6380",
+            "resolved-node:6383",
+            "resolved-node:6381",
+        );
+        let core = core_with_slots(
+            vec![
+                Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
+                Slot::new(8192, 16383, owner_b.to_owned(), vec![]),
+            ],
+            ReadFromReplicaStrategy::RoundRobin,
+        );
+        complete_refresh(&core, replica_a, 6383);
+        insert_in_progress_refresh(&core, owner_b, false);
+
+        // Slots: "bar" 5061, "foo" 12182.
+        let mut pipeline = crate::pipe();
+        pipeline.cmd("HSET").arg(&["bar", "f", "1"]);
+        pipeline.cmd("SET").arg("foo").arg("1");
+        pipeline.cmd("HSCAN").arg("bar").arg(0);
+        pipeline.cmd("HSET").arg(&["bar", "f", "2"]);
+        let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
+        assert!((&mut mapping).now_or_never().is_none());
+        complete_refresh(&core, primary_a, 6380);
+        complete_refresh(&core, owner_b, 6381);
+        let (pipelines, _) = mapping.await.map_err(|(_, err)| err).unwrap();
+
+        assert_eq!(nodes_of(&pipelines, 3), nodes_of(&pipelines, 0));
+    }
+
+    #[tokio::test]
     async fn mapped_slot_nodes_judges_the_node_each_command_reached() {
         // A batch command for slot A ("bar", 5061) was mapped to a node that is no longer a
         // primary in the slot map, as when the slot map drops the replica a read went to. When
@@ -870,7 +906,11 @@ impl BatchRouting<'_> {
                 address = primary;
                 conn = primary_conn.await;
             }
-            node_by_slot.insert(route.slot(), address.clone());
+            // A command that may not go to the recorded node, such as a key scan on a READONLY
+            // replica, leaves the slot's later commands on that node.
+            node_by_slot
+                .entry(route.slot())
+                .or_insert_with(|| address.clone());
         }
         Ok((address, conn))
     }
