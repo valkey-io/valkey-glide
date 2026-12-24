@@ -107,7 +107,7 @@ jobs:
             - name: Set up JDK
               uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: ${{ env.JAVA_VERSION }}
 
             - name: Install shared software dependencies
@@ -248,7 +248,7 @@ jobs:
             - name: Set up JDK
               uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: ${{ env.JAVA_VERSION }}
 
             - name: Download all native library artifacts
@@ -512,7 +512,7 @@ jobs:
             - name: Set up JDK
               uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: ${{ env.JAVA_VERSION }}
 
             - name: Install git and Java for musl
