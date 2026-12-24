@@ -51,10 +51,14 @@ func (node mapConverter[T]) convert(data any) (any, error) {
 			return nil, fmt.Errorf("unexpected type received: nil, expected: map[string]%v", GetType[T]())
 		}
 	}
+	dataMap, ok := data.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type received: %T, expected: map[string]%v", data, GetType[T]())
+	}
 	result := make(map[string]T)
 
 	// Iterate over the map and convert each value to T
-	for key, value := range data.(map[string]any) {
+	for key, value := range dataMap {
 		if node.next == nil {
 			// try direct conversion to T when there is no next converter
 			valueT, ok := value.(T)
@@ -94,7 +98,10 @@ func (node arrayConverter[T]) convert(data any) (any, error) {
 			return nil, fmt.Errorf("unexpected type received: nil, expected: []%v", GetType[T]())
 		}
 	}
-	arrData := data.([]any)
+	arrData, ok := data.([]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type received: %T, expected: []%v", data, GetType[T]())
+	}
 	result := make([]T, 0, len(arrData))
 	for _, value := range arrData {
 		if node.next == nil {

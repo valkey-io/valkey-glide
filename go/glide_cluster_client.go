@@ -213,6 +213,7 @@ func (client *ClusterClient) ExecWithOptions(
 // Return value:
 //
 //	The returned value for the custom command.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [Valkey GLIDE Documentation]: https://glide.valkey.io/concepts/client-features/custom-commands/
 func (client *ClusterClient) CustomCommand(ctx context.Context, args []string) (models.ClusterValue[any], error) {
@@ -376,6 +377,7 @@ func (client *ClusterClient) InfoWithPartialResults(
 // Return value:
 //
 //	The returning value depends on the executed command and route.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [Valkey GLIDE Documentation]: https://glide.valkey.io/concepts/client-features/custom-commands/
 func (client *ClusterClient) CustomCommandWithRoute(ctx context.Context,
@@ -2450,6 +2452,7 @@ func (client *ClusterClient) FunctionFlushAsyncWithRoute(ctx context.Context, ro
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *ClusterClient) FCallWithRoute(
@@ -2499,6 +2502,7 @@ func (client *ClusterClient) FCallWithRoute(
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *ClusterClient) FCallReadOnlyWithRoute(ctx context.Context,
@@ -2547,6 +2551,7 @@ func (client *ClusterClient) FCallReadOnlyWithRoute(ctx context.Context,
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *ClusterClient) FCallWithArgs(
@@ -2576,6 +2581,7 @@ func (client *ClusterClient) FCallWithArgs(
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *ClusterClient) FCallWithArgsWithRoute(ctx context.Context,
@@ -2627,6 +2633,7 @@ func (client *ClusterClient) FCallWithArgsWithRoute(ctx context.Context,
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *ClusterClient) FCallReadOnlyWithArgsWithRoute(ctx context.Context,
@@ -2677,6 +2684,7 @@ func (client *ClusterClient) FCallReadOnlyWithArgsWithRoute(ctx context.Context,
 // Return value:
 //
 //	The invoked function's return value wrapped by a [models.ClusterValue].
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *ClusterClient) FCallReadOnlyWithArgs(
@@ -3303,6 +3311,7 @@ func (client *ClusterClient) FunctionRestoreWithPolicyWithRoute(
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/
@@ -3322,8 +3331,11 @@ func (client *ClusterClient) InvokeScriptWithRoute(
 		}
 		return models.CreateClusterMultiValue[any](data), nil
 	}
-
-	return models.CreateClusterSingleValue[any](response), nil
+	data, err := handleAnyResponse(response)
+	if err != nil {
+		return models.CreateEmptyClusterValue[any](), err
+	}
+	return models.CreateClusterSingleValue[any](data), nil
 }
 
 // Executes a Lua script on the server with cluster script options.
@@ -3350,6 +3362,7 @@ func (client *ClusterClient) InvokeScriptWithRoute(
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/
@@ -3373,8 +3386,11 @@ func (client *ClusterClient) InvokeScriptWithClusterOptions(
 		}
 		return models.CreateClusterMultiValue[any](data), nil
 	}
-
-	return models.CreateClusterSingleValue[any](response), nil
+	data, err := handleAnyResponse(response)
+	if err != nil {
+		return models.CreateEmptyClusterValue[any](), err
+	}
+	return models.CreateClusterSingleValue[any](data), nil
 }
 
 // Checks existence of scripts in the script cache by their SHA1 digest.

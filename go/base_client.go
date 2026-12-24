@@ -9575,6 +9575,7 @@ func (client *baseClient) FunctionFlushAsync(ctx context.Context) (string, error
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *baseClient) FCall(ctx context.Context, function string) (any, error) {
@@ -9602,6 +9603,7 @@ func (client *baseClient) FCall(ctx context.Context, function string) (any, erro
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *baseClient) FCallReadOnly(ctx context.Context, function string) (any, error) {
@@ -9634,6 +9636,7 @@ func (client *baseClient) FCallReadOnly(ctx context.Context, function string) (a
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (client *baseClient) FCallWithKeysAndArgs(
@@ -9675,6 +9678,7 @@ func (client *baseClient) FCallWithKeysAndArgs(
 // Return value:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (client *baseClient) FCallReadOnlyWithKeysAndArgs(
@@ -9825,6 +9829,7 @@ func (client *baseClient) PubSubNumSub(ctx context.Context, channels ...string) 
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/
@@ -9862,6 +9867,7 @@ func (client *baseClient) InvokeScript(ctx context.Context, script options.Scrip
 // Return value:
 //
 //	The result of the script execution.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/

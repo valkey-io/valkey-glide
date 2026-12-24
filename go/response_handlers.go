@@ -157,9 +157,22 @@ func parseInterface(response *C.struct_CommandResponse) (any, error) {
 		return bool(response.bool_value), nil
 	case C.Array:
 		return parseArray(response)
+	// Untyped replies keep the type of each map key and set element. When every key is a string,
+	// the result is map[string]any or map[string]struct{}. Otherwise it is map[any]any or
+	// map[any]struct{}, for example for the integer buckets of LATENCY HISTOGRAM.
 	case C.Map:
+		for _, v := range unsafe.Slice(response.array_value, response.array_value_len) {
+			if !isStringNode(v.map_key) {
+				return parseMapOf[any](response)
+			}
+		}
 		return parseMap(response)
 	case C.Sets:
+		for _, v := range unsafe.Slice(response.sets_value, response.sets_value_len) {
+			if !isStringNode(&v) {
+				return parseSetOf[any](response)
+			}
+		}
 		return parseSet(response)
 	case C.Ok:
 		return "OK", nil
@@ -206,14 +219,24 @@ func parseArray(response *C.struct_CommandResponse) (any, error) {
 	return slice, nil
 }
 
+// parseMap parses a map reply into a map[string]any; a key that is not a string is an error.
 func parseMap(response *C.struct_CommandResponse) (any, error) {
+	return parseMapOf[string](response)
+}
+
+// parseSet parses a set reply into a map[string]struct{}; an element that is not a string is an error.
+func parseSet(response *C.struct_CommandResponse) (any, error) {
+	return parseSetOf[string](response)
+}
+
+func parseMapOf[K comparable](response *C.struct_CommandResponse) (any, error) {
 	if response.array_value == nil {
 		return nil, nil
 	}
 
-	value_map := make(map[string]any, response.array_value_len)
+	value_map := make(map[K]any, response.array_value_len)
 	for _, v := range unsafe.Slice(response.array_value, response.array_value_len) {
-		res_key, err := parseString(v.map_key)
+		res_key, err := parseKey[K](v.map_key)
 		if err != nil {
 			return nil, err
 		}
@@ -221,26 +244,58 @@ func parseMap(response *C.struct_CommandResponse) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		value_map[res_key.(string)] = res_val
+		value_map[res_key] = res_val
 	}
 	return value_map, nil
 }
 
-func parseSet(response *C.struct_CommandResponse) (any, error) {
+func parseSetOf[K comparable](response *C.struct_CommandResponse) (any, error) {
 	if response.sets_value == nil {
 		return nil, nil
 	}
 
-	slice := make(map[string]struct{}, response.sets_value_len)
+	slice := make(map[K]struct{}, response.sets_value_len)
 	for _, v := range unsafe.Slice(response.sets_value, response.sets_value_len) {
-		res, err := parseString(&v)
+		res, err := parseKey[K](&v)
 		if err != nil {
 			return nil, err
 		}
-		slice[res.(string)] = struct{}{}
+		slice[res] = struct{}{}
 	}
 
 	return slice, nil
+}
+
+// isStringNode reports whether a node parses to a Go string.
+func isStringNode(node *C.struct_CommandResponse) bool {
+	return node.response_type == C.String || node.response_type == C.Ok
+}
+
+// parseKey parses a map key or set element as a K. An array, map or set cannot be a Go map key.
+// A null is a nil key when K is an interface type (the untyped path), and an error otherwise.
+func parseKey[K comparable](node *C.struct_CommandResponse) (K, error) {
+	var key K
+	switch node.response_type {
+	case C.Array, C.Map, C.Sets:
+		return key, fmt.Errorf("unsupported type of map key or set element: %s", responseTypeName(node.response_type))
+	case C.Null:
+		if any(key) == nil {
+			return key, nil
+		}
+	}
+	parsed, err := parseInterface(node)
+	if err != nil {
+		return key, err
+	}
+	key, ok := parsed.(K)
+	if !ok {
+		return key, fmt.Errorf(
+			"unexpected type of map key or set element: %s, expected: %v",
+			responseTypeName(node.response_type),
+			internal.GetType[K](),
+		)
+	}
+	return key, nil
 }
 
 // convert (typecast) untyped response into a typed value
@@ -264,10 +319,14 @@ func (node mapConverter[T]) convert(data any) (any, error) {
 			return nil, fmt.Errorf("unexpected type received: nil, expected: map[string]%v", internal.GetType[T]())
 		}
 	}
+	dataMap, ok := data.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type received: %T, expected: map[string]%v", data, internal.GetType[T]())
+	}
 	result := make(map[string]T)
 
 	// Iterate over the map and convert each value to T
-	for key, value := range data.(map[string]any) {
+	for key, value := range dataMap {
 		if node.next == nil {
 			// try direct conversion to T when there is no next converter
 			valueT, ok := value.(T)
@@ -312,7 +371,10 @@ func (node arrayConverter[T]) convert(data any) (any, error) {
 			return nil, fmt.Errorf("unexpected type received: nil, expected: []%v", internal.GetType[T]())
 		}
 	}
-	arrData := data.([]any)
+	arrData, ok := data.([]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type received: %T, expected: []%v", data, internal.GetType[T]())
+	}
 	result := make([]T, 0, len(arrData))
 	for _, value := range arrData {
 		if node.next == nil {

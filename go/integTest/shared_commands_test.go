@@ -12181,6 +12181,33 @@ func (suite *GlideTestSuite) TestInvokeScriptWithoutRoute() {
 	})
 }
 
+func (suite *GlideTestSuite) TestInvokeScriptNonStringMapKeysAndSetElements() {
+	tests := []struct {
+		name    string
+		code    string
+		want    any
+		wantErr string
+	}{
+		{"map keeps key types", "return {map={[1]='a', b=2}}", map[any]any{int64(1): "a", "b": int64(2)}, ""},
+		{"set keeps element types", "return {set={[1]=true, x=true}}", map[any]struct{}{int64(1): {}, "x": {}}, ""},
+		{"null map key is a nil key", "return {map={[false]='a'}}", map[any]any{nil: "a"}, ""},
+		{"array map key is an error", "return {map={[{1}]='a'}}", nil, "unsupported type of map key or set element: Array"},
+	}
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		for _, tt := range tests {
+			script := options.NewScript(tt.code)
+			got, err := client.InvokeScript(context.Background(), *script)
+			script.Close()
+			if tt.wantErr != "" {
+				assert.ErrorContains(suite.T(), err, tt.wantErr, tt.name)
+				continue
+			}
+			assert.NoError(suite.T(), err, tt.name)
+			assert.Equal(suite.T(), tt.want, got, tt.name)
+		}
+	})
+}
+
 func (suite *GlideTestSuite) TestScriptFlush() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		// Create a script
