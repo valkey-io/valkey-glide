@@ -540,6 +540,21 @@ pub(crate) mod shared_client_tests {
                     "{info}"
                 );
             }
+            // The new connections have no MULTI, so the client doesn't refuse a
+            // typed graph call as if one were open.
+            let query = glide_core::graph::GraphQuery::new(
+                glide_core::graph::GraphQueryKind::Query,
+                "g",
+                "RETURN 1",
+            )
+            .unwrap();
+            let graph = client.send_graph_command(&query, None).await;
+            assert!(
+                !graph
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("while a raw MULTI is open")),
+                "{graph:?}"
+            );
         });
     }
 
