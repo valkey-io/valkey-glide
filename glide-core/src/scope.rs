@@ -2230,8 +2230,14 @@ mod tests {
         request.write_to_bytes().expect("serialize scope request")
     }
 
+    /// The pool gets its own parent client id: tests that close a parent purge
+    /// every scope under that id, so a shared id would purge other tests' scopes.
     fn reserved_pool(request_bytes: Vec<u8>) -> Arc<ScopeMutex> {
-        let pool = ScopePool::new(ScopePoolConfig::default(), request_bytes, 1);
+        let pool = ScopePool::new(
+            ScopePoolConfig::default(),
+            request_bytes,
+            crate::pool::allocate_client_id(),
+        );
         pool.total_count.store(1, Ordering::Release);
         Arc::new(ScopeMutex::new(pool))
     }
@@ -2342,7 +2348,7 @@ mod tests {
         let pool = Arc::new(ScopeMutex::new(ScopePool::new(
             ScopePoolConfig::default(),
             request_bytes.clone(),
-            1,
+            crate::pool::allocate_client_id(),
         )));
         let registry = crate::pool::get_scope_registry();
 
@@ -2751,7 +2757,7 @@ mod tests {
         let pool = Arc::new(ScopeMutex::new(ScopePool::new(
             ScopePoolConfig::default(),
             good_bytes.clone(),
-            1,
+            crate::pool::allocate_client_id(),
         )));
 
         // A standalone request with no seed address, so creation fails with a
@@ -3251,7 +3257,11 @@ mod tests {
             max_total: 1,
             ..ScopePoolConfig::default()
         };
-        let pool = ScopePool::new(config, request_bytes.clone(), 1);
+        let pool = ScopePool::new(
+            config,
+            request_bytes.clone(),
+            crate::pool::allocate_client_id(),
+        );
         pool.total_count.store(1, Ordering::Release);
         let pool = Arc::new(ScopeMutex::new(pool));
 
@@ -3468,7 +3478,11 @@ mod tests {
             max_total: 2,
             ..ScopePoolConfig::default()
         };
-        let pool = ScopePool::new(config, request_bytes("", port_a), 1);
+        let pool = ScopePool::new(
+            config,
+            request_bytes("", port_a),
+            crate::pool::allocate_client_id(),
+        );
         pool.total_count.store(2, Ordering::Release);
         let pool = Arc::new(ScopeMutex::new(pool));
 
@@ -3561,15 +3575,7 @@ mod tests {
     async fn borrowed_silent_scope() -> (Arc<ScopeMutex>, u64, Sender<()>, JoinHandle<()>) {
         let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(0);
         let request_bytes = request_bytes("", port);
-        // A unique parent: `reserved_pool`'s fixed id 1 is a live client id other
-        // tests destroy, which purges its scopes mid-test.
-        let pool = ScopePool::new(
-            ScopePoolConfig::default(),
-            request_bytes.clone(),
-            crate::pool::allocate_client_id(),
-        );
-        pool.total_count.store(1, Ordering::Release);
-        let pool = Arc::new(ScopeMutex::new(pool));
+        let pool = reserved_pool(request_bytes.clone());
         let reservation = reservation_for(&pool).await;
         create_scope_connection(
             pool.clone(),
@@ -3708,9 +3714,8 @@ mod tests {
     async fn parent_resolves_while_the_pool_lock_is_held() {
         let (port, shutdown_sender, server) = responsive_endpoint();
         let request_bytes = request_bytes("", port);
-        // reserved_pool() seats the pool under parent client id 1.
         let pool = reserved_pool(request_bytes.clone());
-        let parent_client_id = 1;
+        let parent_client_id = pool.lock().parent_client_id;
 
         let mut parent_request = crate::client::ConnectionRequest::default();
         parent_request.addresses.push(crate::client::NodeAddress {
@@ -3768,9 +3773,8 @@ mod tests {
     async fn closing_the_parent_invalidates_its_outstanding_scopes() {
         let (port, shutdown_sender, server) = responsive_endpoint();
         let request_bytes = request_bytes("", port);
-        // reserved_pool() seats the pool under parent client id 1.
-        let parent_client_id = 1;
         let pool = reserved_pool(request_bytes.clone());
+        let parent_client_id = pool.lock().parent_client_id;
         get_client_scope_pools().insert(parent_client_id, ScopePoolHandle::for_test(&pool));
 
         let mut parent_request = crate::client::ConnectionRequest::default();
