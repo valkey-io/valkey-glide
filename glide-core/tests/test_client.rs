@@ -2828,10 +2828,7 @@ pub(crate) mod shared_client_tests {
         /// in standalone mode. A unique `client_id` avoids collisions in the
         /// process-global scope registry across serial test runs.
         async fn setup(client: Client, bytes: Vec<u8>, routing_slot: u16) -> ScopeHandle {
-            let client_id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos() as u64;
+            let client_id = Self::unique_client_id();
 
             glide_core::scope::register_client(client_id, client.clone());
             let pool = glide_core::pool::get_or_create_scope_pool(client_id, bytes.clone()).pool;
@@ -2887,6 +2884,33 @@ pub(crate) mod shared_client_tests {
                 pool,
                 released: std::cell::Cell::new(false),
             }
+        }
+
+        /// Acquire a scope with no routing slot: in cluster mode it isn't tied to
+        /// a slot until its first keyed command.
+        #[cfg(feature = "proto")]
+        async fn unkeyed(client: Client, bytes: Vec<u8>) -> ScopeHandle {
+            let client_id = Self::unique_client_id();
+            glide_core::scope::register_client(client_id, client.clone());
+            let pool = glide_core::pool::get_or_create_scope_pool(client_id, bytes.clone()).pool;
+            let scope_id =
+                acquire_scope_within(client_id, &bytes, std::time::Duration::from_secs(5))
+                    .await
+                    .expect("an unkeyed scope");
+            ScopeHandle {
+                client,
+                client_id,
+                scope_id,
+                pool,
+                released: std::cell::Cell::new(false),
+            }
+        }
+
+        fn unique_client_id() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos() as u64
         }
 
         async fn send(&self, cmd_name: &str, args: &mut [Vec<u8>]) -> redis::RedisResult<Value> {
@@ -3412,35 +3436,20 @@ pub(crate) mod shared_client_tests {
             };
             let test_basics = setup_test_basics(true, config.clone()).await;
             let bytes = scope_request_bytes(&test_basics.server, &config);
-            let client = test_basics.client.clone();
-            let client_id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos() as u64;
-            glide_core::scope::register_client(client_id, client.clone());
-            struct Unregister(u64);
-            impl Drop for Unregister {
-                fn drop(&mut self) {
-                    glide_core::scope::unregister_client(self.0);
-                }
-            }
-            let _unregister = Unregister(client_id);
-            let scope_id =
-                acquire_scope_within(client_id, &bytes, std::time::Duration::from_secs(5))
-                    .await
-                    .expect("an unkeyed cluster scope");
-            let (first, second) = two_slots_on_the_scopes_node(scope_id).await;
+            let scope = ScopeHandle::unkeyed(test_basics.client.clone(), bytes).await;
+            let (first, second) = two_slots_on_the_scopes_node(scope.scope_id).await;
             let mut args = match command {
                 "BLPOP" => vec![first.into_bytes(), b"notanumber".to_vec()],
                 _ => vec![first.into_bytes(), second.into_bytes()],
             };
 
-            glide_core::scope::send_scope_command(scope_id, command, &mut args, &client)
+            scope
+                .send(command, &mut args)
                 .await
                 .expect_err("refused before sending");
             {
                 let conn = glide_core::pool::get_scope_registry()
-                    .get(&scope_id)
+                    .get(&scope.scope_id)
                     .expect("scope entry present")
                     .connection
                     .clone();
@@ -3451,11 +3460,7 @@ pub(crate) mod shared_client_tests {
                 );
                 assert_eq!(conn.pinned_slot, None, "the refused {command} pins no slot");
             }
-            glide_core::scope::release_scope(
-                scope_id,
-                client_id,
-                &tokio::runtime::Handle::current(),
-            );
+            scope.release();
         });
     }
 
@@ -3480,63 +3485,35 @@ pub(crate) mod shared_client_tests {
             };
             let test_basics = setup_test_basics(true, config.clone()).await;
             let bytes = scope_request_bytes(&test_basics.server, &config);
-            let client = test_basics.client.clone();
-            let client_id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos() as u64;
-            glide_core::scope::register_client(client_id, client.clone());
-            struct Unregister(u64);
-            impl Drop for Unregister {
-                fn drop(&mut self) {
-                    glide_core::scope::unregister_client(self.0);
-                }
-            }
-            let _unregister = Unregister(client_id);
-            // No routing slot: the scope isn't tied to a slot until its first
-            // keyed command.
-            let scope_id =
-                acquire_scope_within(client_id, &bytes, std::time::Duration::from_secs(5))
-                    .await
-                    .expect("an unkeyed cluster scope");
-            let send = |name: &'static str, args: Vec<Vec<u8>>| {
-                let client = client.clone();
-                async move {
-                    let mut args = args;
-                    glide_core::scope::send_scope_command(scope_id, name, &mut args, &client).await
-                }
-            };
+            let scope = ScopeHandle::unkeyed(test_basics.client.clone(), bytes).await;
+            let (first, second) = two_slots_on_the_scopes_node(scope.scope_id).await;
 
-            let (first, second) = two_slots_on_the_scopes_node(scope_id).await;
-
-            assert_eq!(send("MULTI", vec![]).await, Ok(Value::Okay));
-            send("DISCARD", vec![b"extra".to_vec()])
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            scope
+                .send("DISCARD", &mut [b"extra".to_vec()])
                 .await
                 .expect_err("the server rejects DISCARD with an argument");
-            let mut parent = client.clone();
+            let mut parent = scope.client.clone();
             parent
                 .update_connection_password(Some(password), true)
                 .await
                 .unwrap();
-            let err = send("GET", vec![first.into_bytes()])
+            let err = scope
+                .send("GET", &mut [first.into_bytes()])
                 .await
                 .expect_err("a queued re-AUTH fails the command");
             assert!(
                 err.to_string().contains("re-authentication was queued"),
                 "got: {err}"
             );
-            assert_eq!(send("DISCARD", vec![]).await, Ok(Value::Okay));
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
 
             assert_eq!(
-                send("GET", vec![second.into_bytes()]).await,
+                scope.send("GET", &mut [second.into_bytes()]).await,
                 Ok(Value::Nil),
                 "the refused GET left no slot pinned"
             );
-            glide_core::scope::release_scope(
-                scope_id,
-                client_id,
-                &tokio::runtime::Handle::current(),
-            );
+            scope.release();
         });
     }
 
