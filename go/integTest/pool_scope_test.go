@@ -577,6 +577,23 @@ func (suite *GlideTestSuite) TestScopeNoScriptErrorKeepsServerText() {
 	}
 }
 
+// A server error on a scoped connection keeps its error type.
+func (suite *GlideTestSuite) TestScopeServerErrorIsRequestError() {
+	t := suite.T()
+	suite.skipMode(t, false)
+	client := suite.newScopeClient(t, false)
+	defer client.Close()
+
+	ctx := context.Background()
+	scope, err := client.ScopedConnection(ctx, 10*time.Second, "")
+	require.NoError(t, err)
+	defer scope.Close()
+
+	_, err = scope.ExecuteCommand(ctx, "EVALSHA", strings.Repeat("f", 40), "0")
+	var requestErr *glide.RequestError
+	assert.ErrorAs(t, err, &requestErr)
+}
+
 func (suite *GlideTestSuite) TestScopeGetSet() {
 	t := suite.T()
 	for _, tc := range scopeModes() {

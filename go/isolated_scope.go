@@ -179,7 +179,7 @@ func (s *IsolatedScope) cmd(ctx context.Context, command string, args ...string)
 	}
 
 	if result.error != nil {
-		return "", fmt.Errorf("scope command error: %s", result.error.Error())
+		return "", fmt.Errorf("scope command error: %w", result.error)
 	}
 
 	return parseScopeResponse(result.value), nil
