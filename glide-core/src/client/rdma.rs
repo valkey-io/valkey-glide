@@ -8,7 +8,7 @@
 //! the timeout and blocking rules for the transfer commands, and the guards that
 //! refuse those commands anywhere else.
 
-use super::{Client, DispatchPermit};
+use super::{Client, CommandInput, DispatchPermit};
 
 /// What an RDMA transfer hands back: the buffer when the server is known to be
 /// done with it, and how the transfer went.
@@ -590,7 +590,7 @@ impl Client {
             // A reply that is ready wins over a revoke that is also ready: the
             // transfer did finish, so the caller should hear that it did.
             biased;
-            reply = self.dispatch(permit, &mut command, cmd_name, None) => Some(reply),
+            reply = self.dispatch(permit, CommandInput::Borrowed(&mut command), cmd_name, None) => Some(reply),
             () = loan.revoked() => None,
         };
         match reply {
