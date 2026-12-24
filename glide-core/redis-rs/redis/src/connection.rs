@@ -41,11 +41,11 @@ fn connect_tcp(addr: (&str, u16)) -> io::Result<TcpStream> {
     let socket = TcpStream::connect(addr)?;
     #[cfg(feature = "keep-alive")]
     {
-        //For now rely on system defaults
-        const KEEP_ALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new();
         //these are useless error that not going to happen
         let socket2: socket2::Socket = socket.into();
-        socket2.set_tcp_keepalive(&KEEP_ALIVE)?;
+        // Plain SO_KEEPALIVE keeps the OS default probe timing. An empty
+        // `TcpKeepalive` sends 0 ms as the idle time and probe interval on Windows.
+        socket2.set_keepalive(true)?;
         Ok(socket2.into())
     }
     #[cfg(not(feature = "keep-alive"))]
@@ -59,11 +59,11 @@ fn connect_tcp_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpSt
     let socket = TcpStream::connect_timeout(addr, timeout)?;
     #[cfg(feature = "keep-alive")]
     {
-        //For now rely on system defaults
-        const KEEP_ALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new();
         //these are useless error that not going to happen
         let socket2: socket2::Socket = socket.into();
-        socket2.set_tcp_keepalive(&KEEP_ALIVE)?;
+        // Plain SO_KEEPALIVE keeps the OS default probe timing. An empty
+        // `TcpKeepalive` sends 0 ms as the idle time and probe interval on Windows.
+        socket2.set_keepalive(true)?;
         Ok(socket2.into())
     }
     #[cfg(not(feature = "keep-alive"))]
