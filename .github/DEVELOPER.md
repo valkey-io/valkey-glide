@@ -147,7 +147,7 @@ We use dynamic matrices for our CI/CD workflows, which are created using the `cr
     - Host matrix: Defines the host platforms to run the tests on, for example Ubuntu on ARM64.
     - Language-version matrix: Defines the supported versions of languages, for example python 3.9.
 5. On scheduled runs, it also builds a list of matrix `exclude` entries that limit macOS hosts to the engines with `"run": "always"` and the language's `always-run-versions`.
-   The self-hosted macOS pool is too small for the full nightly matrix.
+   The full nightly matrix would keep the small self-hosted macOS pool busy for most of the day.
    Other events get an empty list, so manual full-matrix runs still cover macOS fully.
 
 #### Outputs

@@ -132,8 +132,8 @@ runs:
               HOST_MATRIX: ${{ steps.load-host-matrix.outputs.host-matrix }}
           run: |
               set -o pipefail
-              # The self-hosted macOS pool cannot serve the full nightly matrix, so scheduled runs
-              # keep macOS to the always-run engines and language versions. Manual runs are not capped.
+              # The full nightly matrix keeps the small self-hosted macOS pool busy for most of the day,
+              # so scheduled runs keep macOS to the always-run engines and language versions. Manual runs are not capped.
               if [[ "$EVENT_NAME" == "schedule" ]]; then
                   EXCLUDE=$(jq -nc --arg lang "$LANGUAGE_NAME" \
                       --argjson hosts "$HOST_MATRIX" \
