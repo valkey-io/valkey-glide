@@ -66,8 +66,8 @@ public class ClientSideCache {
      * sends invalidation messages when tracked keys are modified. Requires RESP3 protocol. Defaults
      * to false.
      *
-     * <p>Clients sharing the cache share its flushes: when a client closes, or one of its
-     * connections drops, the whole cache is emptied if entries were cached through that connection.
+     * <p>Clients sharing the cache share its flushes: when a client closes, or one of its connections
+     * drops, the whole cache is emptied if entries were cached through that connection.
      */
     @Builder.Default private final boolean serverAssisted = false;
 
