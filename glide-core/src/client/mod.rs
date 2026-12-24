@@ -2092,8 +2092,9 @@ impl Client {
         }
         if let Some(pending) = self.track_queued_state_change(name, cmd, result.as_ref().ok())
             && let Ok(Value::Array(replies)) = &result
+            && let Some(db) = self.record_exec_state_changes(pending, replies).await
         {
-            self.record_exec_state_changes(pending, replies).await;
+            self.apply_batch_db_change(db).await;
         }
         if keeps_exec_replies {
             cmd.set_keep_nested_errors(false);
@@ -2157,17 +2158,27 @@ impl Client {
     }
 
     /// Record what a raw `EXEC` ran from `track_queued_state_change`'s commands,
-    /// each with its reply in the `EXEC` array, as a batch's replies are.
-    async fn record_exec_state_changes(&mut self, pending: Vec<(usize, Cmd)>, replies: &[Value]) {
-        let mut commands = redis::Pipeline::new();
-        let mut values = Vec::with_capacity(pending.len());
+    /// each with its reply in the `EXEC` array, as a batch's replies are. Returns
+    /// the database the last recorded `SELECT` moved the connection to, for the
+    /// caller to apply with `apply_batch_db_change`.
+    async fn record_exec_state_changes(
+        &mut self,
+        pending: Vec<(usize, Cmd)>,
+        replies: &[Value],
+    ) -> Option<u32> {
+        let mut last_database = None;
         for (position, cmd) in pending {
-            commands.add_command(cmd);
-            values.push(replies[position].clone());
+            let db = self
+                .is_select_command(&cmd)
+                .then(|| self.extract_database_id_from_select(&cmd).ok())
+                .flatten()
+                .map(|db| db as u32);
+            last_database = self
+                .apply_connection_state_change(&cmd, &replies[position], db)
+                .await
+                .or(last_database);
         }
-        let db_changes = self.batch_db_changes(&commands);
-        self.apply_batch_connection_state_changes(&commands, &values, &db_changes)
-            .await;
+        last_database
     }
 
     /// Send `cmd` with the client and in-flight slot in `permit`.
@@ -5089,7 +5100,8 @@ impl Client {
     /// order. `values` are the raw replies, one per command (a transaction's are
     /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
     /// later command error does not hide state changes the server already applied.
-    /// It also records the commands a raw `EXEC` ran (`record_exec_state_changes`).
+    /// An `EXEC` in the batch records what its raw transaction ran
+    /// (`record_exec_state_changes`).
     ///
     /// A batch that fails as a whole (a timeout, or a reply nested deeper than the
     /// parser's limit) has no replies to read, so a `SELECT`, `RESET`, `AUTH`,
@@ -5114,53 +5126,80 @@ impl Client {
             let name = CmdName::of(cmd);
             let name = name_bytes(&name);
             // A batch sent into a raw transaction keeps the queued positions
-            // right. What an EXEC in the batch ran is not recorded yet (#8419).
-            let _ = self.track_queued_state_change(name, cmd, Some(reply));
+            // right, and an EXEC in it records what the transaction ran.
+            if let Some(pending) = self.track_queued_state_change(name, cmd, Some(reply))
+                && let Value::Array(replies) = reply
+            {
+                last_database = self
+                    .record_exec_state_changes(pending, replies)
+                    .await
+                    .or(last_database);
+            }
             if !needs_post_hook(name) {
                 continue;
             }
-            if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
-                if let Err(error) = self.handle_reset_command().await {
-                    log_warn(
-                        "apply_batch_connection_state_changes",
-                        format!("failed to handle batch RESET: {error}"),
-                    );
-                }
-                last_database = Some(0);
-            } else if self.is_select_command(cmd)
-                && matches!(reply, Value::Okay)
-                && let Some((_, db)) = db_changes.iter().find(|(change_idx, _)| *change_idx == idx)
-            {
-                last_database = Some(*db);
-            } else if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
-                if let Err(error) = self.handle_hello_command(cmd).await {
-                    log_warn(
-                        "apply_batch_connection_state_changes",
-                        format!("failed to handle batch HELLO: {error}"),
-                    );
-                }
-            } else if self.is_auth_command(cmd) && matches!(reply, Value::Okay) {
-                if let Err(error) = self.handle_auth_command(cmd).await {
-                    log_warn(
-                        "apply_batch_connection_state_changes",
-                        format!("failed to handle batch AUTH: {error}"),
-                    );
-                }
-            } else if self.is_client_set_name_command(cmd)
-                && matches!(reply, Value::Okay)
-                && let Err(error) = self.handle_client_set_name_command(cmd).await
-            {
-                log_warn(
-                    "apply_batch_connection_state_changes",
-                    format!("failed to handle batch CLIENT SETNAME: {error}"),
-                );
-            }
+            let db = db_changes
+                .iter()
+                .find(|(change_idx, _)| *change_idx == idx)
+                .map(|(_, db)| *db);
+            last_database = self
+                .apply_connection_state_change(cmd, reply, db)
+                .await
+                .or(last_database);
         }
         // The primary has already executed the batch. Replicas need only its
         // final database, even when it includes several successful changes.
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
         }
+    }
+
+    /// Record one connection-state command of a batch or a raw `EXEC` when its
+    /// reply shows the server applied it. Returns the database a `SELECT` (`db`
+    /// is its index) or a `RESET` moved the connection to; the caller applies the
+    /// last one (`apply_batch_db_change`).
+    async fn apply_connection_state_change(
+        &mut self,
+        cmd: &Cmd,
+        reply: &Value,
+        db: Option<u32>,
+    ) -> Option<u32> {
+        if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
+            if let Err(error) = self.handle_reset_command().await {
+                log_warn(
+                    "apply_batch_connection_state_changes",
+                    format!("failed to handle batch RESET: {error}"),
+                );
+            }
+            return Some(0);
+        }
+        if self.is_select_command(cmd) && matches!(reply, Value::Okay) {
+            return db;
+        }
+        if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
+            if let Err(error) = self.handle_hello_command(cmd).await {
+                log_warn(
+                    "apply_batch_connection_state_changes",
+                    format!("failed to handle batch HELLO: {error}"),
+                );
+            }
+        } else if self.is_auth_command(cmd) && matches!(reply, Value::Okay) {
+            if let Err(error) = self.handle_auth_command(cmd).await {
+                log_warn(
+                    "apply_batch_connection_state_changes",
+                    format!("failed to handle batch AUTH: {error}"),
+                );
+            }
+        } else if self.is_client_set_name_command(cmd)
+            && matches!(reply, Value::Okay)
+            && let Err(error) = self.handle_client_set_name_command(cmd).await
+        {
+            log_warn(
+                "apply_batch_connection_state_changes",
+                format!("failed to handle batch CLIENT SETNAME: {error}"),
+            );
+        }
+        None
     }
 
     /// Record a batch `SELECT` or `RESET`'s db, mirroring the single-command

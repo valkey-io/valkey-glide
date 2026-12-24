@@ -9662,7 +9662,8 @@ pub(crate) mod shared_client_tests {
     /// `EXEC` runs it (#8354): after `DISCARD`, or an `EXEC` that fails it, the
     /// reconnect keeps the state the connection had; after an `EXEC` that runs
     /// it, the reconnect keeps the new state. A `batch` command is sent as a
-    /// non-atomic batch of one.
+    /// non-atomic batch of one, so a `batch EXEC` records what a batch's `EXEC`
+    /// ran.
     #[rstest]
     #[case::select(&["SELECT 5"], "db=5", "db=0")]
     #[case::select_failing_at_exec(&["SELECT 99"], "db=0", "db=0")]
@@ -9677,7 +9678,7 @@ pub(crate) mod shared_client_tests {
         #[case] commands: &[&str],
         #[case] after_exec: &str,
         #[case] after_discard: &str,
-        #[values("EXEC", "DISCARD")] end: &str,
+        #[values("EXEC", "DISCARD", "batch EXEC")] end: &str,
     ) {
         block_on_all(async {
             let mut test_basics = setup_test_basics(
@@ -9717,37 +9718,41 @@ pub(crate) mod shared_client_tests {
                 .send_command(&mut redis::cmd("MULTI"), None)
                 .await;
             assert_eq!(multi, Ok(Value::Okay));
-            let queued_reply = Value::SimpleString("QUEUED".to_string());
-            for command in commands {
+            for command in commands.iter().chain([&end]) {
                 let batched = command.strip_prefix("batch ");
-                let mut queued = redis::Cmd::new();
+                let mut cmd = redis::Cmd::new();
                 for arg in batched.unwrap_or(command).split_ascii_whitespace() {
-                    queued.arg(arg);
+                    cmd.arg(arg);
                 }
-                if batched.is_some() {
+                let reply = if batched.is_some() {
                     let mut batch = redis::Pipeline::new();
-                    batch.add_command(queued);
-                    let reply = test_basics
+                    batch.add_command(cmd);
+                    test_basics
                         .client
                         .send_pipeline(&batch, None, true, None, Default::default())
-                        .await;
-                    assert_eq!(reply, Ok(Value::Array(vec![queued_reply.clone()])));
+                        .await
+                        .map(|reply| match reply {
+                            Value::Array(mut replies) if replies.len() == 1 => replies.remove(0),
+                            other => panic!("a batch of one returned {other:?}"),
+                        })
                 } else {
-                    let reply = test_basics.client.send_command(&mut queued, None).await;
-                    assert_eq!(reply, Ok(queued_reply.clone()));
+                    test_basics.client.send_command(&mut cmd, None).await
+                };
+                if command == &end {
+                    let failed = !reply
+                        .as_ref()
+                        .is_ok_and(|value| value.clone().extract_error().is_ok());
+                    assert_eq!(
+                        failed,
+                        end.ends_with("EXEC") && commands.contains(&"SELECT 99"),
+                        "{end} returned {reply:?}"
+                    );
+                } else {
+                    assert_eq!(reply, Ok(Value::SimpleString("QUEUED".to_string())));
                 }
             }
-            let ended = test_basics
-                .client
-                .send_command(&mut redis::cmd(end), None)
-                .await;
-            assert_eq!(
-                ended.is_err(),
-                end == "EXEC" && commands.contains(&"SELECT 99"),
-                "{end} returned {ended:?}"
-            );
 
-            let expected = if end == "EXEC" {
+            let expected = if end.ends_with("EXEC") {
                 after_exec
             } else {
                 after_discard
