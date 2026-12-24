@@ -1,0 +1,38 @@
+# Valgrind suppressions for .github/workflows/glide-core-valgrind.yml
+#
+# After each CI run, review each report in the valgrind-reports
+# artifact. Suppress only third-party noise (for example a one-time allocation in
+# aws-lc, rustls or the Rust runtime), never a leak or error in glide code.
+# Generate an entry by adding --gen-suppressions=all to the valgrind command, then
+# paste the generated block here with a comment saying why it is safe.
+#
+# Format reference: https://valgrind.org/docs/manual/manual-core.html#manual-core.suppress
+
+# --- Suppressions from the first CI run (glide-core unit tests, `lib`) ---
+# Both are third-party noise (glibc and libtest), matched on their own frames.
+# The glide-core watchdog leaks are not suppressed: the test that drops a watchdog on
+# purpose keeps it reachable instead (PREVIOUS_GLOBAL in timeout_watchdog.rs).
+# If a block stops matching, copy the block that --gen-suppressions=all prints for it.
+
+# glibc allocates a record when a thread registers a thread-local destructor. A thread that
+# is still running at exit (the watchdog thread) never frees it.
+{
+   glibc-thread-atexit-record-of-a-live-thread
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:calloc
+   fun:__cxa_thread_atexit_impl
+   ...
+}
+
+# libtest allocates the output-capture buffer of each test thread.
+{
+   libtest-output-capture
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:*box_new_uninit*
+   fun:*ArcInner*
+   fun:new*
+   fun:run_test_in_process
+}

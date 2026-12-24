@@ -67,7 +67,7 @@ cargo test --features "proto,socket-layer,standalone_heartbeat"   # tests self-b
 cargo check --benches --all-features
 cargo check --no-default-features
 ```
-`tests/` build with `socket-layer` + `test-util` automatically (a dev-dependency on `glide-core` itself enables them), so you don't add those by hand. Opt into others per test file: `iam_tests` (gates the credentialed IAM integration tests — see below), `mock-pubsub`. Single test: `cargo test --features proto <name>`. Benchmarks run via the `test-benchmark` CI action against `benchmarks/rust/`, not `cargo bench` here; `benches/memory_benchmark.rs` uses `gungraun` (valgrind-based), the others Criterion.
+`tests/` build with `socket-layer` + `test-util` automatically (a dev-dependency on `glide-core` itself enables them), so you don't add those by hand. Opt into others per test file: `iam_tests` (gates the credentialed IAM integration tests — see below), `mock-pubsub`. Single test: `cargo test --features proto <name>`. Memory check under Valgrind (Linux only, `.github/workflows/glide-core-valgrind.yml`): see DEVELOPER.md "Valgrind Tests". Benchmarks run via the `test-benchmark` CI action against `benchmarks/rust/`, not `cargo bench` here; `benches/memory_benchmark.rs` uses `gungraun` (valgrind-based), the others Criterion.
 
 **ffi/** (`.github/workflows/ffi.yml`):
 ```bash
