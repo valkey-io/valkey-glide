@@ -30,7 +30,7 @@
 //! [`execute_scope_command`]) so every queued command reaches the server and its
 //! own EXECABORT governs the transaction, as on the non-scoped path.
 
-use crate::client::{AuthGeneration, Client};
+use crate::client::{AuthGeneration, Client, ScopeReauth, queued_scope_reauth_error};
 use crate::errors::RequestErrorType;
 use crate::pool::{
     ScopeMutex, ScopedConnection, get_client_scope_pools, get_scope_registry, slot_for_key,
@@ -280,40 +280,52 @@ pub async fn execute_scope_command(
         reject_write_in_read_only_scope(c, &mut conn, cmd_name, &cmd).await?;
     }
 
-    let is_multi = cmd_name.eq_ignore_ascii_case("MULTI");
-    let is_exec = cmd_name.eq_ignore_ascii_case("EXEC");
-    let is_discard = cmd_name.eq_ignore_ascii_case("DISCARD");
-    let is_reset = cmd_name.eq_ignore_ascii_case("RESET");
-
     // State tracking (for conditional cleanup on release)
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
     // Captured before the update below, which clears multi_active on the very
-    // command that closes the transaction (EXEC/DISCARD/RESET); the post-update state
+    // command that closes the transaction (EXEC/DISCARD); the post-update state
     // would attempt AUTH while the server is still in the old mode.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
 
-    // Transaction state transitions (`MULTI` entry, `DISCARD`, `EXEC`, `RESET`)
-    // update `conn.state` only after a confirmed server outcome under this lock,
-    // so a rejected command (e.g. malformed `MULTI extra` or `RESET extra`)
-    // cannot leave `multi_active` or `watch_active` out of sync with the server.
-    // A nested `MULTI` while already active preserves the existing transaction
-    // state.
-    let multi_transition = if is_multi && !multi_active_before_command {
-        Some(MultiTransition::Enter)
-    } else if is_discard && multi_active_before_command {
-        Some(MultiTransition::Discard)
-    } else if is_exec && multi_active_before_command {
-        Some(MultiTransition::Exec)
-    } else if is_reset {
-        Some(MultiTransition::Reset)
-    } else {
-        None
-    };
-
-    if multi_transition.is_none() {
-        update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
+    // Re-authenticate after a credential rotation before recording the command,
+    // so a command refused here has recorded nothing. Skipped where AUTH can't
+    // run: an open transaction (queued, corrupting the EXEC reply) or RESP2
+    // subscribed mode (rejected outright). The bookmark stays unadvanced, so it
+    // retries after EXEC/DISCARD, or on the next borrow for subscribed mode.
+    if let Some(c) = client
+        && !(multi_active_before_command || subscribed_before_command)
+    {
+        let ScopedConnection {
+            connection,
+            last_auth_generation,
+            ..
+        } = &mut *conn;
+        match c
+            .reauth_scope_connection(connection, last_auth_generation)
+            .await
+        {
+            Ok(ScopeReauth::Current) => {}
+            // Queued in a transaction the state lost track of (a DISCARD the server
+            // rejected clears `multi_active` but leaves it open). Mark it open, so
+            // later commands defer the re-AUTH until EXEC or DISCARD instead of
+            // queuing more, and release sends DISCARD. When the command was the
+            // caller's own EXEC or DISCARD, the retry goes through.
+            Ok(ScopeReauth::Queued) => {
+                conn.state.multi_active = true;
+                return Err(queued_scope_reauth_error());
+            }
+            Err(error) => {
+                // A failed re-auth makes this connection unusable for every later
+                // command.
+                if error.kind() == redis::ErrorKind::AuthenticationFailed {
+                    conn.state.must_discard = true;
+                }
+                return Err(conn.command_error(error));
+            }
+        }
     }
+    update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
 
     // Cluster mode: validate slot consistency (skip in standalone — no slots).
     // Skip too while a MULTI is already open: a locally-rejected command never
@@ -375,67 +387,20 @@ pub async fn execute_scope_command(
         conn.state.blocking_in_flight = true;
     }
 
-    // Execute via Client (gets timeout, decompression, IAM refresh) or raw fallback
-    let result = if let Some(transition) = multi_transition {
-        // Record `MULTI`/`WATCH` entry/exit only after a confirmed server outcome.
-        // A confirmed server error reply to `MULTI`, `DISCARD` or `RESET` leaves
-        // transaction mode unchanged (e.g. malformed `MULTI extra`, `DISCARD extra`,
-        // `RESET extra`), while any server reply to `EXEC` ends the transaction;
-        // either way the connection stays reusable; cancellation, transport failure, or any
-        // unexpected reply could leave client and server out of sync on
-        // whether a transaction is open, so kill and discard the connection.
-        let mut guard = KillUnlessConfirmed {
-            conn: &mut conn,
-            confirmed: false,
-        };
-        let result = dispatch_scope_command(
-            guard.conn,
-            &cmd,
-            client,
-            multi_active_before_command || subscribed_before_command,
-        )
-        .await;
-        match (transition, &result) {
-            (MultiTransition::Enter | MultiTransition::Discard, Ok(Value::Okay))
-            | (MultiTransition::Exec, Ok(Value::Array(_) | Value::Nil)) => {
-                guard.confirmed = true;
-                update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
-            }
-            // Any server reply to `EXEC` ends the transaction: a per-command error
-            // in the reply (e.g. `WRONGTYPE`) comes after the queue ran, and the
-            // server answers a rejected `EXEC` (even `EXEC extra`) with
-            // `EXECABORT` after discarding the queue. An `EXEC` this client never
-            // sent (`FatalSendError`) leaves the server in `MULTI`.
-            (MultiTransition::Exec, Err(err))
-                if err.is_server_reply() && err.kind() != redis::ErrorKind::FatalSendError =>
-            {
-                guard.confirmed = true;
-                update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
-            }
-            (MultiTransition::Reset, Ok(Value::SimpleString(reply))) if reply == "RESET" => {
-                guard.confirmed = true;
-                update_state_for_command(&mut guard.conn.state, cmd_name, &arg_refs);
-            }
-            (_, Err(err)) if err.is_server_reply() => {
-                guard.confirmed = true;
-            }
-            _ => {}
+    // Execute via Client (gets timeout, decompression) or raw fallback. The
+    // re-AUTH already ran above.
+    let result = match client {
+        Some(c) => {
+            let ScopedConnection {
+                connection,
+                last_auth_generation,
+                ..
+            } = &mut *conn;
+            c.send_command_on_connection(&cmd, connection, last_auth_generation, true)
+                .await
         }
-        result
-    } else {
-        dispatch_scope_command(
-            &mut conn,
-            &cmd,
-            client,
-            multi_active_before_command || subscribed_before_command,
-        )
-        .await
+        None => conn.connection.send_packed_command(&cmd).await,
     };
-
-    // A failed re-auth makes this connection unusable for every later command.
-    if matches!(&result, Err(e) if e.kind() == redis::ErrorKind::AuthenticationFailed) {
-        conn.state.must_discard = true;
-    }
 
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an
@@ -490,38 +455,7 @@ async fn reject_write_in_read_only_scope(
     Err(rejected)
 }
 
-#[derive(Clone, Copy)]
-enum MultiTransition {
-    Enter,
-    Discard,
-    Exec,
-    Reset,
-}
-
-async fn dispatch_scope_command(
-    conn: &mut ScopedConnection,
-    cmd: &Cmd,
-    client: Option<&Client>,
-    defer_auth: bool,
-) -> RedisResult<Value> {
-    match client {
-        Some(c) => {
-            let ScopedConnection {
-                connection,
-                last_auth_generation,
-                ..
-            } = conn;
-            c.send_command_on_connection(cmd, connection, last_auth_generation, defer_auth)
-                .await
-        }
-        None => conn.connection.send_packed_command(cmd).await,
-    }
-}
-
-/// Kills the socket and marks the connection for discard on drop unless
-/// `confirmed` is set. Used when a transaction state transition (`MULTI` entry,
-/// `DISCARD`/`EXEC`/`RESET` exit, or rejection probe) must be confirmed by the server
-/// before releasing the connection lock.
+/// Discard the socket unless the server confirms the refusal probe.
 struct KillUnlessConfirmed<'a> {
     conn: &'a mut ScopedConnection,
     confirmed: bool,
@@ -586,8 +520,8 @@ async fn abort_multi_on_compression_error(scope_id: u64, client: &Client) {
     };
 
     // Serialize with other scoped commands under the fair connection lock so
-    // `conn.state.multi_active` reflects any queued MULTI, EXEC, DISCARD, or
-    // RESET ahead of this rejection.
+    // `conn.state.multi_active` reflects any queued MULTI, EXEC, or
+    // DISCARD ahead of this rejection.
     let mut conn = connection.lock().await;
     if conn.state.multi_active {
         confirm_multi_rejection_on_locked_conn(client, &mut conn).await;
@@ -1410,16 +1344,16 @@ pub enum ScopeAcquireError {
 }
 
 impl ScopeAcquireError {
-    /// `Timeout` for the deadline. Terminal causes are `Disconnect` when the
-    /// parent or pool is gone (every binding maps that to its closed-client
-    /// error) and `Unspecified` for a configuration problem (the generic request
-    /// error, whose message carries the specifics). No new variant is added to
-    /// the `#[repr(C)]` enum, so the native interfaces are unchanged here.
+    /// `Timeout` for the deadline. Terminal causes are `Closing` when the
+    /// parent or pool is gone (it will never serve again, so the caller gets
+    /// the same closed-client error as a command on a closed client) and
+    /// `Unspecified` for a configuration problem (the generic request error,
+    /// whose message carries the specifics).
     pub fn request_error_type(self) -> RequestErrorType {
         match self {
             Self::DeadlineExceeded { .. } | Self::RuntimeStalled => RequestErrorType::Timeout,
             Self::Terminal(ScopeFailCause::ParentUnregistered | ScopeFailCause::PoolClosed) => {
-                RequestErrorType::Disconnect
+                RequestErrorType::Closing
             }
             Self::Terminal(
                 ScopeFailCause::ParentCertMaterialUnavailable
@@ -1432,7 +1366,7 @@ impl ScopeAcquireError {
 
 /// The native interfaces deliver every command failure as a `RedisError` run
 /// through [`crate::errors::error_type`], so the acquire error travels the same
-/// way rather than growing a second delivery path per language. The `io` kinds
+/// way rather than growing a second delivery path per language. The error kinds
 /// are chosen so `error_type` lands on the same [`RequestErrorType`] as
 /// [`ScopeAcquireError::request_error_type`]; a test pins the two together.
 impl From<ScopeAcquireError> for RedisError {
@@ -1442,8 +1376,8 @@ impl From<ScopeAcquireError> for RedisError {
             RequestErrorType::Timeout => {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, message).into()
             }
-            RequestErrorType::Disconnect => {
-                std::io::Error::new(std::io::ErrorKind::NotConnected, message).into()
+            RequestErrorType::Closing => {
+                RedisError::from((redis::ErrorKind::ClientClosed, "scope acquire", message))
             }
             _ => RedisError::from((redis::ErrorKind::ClientError, "scope acquire", message)),
         }
@@ -2256,6 +2190,24 @@ mod tests {
             assert!(
                 converted.to_string().contains(&err.to_string()),
                 "message lost: {converted}"
+            );
+        }
+    }
+
+    /// A parent or pool that is gone will never serve again, so the acquire
+    /// reports the closed-client error, not a disconnect that promises a
+    /// reconnect. The test above carries the type through the `RedisError`.
+    #[test]
+    fn scope_acquire_on_a_closed_parent_or_pool_reports_closing() {
+        for cause in [
+            ScopeFailCause::ParentUnregistered,
+            ScopeFailCause::PoolClosed,
+        ] {
+            let err = super::ScopeAcquireError::Terminal(cause);
+            assert_eq!(
+                err.request_error_type(),
+                crate::errors::RequestErrorType::Closing,
+                "{err}"
             );
         }
     }
@@ -4531,510 +4483,6 @@ mod tests {
                 .multi_active
         );
         assert!(pool.lock().release(reused_id, registry));
-        shutdown_sender.send(()).unwrap();
-        server.join().unwrap();
-
-        // 2. If DISCARD or EXEC is cancelled in flight while awaiting the
-        // server reply, the socket is killed and discarded.
-        for exit_cmd in ["DISCARD", "EXEC"] {
-            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(1).await;
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::Okay)
-            );
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            let exit_fut = super::send_scope_command(scope_id, exit_cmd, &mut [], &parent);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), exit_fut)
-                    .await
-                    .is_err()
-            );
-            assert!(connection.lock().await.state.must_discard);
-            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
-                .await
-                .expect_err("cancelled in-flight transaction exit must kill socket");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            // Let the aborted connection driver task drop the TCP stream so the
-            // mock server's blocking read observes EOF before `server.join()`.
-            tokio::task::yield_now().await;
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn malformed_multi_does_not_enter_transaction_state() {
-        let parent = compression_test_parent().await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"-ERR wrong number of arguments for 'multi' command\r\n", // malformed MULTI
-            b"+OK\r\n",                                                // valid MULTI
-            b"+QUEUED\r\n",                                            // SET first value
-            b"-ERR wrong number of arguments for 'get' command\r\n",   // keyless GET probe
-            b"+QUEUED\r\n",                                            // SET last value
-            b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
-        ])
-        .await;
-        let registry = get_scope_registry();
-        let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-        // 1. Malformed MULTI is rejected by the server and must leave
-        // transaction state inactive, keeping the connection clean.
-        let mut extra = [b"extra".to_vec()];
-        let err = super::send_scope_command(scope_id, "MULTI", &mut extra, &parent)
-            .await
-            .expect_err("malformed MULTI must return the server error");
-        assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
-        {
-            let conn = connection.lock().await;
-            assert!(!conn.state.multi_active);
-            assert!(!conn.state.must_discard);
-        }
-
-        // 2. Compression rejection outside MULTI sends no probe and leaves the
-        // connection healthy.
-        let mut incr_args = [b"counter".to_vec()];
-        let comp_err = super::send_scope_command(scope_id, "INCR", &mut incr_args, &parent)
-            .await
-            .unwrap_err();
-        assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
-        assert_eq!(
-            received.lock().unwrap().len(),
-            1,
-            "outside-MULTI rejection must not send a keyless GET probe"
-        );
-        {
-            let conn = connection.lock().await;
-            assert!(!conn.state.multi_active);
-            assert!(!conn.state.must_discard);
-        }
-
-        // 3. Valid MULTI enters transaction state after OK.
-        assert_eq!(
-            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-            Ok(Value::Okay)
-        );
-        assert!(connection.lock().await.state.multi_active);
-
-        // 4. Queued writes followed by a second compression rejection send the
-        // keyless GET probe and abort EXEC cleanly.
-        let mut set_first = [b"first".to_vec(), b"value".to_vec()];
-        assert_eq!(
-            super::send_scope_command(scope_id, "SET", &mut set_first, &parent).await,
-            Ok(Value::SimpleString("QUEUED".into()))
-        );
-        let mut incr_args = [b"counter".to_vec()];
-        let comp_err = super::send_scope_command(scope_id, "INCR", &mut incr_args, &parent)
-            .await
-            .unwrap_err();
-        assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
-        {
-            let recorded = received.lock().unwrap();
-            assert_eq!(recorded.len(), 4);
-            assert_eq!(recorded[3], b"*1\r\n$3\r\nGET\r\n");
-        }
-        let mut set_last = [b"last".to_vec(), b"value".to_vec()];
-        assert_eq!(
-            super::send_scope_command(scope_id, "SET", &mut set_last, &parent).await,
-            Ok(Value::SimpleString("QUEUED".into()))
-        );
-        let abort = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
-            .await
-            .expect_err("EXEC must fail with EXECABORT");
-        assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError, "{abort}");
-        assert!(!connection.lock().await.state.multi_active);
-        assert!(!connection.lock().await.state.must_discard);
-
-        drop(connection);
-        assert!(pool.lock().release(scope_id, registry));
-        assert_eq!(pool.lock().idle.len(), 1);
-        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
-        shutdown_sender.send(()).unwrap();
-        server.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn exec_with_per_command_error_reply_ends_transaction() {
-        let parent = compression_test_parent().await;
-        let registry = get_scope_registry();
-
-        // 1. EXEC whose reply carries a per-command error ran the queue and left
-        // MULTI on the server, so the scope must clear its transaction state and
-        // keep the connection reusable.
-        // 2. A server error reply to a malformed EXEC also ends the transaction.
-        for (exec_args, exec_reply) in [
-            (
-                Vec::new(),
-                &b"*1\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"[..],
-            ),
-            (
-                vec![b"extra".to_vec()],
-                &b"-EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command\r\n"[..],
-            ),
-        ] {
-            let (pool, scope_id, _received, shutdown_sender, server) =
-                borrowed_scripted_scope(vec![
-                    b"+OK\r\n",     // MULTI
-                    b"+QUEUED\r\n", // LPUSH
-                    exec_reply,     // EXEC
-                ])
-                .await;
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::Okay)
-            );
-            let mut lpush = [b"string-key".to_vec(), b"value".to_vec()];
-            assert_eq!(
-                super::send_scope_command(scope_id, "LPUSH", &mut lpush, &parent).await,
-                Ok(Value::SimpleString("QUEUED".into()))
-            );
-            let mut exec_args = exec_args;
-            let err = super::send_scope_command(scope_id, "EXEC", &mut exec_args, &parent)
-                .await
-                .expect_err("EXEC must surface the server error");
-            assert!(err.is_server_reply(), "{err}");
-            {
-                let conn = connection.lock().await;
-                assert!(!conn.state.multi_active);
-                assert!(!conn.state.watch_active);
-                assert!(!conn.state.must_discard);
-            }
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert_eq!(pool.lock().idle.len(), 1);
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn rejected_nested_multi_preserves_active_transaction() {
-        let parent = compression_test_parent().await;
-        let registry = get_scope_registry();
-
-        // 1. Rejected nested MULTI (normal and malformed) while active preserves
-        // transaction state and connection health, and subsequent compression
-        // rejection still flags the active transaction.
-        {
-            let (pool, scope_id, received, shutdown_sender, server) =
-                borrowed_scripted_scope(vec![
-                    b"+OK\r\n",                                                // MULTI
-                    b"-ERR MULTI calls can not be nested\r\n",                 // nested MULTI
-                    b"-ERR wrong number of arguments for 'multi' command\r\n", // nested MULTI extra
-                    b"-ERR wrong number of arguments for 'get' command\r\n",   // keyless GET probe
-                    b"+OK\r\n",                                                // DISCARD
-                ])
-                .await;
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::Okay)
-            );
-            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &parent)
-                .await
-                .expect_err("nested MULTI must return server error");
-            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
-            {
-                let conn = connection.lock().await;
-                assert!(conn.state.multi_active);
-                assert!(!conn.state.must_discard);
-            }
-
-            let mut extra = [b"extra".to_vec()];
-            let err = super::send_scope_command(scope_id, "MULTI", &mut extra, &parent)
-                .await
-                .expect_err("malformed nested MULTI must return server error");
-            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
-            {
-                let conn = connection.lock().await;
-                assert!(conn.state.multi_active);
-                assert!(!conn.state.must_discard);
-            }
-
-            // Active transaction state still triggers the keyless GET probe.
-            let mut incr_args = [b"counter".to_vec()];
-            let comp_err = super::send_scope_command(scope_id, "INCR", &mut incr_args, &parent)
-                .await
-                .unwrap_err();
-            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
-            {
-                let recorded = received.lock().unwrap();
-                assert_eq!(recorded.len(), 4);
-                assert_eq!(recorded[3], b"*1\r\n$3\r\nGET\r\n");
-            }
-
-            assert_eq!(
-                super::send_scope_command(scope_id, "DISCARD", &mut [], &parent).await,
-                Ok(Value::Okay)
-            );
-            assert!(!connection.lock().await.state.multi_active);
-            assert!(!connection.lock().await.state.must_discard);
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert_eq!(pool.lock().idle.len(), 1);
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-
-        // 2. Rejected nested MULTI after a confirmed compression rejection
-        // preserves active transaction state until EXEC yields EXECABORT.
-        {
-            let (pool, scope_id, received, shutdown_sender, server) =
-                borrowed_scripted_scope(vec![
-                    b"+OK\r\n",                                                          // MULTI
-                    b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe
-                    b"-ERR MULTI calls can not be nested\r\n",               // nested MULTI
-                    b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
-                ])
-                .await;
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::Okay)
-            );
-            let mut incr_args = [b"counter".to_vec()];
-            let comp_err = super::send_scope_command(scope_id, "INCR", &mut incr_args, &parent)
-                .await
-                .unwrap_err();
-            assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError);
-
-            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &parent)
-                .await
-                .expect_err("nested MULTI returns server error");
-            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err}");
-            assert!(connection.lock().await.state.multi_active);
-            assert!(!connection.lock().await.state.must_discard);
-
-            let abort = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
-                .await
-                .expect_err("EXEC must fail with EXECABORT after confirmed rejection");
-            assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError, "{abort}");
-            assert_eq!(received.lock().unwrap().len(), 4);
-            assert!(!connection.lock().await.state.multi_active);
-            assert!(!connection.lock().await.state.must_discard);
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert_eq!(pool.lock().idle.len(), 1);
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelled_or_ambiguous_multi_kills_and_discards_connection() {
-        let parent = compression_test_parent().await;
-        let registry = get_scope_registry();
-
-        // 1. Mid-flight cancellation while MULTI is awaiting server reply:
-        // must kill socket and mark must_discard so no untracked server
-        // transaction can survive on the connection or re-enter the pool.
-        {
-            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            let multi = super::send_scope_command(scope_id, "MULTI", &mut [], &parent);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), multi)
-                    .await
-                    .is_err()
-            );
-            {
-                let conn = connection.lock().await;
-                assert!(!conn.state.multi_active);
-                assert!(conn.state.must_discard);
-            }
-            let err = super::send_scope_command(scope_id, "PING", &mut [], &parent)
-                .await
-                .expect_err("killed connection must not accept subsequent commands");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            tokio::task::yield_now().await;
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-
-        // 2. Request timeout on MULTI (ambiguous transport failure):
-        // server may have opened MULTI, so socket must be killed and discarded.
-        {
-            let short_timeout_parent = compression_test_parent_with_timeout(50).await;
-            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &short_timeout_parent)
-                .await
-                .expect_err("timed-out MULTI must return timeout error");
-            assert!(err.is_timeout(), "{err}");
-            {
-                let conn = connection.lock().await;
-                assert!(!conn.state.multi_active);
-                assert!(conn.state.must_discard);
-            }
-            let err = super::send_scope_command(scope_id, "PING", &mut [], &short_timeout_parent)
-                .await
-                .expect_err("killed connection must not accept subsequent commands");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            tokio::task::yield_now().await;
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-
-        // 3. Unexpected non-OK reply to MULTI (protocol desync):
-        // do not enter transaction state; kill and discard the connection.
-        {
-            let (pool, scope_id, _received, shutdown_sender, server) =
-                borrowed_scripted_scope(vec![b"+QUEUED\r\n"]).await;
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::SimpleString("QUEUED".into()))
-            );
-            {
-                let conn = connection.lock().await;
-                assert!(!conn.state.multi_active);
-                assert!(conn.state.must_discard);
-            }
-            let err = super::send_scope_command(scope_id, "PING", &mut [], &parent)
-                .await
-                .expect_err("desynced connection must be killed");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            tokio::task::yield_now().await;
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-
-        // 4. Transport error / EOF after MULTI is read by the server:
-        // do not enter transaction state; kill and discard the connection.
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-            let port = listener.local_addr().expect("listener address").port();
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept scope connection");
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                    .expect("set read timeout");
-                let mut buf = [0_u8; 1024];
-                assert!(stream.read(&mut buf).expect("read startup") > 0);
-                stream
-                    .write_all(b"+OK\r\n+OK\r\n")
-                    .expect("respond to startup");
-                // Read MULTI and drop the stream without replying (EOF).
-                assert!(stream.read(&mut buf).expect("read MULTI") > 0);
-            });
-
-            let req_bytes = request_bytes("", port);
-            let pool = ScopePool::new(
-                ScopePoolConfig::default(),
-                req_bytes.clone(),
-                next_isolated_scope_client_id(),
-            );
-            pool.total_count.store(1, Ordering::Release);
-            let pool = Arc::new(ScopeMutex::new(pool));
-            let reservation = reservation_for(&pool).await;
-            create_scope_connection(
-                pool.clone(),
-                None,
-                &req_bytes,
-                ScopeTarget::Standalone,
-                reservation,
-            )
-            .await
-            .expect("seat connection");
-            let scope_id = reused_scope_id(pool.lock().try_acquire(
-                registry,
-                ScopeTarget::Standalone,
-                0,
-                None,
-            ));
-            let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-            let err = super::send_scope_command(scope_id, "MULTI", &mut [], &parent)
-                .await
-                .expect_err("EOF during MULTI must return transport error");
-            assert!(!err.is_server_reply(), "{err}");
-            {
-                let conn = connection.lock().await;
-                assert!(!conn.state.multi_active);
-                assert!(conn.state.must_discard);
-            }
-
-            drop(connection);
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            server.join().unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelled_reset_preserves_state_and_discards_connection() {
-        let parent = compression_test_parent().await;
-        let registry = get_scope_registry();
-
-        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(2).await;
-        let connection = registry.get(&scope_id).unwrap().connection.clone();
-
-        let mut watch_args = [b"k".to_vec()];
-        assert_eq!(
-            super::send_scope_command(scope_id, "WATCH", &mut watch_args, &parent).await,
-            Ok(Value::Okay)
-        );
-        assert_eq!(
-            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-            Ok(Value::Okay)
-        );
-
-        let reset_fut = super::send_scope_command(scope_id, "RESET", &mut [], &parent);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), reset_fut)
-                .await
-                .is_err()
-        );
-        {
-            let conn = connection.lock().await;
-            assert!(conn.state.multi_active);
-            assert!(conn.state.watch_active);
-            assert!(conn.state.must_discard);
-        }
-        let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
-            .await
-            .expect_err("cancelled RESET must kill the socket");
-        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-
-        drop(connection);
-        assert!(pool.lock().release(scope_id, registry));
-        assert!(pool.lock().idle.is_empty());
-        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-        tokio::task::yield_now().await;
         shutdown_sender.send(()).unwrap();
         server.join().unwrap();
     }

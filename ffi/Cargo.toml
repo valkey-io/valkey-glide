@@ -45,8 +45,8 @@ uuid = { version = "1", features = ["v4", "fast-rng"] }
 rstest = "^0.28"
 serial_test = "4"
 lazy_static = "1"
-opentelemetry = "0.32"
-opentelemetry_sdk = { version = "0.32", features = ["testing"] }
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
 [profile.release]
 opt-level = 3         # Optimize for performance
