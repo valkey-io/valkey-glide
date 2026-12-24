@@ -411,7 +411,9 @@ pub(crate) mod shared_client_tests {
     /// reply instead. Either way the connections go back to the state the
     /// client recorded, which reconnects also use: database 3 and the
     /// configured name. A `SELECT` sent before the batch opens a raw `MULTI`
-    /// ran too, so the connection is replaced although the `MULTI` is open.
+    /// ran too, so the connection is replaced although the `MULTI` is open. A
+    /// cluster's raw `MULTI` holds back a `CLIENT SETNAME` only on the node it
+    /// is open on, so every node's connections are replaced too.
     #[rstest]
     #[case::reset_too_deep(&["RESET"], WholeBatchFailure::TooDeepReply, false, false)]
     #[case::client_setname_timeout(&["CLIENT SETNAME changed"], WholeBatchFailure::Timeout, false, false)]
@@ -419,6 +421,7 @@ pub(crate) mod shared_client_tests {
     #[case::select_too_deep_transaction(&["SELECT 5"], WholeBatchFailure::TooDeepReply, true, false)]
     #[case::cluster_select_too_deep(&["SELECT 5"], WholeBatchFailure::TooDeepReply, false, true)]
     #[case::cluster_select_timeout(&["SELECT 5"], WholeBatchFailure::Timeout, false, true)]
+    #[case::cluster_raw_multi_then_setname_timeout(&["MULTI", "CLIENT SETNAME changed"], WholeBatchFailure::Timeout, false, true)]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_batch_that_fails_as_a_whole_keeps_the_recorded_state(

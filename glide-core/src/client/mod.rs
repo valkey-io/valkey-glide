@@ -5027,13 +5027,23 @@ impl Client {
     /// connection, which reconnects with the recorded state anyway. Commands
     /// a raw `MULTI` only queued didn't run, so the connections and the open
     /// transaction stay (`multi_open`: a raw `MULTI` was open before the batch).
+    /// On a cluster client a raw `MULTI` holds back only the node it is open
+    /// on, while these commands also go to the other nodes, so they count as
+    /// run.
     async fn reconnect_after_failed_batch(
         &self,
         pipeline: &redis::Pipeline,
         error: &RedisError,
         multi_open: bool,
     ) {
-        if outcome_unknown(error) && batch_state_change_ran(pipeline, multi_open) {
+        let ran = if self.is_cluster {
+            pipeline
+                .cmd_iter()
+                .any(|cmd| needs_post_hook(name_bytes(&CmdName::of(cmd))))
+        } else {
+            batch_state_change_ran(pipeline, multi_open)
+        };
+        if outcome_unknown(error) && ran {
             self.reconnect_to_recorded_state().await;
         }
     }
