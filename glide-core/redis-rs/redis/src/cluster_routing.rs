@@ -127,7 +127,7 @@ impl MultipleNodeRoutingInfo {
     /// with the `Special` response policy or none.
     pub fn allows_partial_results(&self, response_policy: Option<ResponsePolicy>) -> bool {
         matches!(self, Self::AllNodes | Self::AllMasters)
-            && matches!(response_policy, None | Some(ResponsePolicy::Special))
+            && ResponsePolicy::keys_replies_by_node(response_policy)
     }
 }
 
@@ -161,7 +161,7 @@ pub fn aggregate(values: Vec<Value>, op: AggregateOp) -> RedisResult<Value> {
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
@@ -182,30 +182,37 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
     let initial_value = match op {
         LogicalAggregateOp::And => true,
     };
-    let results = values.into_iter().try_fold(Vec::new(), |acc, curr| {
-        let values = match curr {
-            Value::Array(values) => values,
+    let no_results: Option<Vec<bool>> = None;
+    let results = values.into_iter().try_fold(no_results, |acc, curr| {
+        let shard_values = match curr {
+            Value::Array(shard_values) => shard_values,
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
                 );
             }
         };
-        let mut acc = if acc.is_empty() {
-            vec![initial_value; values.len()]
-        } else {
-            acc
+        let mut acc = match acc {
+            None => vec![initial_value; shard_values.len()],
+            Some(acc) if acc.len() != shard_values.len() => {
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected all shards to return the same number of results",
+                )
+                    .into());
+            }
+            Some(acc) => acc,
         };
-        for (index, value) in values.into_iter().enumerate() {
+        for (index, value) in shard_values.into_iter().enumerate() {
             let int = match value {
                 Value::Int(int) => int,
                 _ => {
                     return Err((
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into());
@@ -215,10 +222,11 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
                 LogicalAggregateOp::And => acc[index] && (int > 0),
             };
         }
-        Ok(acc)
+        Ok(Some(acc))
     })?;
     Ok(Value::Array(
         results
+            .unwrap_or_default()
             .into_iter()
             .map(|result| Value::Int(result as i64))
             .collect(),
@@ -230,30 +238,37 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
     let initial_value = match op {
         ArrayAggregateOp::Min => i64::MAX,
     };
-    let results = values.into_iter().try_fold(Vec::new(), |acc, curr| {
-        let values = match curr {
-            Value::Array(values) => values,
+    let no_results: Option<Vec<i64>> = None;
+    let results = values.into_iter().try_fold(no_results, |acc, curr| {
+        let shard_values = match curr {
+            Value::Array(shard_values) => shard_values,
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
                 );
             }
         };
-        let mut acc = if acc.is_empty() {
-            vec![initial_value; values.len()]
-        } else {
-            acc
+        let mut acc = match acc {
+            None => vec![initial_value; shard_values.len()],
+            Some(acc) if acc.len() != shard_values.len() => {
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected all shards to return the same number of results",
+                )
+                    .into());
+            }
+            Some(acc) => acc,
         };
-        for (index, value) in values.into_iter().enumerate() {
+        for (index, value) in shard_values.into_iter().enumerate() {
             let int = match value {
                 Value::Int(int) => int,
                 _ => {
                     return Err((
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into());
@@ -263,9 +278,15 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
                 ArrayAggregateOp::Min => min(acc[index], int),
             };
         }
-        Ok(acc)
+        Ok(Some(acc))
     })?;
-    Ok(Value::Array(results.into_iter().map(Value::Int).collect()))
+    Ok(Value::Array(
+        results
+            .unwrap_or_default()
+            .into_iter()
+            .map(Value::Int)
+            .collect(),
+    ))
 }
 /// Aggregate array responses into a single map.
 // TODO #7689: Count each channel once per node reply before summing across nodes.
@@ -282,15 +303,19 @@ pub fn combine_map_results(values: Vec<Value>) -> RedisResult<Value> {
                         if let Some(Value::Int(value)) = iter.next() {
                             *map.entry(key_bytes).or_insert(0) += value;
                         } else {
-                            return Err((ErrorKind::TypeError, "expected integer value").into());
+                            return Err((ErrorKind::ResponseError, "expected integer value").into());
                         }
                     } else {
-                        return Err((ErrorKind::TypeError, "expected string key").into());
+                        return Err((ErrorKind::ResponseError, "expected string key").into());
                     }
                 }
             }
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -311,7 +336,11 @@ pub fn combine_array_results(values: Vec<Value>) -> RedisResult<Value> {
         match value {
             Value::Array(values) => results.extend(values),
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -435,37 +464,46 @@ pub(crate) fn combine_and_sort_array_results(
     route_arg_indices: &[(Route, Vec<usize>)],
     args_pattern: &MultiSlotArgPattern,
 ) -> RedisResult<Value> {
-    let result_indices = calculate_multi_slot_result_indices(route_arg_indices, args_pattern)?;
-    let mut results = Vec::new();
-    results.resize(
-        values.iter().fold(0, |acc, value| match value {
-            Value::Array(values) => values.len() + acc,
-            _ => 0,
-        }),
-        Value::Nil,
-    );
+    let result_indices: Vec<_> =
+        calculate_multi_slot_result_indices(route_arg_indices, args_pattern)?.collect();
+
     if values.len() != result_indices.len() {
         return Err(RedisError::from((
             ErrorKind::ClientError,
             "Mismatch in the number of multi-slot results compared to the expected result count.",
             format!(
                 "Expected: {:?}, Found: {:?}",
-                values.len(),
-                result_indices.len()
+                result_indices.len(),
+                values.len()
             ),
         )));
     }
 
+    let mut results = vec![Value::Nil; result_indices.iter().map(|indices| indices.len()).sum()];
     for (key_indices, value) in result_indices.into_iter().zip(values) {
         match value {
             Value::Array(values) => {
-                assert_eq!(values.len(), key_indices.len());
+                if values.len() != key_indices.len() {
+                    return Err(RedisError::from((
+                        ErrorKind::ResponseError,
+                        "Mismatch in the number of results returned by a shard in a multi-slot command.",
+                        format!(
+                            "Expected: {:?}, Found: {:?}",
+                            key_indices.len(),
+                            values.len()
+                        ),
+                    )));
+                }
                 for (index, value) in key_indices.iter().zip(values) {
                     results[*index] = value;
                 }
             }
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -594,6 +632,12 @@ where
 }
 
 impl ResponsePolicy {
+    /// Whether the reply to a command with `response_policy` sent to several nodes maps each
+    /// node's address to that node's reply, as for the `Special` response policy or none.
+    pub(crate) fn keys_replies_by_node(response_policy: Option<ResponsePolicy>) -> bool {
+        matches!(response_policy, None | Some(ResponsePolicy::Special))
+    }
+
     /// Parse the command for the matching response policy.
     pub fn for_command(cmd: &[u8]) -> Option<ResponsePolicy> {
         match cmd {
@@ -1050,10 +1094,13 @@ impl RoutingInfo {
                     .map(|key| RoutingInfo::for_key(cmd, key))
             }
 
+            // A slot past the last one has no owner: leave it unrouted, like one that does not
+            // parse, so the async client sends it to an arbitrary node and the server reports it.
             RouteBy::SecondArgSlot => r
                 .arg_idx(2)
                 .and_then(|arg| std::str::from_utf8(arg).ok())
                 .and_then(|slot| slot.parse::<u16>().ok())
+                .filter(|slot| *slot < crate::cluster_topology::SLOT_SIZE)
                 .map(|slot| {
                     RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
                         slot,
@@ -1124,10 +1171,18 @@ impl RoutingInfo {
 
     fn for_key(cmd: &[u8], key: &[u8]) -> RoutingInfo {
         RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(get_route(
-            is_readonly_cmd(cmd),
+            is_readonly_cmd(cmd) && !is_cursor_cmd(cmd),
             key,
         )))
     }
+}
+
+/// Returns `true` for the scan commands. A cursor is only valid on the node that
+/// issued it, so every call of one scan must reach the same node.
+pub fn is_cursor_cmd(cmd: &[u8]) -> bool {
+    [&b"SCAN"[..], b"HSCAN", b"SSCAN", b"ZSCAN"]
+        .iter()
+        .any(|name| cmd.eq_ignore_ascii_case(name))
 }
 
 /// Returns true if the given `routable` represents a readonly command.
@@ -1309,14 +1364,18 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
             | b"GRAPH.RO_QUERY"
             | b"HELLO"
             | b"HEXISTS"
+            | b"HEXPIRETIME"
             | b"HGET"
             | b"HGETALL"
             | b"HKEYS"
             | b"HLEN"
             | b"HMGET"
+            | b"HPEXPIRETIME"
+            | b"HPTTL"
             | b"HRANDFIELD"
             | b"HSCAN"
             | b"HSTRLEN"
+            | b"HTTL"
             | b"HVALS"
             | b"JSON.ARRINDEX"
             | b"JSON.ARRLEN"
@@ -1799,7 +1858,6 @@ impl IntoIterator for &ShardAddrs {
 pub struct Route(u16, SlotAddr);
 
 impl Route {
-    // TODO #7681: Reject slot IDs above 16383 when building a slot-ID route.
     /// Returns a new Route.
     pub fn new(slot: u16, slot_addr: SlotAddr) -> Self {
         Self(slot, slot_addr)
@@ -1830,8 +1888,9 @@ fn random_slot() -> u16 {
 #[cfg(test)]
 mod tests_routing {
     use super::{
-        command_for_multi_slot_indices, AggregateOp, MultiSlotArgPattern, MultipleNodeRoutingInfo,
-        ResponsePolicy, Route, RoutingInfo, ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
+        command_for_multi_slot_indices, AggregateOp, ArrayAggregateOp, LogicalAggregateOp,
+        MultiSlotArgPattern, MultipleNodeRoutingInfo, ResponsePolicy, Route, RoutingInfo,
+        ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
     };
     use crate::cluster_routing::{
         is_graph_write, is_readonly, is_readonly_cmd, is_resend_unsafe, is_resend_unsafe_cmd,
@@ -1944,12 +2003,36 @@ mod tests_routing {
     }
 
     #[test]
+    fn test_routing_info_key_scans_are_pinned_to_the_primary() {
+        for name in ["HSCAN", "SSCAN", "ZSCAN"] {
+            let mut scan = cmd(name);
+            scan.arg("foo").arg("0");
+            assert_routes_to_primary_of_key(&scan, "foo");
+        }
+        let mut read = cmd("HGET");
+        read.arg("foo").arg("field");
+        assert_eq!(slot_addr_of(&read), SlotAddr::ReplicaOptional);
+    }
+    #[test]
     fn test_rdma_transfers_do_not_fall_back_to_a_random_node() {
         // A random node may be a READONLY replica, which would answer an RDMA read
         // itself instead of replying MOVED.
         assert!(RoutingInfo::is_key_routing_command(b"GET"));
         assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_GET"));
         assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_SET"));
+    }
+
+    #[test]
+    fn test_slot_argument_routes_only_to_an_existing_slot() {
+        let route =
+            |slot: &str| RoutingInfo::for_routable(cmd("CLUSTER").arg("COUNTKEYSINSLOT").arg(slot));
+        assert_eq!(
+            route("16383"),
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(16383, SlotAddr::Master))
+            ))
+        );
+        assert_eq!(route("16384"), None);
     }
 
     #[test]
@@ -2355,7 +2438,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_only_keys() {
-        // For example `MGET foo bar baz {baz}baz2 {bar}bar2 {foo}foo2`
+        // For example, `MGET foo bar baz {baz}baz2 {bar}bar2 {foo}foo2`
         let res1 = Value::Array(vec![Value::Nil, Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2387,7 +2470,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_key_value_paires() {
-        // For example `MSET foo bar foo2 bar2 {foo}foo3 bar3`
+        // For example, `MSET foo bar foo2 bar2 {foo}foo3 bar3`
         let res1 = Value::Array(vec![Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2414,7 +2497,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_keys_and_path() {
-        // For example `JSON.MGET foo bar {foo}foo2 $.a`
+        // For example, `JSON.MGET foo bar {foo}foo2 $.a`
         let res1 = Value::Array(vec![Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2441,7 +2524,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_key_with_two_arg_triples() {
-        // For example `JSON.MSET foo $.a bar foo2 $.f.a bar2 {foo}foo3 $.f bar3`
+        // For example, `JSON.MSET foo $.a bar foo2 $.f.a bar2 {foo}foo3 $.f bar3`
         let res1 = Value::Array(vec![Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2464,6 +2547,165 @@ mod tests_routing {
                 Value::Nil
             ])
         );
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_missing_shard_result() {
+        // For example, `MGET k1 k2` where only one shard's result is received
+        let res1 = Value::Array(vec![Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0]),
+                (Route(12182, SlotAddr::Master), vec![1]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+        assert_eq!(err.detail(), Some("Expected: 2, Found: 1"));
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_too_few_results() {
+        // For example, `MGET k1 k2 k3 k4` where the second slot's shard returns one value
+        let res1 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let res2 = Value::Array(vec![Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0, 1]),
+                (Route(12182, SlotAddr::Master), vec![2, 3]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_too_many_results() {
+        // For example, `MGET k1 k2 k3` where the second slot's shard returns two values
+        let res1 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let res2 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0, 1]),
+                (Route(12182, SlotAddr::Master), vec![2]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_non_array_result() {
+        // For example, `MGET k1 k2` where the second slot's shard returns an integer
+        let res1 = Value::Array(vec![Value::Nil]);
+        let res2 = Value::Int(1);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0]),
+                (Route(12182, SlotAddr::Master), vec![1]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_logical_aggregate() {
+        // For example, `SCRIPT EXISTS sha1 sha2` where the second script is missing from the first shard
+        let results = super::logical_aggregate(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(0)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            LogicalAggregateOp::And,
+        )
+        .unwrap();
+
+        assert_eq!(results, Value::Array(vec![Value::Int(1), Value::Int(0)]));
+    }
+
+    #[test]
+    fn test_logical_aggregate_shards_with_mismatched_response_lengths() {
+        // For example, `SCRIPT EXISTS sha1` where the second shard returns two values
+        let results = super::logical_aggregate(
+            vec![
+                Value::Array(vec![Value::Int(1)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            LogicalAggregateOp::And,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_logical_aggregate_shards_with_empty_first_response() {
+        // For example, `SCRIPT EXISTS sha1` where the first shard returns no values
+        let results = super::logical_aggregate(
+            vec![Value::Array(vec![]), Value::Array(vec![Value::Int(1)])],
+            LogicalAggregateOp::And,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_aggregate_array() {
+        // For example, `WAITAOF 1 1 0` where the second shard has fewer local and replica fsyncs
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                Value::Array(vec![Value::Int(0), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        )
+        .unwrap();
+
+        assert_eq!(results, Value::Array(vec![Value::Int(0), Value::Int(1)]));
+    }
+
+    #[test]
+    fn test_aggregate_array_shards_with_mismatched_response_lengths() {
+        // For example, `WAITAOF 1 1 0` where the second shard returns three values
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_aggregate_array_shards_with_empty_first_response() {
+        // For example, `WAITAOF 1 1 0` where the first shard returns no values
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
     // TODO #7689: Add a case with a channel repeated within one node's reply.
@@ -2840,6 +3082,10 @@ mod tests_routing {
         assert!(is_readonly_cmd(b"SENTINEL CKQUORUM"));
         assert!(is_readonly_cmd(b"PSUBSCRIBE"));
         assert!(is_readonly_cmd(b"PUNSUBSCRIBE"));
+        assert!(is_readonly_cmd(b"HTTL"));
+        assert!(is_readonly_cmd(b"HPTTL"));
+        assert!(is_readonly_cmd(b"HEXPIRETIME"));
+        assert!(is_readonly_cmd(b"HPEXPIRETIME"));
 
         assert!(!is_readonly_cmd(b"SENTINEL FAILOVER"));
 

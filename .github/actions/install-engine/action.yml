@@ -22,25 +22,34 @@ runs:
               ENGINE_VERSION: ${{ inputs.engine-version }}
           run: |
               echo "ENGINE_VERSION=$ENGINE_VERSION" >> "$GITHUB_ENV"
+              # Clone the engine outside the checkout so the build tree never dirties
+              # the worktree (the clean-tree check fails on an untracked valkey/ dir).
+              echo "VALKEY_DIR=${RUNNER_TEMP}/valkey-engine" >> "$GITHUB_ENV"
 
         # TODO: workflow improvements https://github.com/valkey-io/valkey-glide/issues/5211
-        - name: Prepare Valkey sources
+        - name: Resolve engine revision
           id: prepare-sources
           shell: ${{ contains(inputs.target, 'windows') && 'wsl-bash {0}' || 'bash' }}
           env:
-              WSLENV: ENGINE_VERSION/u:GITHUB_OUTPUT/p
+              WSLENV: ENGINE_VERSION/u:GITHUB_OUTPUT/p:VALKEY_DIR/p
           run: |
-              echo "Cloning and checking out Valkey $ENGINE_VERSION"
-              if [[ -d valkey ]]; then
-                  echo "Removing existing valkey directory..."
-                  rm -fR valkey
+              rm -rf "$VALKEY_DIR"
+              repo=https://github.com/valkey-io/valkey.git
+              refs=$(git ls-remote "$repo" "refs/heads/$ENGINE_VERSION" "refs/tags/$ENGINE_VERSION" "refs/tags/$ENGINE_VERSION^{}")
+              branch=$(awk -v ref="refs/heads/$ENGINE_VERSION" '$2 == ref {print $1}' <<< "$refs")
+              tag=$(awk -v ref="refs/tags/$ENGINE_VERSION" '$2 == ref {print $1}' <<< "$refs")
+              peeled=$(awk -v ref="refs/tags/$ENGINE_VERSION^{}" '$2 == ref {print $1}' <<< "$refs")
+              if [[ -n "$branch" && -z "$tag" ]]; then
+                  sha=$branch
+              elif [[ -n "$tag" && -z "$branch" ]]; then
+                  sha=${peeled:-$tag}
+              else
+                  # Preserve checkout semantics for ambiguous names and raw revisions.
+                  git clone "$repo" "$VALKEY_DIR"
+                  git -C "$VALKEY_DIR" checkout "$ENGINE_VERSION"
+                  sha=$(git -C "$VALKEY_DIR" rev-parse HEAD)
               fi
-              git clone https://github.com/valkey-io/valkey.git
-              cd valkey/src
-              git checkout $ENGINE_VERSION
-
-              # Use commit SHA to cache Valkey source.
-              echo "SOURCES_SHA=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "SOURCES_SHA=$sha" >> "$GITHUB_OUTPUT"
 
         - name: Identify the runner image
           id: runner-image
@@ -75,11 +84,13 @@ runs:
         - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
           id: cache-valkey
           with:
+              # runner.temp names the host path even inside a container job; VALKEY_DIR is the
+              # path the build steps wrote to.
               path: |
-                  valkey/src/valkey-server
-                  valkey/src/valkey-cli
-                  valkey/src/redis-server
-                  valkey/src/redis-cli
+                  ${{ env.VALKEY_DIR }}/src/valkey-server
+                  ${{ env.VALKEY_DIR }}/src/valkey-cli
+                  ${{ env.VALKEY_DIR }}/src/redis-server
+                  ${{ env.VALKEY_DIR }}/src/redis-cli
               key: valkey-${{ steps.prepare-sources.outputs.SOURCES_SHA }}-${{ inputs.target }}-${{ steps.runner-image.outputs.IMAGE_ID }}
 
         # Manual install, because makefile target rebuilds everything, we want to avoid that
@@ -88,9 +99,9 @@ runs:
           if: ${{ steps.cache-valkey.outputs.cache-hit == 'true'}}
           shell: ${{ contains(inputs.target, 'windows') && 'wsl-bash {0}' || 'bash' }}
           env:
-              WSLENV: GITHUB_OUTPUT/p
+              WSLENV: GITHUB_OUTPUT/p:VALKEY_DIR/p
           run: |
-              cd valkey/src
+              cd "$VALKEY_DIR/src"
               if command -v sudo &> /dev/null
               then
                   echo "sudo command exists"
@@ -128,8 +139,16 @@ runs:
         - name: Build and install engine
           if: ${{ steps.cache-valkey.outputs.cache-hit != 'true' || steps.install-cached.outputs.usable != 'true' }}
           shell: ${{ contains(inputs.target, 'windows') && 'wsl-bash {0}' || 'bash' }}
+          env:
+              ENGINE_SHA: ${{ steps.prepare-sources.outputs.SOURCES_SHA }}
+              WSLENV: ENGINE_SHA/u:VALKEY_DIR/p
           run: |
-              cd valkey
+              if [[ ! -d "$VALKEY_DIR/.git" ]]; then
+                  git init -q "$VALKEY_DIR"
+                  git -C "$VALKEY_DIR" fetch --depth 1 https://github.com/valkey-io/valkey.git "$ENGINE_SHA"
+                  git -C "$VALKEY_DIR" checkout --detach FETCH_HEAD
+              fi
+              cd "$VALKEY_DIR"
               MAKE_ARGS=(BUILD_TLS=yes)
 
               # On macOS, install openssl@3 because OpenSSL 4 deprecates APIs that

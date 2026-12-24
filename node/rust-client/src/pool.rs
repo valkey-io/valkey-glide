@@ -34,7 +34,7 @@ fn get_pool_runtime() -> &'static tokio::runtime::Runtime {
     POOL_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(glide_core::worker_pool::pool_worker_threads())
             .thread_name("glide-node-pool")
             .build()
             .expect("Failed to create pool runtime")
@@ -690,9 +690,10 @@ pub fn pool_destroy(pool_id: i64) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Acquire a scope from the client's scope pool. Returns `Promise<number>` resolving
-/// to the scope id. The rejection message is prefixed with the `RequestErrorType`
-/// name from `ScopeAcquireError::request_error_type` followed by `: `, so the
-/// binding can pick its error class; napi offers no custom `code` field for that.
+/// to the scope id. The rejection message is prefixed with the numeric
+/// `RequestErrorType` from `ScopeAcquireError::request_error_type` followed by `: `,
+/// so the binding maps it with the same table as every other error; napi offers no
+/// custom `code` field for that.
 #[napi(ts_return_type = "Promise<number>")]
 pub fn scope_acquire<'a>(
     env: &'a Env,
@@ -719,7 +720,7 @@ pub fn scope_acquire<'a>(
         match result {
             Ok(scope_id) => deferred.resolve(move |_| Ok(scope_id as i64)),
             Err(err) => {
-                let code = format!("{:?}", err.request_error_type());
+                let code = err.request_error_type() as i32;
                 deferred.reject(Error::new(Status::GenericFailure, format!("{code}: {err}")));
             }
         }
@@ -824,5 +825,43 @@ fn value_to_string(value: redis::Value) -> Option<String> {
             Some(format!("[{}]", parts.join(",")))
         }
         other => Some(format!("{:?}", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_pool_runtime;
+    use std::process::Command;
+
+    /// Set only in the child process that runs the check.
+    const IN_CHILD: &str = "GLIDE_TEST_IN_CHILD";
+
+    /// The pool runtime reads `GLIDE_TOKIO_WORKER_THREADS` once per process, so the test runs its
+    /// check in a child copy of this binary started with the variable set, and never writes the
+    /// environment of a running process.
+    #[test]
+    fn pool_runtime_honors_the_worker_thread_count() {
+        if std::env::var_os(IN_CHILD).is_some() {
+            // 3 differs from the default of 2.
+            assert_eq!(get_pool_runtime().metrics().num_workers(), 3);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "pool::tests::pool_runtime_honors_the_worker_thread_count",
+                "--exact",
+            ])
+            .env(IN_CHILD, "1")
+            .env("GLIDE_TOKIO_WORKER_THREADS", "3")
+            .output()
+            .unwrap();
+        // A renamed test would make the child run nothing and still exit 0.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
