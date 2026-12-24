@@ -4475,15 +4475,6 @@ impl Client {
         panic!("the breaker did not open after 64 failures");
     }
 
-    /// Whether the release reset would have anything to send or would fail.
-    #[cfg(test)]
-    pub(crate) fn borrow_is_dirty_for_test(&self) -> bool {
-        self.multi_seen.load(Ordering::Acquire)
-            || self.watch_seen.load(Ordering::Acquire)
-            || self.unresettable.load(Ordering::Acquire)
-            || self.shared.db_maybe_dirty.load(Ordering::Acquire)
-    }
-
     /// Mark the borrow as having sent MULTI, as `track_transaction_state` does.
     #[cfg(test)]
     pub(crate) fn set_multi_sent_for_test(&self, sent: bool) {

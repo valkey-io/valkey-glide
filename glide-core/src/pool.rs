@@ -5073,7 +5073,7 @@ pub(crate) mod scope_pool_tests {
                 .await
                 .unwrap_or_else(|e| panic!("{sent}: the server answers BLPOP's own timeout: {e}"));
             assert!(
-                !client.borrow_is_dirty_for_test(),
+                !client.needs_connection_reset(0),
                 "{sent}: a nil BLPOP is clean"
             );
 
@@ -5129,7 +5129,7 @@ pub(crate) mod scope_pool_tests {
             );
         }
         assert!(
-            !client.borrow_is_dirty_for_test(),
+            !client.needs_connection_reset(0),
             "a refused command must not mark the borrow dirty"
         );
     }
