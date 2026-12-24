@@ -685,77 +685,11 @@ where
     /// are up, so requests routed to it meanwhile, or to a random node, don't
     /// fail. A node that can't be dialed now, or that a refresh already took
     /// out of the map, gets a refresh that replaces its connections instead of
-    /// reusing them. Returns after one connection attempt per node. Requests
-    /// already sent on the old connections still get their replies.
+    /// reusing them. Returns after one connection attempt per node, and after
+    /// a slot refresh already in progress. Requests already sent on the old
+    /// connections still get their replies.
     pub async fn replace_all_connections(&self) {
-        let inner = &self.inner_core;
-        ClusterConnInner::refresh_iam_token_in_cluster_params(inner).await;
-        ClusterConnInner::refresh_cert_params_in_cluster_params(inner).await;
-        let params = inner.get_cluster_param(|params| params.clone());
-        let (connected, refreshing): (Vec<String>, Vec<String>) = {
-            let connections = inner.conn_lock.read();
-            (
-                connections
-                    .all_node_connections()
-                    .map(|(address, _)| address)
-                    .collect(),
-                connections
-                    .refresh_conn_state
-                    .refresh_address_in_progress
-                    .keys()
-                    .cloned()
-                    .collect(),
-            )
-        };
-        let swapped = future::join_all(connected.into_iter().map(|address| {
-            let params = &params;
-            async move {
-                let dial_address = ClusterAddress::ReadyToDial(address.clone())
-                    .prepare(params.address_resolver.as_deref());
-                let node = get_or_create_conn(
-                    &dial_address,
-                    None,
-                    params,
-                    RefreshConnectionType::AllConnections,
-                    inner.glide_connection_options.clone(),
-                )
-                .await;
-                let connections = inner.conn_lock.read();
-                match node {
-                    // A refresh that started meanwhile may keep the old
-                    // connections, so it is replaced below instead.
-                    Ok(node)
-                        if !connections
-                            .refresh_conn_state
-                            .refresh_address_in_progress
-                            .contains_key(&address) =>
-                    {
-                        // A node that left the topology stays out.
-                        if connections.node_for_address(&address).is_some() {
-                            connections.replace_or_add_connection_for_address(&address, node);
-                        }
-                        None
-                    }
-                    _ => Some(address),
-                }
-            }
-        }))
-        .await;
-        let to_refresh: HashSet<ClusterAddress> = swapped
-            .into_iter()
-            .flatten()
-            .chain(refreshing)
-            .map(ClusterAddress::ReadyToDial)
-            .collect();
-        if !to_refresh.is_empty() {
-            ClusterConnInner::refresh_and_update_connections(
-                inner.clone(),
-                to_refresh,
-                RefreshConnectionType::AllConnections,
-                ExistingConnection::Replace,
-            )
-            .await;
-        }
+        ClusterConnInner::replace_all_connections(&self.inner_core).await
     }
 
     /// Get the username used to authenticate with all cluster servers
@@ -3017,6 +2951,74 @@ where
                 }
             });
             conn_lock.register_management_completion_task(addr, handle);
+        }
+    }
+
+    /// [`ClusterConnection::replace_all_connections`].
+    async fn replace_all_connections(inner: &Arc<InnerCore<C>>) {
+        Self::refresh_iam_token_in_cluster_params(inner).await;
+        Self::refresh_cert_params_in_cluster_params(inner).await;
+        let params = inner.get_cluster_param(|params| params.clone());
+        let addresses: Vec<String> = inner
+            .conn_lock
+            .read()
+            .all_node_connections()
+            .map(|(address, _)| address)
+            .collect();
+        let dialed = future::join_all(addresses.into_iter().map(|address| {
+            let params = &params;
+            async move {
+                let dial_address = ClusterAddress::ReadyToDial(address.clone())
+                    .prepare(params.address_resolver.as_deref());
+                let node = get_or_create_conn(
+                    &dial_address,
+                    None,
+                    params,
+                    RefreshConnectionType::AllConnections,
+                    inner.glide_connection_options.clone(),
+                )
+                .await;
+                (address, node)
+            }
+        }))
+        .await;
+        // A slot refresh builds the new connection map from the nodes it read
+        // when it started, so a swap before it ends would be undone.
+        let topology_guard = inner.topology_refresh_lock.lock().await;
+        let to_refresh: HashSet<ClusterAddress> = {
+            let connections = inner.conn_lock.read();
+            // A refresh in progress may keep a node's old connections.
+            let refreshing = &connections.refresh_conn_state.refresh_address_in_progress;
+            let mut to_refresh: Vec<String> = refreshing.keys().cloned().collect();
+            for (address, node) in dialed {
+                // A node that left the topology stays out.
+                if refreshing.contains_key(&address)
+                    || connections.node_for_address(&address).is_none()
+                {
+                    continue;
+                }
+                match node {
+                    Ok(node) => {
+                        connections.replace_or_add_connection_for_address(&address, node);
+                    }
+                    Err(_) => to_refresh.push(address),
+                }
+            }
+            to_refresh
+                .into_iter()
+                .map(ClusterAddress::ReadyToDial)
+                .collect()
+        };
+        if !to_refresh.is_empty() {
+            let notifiers = Self::trigger_refresh_connection_tasks(
+                inner.clone(),
+                to_refresh,
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::Replace,
+            )
+            .await;
+            drop(topology_guard);
+            future::join_all(notifiers).await;
         }
     }
 
@@ -8102,6 +8104,77 @@ pub(super) mod refresh_task_resolution_tests {
         assert_eq!(first.len(), 1);
         ClusterConnInner::<RecordingConnection>::validate_all_user_connections(core.clone()).await;
         assert_eq!(task_ids(), first);
+    }
+
+    /// The port the user connection of the node at `addr` reports, if the node is in the map.
+    async fn user_connection_port(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        addr: &str,
+    ) -> Option<u16> {
+        let node = core.conn_lock.read().node_for_address(addr)?;
+        Some(node.user_connection.conn.await.port)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_waits_for_a_slot_refresh_and_skips_a_node_it_dropped() {
+        // A new connection to `FAILING_COMMANDS_PORT` fails its setup.
+        for port in [6379, FAILING_COMMANDS_PORT] {
+            let addr = format!("127.0.0.1:{port}");
+            let core = core_with_single_node(port, user_only_node(1234));
+            let slot_refresh = core.topology_refresh_lock.lock().await;
+            let replace = ClusterConnInner::replace_all_connections(&core);
+            tokio::pin!(replace);
+            // A slot refresh builds its map from the nodes it read when it started.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), &mut replace)
+                    .await
+                    .is_err(),
+                "{port}"
+            );
+            assert_eq!(user_connection_port(&core, &addr).await, Some(1234));
+
+            // The slot refresh drops the node from the topology.
+            core.conn_lock.read().remove_node(&addr);
+            drop(slot_refresh);
+            replace.await;
+            let connections = core.conn_lock.read();
+            assert!(connections.node_for_address(&addr).is_none(), "{port}");
+            assert!(
+                connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .is_empty(),
+                "{port}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_supersedes_a_refresh_that_may_keep_the_old_ones() {
+        // A health-check refresh holds the node outside the map.
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        core.conn_lock.read().remove_node(&addr.to_owned());
+        insert_in_progress_refresh(&core, addr, true);
+
+        ClusterConnInner::replace_all_connections(&core).await;
+        assert_eq!(user_connection_port(&core, addr).await, Some(6379));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_refreshes_a_node_it_cannot_dial() {
+        // A new connection to this port fails its setup.
+        let addr = format!("127.0.0.1:{FAILING_COMMANDS_PORT}");
+        let core = core_with_single_node(FAILING_COMMANDS_PORT, user_only_node(1234));
+
+        ClusterConnInner::replace_all_connections(&core).await;
+        // The refresh takes the node, and its old connections, out of the map until it connects.
+        let connections = core.conn_lock.read();
+        assert!(connections.node_for_address(&addr).is_none());
+        assert!(connections
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .contains_key(&addr));
     }
 
     /// Runs one connection validation and waits for the management dial it starts for `addr`,
