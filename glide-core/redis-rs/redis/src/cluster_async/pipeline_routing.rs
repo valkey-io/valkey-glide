@@ -43,26 +43,6 @@ where
     core.is_circular_moved_redirect_prepared(resolved_redirect_node, current_address)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cluster::ReadyToDialAddress;
-    use crate::cluster_async::refresh_task_resolution_tests::core_with_counting_non_idempotent_resolver;
-    use std::sync::atomic::Ordering;
-
-    #[test]
-    fn circular_moved_redirect_uses_prepared_address_without_resolving() {
-        // The shared test core has empty slot and connection maps and a counting resolver.
-        let (core, calls) = core_with_counting_non_idempotent_resolver();
-        assert!(is_pipeline_circular_moved_redirect(
-            &core,
-            Some(("resolved-node:6381", 5000)),
-            ReadyToDialAddress::new("resolved-node:6381".to_owned()),
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
-}
-
 /// Represents a pipeline command execution context for a specific node
 #[derive(Default)]
 pub(crate) struct NodePipelineContext<C> {
@@ -210,9 +190,13 @@ where
         // Only a non-atomic pipeline is mapped here. `ASKING` in the same write would cover only
         // its first command, so a route that requires it gets a standalone `ASKING`, as before.
         let asking = route.requires_asking();
-        let (addr, mut conn) = ClusterConnInner::get_connection(route, core, None)
-            .await
-            .map_err(|err| (OperationTarget::NotFound, err))?;
+        let (addr, mut conn) = ClusterConnInner::get_connection(
+            route,
+            core,
+            ClusterConnInner::<C>::cursor_cmd_in(pipeline),
+        )
+        .await
+        .map_err(|err| (OperationTarget::NotFound, err))?;
         if asking {
             let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
         }
@@ -1450,5 +1434,25 @@ pub(crate) fn route_for_pipeline(pipeline: &crate::Pipeline) -> RedisResult<Opti
     } else {
         // Pipeline is not atomic, so we can have commands with different slots.
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::ReadyToDialAddress;
+    use crate::cluster_async::refresh_task_resolution_tests::core_with_counting_non_idempotent_resolver;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn circular_moved_redirect_uses_prepared_address_without_resolving() {
+        // The shared test core has empty slot and connection maps and a counting resolver.
+        let (core, calls) = core_with_counting_non_idempotent_resolver();
+        assert!(is_pipeline_circular_moved_redirect(
+            &core,
+            Some(("resolved-node:6381", 5000)),
+            ReadyToDialAddress::new("resolved-node:6381".to_owned()),
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -947,8 +947,8 @@ static INIT_LOGGER: Once = Once::new();
 pub fn init_logger() {
     INIT_LOGGER.call_once(|| {
         tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env()) // Read `RUST_LOG` from the environment
-        .with_test_writer() // Ensure logs are captured and outputted for tests
-        .init();
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env()) // Read `RUST_LOG` from the environment
+            .with_test_writer() // Ensure logs are captured and outputted for tests
+            .init();
     });
 }

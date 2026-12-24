@@ -17,7 +17,7 @@ import pytest
 import pytest_asyncio
 from glide import (
     AdvancedGlideClientConfiguration,
-    ConnectionError,
+    ClosingError,
     GlideClient,
     GlideClientConfiguration,
     NodeAddress,
@@ -276,7 +276,7 @@ class TestAsyncIsolatedScopeAcquireFailsFast:
 
         closer = asyncio.create_task(_close_soon())
         started = time.monotonic()
-        with pytest.raises(ConnectionError):
+        with pytest.raises(ClosingError):
             await client.scoped_connection(timeout=5.0)
         elapsed = time.monotonic() - started
         assert elapsed < 2.0, f"waited {elapsed:.2f}s past the close for a 5s deadline"
