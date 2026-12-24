@@ -5582,9 +5582,9 @@ pub unsafe extern "C" fn close_client(client_adapter_ptr: *const c_void) {
     // SAFETY: the caller's reference is still held until the decrement below.
     let adapter = unsafe { &*(client_adapter_ptr as *const ClientAdapter) };
 
-    // A command in flight holds its own reference, so the decrement alone would leave it, and
-    // a command blocked on the server, attached until the server answers. Kill the client on
-    // the runtime that runs its spawned tasks.
+    // A command in flight holds its own reference, so the decrement alone would keep the
+    // client attached until a blocked command returns. Kill the client on the runtime
+    // that runs its spawned tasks.
     let client = adapter.core.client.clone();
     adapter
         .background_runtime
