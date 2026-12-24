@@ -59,7 +59,7 @@ def test_start_rejects_unsupported_flags(args):
     assert "--unix-socket is not supported with" in result.stderr
 
 
-def test_start_preserves_socket_record_when_pid_is_unknown(tmp_path, monkeypatch):
+def test_start_preserves_socket_record_when_server_does_not_exit(tmp_path, monkeypatch):
     cluster_folder = tmp_path / "cluster"
     node_folder = cluster_folder / "51234"
     node_folder.mkdir(parents=True)
@@ -67,9 +67,10 @@ def test_start_preserves_socket_record_when_pid_is_unknown(tmp_path, monkeypatch
     socket_file.touch()
     (node_folder / "unix_socket").write_text(str(socket_file))
 
-    start_server = Mock(
-        return_value=(cluster_manager.Server("127.0.0.1", 51234), str(node_folder))
-    )
+    server = cluster_manager.Server("127.0.0.1", 51234)
+    server.process = Mock()
+    server.process.wait.side_effect = subprocess.TimeoutExpired("valkey-server", 5)
+    start_server = Mock(return_value=(server, str(node_folder)))
     monkeypatch.setattr(cluster_manager, "start_server", start_server)
     monkeypatch.setattr(
         cluster_manager,
