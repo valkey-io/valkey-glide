@@ -2399,9 +2399,10 @@ impl Client {
     ///
     /// A re-AUTH the server answers QUEUED fails the command without sending it
     /// and leaves the bookmark: a transaction the caller lost track of is open on
-    /// the connection. A caller that records commands runs
-    /// `reauth_scope_connection` itself first and passes
-    /// `defer_reauth = true`, so a refused command is never recorded.
+    /// the connection. A caller that records commands runs the same steps itself
+    /// (`reauth_scope_connection`, then `request_timeout_on_connection`), records
+    /// the command, and sends it with `send_on_connection`, so a command refused
+    /// before sending is never recorded.
     ///
     /// Note: OTel spans and inflight tracking are not applied here because scoped
     /// connections operate outside the multiplexer's pipeline. OTel support for
@@ -2428,7 +2429,27 @@ impl Client {
         {
             return Err(queued_scope_reauth_error());
         }
+        let request_timeout = self.request_timeout_on_connection(cmd)?;
+        self.send_on_connection(cmd, request_timeout, connection)
+            .await
+    }
 
+    /// The timeout [`Self::send_command_on_connection`] gives `cmd`: a blocking
+    /// command's own, otherwise the client's request timeout. An invalid blocking
+    /// timeout fails here, so the command is never sent.
+    pub(crate) fn request_timeout_on_connection(&self, cmd: &Cmd) -> RedisResult<Option<Duration>> {
+        // Blocking commands must honor their own timeout, not the flat request timeout.
+        get_request_timeout(cmd, self.request_timeout)
+    }
+
+    /// [`Self::send_command_on_connection`] after its local checks and re-AUTH:
+    /// sends `cmd` with `request_timeout` and decodes the reply.
+    pub(crate) async fn send_on_connection(
+        &self,
+        cmd: &Cmd,
+        request_timeout: Option<Duration>,
+        connection: &mut redis::aio::MultiplexedConnection,
+    ) -> RedisResult<Value> {
         // Compression on write: compress command args if compression is enabled
         let mut cmd_to_send = if let Some(ref compression_manager) = self.compression_manager {
             if compression_manager.is_enabled() {
@@ -2444,8 +2465,6 @@ impl Client {
             cmd.clone()
         };
 
-        // Blocking commands must honor their own timeout, not the flat request timeout.
-        let request_timeout = get_request_timeout(cmd, self.request_timeout)?;
         // Scoped connections use Duration::MAX as their base response timeout, so
         // without this, the pipeline driver's slow-response warning (gated on
         // `!is_blocking_cmd`) fires for any legitimately-blocking command that

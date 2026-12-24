@@ -234,7 +234,7 @@ fn slot_of_unanimous_keys(keys: &[&[u8]]) -> ScopeSlot {
 /// parent client. This function handles:
 /// - State tracking (WATCH, MULTI, SELECT, subscriptions, etc.)
 /// - Cluster slot validation (cross-slot errors)
-/// - Command execution via Client::send_command_on_connection (timeout, decompression, IAM)
+/// - Command execution via Client::send_on_connection (timeout, decompression)
 ///
 /// # Arguments
 /// - `scope_id`: The scope identifier (must be currently in-use)
@@ -325,8 +325,6 @@ pub async fn execute_scope_command(
             }
         }
     }
-    update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
-
     // Cluster mode: validate slot consistency (skip in standalone — no slots).
     // Skip too while a MULTI is already open: a locally-rejected command never
     // reaches the server, so EXEC would commit the rest of the queue instead of
@@ -336,6 +334,7 @@ pub async fn execute_scope_command(
         Some(c) => c.is_cluster_mode(),
         None => false,
     };
+    let mut slot_to_pin = None;
     if is_cluster && !multi_active_before_command {
         let search_coordinator = client.is_some_and(|c| c.search_coordinator());
         match scope_slot_for_command_with_search_coordinator(
@@ -360,9 +359,7 @@ pub async fn execute_scope_command(
                 // silently "succeed" when the two slots share a primary). A no-op once
                 // pinned.
                 match conn.pinned_slot.or(conn.acquisition_slot) {
-                    None => conn.pinned_slot = Some(slot),
-                    Some(pinned) if pinned == slot => conn.pinned_slot = Some(pinned),
-                    Some(pinned) => {
+                    Some(pinned) if pinned != slot => {
                         return Err(RedisError::from((
                             redis::ErrorKind::CrossSlot,
                             "CROSSSLOT",
@@ -371,10 +368,21 @@ pub async fn execute_scope_command(
                             ),
                         )));
                     }
+                    _ => slot_to_pin = Some(slot),
                 }
             }
         }
     }
+
+    // The last local refusal: an invalid blocking timeout. Only now, with every
+    // check passed, is the command recorded and its slot pinned, so a command
+    // refused before sending leaves nothing for release to undo.
+    let request_timeout = match client {
+        Some(c) => c.request_timeout_on_connection(&cmd)?,
+        None => None,
+    };
+    update_state_for_command(&mut conn.state, cmd_name, &arg_refs);
+    conn.pinned_slot = slot_to_pin.or(conn.pinned_slot);
 
     // Presume a blocking command's connection unsafe until we know the outcome;
     // set before dispatch so a mid-flight cancellation (future dropped) leaves it
@@ -388,15 +396,10 @@ pub async fn execute_scope_command(
     }
 
     // Execute via Client (gets timeout, decompression) or raw fallback. The
-    // re-AUTH already ran above.
+    // re-AUTH and the timeout check already ran above.
     let result = match client {
         Some(c) => {
-            let ScopedConnection {
-                connection,
-                last_auth_generation,
-                ..
-            } = &mut *conn;
-            c.send_command_on_connection(&cmd, connection, last_auth_generation, true)
+            c.send_on_connection(&cmd, request_timeout, &mut conn.connection)
                 .await
         }
         None => conn.connection.send_packed_command(&cmd).await,
@@ -405,9 +408,9 @@ pub async fn execute_scope_command(
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an
     // unknown state after a failover/CLIENT KILL/restart); a clean protocol error
-    // (WRONGTYPE, MOVED/ASK, NOAUTH, or a client-side rejected timeout arg) never
-    // reached that state, so the connection stays reusable. Keep the flag set only
-    // for the poisoning cases — and never clear a poison a prior command left behind.
+    // (WRONGTYPE, MOVED/ASK, NOAUTH) never reached that state, so the connection
+    // stays reusable. Keep the flag set only for the poisoning cases, and never
+    // clear a poison a prior command left behind.
     if is_blocking {
         // `is_timeout()` is a strict subset of `is_io_error()` in redis-rs (it only
         // checks for IO errors of kind TimedOut/WouldBlock), so it adds no coverage

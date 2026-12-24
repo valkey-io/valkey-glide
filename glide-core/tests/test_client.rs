@@ -2828,10 +2828,7 @@ pub(crate) mod shared_client_tests {
         /// in standalone mode. A unique `client_id` avoids collisions in the
         /// process-global scope registry across serial test runs.
         async fn setup(client: Client, bytes: Vec<u8>, routing_slot: u16) -> ScopeHandle {
-            let client_id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos() as u64;
+            let client_id = Self::unique_client_id();
 
             glide_core::scope::register_client(client_id, client.clone());
             let pool = glide_core::pool::get_or_create_scope_pool(client_id, bytes.clone()).pool;
@@ -2887,6 +2884,33 @@ pub(crate) mod shared_client_tests {
                 pool,
                 released: std::cell::Cell::new(false),
             }
+        }
+
+        /// Acquire a scope with no routing slot: in cluster mode it isn't tied to
+        /// a slot until its first keyed command.
+        #[cfg(feature = "proto")]
+        async fn unkeyed(client: Client, bytes: Vec<u8>) -> ScopeHandle {
+            let client_id = Self::unique_client_id();
+            glide_core::scope::register_client(client_id, client.clone());
+            let pool = glide_core::pool::get_or_create_scope_pool(client_id, bytes.clone()).pool;
+            let scope_id =
+                acquire_scope_within(client_id, &bytes, std::time::Duration::from_secs(5))
+                    .await
+                    .expect("an unkeyed scope");
+            ScopeHandle {
+                client,
+                client_id,
+                scope_id,
+                pool,
+                released: std::cell::Cell::new(false),
+            }
+        }
+
+        fn unique_client_id() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos() as u64
         }
 
         async fn send(&self, cmd_name: &str, args: &mut [Vec<u8>]) -> redis::RedisResult<Value> {
@@ -3355,6 +3379,91 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// Two keys in different slots, both served by the node an unkeyed cluster
+    /// scope is connected to.
+    #[cfg(feature = "proto")]
+    async fn two_slots_on_the_scopes_node(scope_id: u64) -> (String, String) {
+        let nodes = match glide_core::scope::execute_scope_command(
+            scope_id,
+            "CLUSTER",
+            &[b"NODES".to_vec()],
+            None,
+        )
+        .await
+        .unwrap()
+        {
+            Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
+            Value::VerbatimString { text, .. } => text,
+            other => panic!("CLUSTER NODES: {other:?}"),
+        };
+        let myself = nodes
+            .lines()
+            .find(|line| line.contains("myself"))
+            .expect("the scope's node in CLUSTER NODES");
+        let ranges: Vec<(u16, u16)> = myself
+            .split_whitespace()
+            .skip(8)
+            .filter(|field| !field.starts_with('['))
+            .map(|field| match field.split_once('-') {
+                Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
+                None => (field.parse().unwrap(), field.parse().unwrap()),
+            })
+            .collect();
+        let on_node = |slot: u16| ranges.iter().any(|&(a, b)| (a..=b).contains(&slot));
+        let mut keys = (0..100_000)
+            .map(|i| format!("{{pin{i}}}k"))
+            .filter(|key| on_node(get_slot(key.as_bytes())));
+        let first = keys.next().expect("a key on the scope's node");
+        let second = keys
+            .find(|key| get_slot(key.as_bytes()) != get_slot(first.as_bytes()))
+            .expect("a second slot on the scope's node");
+        (first, second)
+    }
+
+    /// A command a cluster scope refuses before sending it leaves the scope as it
+    /// was: nothing recorded for release to undo, and no slot pinned.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[case::cross_slot("WATCH")]
+    #[case::invalid_blocking_timeout("BLPOP")]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_scope_command_refused_before_sending_records_nothing(#[case] command: &str) {
+        block_on_all(async move {
+            let config = TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            };
+            let test_basics = setup_test_basics(true, config.clone()).await;
+            let bytes = scope_request_bytes(&test_basics.server, &config);
+            let scope = ScopeHandle::unkeyed(test_basics.client.clone(), bytes).await;
+            let (first, second) = two_slots_on_the_scopes_node(scope.scope_id).await;
+            let mut args = match command {
+                "BLPOP" => vec![first.into_bytes(), b"notanumber".to_vec()],
+                _ => vec![first.into_bytes(), second.into_bytes()],
+            };
+
+            scope
+                .send(command, &mut args)
+                .await
+                .expect_err("refused before sending");
+            {
+                let conn = glide_core::pool::get_scope_registry()
+                    .get(&scope.scope_id)
+                    .expect("scope entry present")
+                    .connection
+                    .clone();
+                let conn = conn.try_lock().expect("no command in flight");
+                assert!(
+                    conn.state.is_clean_for(conn.state.parent_db),
+                    "the refused {command} is not recorded"
+                );
+                assert_eq!(conn.pinned_slot, None, "the refused {command} pins no slot");
+            }
+            scope.release();
+        });
+    }
+
     /// A keyed command refused by a queued re-AUTH doesn't pin an unkeyed cluster
     /// scope to its slot: after DISCARD, a key in another slot of the same node
     /// still goes through.
@@ -3376,97 +3485,35 @@ pub(crate) mod shared_client_tests {
             };
             let test_basics = setup_test_basics(true, config.clone()).await;
             let bytes = scope_request_bytes(&test_basics.server, &config);
-            let client = test_basics.client.clone();
-            let client_id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos() as u64;
-            glide_core::scope::register_client(client_id, client.clone());
-            struct Unregister(u64);
-            impl Drop for Unregister {
-                fn drop(&mut self) {
-                    glide_core::scope::unregister_client(self.0);
-                }
-            }
-            let _unregister = Unregister(client_id);
-            // No routing slot: the scope isn't tied to a slot until its first
-            // keyed command.
-            let scope_id =
-                acquire_scope_within(client_id, &bytes, std::time::Duration::from_secs(5))
-                    .await
-                    .expect("an unkeyed cluster scope");
-            let send = |name: &'static str, args: Vec<Vec<u8>>| {
-                let client = client.clone();
-                async move {
-                    let mut args = args;
-                    glide_core::scope::send_scope_command(scope_id, name, &mut args, &client).await
-                }
-            };
+            let scope = ScopeHandle::unkeyed(test_basics.client.clone(), bytes).await;
+            let (first, second) = two_slots_on_the_scopes_node(scope.scope_id).await;
 
-            // Two keys in different slots, both served by the scope's node.
-            let nodes = match glide_core::scope::execute_scope_command(
-                scope_id,
-                "CLUSTER",
-                &[b"NODES".to_vec()],
-                None,
-            )
-            .await
-            .unwrap()
-            {
-                Value::BulkString(b) => String::from_utf8(b.to_vec()).unwrap(),
-                Value::VerbatimString { text, .. } => text,
-                other => panic!("CLUSTER NODES: {other:?}"),
-            };
-            let myself = nodes
-                .lines()
-                .find(|line| line.contains("myself"))
-                .expect("the scope's node in CLUSTER NODES");
-            let ranges: Vec<(u16, u16)> = myself
-                .split_whitespace()
-                .skip(8)
-                .filter(|field| !field.starts_with('['))
-                .map(|field| match field.split_once('-') {
-                    Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
-                    None => (field.parse().unwrap(), field.parse().unwrap()),
-                })
-                .collect();
-            let on_node = |slot: u16| ranges.iter().any(|&(a, b)| (a..=b).contains(&slot));
-            let mut keys = (0..100_000)
-                .map(|i| format!("{{pin{i}}}k"))
-                .filter(|key| on_node(get_slot(key.as_bytes())));
-            let first = keys.next().expect("a key on the scope's node");
-            let second = keys
-                .find(|key| get_slot(key.as_bytes()) != get_slot(first.as_bytes()))
-                .expect("a second slot on the scope's node");
-
-            assert_eq!(send("MULTI", vec![]).await, Ok(Value::Okay));
-            send("DISCARD", vec![b"extra".to_vec()])
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            scope
+                .send("DISCARD", &mut [b"extra".to_vec()])
                 .await
                 .expect_err("the server rejects DISCARD with an argument");
-            let mut parent = client.clone();
+            let mut parent = scope.client.clone();
             parent
                 .update_connection_password(Some(password), true)
                 .await
                 .unwrap();
-            let err = send("GET", vec![first.into_bytes()])
+            let err = scope
+                .send("GET", &mut [first.into_bytes()])
                 .await
                 .expect_err("a queued re-AUTH fails the command");
             assert!(
                 err.to_string().contains("re-authentication was queued"),
                 "got: {err}"
             );
-            assert_eq!(send("DISCARD", vec![]).await, Ok(Value::Okay));
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
 
             assert_eq!(
-                send("GET", vec![second.into_bytes()]).await,
+                scope.send("GET", &mut [second.into_bytes()]).await,
                 Ok(Value::Nil),
                 "the refused GET left no slot pinned"
             );
-            glide_core::scope::release_scope(
-                scope_id,
-                client_id,
-                &tokio::runtime::Handle::current(),
-            );
+            scope.release();
         });
     }
 
