@@ -99,6 +99,8 @@ from glide_shared import (
     GlideClusterClientConfiguration,
     GlideCredentialProvider,
     GlideError,
+    GraphResult,
+    GraphStatistics,
     HashFieldConditionalChange,
     HybridFilterPolicy,
     IamAuthConfig,
@@ -201,6 +203,7 @@ from glide_shared import (
 from ._ffi_instance import _ASYNC_FFI
 from .async_commands import (
     ft,
+    glide_graph,
     glide_json,
 )
 from .client_pool import AsyncClientPool, PoolConfig
@@ -434,6 +437,10 @@ __all__ = [
     # Monitor
     "MonitorClient",
     "MonitorMsg",
+    # Graph
+    "glide_graph",
+    "GraphResult",
+    "GraphStatistics",
     # Json
     "glide_json",
     "json_batch",

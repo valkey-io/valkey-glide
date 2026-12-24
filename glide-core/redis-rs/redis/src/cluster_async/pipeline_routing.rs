@@ -45,512 +45,6 @@ where
     core.is_circular_moved_redirect_prepared(resolved_redirect_node, current_address)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cluster::ReadyToDialAddress;
-    use crate::cluster_async::refresh_task_resolution_tests::{
-        complete_refresh, core_with_counting_non_idempotent_resolver, core_with_slots,
-        insert_in_progress_refresh,
-    };
-    use crate::cluster_routing::Slot;
-    use std::sync::atomic::Ordering;
-
-    /// The nodes the batch's command at `command` was mapped to, sorted.
-    fn nodes_of<C>(pipelines: &NodePipelineMap<C>, command: usize) -> Vec<&str> {
-        let mut nodes: Vec<_> = pipelines
-            .iter()
-            .filter(|(_, node)| {
-                node.command_indices
-                    .iter()
-                    .any(|(index, ..)| *index == command)
-            })
-            .map(|(address, _)| address.as_str())
-            .collect();
-        nodes.sort_unstable();
-        nodes
-    }
-
-    #[test]
-    fn circular_moved_redirect_uses_prepared_address_without_resolving() {
-        // The shared test core has empty slot and connection maps and a counting resolver.
-        let (core, calls) = core_with_counting_non_idempotent_resolver();
-        assert!(is_pipeline_circular_moved_redirect(
-            &core,
-            Some(("resolved-node:6381", 5000)),
-            ReadyToDialAddress::new("resolved-node:6381".to_owned()),
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn batch_commands_for_a_slot_stay_on_one_node_while_the_batch_waits() {
-        // The batch waits for slot B's owner to reconnect. Meanwhile slot A, whose write or read
-        // the batch already mapped, changes node: its owner reconnects after the command went to
-        // the only connected node, or a MOVED for other traffic moves it off its connected owner.
-        // The batch's later command for "bar" must still follow the earlier one, or a read would
-        // run on the new node before the write bounces there (#7950). A read reaches the primary
-        // under `AlwaysFromPrimary`, where slot A has a replica, and under round-robin reads,
-        // where slot A has none. A key scan reaches the primary too, and the node it follows is a
-        // primary or, under `AlwaysFromPrimary`, not sent READONLY, so it follows as well.
-        let (owner_a, replica_a, owner_b, other) = (
-            "resolved-node:6380",
-            "resolved-node:6383",
-            "resolved-node:6381",
-            "resolved-node:6382",
-        );
-        for (strategy, owner_a_connected) in [
-            (ReadFromReplicaStrategy::AlwaysFromPrimary, false),
-            (ReadFromReplicaStrategy::AlwaysFromPrimary, true),
-            (ReadFromReplicaStrategy::RoundRobin, false),
-            (ReadFromReplicaStrategy::RoundRobin, true),
-        ] {
-            for (kind, read_first) in [
-                ("single-key", false),
-                ("single-key", true),
-                ("multi-key", false),
-                ("multi-key", true),
-                ("scan", false),
-            ] {
-                let case = format!(
-                    "{strategy:?}, owner_a_connected: {owner_a_connected}, {kind}, \
-                     read_first: {read_first}"
-                );
-                let replicas_a = match strategy {
-                    ReadFromReplicaStrategy::AlwaysFromPrimary => vec![replica_a.to_owned()],
-                    _ => vec![],
-                };
-                let core = core_with_slots(
-                    vec![
-                        Slot::new(0, 8191, owner_a.to_owned(), replicas_a),
-                        Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
-                        Slot::new(13000, 16383, other.to_owned(), vec![]),
-                    ],
-                    strategy.clone(),
-                );
-                complete_refresh(&core, other, 6382);
-                if owner_a_connected {
-                    complete_refresh(&core, owner_a, 6380);
-                }
-                insert_in_progress_refresh(&core, owner_b, false);
-
-                // Slots: "bar" 5061, "foo" 12182, "x" 16287.
-                let (write, read) = match kind {
-                    "multi-key" => (
-                        crate::cmd("MSET").arg(&["bar", "1", "x", "1"]).clone(),
-                        crate::cmd("MGET").arg(&["bar", "x"]).clone(),
-                    ),
-                    "scan" => (
-                        crate::cmd("HSET").arg(&["bar", "f", "1"]).clone(),
-                        crate::cmd("HSCAN").arg("bar").arg(0).clone(),
-                    ),
-                    _ => (
-                        crate::cmd("SET").arg("bar").arg("1").clone(),
-                        crate::cmd("GET").arg("bar").clone(),
-                    ),
-                };
-                let (first, last) = if read_first {
-                    (read, write)
-                } else {
-                    (write, read)
-                };
-                let mut pipeline = crate::pipe();
-                pipeline.add_command(first);
-                pipeline.cmd("SET").arg("foo").arg("1");
-                pipeline.add_command(last);
-                let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
-                assert!(
-                    (&mut mapping).now_or_never().is_none(),
-                    "{case}: the batch waits for slot B's owner"
-                );
-                if owner_a_connected {
-                    ClusterConnInner::update_upon_moved_error(
-                        core.clone(),
-                        5061,
-                        Arc::new(other.to_owned()),
-                    )
-                    .await
-                    .unwrap();
-                } else {
-                    complete_refresh(&core, owner_a, 6380);
-                }
-                complete_refresh(&core, owner_b, 6381);
-                let (pipelines, _) = mapping
-                    .await
-                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
-
-                assert_eq!(
-                    nodes_of(&pipelines, 2),
-                    nodes_of(&pipelines, 0),
-                    "{case}: the later command left the earlier one's nodes"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn batch_write_goes_to_its_primary_after_a_read_of_its_slot_went_elsewhere() {
-        // A batch reads "bar" from a node other than its slot's primary: a replica, under a
-        // read-from-replica strategy, or the node the read was routed to by address. Slot B has
-        // no connected owner, so from the batch's first command for slot B on, which comes before
-        // or after the read, the batch keeps each slot's later commands on one node. The batch's
-        // later write of "bar" must still go to its slot's primary; the read's node would answer
-        // it with MOVED. Under a read-from-replica strategy the batch swaps a fallback node that is
-        // not a primary for a random connected primary; the batch is mapped many times so that a
-        // swap of the write's own primary is caught.
-        let (primary_a, replica_a, owner_b, other) = (
-            "resolved-node:6380",
-            "resolved-node:6383",
-            "resolved-node:6381",
-            "resolved-node:6382",
-        );
-        for (strategy, read_route, read_after_fallback) in [
-            (ReadFromReplicaStrategy::RoundRobin, None, false),
-            (ReadFromReplicaStrategy::RoundRobin, None, true),
-            (
-                ReadFromReplicaStrategy::AlwaysFromPrimary,
-                Some(SingleNodeRoutingInfo::ByAddress {
-                    host: "resolved-node".to_owned(),
-                    port: 6382,
-                }),
-                false,
-            ),
-        ] {
-            let case = format!(
-                "{strategy:?}, read route: {read_route:?}, after fallback: {read_after_fallback}"
-            );
-            let core = core_with_slots(
-                vec![
-                    Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
-                    Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
-                    Slot::new(13000, 16383, other.to_owned(), vec![]),
-                ],
-                strategy,
-            );
-            for (address, port) in [(primary_a, 6380), (replica_a, 6383), (other, 6382)] {
-                complete_refresh(&core, address, port);
-            }
-
-            // Slots: "bar" 5061, "foo" 12182.
-            let mut pipeline = crate::pipe();
-            if read_after_fallback {
-                pipeline.cmd("SET").arg("foo").arg("1");
-            }
-            let read = crate::cmd("GET").arg("bar").clone();
-            match read_route {
-                Some(route) => pipeline.add_command_with_route(read, route),
-                None => pipeline.add_command(read),
-            };
-            if !read_after_fallback {
-                pipeline.cmd("SET").arg("foo").arg("1");
-            }
-            pipeline.cmd("SET").arg("bar").arg("1");
-            let read_index = usize::from(read_after_fallback);
-            for _ in 0..32 {
-                let (pipelines, _) = map_pipeline_to_nodes(&pipeline, core.clone(), None)
-                    .await
-                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
-                assert_ne!(
-                    nodes_of(&pipelines, read_index),
-                    [primary_a],
-                    "{case}: the read's node"
-                );
-                assert_eq!(
-                    nodes_of(&pipelines, 2),
-                    [primary_a],
-                    "{case}: the write's node"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn batch_falls_back_to_a_connected_primary_under_replica_reads() {
-        // Slot A's primary has no connection, and its replica does. The batch's write of "bar"
-        // goes to a random node, and its later read of "bar", routed to the primary, follows the
-        // write. Under a read-from-replica strategy the replica was sent READONLY, so it would
-        // answer the read itself while it redirects the write, and the read would miss the
-        // write. Both go to another primary, which redirects them in order, or stay on the
-        // replica when no primary is connected, rather than fail the batch. Without READONLY the
-        // replica redirects both, so they go to whichever node the batch fell back to. A later key
-        // scan of "bar" follows the write the same way, except to the READONLY replica, which
-        // would answer it with a cursor it did not issue: with no primary connected, the scan
-        // fails. The random node is drawn anew for each mapping, so the batch is mapped many
-        // times.
-        let (primary_a, replica_a, other) = (
-            "resolved-node:6380",
-            "resolved-node:6383",
-            "resolved-node:6382",
-        );
-        for (strategy, other_connected, scan, expected) in [
-            (
-                ReadFromReplicaStrategy::RoundRobin,
-                true,
-                false,
-                vec![other],
-            ),
-            (
-                ReadFromReplicaStrategy::RoundRobin,
-                false,
-                false,
-                vec![replica_a],
-            ),
-            (
-                ReadFromReplicaStrategy::AlwaysFromPrimary,
-                true,
-                false,
-                vec![other, replica_a],
-            ),
-            (ReadFromReplicaStrategy::RoundRobin, true, true, vec![other]),
-            (ReadFromReplicaStrategy::RoundRobin, false, true, vec![]),
-            (
-                ReadFromReplicaStrategy::AlwaysFromPrimary,
-                true,
-                true,
-                vec![other, replica_a],
-            ),
-        ] {
-            let case = format!("{strategy:?}, other connected: {other_connected}, scan: {scan}");
-            let core = core_with_slots(
-                vec![
-                    Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
-                    Slot::new(8192, 16383, other.to_owned(), vec![]),
-                ],
-                strategy,
-            );
-            complete_refresh(&core, replica_a, 6383);
-            if other_connected {
-                complete_refresh(&core, other, 6382);
-            }
-
-            // Slot: "bar" 5061.
-            let mut pipeline = crate::pipe();
-            pipeline.cmd("SET").arg("bar").arg("1");
-            if scan {
-                pipeline.cmd("HSCAN").arg("bar").arg(0);
-            } else {
-                pipeline.add_command_with_route(
-                    crate::cmd("GET").arg("bar").clone(),
-                    SingleNodeRoutingInfo::SpecificNode(Route::new(5061, SlotAddr::Master)),
-                );
-            }
-            let mut nodes = HashSet::new();
-            for _ in 0..32 {
-                let mapping = map_pipeline_to_nodes(&pipeline, core.clone(), None).await;
-                if expected.is_empty() {
-                    let err = mapping.err().unwrap_or_else(|| panic!("{case}: mapped")).1;
-                    assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{case}");
-                    continue;
-                }
-                let (pipelines, _) = mapping.unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
-                let mapped: Vec<_> = pipelines.into_keys().collect();
-                assert_eq!(mapped.len(), 1, "{case}: the write and the read split");
-                nodes.extend(mapped);
-            }
-            assert_eq!(
-                nodes,
-                expected.into_iter().map(str::to_owned).collect(),
-                "{case}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn batch_key_scan_keeps_the_writes_of_its_slot_on_one_node() {
-        // Slot A's primary has no connection while the batch maps its first write of "bar", so the
-        // write stays on the READONLY replica. The primary reconnects while the batch waits for
-        // slot B's owner. A key scan of "bar" may not follow the replica and goes to the primary,
-        // but the batch's later write of "bar" must still follow the first one (#8440).
-        let (primary_a, replica_a, owner_b) = (
-            "resolved-node:6380",
-            "resolved-node:6383",
-            "resolved-node:6381",
-        );
-        let core = core_with_slots(
-            vec![
-                Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
-                Slot::new(8192, 16383, owner_b.to_owned(), vec![]),
-            ],
-            ReadFromReplicaStrategy::RoundRobin,
-        );
-        complete_refresh(&core, replica_a, 6383);
-        insert_in_progress_refresh(&core, owner_b, false);
-
-        // Slots: "bar" 5061, "foo" 12182.
-        let mut pipeline = crate::pipe();
-        pipeline.cmd("HSET").arg(&["bar", "f", "1"]);
-        pipeline.cmd("SET").arg("foo").arg("1");
-        pipeline.cmd("HSCAN").arg("bar").arg(0);
-        pipeline.cmd("HSET").arg(&["bar", "f", "2"]);
-        let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
-        assert!((&mut mapping).now_or_never().is_none());
-        complete_refresh(&core, primary_a, 6380);
-        complete_refresh(&core, owner_b, 6381);
-        let (pipelines, _) = mapping.await.map_err(|(_, err)| err).unwrap();
-
-        assert_eq!(nodes_of(&pipelines, 3), nodes_of(&pipelines, 0));
-    }
-
-    #[tokio::test]
-    async fn mapped_slot_nodes_judges_the_node_each_command_reached() {
-        // A batch command for slot A ("bar", 5061) was mapped to a node that is no longer a
-        // primary in the slot map, as when the slot map drops the replica a read went to. When
-        // the batch first falls back, it records the node of an earlier write but not of an
-        // earlier read, which a later write would otherwise follow.
-        let (primary_a, old_node, other) = (
-            "resolved-node:6380",
-            "resolved-node:6383",
-            "resolved-node:6382",
-        );
-        for (cmd, recorded) in [
-            (crate::cmd("GET").arg("bar").clone(), false),
-            (crate::cmd("SET").arg("bar").arg("1").clone(), true),
-        ] {
-            let core = core_with_slots(
-                vec![
-                    Slot::new(0, 8191, primary_a.to_owned(), vec![]),
-                    Slot::new(8192, 16383, other.to_owned(), vec![]),
-                ],
-                ReadFromReplicaStrategy::RoundRobin,
-            );
-            for (address, port) in [(primary_a, 6380), (old_node, 6383), (other, 6382)] {
-                complete_refresh(&core, address, port);
-            }
-            let conn = core
-                .conn_lock
-                .read()
-                .connection_for_address(old_node)
-                .unwrap()
-                .1;
-            let mut pipeline_map = NodePipelineMap::new();
-            add_command_to_node_pipeline_map(
-                &mut pipeline_map,
-                old_node.to_owned(),
-                conn.await,
-                Arc::new(cmd.clone()),
-                0,
-                None,
-                false,
-                false,
-            );
-            let mut pipeline = crate::pipe();
-            pipeline.add_command(cmd);
-            let routing = BatchRouting {
-                batch: &pipeline,
-                search_coordinator: false,
-                node_by_slot: None,
-            };
-            let nodes = routing.mapped_slot_nodes(&pipeline_map, &core);
-            assert_eq!(
-                nodes.get(&5061).map(String::as_str),
-                recorded.then_some(old_node),
-                "recorded: {recorded}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn mapped_slot_nodes_keeps_the_node_of_a_slots_latest_command() {
-        // Two writes of "bar" (slot 5061) reached two nodes, as when the slot moves from 6380 to
-        // 6382 between their lookups. When the batch first falls back, it must record the later
-        // write's node, so a later read runs behind that write. Each pipeline map iterates its
-        // nodes in its own order, so the case is built many times.
-        let (old_a, new_a, other) = (
-            "resolved-node:6380",
-            "resolved-node:6382",
-            "resolved-node:6381",
-        );
-        for _ in 0..64 {
-            let core = core_with_slots(
-                vec![
-                    Slot::new(0, 8191, new_a.to_owned(), vec![]),
-                    Slot::new(8192, 16383, other.to_owned(), vec![]),
-                ],
-                ReadFromReplicaStrategy::AlwaysFromPrimary,
-            );
-            for (address, port) in [(old_a, 6380), (new_a, 6382)] {
-                complete_refresh(&core, address, port);
-            }
-            let mut pipeline = crate::pipe();
-            pipeline.cmd("SET").arg("bar").arg("1");
-            pipeline.cmd("SET").arg("bar").arg("2");
-            let mut pipeline_map = NodePipelineMap::new();
-            for (index, (address, cmd)) in [old_a, new_a]
-                .into_iter()
-                .zip(pipeline.cmd_iter())
-                .enumerate()
-            {
-                let conn = core
-                    .conn_lock
-                    .read()
-                    .connection_for_address(address)
-                    .unwrap()
-                    .1;
-                add_command_to_node_pipeline_map(
-                    &mut pipeline_map,
-                    address.to_owned(),
-                    conn.await,
-                    cmd.clone(),
-                    index,
-                    None,
-                    false,
-                    false,
-                );
-            }
-            let routing = BatchRouting {
-                batch: &pipeline,
-                search_coordinator: false,
-                node_by_slot: None,
-            };
-            assert_eq!(
-                routing.mapped_slot_nodes(&pipeline_map, &core)[&5061],
-                new_a
-            );
-        }
-    }
-
-    #[test]
-    fn only_commands_another_node_may_get_follow_the_slot_node() {
-        // A script called with a key reaches its primary by key, and every other node redirects
-        // it with MOVED. Any node answers a script called with no keys from its own data, and a
-        // keyless search query under `search_coordinator` goes to a random slot, so the batch must
-        // not send those to the node it recorded for the slot. Every node not sent READONLY
-        // redirects a key scan, so it follows too, to a node `may_send_to` allows.
-        for (name, cmd, search_coordinator, follows) in [
-            (
-                "FT.SEARCH",
-                crate::cmd("FT.SEARCH").arg("idx").arg("*").clone(),
-                true,
-                false,
-            ),
-            (
-                "EVALSHA with a key",
-                crate::cmd("EVALSHA").arg("sha").arg(1).arg("bar").clone(),
-                false,
-                true,
-            ),
-            (
-                "EVALSHA with no keys",
-                crate::cmd("EVALSHA").arg("sha").arg(0).clone(),
-                false,
-                false,
-            ),
-            (
-                "HSCAN",
-                crate::cmd("HSCAN").arg("bar").arg(0).clone(),
-                false,
-                true,
-            ),
-        ] {
-            assert_eq!(
-                follows_slot_node(&cmd, RoutingInfo::other_nodes(&cmd), search_coordinator),
-                follows,
-                "{name}"
-            );
-        }
-    }
-}
-
 /// Represents a pipeline command execution context for a specific node
 #[derive(Default)]
 pub(crate) struct NodePipelineContext<C> {
@@ -2119,5 +1613,511 @@ pub(crate) fn route_for_pipeline(pipeline: &crate::Pipeline) -> RedisResult<Opti
     } else {
         // Pipeline is not atomic, so we can have commands with different slots.
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::ReadyToDialAddress;
+    use crate::cluster_async::refresh_task_resolution_tests::{
+        complete_refresh, core_with_counting_non_idempotent_resolver, core_with_slots,
+        insert_in_progress_refresh,
+    };
+    use crate::cluster_routing::Slot;
+    use std::sync::atomic::Ordering;
+
+    /// The nodes the batch's command at `command` was mapped to, sorted.
+    fn nodes_of<C>(pipelines: &NodePipelineMap<C>, command: usize) -> Vec<&str> {
+        let mut nodes: Vec<_> = pipelines
+            .iter()
+            .filter(|(_, node)| {
+                node.command_indices
+                    .iter()
+                    .any(|(index, ..)| *index == command)
+            })
+            .map(|(address, _)| address.as_str())
+            .collect();
+        nodes.sort_unstable();
+        nodes
+    }
+
+    #[test]
+    fn circular_moved_redirect_uses_prepared_address_without_resolving() {
+        // The shared test core has empty slot and connection maps and a counting resolver.
+        let (core, calls) = core_with_counting_non_idempotent_resolver();
+        assert!(is_pipeline_circular_moved_redirect(
+            &core,
+            Some(("resolved-node:6381", 5000)),
+            ReadyToDialAddress::new("resolved-node:6381".to_owned()),
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_commands_for_a_slot_stay_on_one_node_while_the_batch_waits() {
+        // The batch waits for slot B's owner to reconnect. Meanwhile slot A, whose write or read
+        // the batch already mapped, changes node: its owner reconnects after the command went to
+        // the only connected node, or a MOVED for other traffic moves it off its connected owner.
+        // The batch's later command for "bar" must still follow the earlier one, or a read would
+        // run on the new node before the write bounces there (#7950). A read reaches the primary
+        // under `AlwaysFromPrimary`, where slot A has a replica, and under round-robin reads,
+        // where slot A has none. A key scan reaches the primary too, and the node it follows is a
+        // primary or, under `AlwaysFromPrimary`, not sent READONLY, so it follows as well.
+        let (owner_a, replica_a, owner_b, other) = (
+            "resolved-node:6380",
+            "resolved-node:6383",
+            "resolved-node:6381",
+            "resolved-node:6382",
+        );
+        for (strategy, owner_a_connected) in [
+            (ReadFromReplicaStrategy::AlwaysFromPrimary, false),
+            (ReadFromReplicaStrategy::AlwaysFromPrimary, true),
+            (ReadFromReplicaStrategy::RoundRobin, false),
+            (ReadFromReplicaStrategy::RoundRobin, true),
+        ] {
+            for (kind, read_first) in [
+                ("single-key", false),
+                ("single-key", true),
+                ("multi-key", false),
+                ("multi-key", true),
+                ("scan", false),
+            ] {
+                let case = format!(
+                    "{strategy:?}, owner_a_connected: {owner_a_connected}, {kind}, \
+                     read_first: {read_first}"
+                );
+                let replicas_a = match strategy {
+                    ReadFromReplicaStrategy::AlwaysFromPrimary => vec![replica_a.to_owned()],
+                    _ => vec![],
+                };
+                let core = core_with_slots(
+                    vec![
+                        Slot::new(0, 8191, owner_a.to_owned(), replicas_a),
+                        Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
+                        Slot::new(13000, 16383, other.to_owned(), vec![]),
+                    ],
+                    strategy.clone(),
+                );
+                complete_refresh(&core, other, 6382);
+                if owner_a_connected {
+                    complete_refresh(&core, owner_a, 6380);
+                }
+                insert_in_progress_refresh(&core, owner_b, false);
+
+                // Slots: "bar" 5061, "foo" 12182, "x" 16287.
+                let (write, read) = match kind {
+                    "multi-key" => (
+                        crate::cmd("MSET").arg(&["bar", "1", "x", "1"]).clone(),
+                        crate::cmd("MGET").arg(&["bar", "x"]).clone(),
+                    ),
+                    "scan" => (
+                        crate::cmd("HSET").arg(&["bar", "f", "1"]).clone(),
+                        crate::cmd("HSCAN").arg("bar").arg(0).clone(),
+                    ),
+                    _ => (
+                        crate::cmd("SET").arg("bar").arg("1").clone(),
+                        crate::cmd("GET").arg("bar").clone(),
+                    ),
+                };
+                let (first, last) = if read_first {
+                    (read, write)
+                } else {
+                    (write, read)
+                };
+                let mut pipeline = crate::pipe();
+                pipeline.add_command(first);
+                pipeline.cmd("SET").arg("foo").arg("1");
+                pipeline.add_command(last);
+                let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
+                assert!(
+                    (&mut mapping).now_or_never().is_none(),
+                    "{case}: the batch waits for slot B's owner"
+                );
+                if owner_a_connected {
+                    ClusterConnInner::update_upon_moved_error(
+                        core.clone(),
+                        5061,
+                        Arc::new(other.to_owned()),
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    complete_refresh(&core, owner_a, 6380);
+                }
+                complete_refresh(&core, owner_b, 6381);
+                let (pipelines, _) = mapping
+                    .await
+                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
+
+                assert_eq!(
+                    nodes_of(&pipelines, 2),
+                    nodes_of(&pipelines, 0),
+                    "{case}: the later command left the earlier one's nodes"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_write_goes_to_its_primary_after_a_read_of_its_slot_went_elsewhere() {
+        // A batch reads "bar" from a node other than its slot's primary: a replica, under a
+        // read-from-replica strategy, or the node the read was routed to by address. Slot B has
+        // no connected owner, so from the batch's first command for slot B on, which comes before
+        // or after the read, the batch keeps each slot's later commands on one node. The batch's
+        // later write of "bar" must still go to its slot's primary; the read's node would answer
+        // it with MOVED. Under a read-from-replica strategy the batch swaps a fallback node that is
+        // not a primary for a random connected primary; the batch is mapped many times so that a
+        // swap of the write's own primary is caught.
+        let (primary_a, replica_a, owner_b, other) = (
+            "resolved-node:6380",
+            "resolved-node:6383",
+            "resolved-node:6381",
+            "resolved-node:6382",
+        );
+        for (strategy, read_route, read_after_fallback) in [
+            (ReadFromReplicaStrategy::RoundRobin, None, false),
+            (ReadFromReplicaStrategy::RoundRobin, None, true),
+            (
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                Some(SingleNodeRoutingInfo::ByAddress {
+                    host: "resolved-node".to_owned(),
+                    port: 6382,
+                }),
+                false,
+            ),
+        ] {
+            let case = format!(
+                "{strategy:?}, read route: {read_route:?}, after fallback: {read_after_fallback}"
+            );
+            let core = core_with_slots(
+                vec![
+                    Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
+                    Slot::new(8192, 12999, owner_b.to_owned(), vec![]),
+                    Slot::new(13000, 16383, other.to_owned(), vec![]),
+                ],
+                strategy,
+            );
+            for (address, port) in [(primary_a, 6380), (replica_a, 6383), (other, 6382)] {
+                complete_refresh(&core, address, port);
+            }
+
+            // Slots: "bar" 5061, "foo" 12182.
+            let mut pipeline = crate::pipe();
+            if read_after_fallback {
+                pipeline.cmd("SET").arg("foo").arg("1");
+            }
+            let read = crate::cmd("GET").arg("bar").clone();
+            match read_route {
+                Some(route) => pipeline.add_command_with_route(read, route),
+                None => pipeline.add_command(read),
+            };
+            if !read_after_fallback {
+                pipeline.cmd("SET").arg("foo").arg("1");
+            }
+            pipeline.cmd("SET").arg("bar").arg("1");
+            let read_index = usize::from(read_after_fallback);
+            for _ in 0..32 {
+                let (pipelines, _) = map_pipeline_to_nodes(&pipeline, core.clone(), None)
+                    .await
+                    .unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
+                assert_ne!(
+                    nodes_of(&pipelines, read_index),
+                    [primary_a],
+                    "{case}: the read's node"
+                );
+                assert_eq!(
+                    nodes_of(&pipelines, 2),
+                    [primary_a],
+                    "{case}: the write's node"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_falls_back_to_a_connected_primary_under_replica_reads() {
+        // Slot A's primary has no connection, and its replica does. The batch's write of "bar"
+        // goes to a random node, and its later read of "bar", routed to the primary, follows the
+        // write. Under a read-from-replica strategy the replica was sent READONLY, so it would
+        // answer the read itself while it redirects the write, and the read would miss the
+        // write. Both go to another primary, which redirects them in order, or stay on the
+        // replica when no primary is connected, rather than fail the batch. Without READONLY the
+        // replica redirects both, so they go to whichever node the batch fell back to. A later key
+        // scan of "bar" follows the write the same way, except to the READONLY replica, which
+        // would answer it with a cursor it did not issue: with no primary connected, the scan
+        // fails. The random node is drawn anew for each mapping, so the batch is mapped many
+        // times.
+        let (primary_a, replica_a, other) = (
+            "resolved-node:6380",
+            "resolved-node:6383",
+            "resolved-node:6382",
+        );
+        for (strategy, other_connected, scan, expected) in [
+            (
+                ReadFromReplicaStrategy::RoundRobin,
+                true,
+                false,
+                vec![other],
+            ),
+            (
+                ReadFromReplicaStrategy::RoundRobin,
+                false,
+                false,
+                vec![replica_a],
+            ),
+            (
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                true,
+                false,
+                vec![other, replica_a],
+            ),
+            (ReadFromReplicaStrategy::RoundRobin, true, true, vec![other]),
+            (ReadFromReplicaStrategy::RoundRobin, false, true, vec![]),
+            (
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+                true,
+                true,
+                vec![other, replica_a],
+            ),
+        ] {
+            let case = format!("{strategy:?}, other connected: {other_connected}, scan: {scan}");
+            let core = core_with_slots(
+                vec![
+                    Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
+                    Slot::new(8192, 16383, other.to_owned(), vec![]),
+                ],
+                strategy,
+            );
+            complete_refresh(&core, replica_a, 6383);
+            if other_connected {
+                complete_refresh(&core, other, 6382);
+            }
+
+            // Slot: "bar" 5061.
+            let mut pipeline = crate::pipe();
+            pipeline.cmd("SET").arg("bar").arg("1");
+            if scan {
+                pipeline.cmd("HSCAN").arg("bar").arg(0);
+            } else {
+                pipeline.add_command_with_route(
+                    crate::cmd("GET").arg("bar").clone(),
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(5061, SlotAddr::Master)),
+                );
+            }
+            let mut nodes = HashSet::new();
+            for _ in 0..32 {
+                let mapping = map_pipeline_to_nodes(&pipeline, core.clone(), None).await;
+                if expected.is_empty() {
+                    let err = mapping.err().unwrap_or_else(|| panic!("{case}: mapped")).1;
+                    assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{case}");
+                    continue;
+                }
+                let (pipelines, _) = mapping.unwrap_or_else(|(_, err)| panic!("{case}: {err:?}"));
+                let mapped: Vec<_> = pipelines.into_keys().collect();
+                assert_eq!(mapped.len(), 1, "{case}: the write and the read split");
+                nodes.extend(mapped);
+            }
+            assert_eq!(
+                nodes,
+                expected.into_iter().map(str::to_owned).collect(),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_key_scan_keeps_the_writes_of_its_slot_on_one_node() {
+        // Slot A's primary has no connection while the batch maps its first write of "bar", so the
+        // write stays on the READONLY replica. The primary reconnects while the batch waits for
+        // slot B's owner. A key scan of "bar" may not follow the replica and goes to the primary,
+        // but the batch's later write of "bar" must still follow the first one (#8440).
+        let (primary_a, replica_a, owner_b) = (
+            "resolved-node:6380",
+            "resolved-node:6383",
+            "resolved-node:6381",
+        );
+        let core = core_with_slots(
+            vec![
+                Slot::new(0, 8191, primary_a.to_owned(), vec![replica_a.to_owned()]),
+                Slot::new(8192, 16383, owner_b.to_owned(), vec![]),
+            ],
+            ReadFromReplicaStrategy::RoundRobin,
+        );
+        complete_refresh(&core, replica_a, 6383);
+        insert_in_progress_refresh(&core, owner_b, false);
+
+        // Slots: "bar" 5061, "foo" 12182.
+        let mut pipeline = crate::pipe();
+        pipeline.cmd("HSET").arg(&["bar", "f", "1"]);
+        pipeline.cmd("SET").arg("foo").arg("1");
+        pipeline.cmd("HSCAN").arg("bar").arg(0);
+        pipeline.cmd("HSET").arg(&["bar", "f", "2"]);
+        let mut mapping = Box::pin(map_pipeline_to_nodes(&pipeline, core.clone(), None));
+        assert!((&mut mapping).now_or_never().is_none());
+        complete_refresh(&core, primary_a, 6380);
+        complete_refresh(&core, owner_b, 6381);
+        let (pipelines, _) = mapping.await.map_err(|(_, err)| err).unwrap();
+
+        assert_eq!(nodes_of(&pipelines, 3), nodes_of(&pipelines, 0));
+    }
+
+    #[tokio::test]
+    async fn mapped_slot_nodes_judges_the_node_each_command_reached() {
+        // A batch command for slot A ("bar", 5061) was mapped to a node that is no longer a
+        // primary in the slot map, as when the slot map drops the replica a read went to. When
+        // the batch first falls back, it records the node of an earlier write but not of an
+        // earlier read, which a later write would otherwise follow.
+        let (primary_a, old_node, other) = (
+            "resolved-node:6380",
+            "resolved-node:6383",
+            "resolved-node:6382",
+        );
+        for (cmd, recorded) in [
+            (crate::cmd("GET").arg("bar").clone(), false),
+            (crate::cmd("SET").arg("bar").arg("1").clone(), true),
+        ] {
+            let core = core_with_slots(
+                vec![
+                    Slot::new(0, 8191, primary_a.to_owned(), vec![]),
+                    Slot::new(8192, 16383, other.to_owned(), vec![]),
+                ],
+                ReadFromReplicaStrategy::RoundRobin,
+            );
+            for (address, port) in [(primary_a, 6380), (old_node, 6383), (other, 6382)] {
+                complete_refresh(&core, address, port);
+            }
+            let conn = core
+                .conn_lock
+                .read()
+                .connection_for_address(old_node)
+                .unwrap()
+                .1;
+            let mut pipeline_map = NodePipelineMap::new();
+            add_command_to_node_pipeline_map(
+                &mut pipeline_map,
+                old_node.to_owned(),
+                conn.await,
+                Arc::new(cmd.clone()),
+                0,
+                None,
+                false,
+                false,
+            );
+            let mut pipeline = crate::pipe();
+            pipeline.add_command(cmd);
+            let routing = BatchRouting {
+                batch: &pipeline,
+                search_coordinator: false,
+                node_by_slot: None,
+            };
+            let nodes = routing.mapped_slot_nodes(&pipeline_map, &core);
+            assert_eq!(
+                nodes.get(&5061).map(String::as_str),
+                recorded.then_some(old_node),
+                "recorded: {recorded}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mapped_slot_nodes_keeps_the_node_of_a_slots_latest_command() {
+        // Two writes of "bar" (slot 5061) reached two nodes, as when the slot moves from 6380 to
+        // 6382 between their lookups. When the batch first falls back, it must record the later
+        // write's node, so a later read runs behind that write. Each pipeline map iterates its
+        // nodes in its own order, so the case is built many times.
+        let (old_a, new_a, other) = (
+            "resolved-node:6380",
+            "resolved-node:6382",
+            "resolved-node:6381",
+        );
+        for _ in 0..64 {
+            let core = core_with_slots(
+                vec![
+                    Slot::new(0, 8191, new_a.to_owned(), vec![]),
+                    Slot::new(8192, 16383, other.to_owned(), vec![]),
+                ],
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+            );
+            for (address, port) in [(old_a, 6380), (new_a, 6382)] {
+                complete_refresh(&core, address, port);
+            }
+            let mut pipeline = crate::pipe();
+            pipeline.cmd("SET").arg("bar").arg("1");
+            pipeline.cmd("SET").arg("bar").arg("2");
+            let mut pipeline_map = NodePipelineMap::new();
+            for (index, (address, cmd)) in [old_a, new_a]
+                .into_iter()
+                .zip(pipeline.cmd_iter())
+                .enumerate()
+            {
+                let conn = core
+                    .conn_lock
+                    .read()
+                    .connection_for_address(address)
+                    .unwrap()
+                    .1;
+                add_command_to_node_pipeline_map(
+                    &mut pipeline_map,
+                    address.to_owned(),
+                    conn.await,
+                    cmd.clone(),
+                    index,
+                    None,
+                    false,
+                    false,
+                );
+            }
+            let routing = BatchRouting {
+                batch: &pipeline,
+                search_coordinator: false,
+                node_by_slot: None,
+            };
+            assert_eq!(
+                routing.mapped_slot_nodes(&pipeline_map, &core)[&5061],
+                new_a
+            );
+        }
+    }
+
+    #[test]
+    fn only_commands_another_node_may_get_follow_the_slot_node() {
+        // A script called with a key reaches its primary by key, and every other node redirects
+        // it with MOVED. Any node answers a script called with no keys from its own data, and a
+        // keyless search query under `search_coordinator` goes to a random slot, so the batch must
+        // not send those to the node it recorded for the slot. Every node not sent READONLY
+        // redirects a key scan, so it follows too, to a node `may_send_to` allows.
+        for (name, cmd, search_coordinator, follows) in [
+            (
+                "FT.SEARCH",
+                crate::cmd("FT.SEARCH").arg("idx").arg("*").clone(),
+                true,
+                false,
+            ),
+            (
+                "EVALSHA with a key",
+                crate::cmd("EVALSHA").arg("sha").arg(1).arg("bar").clone(),
+                false,
+                true,
+            ),
+            (
+                "EVALSHA with no keys",
+                crate::cmd("EVALSHA").arg("sha").arg(0).clone(),
+                false,
+                false,
+            ),
+            (
+                "HSCAN",
+                crate::cmd("HSCAN").arg("bar").arg(0).clone(),
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                follows_slot_node(&cmd, RoutingInfo::other_nodes(&cmd), search_coordinator),
+                follows,
+                "{name}"
+            );
+        }
     }
 }
